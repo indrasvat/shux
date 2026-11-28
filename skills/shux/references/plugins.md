@@ -1,5 +1,9 @@
 # shux process plugins — protocol reference (v0)
 
+Contents: CLI surface · Handshake · Event delivery · Plugin → daemon RPC · Shutdown ·
+Minimum-correct skeleton (bash) · Permissions (default-deny) · Out of scope for v0 ·
+Where to learn more.
+
 A process plugin is any executable that speaks shux's line-delimited
 JSON-RPC dialect on stdin/stdout. The daemon spawns it on
 `shux plugin install`, performs a one-line handshake, then multiplexes

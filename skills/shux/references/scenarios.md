@@ -1,5 +1,7 @@
 # Migrating a `sleep`-driven snapshot harness to a gate scenario
 
+Contents: The 1:1 conversion · Worked conversion · What is still a driver script.
+
 If you already drive a TUI from bash — spawn, `sleep 3`, send a key, `sleep 0.5`,
 snapshot, then diff PNGs in python — **stop maintaining that harness**. It is what
 `shux lens gate` replaces, and the gate is strictly better at the two things the bash

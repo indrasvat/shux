@@ -1,5 +1,10 @@
 # shux RPC reference
 
+Contents: Session · Attached clients · Share links · Window · Pane I/O (send_keys,
+set_size, snapshot, capture, wait_command, status/wait_status, run_command,
+wait_exit, window/session snapshot, list, output.watch, record) · Pane management ·
+Lens · State · Error envelope.
+
 All methods accept JSON in, return JSON out. Errors follow JSON-RPC 2.0
 shape with shux-specific error codes (`-32601` method-not-found, `-32602`
 invalid-params, `-32004` not-found, `-32002` version-conflict). Every
@@ -258,6 +263,19 @@ Implementation notes:
   `-32602` *before* any allocation.
 - Cursor is rendered only when `cursor.visible` is true (alt-screen apps
   that hide the cursor produce snapshots without a stray block).
+- Fonts are bundled: JetBrains Mono Nerd Font for monospace metrics and Nerd
+  Font icons, Noto Sans Math for arrows such as `↻`, Noto Sans Symbols 2 for
+  braille spinners and status glyphs such as `⠹`, Noto Sans Symbols for older
+  technical symbols such as `⎇`, and monochrome Noto Emoji for standalone emoji.
+- `appearance.font` is the only config knob that changes snapshot cell metrics.
+  `appearance.font_fallbacks` is snapshot-only fallback coverage; omit it for
+  the default chain. If set, it must be a non-empty ordered list of builtin
+  tokens (`builtin:nerd-font`, `builtin:math`, `builtin:symbols`,
+  `builtin:symbols-legacy`, `builtin:emoji`) or font paths. With `font` unset,
+  bundled JetBrains Mono still anchors metrics.
+- Not yet at terminal font parity: colour emoji, composed emoji/ZWJ sequences,
+  ligatures, RTL shaping, CJK/system-font discovery and platform font fallback.
+  For those, trust live attach or keep visual tests to supported scalar glyphs.
 
 ### `pane.capture`
 

@@ -3017,4 +3017,45 @@ mod tests {
         assert!(help.contains("unfiltered"), "{help}");
         assert!(!help.contains("filtered to"), "{help}");
     }
+
+    fn leaf_commands(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
+        for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+            let path = format!("{prefix}{}", sub.get_name());
+            // `shux share` and `shux lens gate` also run with no verb.
+            if !sub.has_subcommands() || sub.get_arguments().any(|a| !a.is_global_set()) {
+                out.push(path.clone());
+            }
+            if sub.has_subcommands() {
+                leaf_commands(sub, &format!("{path} "), out);
+            }
+        }
+    }
+
+    /// A command an agent can't find in the skill doesn't exist for it, and one
+    /// the skill lists that the CLI lost sends it to an error.
+    #[test]
+    fn the_skill_command_index_matches_the_cli() {
+        use clap::CommandFactory;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../skills/shux/references/commands.md");
+        let index =
+            std::fs::read_to_string(&path).expect("read skills/shux/references/commands.md");
+        let listed: std::collections::BTreeSet<String> = index
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `shux "))
+            .filter_map(|l| l.split('`').next())
+            .map(str::to_string)
+            .collect();
+        let mut commands = Vec::new();
+        leaf_commands(&Cli::command(), "", &mut commands);
+        let shipped: std::collections::BTreeSet<String> = commands.into_iter().collect();
+        assert!(shipped.len() > 50, "walked too few commands: {shipped:?}");
+        let missing: Vec<_> = shipped.difference(&listed).collect();
+        let gone: Vec<_> = listed.difference(&shipped).collect();
+        assert!(
+            missing.is_empty() && gone.is_empty(),
+            "skills/shux/references/commands.md is out of step with the CLI. \
+             Add a row for: {missing:?}. Remove the row for: {gone:?}"
+        );
+    }
 }

@@ -12,6 +12,7 @@ shux: terminal multiplexer in Rust. Tiny core, plugin system, typed API, pixel-p
 | Releases | `docs/agents/releases.md` |
 | Visual testing | `docs/agents/visual-testing.md` |
 | Tests that wait | `docs/testing.md` |
+| Agent skill (ships to users) | `skills/shux/`; see *The skill ships with the change* |
 
 ## Commands
 
@@ -70,6 +71,27 @@ it touched VT rendering) and say what you fixed in the commit and the PR — tha
 the record lives now.
 Once a PR's review budget is spent (*Review budget*), "fix every defect" narrows to
 P0/P1, and everything else is recorded in the PR instead: that is the one exception.
+
+**The skill ships with the change.** `skills/shux/` is how agents (and the people who
+install it) learn shux: a command or behaviour it does not describe does not exist for
+them. A PR that adds, removes or renames a command, flag, RPC method, output field, exit
+code or config key, or changes what one does (its lifecycle, defaults or cleanup),
+updates the skill in the same PR:
+
+- `references/commands.md` gets a row for every new command, and loses the row for a
+  removed one. `the_skill_command_index_matches_the_cli` fails `make test` otherwise.
+- `SKILL.md` changes when an agent's workflow changes: a new recipe, a new trap, a rule
+  that is no longer true. #331 made a stopped daemon bring its sessions back and left the
+  skill's cleanup rule saying `daemon stop` was enough. No test can see that, so the
+  author must check every rule the change touches.
+- Detail goes in the matching `references/*.md`. Don't hand-copy flag lists: `--help` is
+  the authority, and the skill says when to reach for a flag and what it means.
+- `SKILL.md` stays under 500 lines (Anthropic's limit). New detail goes in a reference
+  linked straight from `SKILL.md`, one level deep, with a `Contents:` line when it passes
+  100 lines.
+
+The issue's Done list names the skill sections the change touches. A PR that changes
+none of the above says `Skill: no change needed, because …` in its description.
 
 **Reproduce before believing — including your own findings.** Every report is a
 hypothesis: review agent, QA gate, dogfood, council, or you. A/B against a worktree of
@@ -261,7 +283,8 @@ Every feature/fix PR.
    context-appropriate parallel adversarial agents on disjoint surfaces instead and say
    in the PR that you did. See *Tooling fallbacks*.
 2. **Build with tests** — unit + integration for every new path, each one passing
-   *A new test must earn its place*.
+   *A new test must earn its place*. **Update `skills/shux/` in the same commits**
+   (*The skill ships with the change*), not after review.
 3. **Verify every render path touched** — live attach, `pane`/`window`/`session.snapshot`,
    `events.watch`, web preview. Enumerate the matrix at design time.
 4. **Verify every config state** — default, `shux config init`, feature-maxed, malformed,
@@ -337,6 +360,7 @@ Paste into every feature PR:
 - [ ] `make check` (lint + tests)
 - [ ] VT-path diff: `make vt-neutrality` + `make check-vt-qa-pregate` before the gate; tier stated
 - [ ] real-target dogfood — consumer-facing output judged; findings reproduced
+- [ ] `skills/shux/` updated for every command, flag, RPC, output field, exit code, config key or behaviour this PR changes, or "Skill: no change needed, because …"
 - [ ] visual proof for every (render path × config state) cell, attached as a PR comment (or Claude Artifact link); non-visual change → exemption stated
 - [ ] `gh-ghent` skill loaded at PR creation, re-entered after every push, output read; every thread answered **and** resolved
 - [ ] no screenshots committed unless justified as durable baselines
