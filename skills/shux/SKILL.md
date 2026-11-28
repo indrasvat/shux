@@ -28,6 +28,7 @@ Most failed shux commands, in past agent sessions, got one of these wrong.
 
 Leave out `-p` or `-w` and the verb acts on the session's **active** pane or window, often
 not the one you mean. `-w 1` is the window **number** as `window list` shows it.
+`pane split -d vertical` puts the new pane beside the old one; `-d horizontal`, below it.
 
 - `session create --format json` returns `.id` (the session), `.window_id` and `.pane_id`;
   there is no `.session_id` field. `pane split` returns `.pane.id`; `window create`

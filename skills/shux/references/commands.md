@@ -47,7 +47,7 @@ JSON shapes are in [api.md](api.md).
 | Command | What it does |
 |---|---|
 | `shux pane list` | List a window's panes |
-| `shux pane split` | Split a pane; `--wait` waits for the new pane's program to exit |
+| `shux pane split` | Split a pane: `-d vertical` puts the new pane beside it, `-d horizontal` below; `--wait` waits for its program to exit |
 | `shux pane focus` | Focus a pane by id |
 | `shux pane focus-dir` | Move focus up, down, left or right |
 | `shux pane resize` | Grow or shrink a pane along an axis (`horizontal`/`vertical`) |

@@ -543,7 +543,8 @@ active window.
 ```json
 // Request — window.snapshot
 { "window_id": "uuid",
-  "cols": 200, "rows": 60 }       // optional; defaults 120 × 36 cells
+  "cols": 200, "rows": 60 }       // optional; default: the size of the client that
+                                  // last sized the session, else what fits the panes
 
 // Request — session.snapshot (session_id is a strict UUID)
 { "session_id": "<uuid>",
@@ -560,7 +561,25 @@ active window.
 
 Use this for full-window visual regression (single PNG per `shux state apply`
 run vs a golden). Use `pane.snapshot` when you only care about one pane
-and want to skip border / status-bar composition.
+and want to skip border / status-bar composition. A snapshot's `cols`/`rows` size
+the picture only; the panes' PTYs keep their own size.
+
+### `window.layout`
+
+Where each pane sits if the window were `cols` × `rows` (`shux window layout -s S -w 1
+--cols 120 --rows 40`). Read-only; nothing is resized. A divider takes one cell, so a
+120-column side-by-side split is 60 + 59.
+
+```json
+// Response
+{ "window_id": "uuid", "cols": 120, "rows": 40,
+  "panes": [ { "pane_id": "uuid", "x": 0, "y": 0, "cols": 60, "rows": 40 },
+             { "pane_id": "uuid", "x": 61, "y": 0, "cols": 59, "rows": 40 } ],
+  "root": 0,                                  // index into nodes
+  "nodes": [ { "t": "split", "dir": "vertical", "ratio": 0.5, "a": 1, "b": 2 },
+             { "t": "leaf", "pane": "uuid" }, { "t": "leaf", "pane": "uuid" } ],
+  "active_pane": "uuid", "zoomed_pane": null }  // geometry is always unzoomed
+```
 
 ### `pane.list`
 
