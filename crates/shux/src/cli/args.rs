@@ -3041,16 +3041,15 @@ mod tests {
         let index =
             std::fs::read_to_string(&path).expect("read skills/shux/references/commands.md");
         let mut listed = std::collections::BTreeSet::new();
-        for line in index
-            .lines()
-            .filter(|l| l.trim_start().starts_with("| `shux"))
-        {
+        for line in index.lines() {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-            let command = cells
-                .get(1)
-                .and_then(|c| c.strip_prefix("`shux "))
+            if !cells.get(1).is_some_and(|c| c.starts_with("`shux")) {
+                continue;
+            }
+            let command = cells[1]
+                .strip_prefix("`shux ")
                 .and_then(|c| c.strip_suffix('`'));
-            let described = cells.get(2).is_some_and(|d| !d.is_empty());
+            let described = cells.len() == 4 && !cells[2].is_empty();
             match command {
                 Some(c) if described => {
                     assert!(listed.insert(c.to_string()), "row listed twice: {line}");

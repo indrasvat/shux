@@ -141,8 +141,9 @@ refused, `own_pane`, but the other panes are not yours to guess at).
 
 With the integration (`"boundaries": "osc133"` in the result), a line goes only to a
 shell's empty prompt; anything else is refused with `error.data.reason` and nothing is
-typed. Without it, or with `--boundaries markers`, shux types the line wherever input
-goes: pass `--boundaries osc133` to insist on the check. `state` says how it ended
+typed. Without it, shux still refuses a password prompt, another foreground program or
+a full-screen app, but can't see the prompt itself; `--boundaries markers` skips every
+check. Pass `--boundaries osc133` to insist on the full check. `state` says how it ended
 (`completed`, `not_run`, `timed_out`, …). After `timed_out` with `osc133`, don't re-run:
 wait with `pane wait-command --after` its `as_of`. One command per pane, one line per
 command. CLI exit codes are shux's, never the command's. Every reason and state, password
@@ -216,12 +217,13 @@ command unless you kill it, so treat cleanup as part of the task, not an afterth
 ```bash
 shux session kill <name-or-id>      # every session you created, including scratch ones
 shux session list --include-scratch # verify: nothing of yours is left
-shux daemon stop                    # then stop the daemon itself
+shux daemon stop                    # then the daemon, only if you started it
 ```
 
 **The workspace survives the daemon.** `daemon stop`, SIGTERM, `kill -9`, a crash or a
 reboot ends the programs, but the next command that needs a daemon starts one that
-brings back every session not killed: same names, ids and layout, a fresh shell in each
+brings back every saved session not killed (scratch sessions are never saved): same
+names, ids and layout, a fresh shell in each
 pane's last directory. So stopping the daemon is not cleanup on its own: kill your
 sessions. `daemon stop` and `daemon stop --discard` (which also forgets the saved
 workspace) act on every session on that daemon, so use them only on one you started in
@@ -233,13 +235,12 @@ your own `XDG_RUNTIME_DIR`. Details: [references/daemon.md](references/daemon.md
 - **Isolate, so cleanup can't overreach.** Export a short, private
   `XDG_RUNTIME_DIR` (e.g. `/tmp/mygate`) before any scripted or CI use. Your daemon then
   lives on its own socket, under its own directory. Keep the path short — a long one
-  overruns the Unix-socket length limit.
-- **Stop the daemon with `shux daemon stop`.** Killing a session does not stop the daemon;
-  it keeps running and will show up in anyone's process-hygiene check. `daemon stop`
-  SIGTERMs exactly the daemon recorded in *this* runtime dir's pidfile, waits for it to go,
-  and exits 0 when none is running — so it is safe in a cleanup trap that may run twice.
-  `shux daemon status` reports whether one is up. There is no `daemon start` — any client
-  command starts one on demand, creating the runtime dir if needed.
+  overruns the Unix-socket length limit. `--socket` and `SHUX_SOCKET` override it, so
+  unset `SHUX_SOCKET` first.
+- **Stop a daemon you started with `shux daemon stop`.** Killing a session leaves the
+  daemon running. `daemon stop` SIGTERMs exactly the daemon in *this* runtime dir's
+  pidfile, waits for it, and exits 0 when none runs, so it is safe in a cleanup trap.
+  There is no `daemon start`: any command that needs one starts it.
 - **Never `pkill -f shux`.** It kills other checkouts', other agents', and the user's own
   sessions. Note also that `pgrep -f "$XDG_RUNTIME_DIR"` does **not** find a shux daemon —
   the runtime dir is not in its argv, so that matches nothing and reports success while the

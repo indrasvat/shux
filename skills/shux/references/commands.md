@@ -88,7 +88,7 @@ JSON shapes are in [api.md](api.md).
 |---|---|
 | `shux daemon status` | Whether a daemon runs for this runtime dir, its pid, and how its workspace is saved |
 | `shux daemon stop` | Stop this runtime dir's daemon; `--discard` also forgets its saved workspace — [daemon.md](daemon.md) |
-| `shux daemon upgrade` | Switch the daemon to this build: now when idle, `--when-idle` once its sessions end, `--force` now (ends running programs) — [daemon.md](daemon.md) |
+| `shux daemon upgrade` | Switch the daemon to this build: now when idle, `--when-idle` once its sessions end, `--force` stops it now, ending its programs, and the next command starts this build — [daemon.md](daemon.md) |
 | `shux version` | This CLI's build and the running daemon's; never starts a daemon |
 | `shux init` | Create `.shux/` in the current project |
 | `shux shell-integration` | Print the bash or zsh hooks that report command boundaries (OSC 133) |
