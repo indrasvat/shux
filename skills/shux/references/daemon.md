@@ -11,8 +11,9 @@
 A daemon saves its workspace under `$XDG_STATE_HOME/shux/servers/<socket>/`: sessions,
 windows, the split layout (zoom included), pane titles and each pane's last directory.
 The next daemon on the same socket restores it, however the last one ended: `daemon
-stop`, SIGTERM, `kill -9`, a crash or a reboot. The next command of any kind starts that
-daemon.
+stop`, SIGTERM, `kill -9`, a crash or a reboot. The next command that needs a daemon
+starts it; `version`, `daemon status`, `daemon stop`, `daemon upgrade` and `config`
+commands don't.
 
 - **Each restored pane gets a fresh shell** in its last directory, started with the new
   daemon's `$SHELL` and environment. Running programs and scrollback are not restored. A
@@ -20,8 +21,10 @@ daemon.
 - **Ids and names come back the same**, so a pane id saved before the stop still works.
 - **Lens scratch sessions are never saved.**
 - **A kill is saved before it returns.** Once `session kill`, `window kill` or `pane kill`
-  has returned, that thing stays gone even if the daemon dies a moment later. If nothing
-  can be written, the kill is refused with an error naming the state directory.
+  has returned, that thing stays gone even if the daemon dies a moment later. If the
+  saved file can't be rewritten, shux deletes it or marks it unusable instead, so the
+  kill still holds but the whole saved workspace is lost (`daemon status` says so). Only
+  when none of that works is the kill refused, with an error naming the state directory.
 - **Other changes are saved within about 2 s.** A `kill -9` sooner than that can lose the
   last change.
 - **A pane call waits until restored shells are up**, so keys sent right after a restart
@@ -35,9 +38,10 @@ shux --format json daemon status | jq .workspace   # saving or failing, where, a
 shux window layout -s demo -w 1 --cols 120 --rows 40   # the split tree, to check a restore
 ```
 
-`[restore] workspace = false` in `~/.config/shux/config.toml` turns it off. An existing
-`workspace.json` then stays on disk, and comes back if it is turned on again: use
-`daemon stop --discard` first to forget it.
+`[restore] workspace = false` in `~/.config/shux/config.toml` turns it off. The last
+saved `workspace.json` then stays on disk untouched, and kills made while it is off are
+not recorded: turning it back on restores that older copy. Run `daemon stop --discard`
+before turning it off if you don't want that.
 
 Restore needs a local filesystem (working locks, atomic rename, directory fsync); NFS is
 not supported.
@@ -46,12 +50,15 @@ not supported.
 
 | You want | Run |
 |---|---|
-| Nothing left at all: no daemon, no saved sessions | kill your sessions, then `shux daemon stop` — or just `shux daemon stop --discard` |
+| Your sessions gone, on a daemon others also use | `shux session kill` each of yours; never stop the daemon |
+| Nothing left, on a daemon only you use | kill your sessions, then `shux daemon stop`, or just `shux daemon stop --discard` |
 | The daemon gone, its sessions back on the next command | `shux daemon stop` |
 
-`--discard` works with no daemon running, and kills a daemon that ignores SIGTERM. In an
-isolated `XDG_RUNTIME_DIR` (the normal case for agents and CI) the saved workspace is
-keyed to that socket, so it touches nobody else's.
+`daemon stop` and `--discard` act on the whole daemon: every session on it, whoever
+started it. Use them only on a daemon you started yourself, in your own
+`XDG_RUNTIME_DIR`, with no `SHUX_SOCKET` set (it overrides the runtime dir), and with
+the same `XDG_STATE_HOME` the daemon ran under (that is where `--discard` looks).
+`--discard` works with no daemon running, and kills a daemon that ignores SIGTERM.
 
 ## After an upgrade: keep working
 
@@ -69,12 +76,15 @@ build. Your sessions, panes and agents are untouched, and nothing exits 10.
 - **It switches on its own:** once a CLI of a newer release has talked to a busy daemon
   of this release or later, the daemon retires the moment its last session ends (the
   status bar shows `↑ <version> at idle`), and the next command starts the newer build.
-  `shux daemon upgrade --when-idle` asks for that from any build; `--force` replaces it
-  now, and the new daemon restores the workspace (fresh shells, programs ended). Bare
-  `daemon upgrade` swaps an idle daemon, says `pending` when the switch is already armed,
-  and refuses (exit 1) a busy daemon of the same release.
+  `shux daemon upgrade --when-idle` asks for that from any build. `--force` stops the
+  daemon now, ending its programs; the next command that needs a daemon starts this build,
+  which restores the saved workspace with fresh shells. Bare `daemon upgrade` swaps an
+  idle daemon, says `current` (exit 0) when it already runs this exact build, says
+  `pending` when the switch is already armed, and refuses (exit 1) a busy daemon of the
+  same release.
 - **The status bar** shows `↑ <version>` once a newer CLI has talked to the daemon.
-  `shux version --format json` says `daemon.compat` (`compatible`, `legacy_0_64`,
+  `shux version --format json` gives `daemon: null` when none runs and `mismatch: true`
+  when the builds differ, plus `daemon.compat` (`same`, `compatible`, `legacy_0_64`,
   `legacy`, `wire_break`) and `daemon.upgrade_pending`.
 
 ```bash

@@ -11,11 +11,8 @@ description: Drive terminal sessions, panes and TUIs from an agent, and prove wh
 npx skills add indrasvat/shux --global --yes
 ```
 
-shux is a Rust terminal multiplexer (sessions / windows / panes, like tmux)
-that **also** exposes a length-prefixed JSON-RPC surface over UDS and TCP,
-atomic declarative templates, optimistic concurrency on every entity, a
-sealed event bus, and a built-in rasterizer that returns PNG bytes for any
-pane — no terminal emulator in the loop.
+shux is a terminal multiplexer (sessions, windows, panes) driven by JSON-RPC, with a
+built-in rasterizer that returns any pane as a PNG with no terminal emulator in the loop.
 
 ## When to reach for it
 
@@ -32,12 +29,8 @@ Pick shux instead of the alternatives when **any** of these apply:
 - A person should watch a session live in a browser, read-only, through a
   private expiring link: `shux share` (needs cloudflared; always `shux share stop` after).
 
-If you're a human at a keyboard and tmux works for you, keep using tmux.
-When a human does attach to shux, the normal interactions should still feel
-modern: click panes to focus, drag borders to resize, drag visible text to copy
-via OSC 52, and right-click a visible selection for the inline Copy / Clear
-menu. Reserve prefix copy mode for scrollback, search, and keyboard-only
-selection.
+A person attached to shux clicks panes to focus, drags borders to resize and drags text
+to copy (OSC 52); prefix copy mode is for scrollback and search.
 
 ## Where shux artifacts live: `.shux/`
 
@@ -146,10 +139,12 @@ Always name the pane (`-p`): without it the session's active pane is used,
 which in a split window may be the pane your own agent runs in (that one is
 refused, `own_pane`, but the other panes are not yours to guess at).
 
-A line goes only to a shell's empty prompt. Anything else is refused with
-`error.data.reason`, and nothing is typed. `state` says how the command ended
-(`completed`, `not_run`, `timed_out`, …). After `timed_out`, don't re-run it: wait for
-it with `pane wait-command --after` its `as_of`. One command per pane, one line per
+With the integration (`"boundaries": "osc133"` in the result), a line goes only to a
+shell's empty prompt; anything else is refused with `error.data.reason` and nothing is
+typed. Without it, or with `--boundaries markers`, shux types the line wherever input
+goes: pass `--boundaries osc133` to insist on the check. `state` says how it ended
+(`completed`, `not_run`, `timed_out`, …). After `timed_out` with `osc133`, don't re-run:
+wait with `pane wait-command --after` its `as_of`. One command per pane, one line per
 command. CLI exit codes are shux's, never the command's. Every reason and state, password
 prompts, `--async`, and the exit codes: [references/run.md](references/run.md).
 
@@ -162,7 +157,7 @@ wait. `--output` also returns what it wrote.
 
 ```bash
 AS_OF=$(shux --format json pane status "$P" | jq .result.as_of)
-shux pane send-keys -s dev --text 'make test' && shux pane send-keys -s dev --data Cg==   # C-j
+shux pane send-keys -s dev -p "$P" --text 'make test' && shux pane send-keys -s dev -p "$P" --data Cg==
 R=$(shux --format json pane wait-command "$P" --after "$AS_OF" --timeout 10m --output)
 echo "$R" | jq .result.exit_code                # that command's own exit code
 echo "$R" | jq -r .result.stdout                # exactly what it wrote, however long
@@ -196,8 +191,8 @@ can match it. Give each command its own id, and wait on exactly that id:
 a plain `--state done` also matches the `done` an earlier command left.
 
 ```bash
-shux pane send-keys -s dev --text 'make deploy && s=done || s=error; printf "\033]7501;state=$s:id=deploy-7\033\\"'
-shux pane send-keys -s dev --data DQ==
+shux pane send-keys -s dev -p "$P" --text 'make deploy && s=done || s=error; printf "\033]7501;state=$s:id=deploy-7\033\\"'
+shux pane send-keys -s dev -p "$P" --data DQ==
 R=$(shux --format json pane wait-status "$P" --id deploy-7 --state done,error --timeout 10m)
 echo "$R" | jq -r .result.reported.state      # done, or error if make failed
 ```
@@ -225,11 +220,12 @@ shux daemon stop                    # then stop the daemon itself
 ```
 
 **The workspace survives the daemon.** `daemon stop`, SIGTERM, `kill -9`, a crash or a
-reboot ends the programs, but the next command of any kind starts a daemon that brings
-back every session that was not killed: same names, ids and layout, with a fresh shell
-in each pane's last directory. So stopping the daemon is not cleanup on its own: kill
-your sessions first, or run `shux daemon stop --discard` to forget the saved workspace
-too. What is saved, when, and what is set aside: [references/daemon.md](references/daemon.md).
+reboot ends the programs, but the next command that needs a daemon starts one that
+brings back every session not killed: same names, ids and layout, a fresh shell in each
+pane's last directory. So stopping the daemon is not cleanup on its own: kill your
+sessions. `daemon stop` and `daemon stop --discard` (which also forgets the saved
+workspace) act on every session on that daemon, so use them only on one you started in
+your own `XDG_RUNTIME_DIR`. Details: [references/daemon.md](references/daemon.md).
 
 - **Kill scratch sessions explicitly.** `lens run` reaps its scratch session on `--ttl`
   and at `--max-runtime`, but that is a backstop, not your cleanup — a run that ends
@@ -318,10 +314,9 @@ shux session kill "$(echo "$RUN" | jq -r .result.session_id)"
 ```
 
 `lens run` spawns into a hidden, self-cleaning **scratch session** (listed only with
-`--include-scratch`). Use it for something new you spawn to verify; use `session create`
-+ `pane snapshot` for a pane a person already owns. Glance and diff show the screen as
-it is, secrets included. Grammar, exit codes, checkpoints:
-[references/lens.md](references/lens.md).
+`--include-scratch`). Use it for something new you spawn to verify; for a pane that
+already exists, `pane snapshot` it where it is. Glance and diff show the screen as it
+is, secrets included. Grammar, exit codes, checkpoints: [references/lens.md](references/lens.md).
 
 ## lens gate — keep a TUI from regressing, in CI
 
@@ -425,8 +420,12 @@ shux plugin install ./my-plugin         # start + register; hot reload on save
 shux plugin grant <name> <method>       # allow one sensitive RPC
 ```
 
-Protocol, manifest, grants, state and the example plugins (`hello`, `watcher`,
-`conductor`): [references/plugins.md](references/plugins.md).
+Protocol, manifest, grants and state: [references/plugins.md](references/plugins.md).
+Examples: [`hello`](https://github.com/indrasvat/shux/tree/main/examples/plugins/hello),
+[`watcher`](https://github.com/indrasvat/shux/tree/main/examples/plugins/watcher), and
+[`conductor`](https://github.com/indrasvat/shux/tree/main/examples/plugins/conductor),
+which watches agent panes and, once granted `pane.send_keys`, answers trust prompts
+it reads off a screen.
 
 ## Deep dives
 

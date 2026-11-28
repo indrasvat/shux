@@ -4,7 +4,8 @@ One line per command, so you know it exists and where to read more. For flags an
 arguments, the installed binary is the authority: run `shux <noun> <verb> --help`
 (`-h` for the short form). Every `--help` here only prints; none starts a daemon or
 changes anything. A unit test fails the build when a command is missing from this
-table or listed here but gone from the CLI.
+table or listed here but gone from the CLI. Hidden internal commands and short aliases
+(`ses`, `win`) are left out.
 
 Most verbs mirror an RPC method (`shux pane send-keys` ↔ `pane.send_keys`); their
 JSON shapes are in [api.md](api.md).
@@ -25,8 +26,8 @@ JSON shapes are in [api.md](api.md).
 | `shux session rename` | Rename a session |
 | `shux session attach` | Attach this terminal to a session (a person's view; `--read-only` to watch) |
 | `shux session snapshot` | PNG of the session's active window, composed with borders and status bar |
-| `shux session save` | Write a live session out as a template TOML you can commit |
-| `shux session restore` | Recreate a session from a template TOML written by `session save` |
+| `shux session save` | Write a live session out as a template TOML: each pane's cwd and its launch argv, verbatim, so read it for secrets before committing it |
+| `shux session restore` | Recreate a session from a template TOML, running the commands saved in it |
 
 ## Windows
 
@@ -34,7 +35,7 @@ JSON shapes are in [api.md](api.md).
 |---|---|
 | `shux window list` | List a session's windows, numbered from 1 |
 | `shux window create` | Add a window; `--wait` waits for its program to exit |
-| `shux window layout` | Print the split tree and each pane's rectangle at a given `--cols`/`--rows` |
+| `shux window layout` | Print the split tree and each pane's rectangle at a given `--cols`/`--rows`, unzoomed (JSON names a zoomed pane in `zoomed_pane`) |
 | `shux window kill` | Kill a window |
 | `shux window rename` | Rename a window |
 | `shux window focus` | Make a window the active one |
@@ -71,8 +72,7 @@ JSON shapes are in [api.md](api.md).
 | `shux pane glance` | One frame's PNG, text and revision, all from the same instant |
 | `shux pane wait-settled` | Wait until a pane stops repainting |
 | `shux pane checkpoint` | Remember the current frame for a later `pane diff` |
-| `shux pane diff` | Which cells changed since a checkpoint, with a heat-map PNG |
-
+| `shux pane diff` | Which cells changed since a checkpoint; `--heat PATH` also writes a heat-map PNG |
 ## Lens
 
 | Command | What it does |
@@ -88,11 +88,11 @@ JSON shapes are in [api.md](api.md).
 |---|---|
 | `shux daemon status` | Whether a daemon runs for this runtime dir, its pid, and how its workspace is saved |
 | `shux daemon stop` | Stop this runtime dir's daemon; `--discard` also forgets its saved workspace — [daemon.md](daemon.md) |
-| `shux daemon upgrade` | Replace the running daemon with this build (`--when-idle`, `--force`) — [daemon.md](daemon.md) |
+| `shux daemon upgrade` | Switch the daemon to this build: now when idle, `--when-idle` once its sessions end, `--force` now (ends running programs) — [daemon.md](daemon.md) |
 | `shux version` | This CLI's build and the running daemon's; never starts a daemon |
 | `shux init` | Create `.shux/` in the current project |
 | `shux shell-integration` | Print the bash or zsh hooks that report command boundaries (OSC 133) |
-| `shux config init` | Write a starter `~/.config/shux/config.toml` and `statusbar.toml` |
+| `shux config init` | Write a starter `~/.config/shux/config.toml`, status-bar settings inline |
 | `shux config path` | Print the config file in effect |
 | `shux config show` | Print the default config |
 | `shux config validate` | Check the config; prints `line:col` for each error, exit 1 on any |

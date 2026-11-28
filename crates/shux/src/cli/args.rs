@@ -481,8 +481,8 @@ pub enum DaemonCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
-    /// Write a starter ~/.config/shux/config.toml + statusbar.toml.
-    /// Refuses to overwrite by default; use --force to replace existing files.
+    /// Write a starter ~/.config/shux/config.toml, status-bar config inline.
+    /// Refuses to overwrite by default; use --force to replace it.
     Init {
         /// Overwrite existing files.
         #[arg(short, long)]
@@ -3022,7 +3022,7 @@ mod tests {
         for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
             let path = format!("{prefix}{}", sub.get_name());
             // `shux share` and `shux lens gate` also run with no verb.
-            if !sub.has_subcommands() || sub.get_arguments().any(|a| !a.is_global_set()) {
+            if !sub.has_subcommands() || !sub.is_subcommand_required_set() {
                 out.push(path.clone());
             }
             if sub.has_subcommands() {
@@ -3040,12 +3040,24 @@ mod tests {
             .join("../../skills/shux/references/commands.md");
         let index =
             std::fs::read_to_string(&path).expect("read skills/shux/references/commands.md");
-        let listed: std::collections::BTreeSet<String> = index
+        let mut listed = std::collections::BTreeSet::new();
+        for line in index
             .lines()
-            .filter_map(|l| l.strip_prefix("| `shux "))
-            .filter_map(|l| l.split('`').next())
-            .map(str::to_string)
-            .collect();
+            .filter(|l| l.trim_start().starts_with("| `shux"))
+        {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let command = cells
+                .get(1)
+                .and_then(|c| c.strip_prefix("`shux "))
+                .and_then(|c| c.strip_suffix('`'));
+            let described = cells.get(2).is_some_and(|d| !d.is_empty());
+            match command {
+                Some(c) if described => {
+                    assert!(listed.insert(c.to_string()), "row listed twice: {line}");
+                }
+                _ => panic!("malformed row, want | `shux <command>` | <what it does> |: {line}"),
+            }
+        }
         let mut commands = Vec::new();
         leaf_commands(&Cli::command(), "", &mut commands);
         let shipped: std::collections::BTreeSet<String> = commands.into_iter().collect();

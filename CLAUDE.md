@@ -86,12 +86,14 @@ updates the skill in the same PR:
   author must check every rule the change touches.
 - Detail goes in the matching `references/*.md`. Don't hand-copy flag lists: `--help` is
   the authority, and the skill says when to reach for a flag and what it means.
-- `SKILL.md` stays under 500 lines (Anthropic's limit). New detail goes in a reference
-  linked straight from `SKILL.md`, one level deep, with a `Contents:` line when it passes
-  100 lines.
+- `SKILL.md`, frontmatter included, stays at or under 500 lines, Anthropic's
+  recommended ceiling for a skill body; its `description` stays under their 1024-character
+  limit. New detail goes in a reference linked straight from `SKILL.md`, one level deep,
+  with a `Contents:` line when it passes 100 lines.
 
-The issue's Done list names the skill sections the change touches. A PR that changes
-none of the above says `Skill: no change needed, because …` in its description.
+The issue's Done list names the skill sections the change touches. Only a PR that
+changes none of the things listed above may skip the skill, and it says
+`Skill: no change needed, because …` in its description.
 
 **Reproduce before believing — including your own findings.** Every report is a
 hypothesis: review agent, QA gate, dogfood, council, or you. A/B against a worktree of
@@ -283,8 +285,8 @@ Every feature/fix PR.
    context-appropriate parallel adversarial agents on disjoint surfaces instead and say
    in the PR that you did. See *Tooling fallbacks*.
 2. **Build with tests** — unit + integration for every new path, each one passing
-   *A new test must earn its place*. **Update `skills/shux/` in the same commits**
-   (*The skill ships with the change*), not after review.
+   *A new test must earn its place*. **Update `skills/shux/` with the code, before
+   the reviews start** (*The skill ships with the change*), so the reviews read it too.
 3. **Verify every render path touched** — live attach, `pane`/`window`/`session.snapshot`,
    `events.watch`, web preview. Enumerate the matrix at design time.
 4. **Verify every config state** — default, `shux config init`, feature-maxed, malformed,
@@ -360,7 +362,7 @@ Paste into every feature PR:
 - [ ] `make check` (lint + tests)
 - [ ] VT-path diff: `make vt-neutrality` + `make check-vt-qa-pregate` before the gate; tier stated
 - [ ] real-target dogfood — consumer-facing output judged; findings reproduced
-- [ ] `skills/shux/` updated for every command, flag, RPC, output field, exit code, config key or behaviour this PR changes, or "Skill: no change needed, because …"
+- [ ] `skills/shux/` updated for every command, flag, RPC, output field, exit code, config key or behaviour this PR changes; "Skill: no change needed, because …" only when it changes none
 - [ ] visual proof for every (render path × config state) cell, attached as a PR comment (or Claude Artifact link); non-visual change → exemption stated
 - [ ] `gh-ghent` skill loaded at PR creation, re-entered after every push, output read; every thread answered **and** resolved
 - [ ] no screenshots committed unless justified as durable baselines
