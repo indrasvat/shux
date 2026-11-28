@@ -14,6 +14,40 @@ npx skills add indrasvat/shux --global --yes
 shux is a terminal multiplexer (sessions, windows, panes) driven by JSON-RPC, with a
 built-in rasterizer that returns any pane as a PNG with no terminal emulator in the loop.
 
+## Read this first: how commands are shaped
+
+Most failed shux commands, in past agent sessions, got one of these wrong.
+
+**Each shell call starts fresh.** `export XDG_RUNTIME_DIR=/tmp/<short>` in every call
+(and leave `SHUX_SOCKET` unset), or it talks to another daemon, or starts a new one.
+
+| Commands | The pane is | Their `--format json` answer is |
+|---|---|---|
+| `pane status`, `wait-command`, `wait-status`, `wait-exit`, `wait-settled`, `glance`, `checkpoint`, `diff` | positional: `shux pane wait-exit <PANE>` | wrapped: `jq .result.exit_code` |
+| every other verb: `pane run`, `wait-for`, `send-keys`, `capture`, `snapshot`, `kill`, … | `-s <session> -p <pane>`, plus `-w <window>` | bare: `jq .stdout` |
+
+Leave out `-p` or `-w` and the verb acts on the session's **active** pane or window, often
+not the one you mean. `-w 1` is the window **number** as `window list` shows it.
+
+- `session create --format json` returns `.id` (the session), `.window_id` and `.pane_id`;
+  there is no `.session_id` field. `pane split` returns `.pane.id`; `window create`
+  returns `.id` and `.pane_id`.
+- `session list --format json` wraps `.sessions`: `jq -r '.sessions[].id'`. `pane list`
+  and `window list` return a bare JSON array: `jq -r '.[].id'`.
+- A wrong path gives `null`, not an error. A failure is `{"error": {code, message, data}}`.
+- **Timeouts differ:** `wait-for --timeout-ms 15000` (milliseconds); `pane run --timeout
+  60` (seconds, or `2m`); `wait-command`, `wait-status`, `wait-exit --timeout 10m`
+  (a duration, at most 1h; `wait-exit` any); `wait-settled --timeout 10s` (at most 600s).
+- **Typing:** one line per `send-keys --text`, then submit with C-j (`--data Cg==`):
+  Enter can leave ble.sh waiting in `-- MULTILINE --`. Never send `exit`; it kills the
+  pane's shell. `pane wait-for -s S -p P --text 'ready'` takes its needle by flag, not a
+  positional argument.
+- **Never `sleep` and re-capture.** Every kind of wait has a command; see *Which route
+  when* below. shux's exit code is the wait's, and `| jq` hides it: use `set -o pipefail`.
+- **Not real:** `send-keys --key`, `capture --scrollback`, `window create --title` (it's
+  `--name`), `pane set-title` (it's `pane title`), `session rename OLD NEW` (it's `-s OLD
+  -n NEW`). Anything else: `shux <noun> <verb> --help`.
+
 ## When to reach for it
 
 Pick shux instead of the alternatives when **any** of these apply:
@@ -45,18 +79,9 @@ Run `shux init` once per project. It creates a top-level `.shux/` dir:
 └── .gitignore       # ignores `out/`
 ```
 
-When you write code that produces shux artifacts:
-
-- Put **templates** under `.shux/templates/` (apply with `shux state apply .shux/templates/<name>.toml`).
-- Put **driver scripts** under `.shux/scripts/`.
-- Write **snapshots, diffs, debug logs** into `.shux/out/` (gitignored by default).
-- Commit **reference frames** to `.shux/goldens/` when you diff by hand.
-  `shux lens gate` is different: it keeps each scenario's goldens **beside the scenario
-  file** (`goldens/<scenario>/`, overridable with `--golden-dir`), and at the `cell` tier a
-  golden is a `.capture.json` — reviewable text, not a PNG. Don't hand-place gate goldens
-  under `.shux/goldens/`.
-
-Never pollute `.claude/`, `~/`, or the project root with shux output.
+Snapshots, diffs and logs go in `.shux/out/`, never in `.claude/`, `~/` or the project
+root. `shux lens gate` keeps its goldens beside each scenario file (`goldens/<scenario>/`),
+not under `.shux/goldens/`.
 
 ## 80% quickstart (three RPCs)
 
@@ -457,39 +482,12 @@ it reads off a screen.
   If you pass `-o frame.png`, omit `--format json` unless you also want the full RPC JSON
   printed to stdout; JSON mode still includes `png_base64` even though the PNG file was
   written.
-- `pane wait-for -s SESSION` targets the session's **active pane** (often the last-spawned). In multi-pane templates pass `--pane <UUID>` (from `pane list` or `state.apply`'s `spawn_results`) — otherwise the wait will silently watch the wrong pane and time out.
-  The needle is explicit: `shux pane wait-for -s SESSION -p PANE --text 'ready'`, not a
-  positional argument. Use `--regex` for regex needles.
 - `pane wait-for` exits 0 matched, 1 timeout, 2 bad arguments or no such pane, like the
-  other waits, and takes `--timeout-ms` up to 3600000; a larger value is refused.
-- `pane.send_keys --text` is JSON-quoted text. For raw control bytes (Esc/Enter/Tab/Ctrl+letter), use `--data` with base64.
-- The lens verbs are the odd ones out **in two ways at once**, and both bite in the same
-  pipeline. `lens run` plus the four lens `pane` verbs
-  (`glance`/`wait-settled`/`checkpoint`/`diff`):
-  1. take the pane as a **bare positional UUID** — `shux pane glance <PANE>`, not `-p <PANE>`; and
-  2. wrap their `--format json` output in a `result` envelope — `jq -r .result.revision`.
-
-  The waits (`pane status`, `wait-command`, `wait-status`, `wait-exit`) share both traits:
-  a positional PANE and a `.result` envelope; `pane run` and `pane wait-for` take `-s` / `-p`
-  and answer bare. Under `--format json` every failure, a daemon that cannot be reached
-  included, is an `{"error": {code, message, data}}` object on stdout.
-  Every OTHER verb uses `-s/--session` (+ optional `-w/--window`, `-p/--pane`) and returns
-  its payload **bare** — but "bare" still means each verb's own RPC shape, not one uniform
-  list shape.
-  - `-w` digits are a window's **number**, counted from 1 exactly as `window list`, the
-    status bar and Alt+N show it, and never a name; anything else is a window **name**. Either, failing that, may be an id or a 4+
-    character id prefix. Names are never numbers: an unnamed window is called after what it
-    runs (`nvim`, then `nvim-2`), and `--name 3` is refused.
-  - `session create --format json` returns a session object: `jq -r .id` for the session,
-    `jq -r .window_id` for the first window, `jq -r .pane_id` for the first pane. There is
-    no `.session_id` field.
-  - `session list --format json` returns an object wrapping the array:
-    `jq -r '.sessions[].id'`.
-  - `pane list --format json` and `window list --format json` return a bare JSON array:
-    `jq -r '.[].id'`.
-
-  Reaching for `.result.pane_id` or `.session_id` on `session create` yields `null`, not an
-  error, so the mistake surfaces later as an empty variable rather than a failed command.
+  other waits. Use `--regex` for a regex needle.
+- `-w` digits are a window's **number**, never a name; anything else is a name, then an
+  id or a 4+ character id prefix. An unnamed window is called after what it runs (`nvim`,
+  then `nvim-2`), and `--name 3` is refused.
+- `lens run` answers in a `.result` envelope too: `jq -r .result.pane_id`.
 - `session kill` and the `-s/--session` flag on every `pane`/`window` subcommand (incl. snapshots) accept a session NAME **or** a UUID — including the `session_id` a `lens run` response hands you for its scratch session. UUID-shaped input (hyphenated or 32-hex) resolves as an ID first, falling back to a session NAMED that string; the ID wins when both match (warning printed). Exceptions: `session rename`, `session save`, and `session attach` are NAME-only.
 - `lens run`, `pane glance`, and `pane diff --heat` output can contain whatever the pane displays, including secrets. No automated redaction — don't glance/diff a pane you didn't spawn yourself unless asked to.
 - `shux state apply foo.toml` atomically commits the graph but PTY spawn outcomes are reported per-pane in `spawn_results`. A spawn failure does not roll back the graph.
