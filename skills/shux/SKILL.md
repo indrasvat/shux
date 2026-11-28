@@ -245,11 +245,12 @@ shux session list --include-scratch # verify: nothing of yours is left
 shux daemon stop                    # then the daemon, only if you started it
 ```
 
-**The workspace survives the daemon.** `daemon stop`, SIGTERM, `kill -9`, a crash or a
-reboot ends the programs, but the next command that needs a daemon starts one that
-brings back every saved session not killed (scratch sessions are never saved): same
-names, ids and layout, a fresh shell in each
-pane's last directory. So stopping the daemon is not cleanup on its own: kill your
+**The workspace survives the daemon.** After `daemon stop`, SIGTERM, `kill -9`, a crash
+or a reboot, the next command that needs a daemon starts one that brings back every
+saved session not killed (scratch sessions are never saved): same names, ids and
+layout, a fresh shell in each pane's last directory. `daemon stop` ends the programs;
+after `kill -9` or a crash they can run on until that next daemon stops the shells it
+can prove are its own. So stopping the daemon is not cleanup on its own: kill your
 sessions. `daemon stop` and `daemon stop --discard` (which also forgets the saved
 workspace) act on every session on that daemon, so use them only on one you started in
 your own `XDG_RUNTIME_DIR`. Details: [references/daemon.md](references/daemon.md).

@@ -18,6 +18,9 @@ commands don't.
 - **Each restored pane gets a fresh shell** in its last directory, started with the new
   daemon's `$SHELL` and environment. Running programs and scrollback are not restored. A
   pane started with `-- <argv>` comes back as a shell, not as that program.
+- **Programs left by a killed daemon** keep running until the next daemon starts. It
+  then stops each recorded shell's process group, but only when that shell is provably
+  the one recorded (same boot, same start time); a program that left the group survives.
 - **Ids and names come back the same**, so a pane id saved before the stop still works.
 - **Lens scratch sessions are never saved.**
 - **A kill is saved before it returns.** Once `session kill`, `window kill` or `pane kill`
