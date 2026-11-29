@@ -196,8 +196,16 @@ impl PaneResume {
 
     /// The record of a program shux itself just resumed as `command`, now
     /// running as `pid`: until it reports again (Codex reports only at its
-    /// first message), a second restart brings it back the same way.
-    pub(crate) fn adopt(&mut self, pid: u32, command: &[String], now: u64) -> Option<PResume> {
+    /// first message), a second restart brings it back the same way. `started`:
+    /// shux spawned `command` as `pid` itself, so that is its launch, whatever
+    /// the process calls itself yet.
+    pub(crate) fn adopt(
+        &mut self,
+        pid: u32,
+        command: &[String],
+        now: u64,
+        started: bool,
+    ) -> Option<PResume> {
         let info = crate::procinfo::info(pid)?;
         let record = PResume {
             owner: ProcessId {
@@ -209,8 +217,12 @@ impl PaneResume {
             reported: command.get(..3)?.to_vec(),
             cwd: None,
             owner_cwd: crate::pane_cwd::sample(pid, info.start).map(|c| PathRepr::from_path(&c)),
-            launch: crate::procinfo::argv(pid)
-                .and_then(|argv| argv.into_iter().map(|a| a.into_string().ok()).collect()),
+            launch: if started {
+                Some(command.to_vec())
+            } else {
+                crate::procinfo::argv(pid)
+                    .and_then(|argv| argv.into_iter().map(|a| a.into_string().ok()).collect())
+            },
             first_process: pid == self.leader,
             under_leader: info.ppid == self.leader && runs_a_shell(self.leader),
             reported_at: now,
@@ -456,7 +468,7 @@ mod tests {
             p.on_report(&clear(&p, me, NOW), NOW, false),
             Some(Change::Cleared)
         );
-        assert_eq!(p.adopt(me, &command, NOW), None);
+        assert_eq!(p.adopt(me, &command, NOW, false), None);
         assert!(p.record().is_none());
     }
 

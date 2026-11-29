@@ -415,9 +415,12 @@ fn a_first_process_agent_comes_back_as_the_pane_and_again() {
     });
     shux_testkit::wait_until("the record to be saved", || saved(&env).contains(ID));
     kill_daemon(&env);
-    // A real agent's UI reads its terminal in raw mode, as a shell's prompt does.
+    // A real agent's UI reads its terminal in raw mode, as a shell's prompt
+    // does. This one never takes the agent's name, as a launcher that sets the
+    // mode first and then runs the agent as a child does not: what shux started
+    // is recorded whatever it calls itself.
     let stub = format!(
-        "#!/bin/bash\necho \"$*\" >> '{}'\nstty raw -echo\nexec -a claude cat\n",
+        "#!/bin/bash\necho \"$*\" >> '{}'\nstty raw -echo\nexec cat\n",
         env.path("stub.log").display()
     );
     std::fs::write(env.path("bin/claude"), stub).unwrap();

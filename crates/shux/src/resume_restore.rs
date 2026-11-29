@@ -293,7 +293,7 @@ pub(crate) async fn adopt_when_running(
                 let adopted = state
                     .resume
                     .get_mut(&pane)
-                    .and_then(|r| r.adopt(pid, command, now));
+                    .and_then(|r| r.adopt(pid, command, now, false));
                 if let Some(record) = adopted {
                     crate::program_resume::save(&state.persist, pane, Some(record));
                 }

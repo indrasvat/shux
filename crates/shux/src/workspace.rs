@@ -1035,14 +1035,23 @@ async fn restore_one(
                 match plan.take() {
                     Some(plan) if plan.first_process => {
                         let resumed = crate::resume_restore::Outcome::resumed(plan.argv[0].clone());
-                        io.lock().await.restore_outcomes.insert(pane, resumed);
-                        let (io, cancel) = (io.clone(), cancel.clone());
-                        tokio::spawn(async move {
-                            crate::resume_restore::adopt_when_running(
-                                pane, &plan.argv, &io, &cancel,
-                            )
-                            .await;
+                        let mut state = io.lock().await;
+                        state.restore_outcomes.insert(pane, resumed);
+                        // The pane's leader is the program just spawned: recorded
+                        // now, not once it shows the agent's name.
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let leader = state.pty_pids.get(&pane).copied();
+                        let adopted = leader.and_then(|pid| {
+                            state
+                                .resume
+                                .get_mut(&pane)?
+                                .adopt(pid, &plan.argv, now, true)
                         });
+                        if let Some(record) = adopted {
+                            crate::program_resume::save(&state.persist, pane, Some(record));
+                        }
                     }
                     Some(plan) => {
                         tokio::spawn(crate::resume_restore::hand_off(
