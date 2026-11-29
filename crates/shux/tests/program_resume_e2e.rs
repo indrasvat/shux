@@ -130,11 +130,22 @@ fn start(env: &mut Env, session: &str) -> String {
 /// From the pane's shell, a process named `claude` runs the shipped reporter
 /// with a hook's JSON, then stays alive: the record's owner. It ignores HUP
 /// and TERM and, with job control off, leads no group of its own, so after
-/// `kill -9` only an end by its own pid stops it.
+/// `kill -9` only an end by its own pid stops it. It waits in a builtin read
+/// of a FIFO, never an exec: the daemon reads its command line when the
+/// report arrives, and a real agent is still itself then.
 fn report(env: &Env, session: &str, pane: &str) {
     let shux = env!("CARGO_BIN_EXE_shux");
+    let hold = env.path("hold");
+    if !hold.exists() {
+        let made = std::process::Command::new("mkfifo")
+            .arg(&hold)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo {}", hold.display());
+    }
     let script = format!(
-        "trap \"\" HUP TERM; printf '{{\"session_id\":\"{ID}\"}}' | '{shux}' __report-resume claude && exec sleep 86400 < /dev/null"
+        "trap \"\" HUP TERM; printf '{{\"session_id\":\"{ID}\"}}' | '{shux}' __report-resume claude && read -r _ <> '{}'",
+        hold.display()
     );
     let line = format!(
         "set +m; (exec -a claude bash -c '{}') &",
@@ -406,9 +417,8 @@ fn the_handoff_is_never_typed_into_a_program_that_replaced_the_shell() {
 fn a_first_process_agent_comes_back_as_the_pane_and_again() {
     let mut env = fixture();
     let shux = env!("CARGO_BIN_EXE_shux");
-    let script = format!(
-        "printf '{{\"session_id\":\"{ID}\"}}' | '{shux}' __report-resume claude && exec cat"
-    );
+    let script =
+        format!("printf '{{\"session_id\":\"{ID}\"}}' | '{shux}' __report-resume claude && cat");
     let first = format!("exec -a claude bash -c '{}'", script.replace('\'', r"'\''"));
     ok(
         &env,
