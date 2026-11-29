@@ -70,15 +70,27 @@ pub fn report(agent: &str, hook_input: impl Read) -> anyhow::Result<()> {
 /// it, as a foreground job of that shell; the program found on PATH runs, not
 /// a shell function or builtin of the same name. Returns only on failure.
 pub fn exec_handoff(file: &Path) -> anyhow::Result<()> {
+    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::process::CommandExt as _;
-    let meta = std::fs::symlink_metadata(file).context("reading the handoff")?;
+    // Opened once, never through a link nor blocking on a FIFO, and checked
+    // through that handle: what is checked is what is read.
+    let mut handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file)
+        .with_context(|| format!("{} is not a private file of this user", file.display()))?;
+    let meta = handle.metadata().context("reading the handoff")?;
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
     if !meta.file_type().is_file() || meta.uid() != me || meta.mode() & 0o077 != 0 {
         bail!("{} is not a private file of this user", file.display());
     }
-    let body = std::fs::read(file).context("reading the handoff")?;
+    let mut body = Vec::new();
+    handle
+        .read_to_end(&mut body)
+        .context("reading the handoff")?;
     std::fs::remove_file(file).context("taking the handoff")?;
     #[derive(serde::Deserialize)]
     struct Handoff {

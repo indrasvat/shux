@@ -71,7 +71,7 @@ pub fn codex() -> Rule {
                 Keep,
             ),
             flag(&["--dangerously-bypass-hook-trust"], None, Keep),
-            flag(&["-C", "--cd"], One, Keep),
+            flag(&["-C", "--cd"], One, Refuse),
             flag(&["--add-dir"], One, Keep),
             flag(&["-a", "--ask-for-approval"], One, Keep),
             flag(&["--search"], None, Keep),
@@ -146,7 +146,7 @@ pub fn grok() -> Rule {
             flag(&["--mode"], One, Keep),
             flag(&["--auto-review"], None, Keep),
             flag(&["--sandbox"], One, Keep),
-            flag(&["--cwd"], One, Keep),
+            flag(&["--cwd"], One, Refuse),
             flag(&["-m", "--model"], One, Keep),
             flag(&["--reasoning-effort", "--effort"], One, Keep),
             flag(&["--rules", "--append-system-prompt"], One, Keep),
@@ -285,6 +285,26 @@ mod tests {
         assert_eq!(
             rule.rebuild(&s(&["codex", "resume", ID]), &s(&["codex", "exec", "x"])),
             Err(Untrusted::WordExcepted("exec".into()))
+        );
+    }
+
+    #[test]
+    fn a_flag_that_moves_the_agent_elsewhere_refuses_the_resume() {
+        // The directory rules judge where the agent ran; a kept flag that
+        // sends it somewhere else would escape them.
+        assert_eq!(
+            grok().rebuild(
+                &s(&["grok", "--resume", ID]),
+                &s(&["grok", "--cwd", "/elsewhere"])
+            ),
+            Err(Untrusted::FlagRefused("--cwd".into()))
+        );
+        assert_eq!(
+            codex().rebuild(
+                &s(&["codex", "resume", ID]),
+                &s(&["codex", "-C", "/elsewhere"])
+            ),
+            Err(Untrusted::FlagRefused("-C".into()))
         );
     }
 

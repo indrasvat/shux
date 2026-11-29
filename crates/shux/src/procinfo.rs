@@ -37,6 +37,17 @@ pub(crate) fn info(pid: u32) -> Option<ProcInfo> {
     })
 }
 
+/// The program `pid` runs, by the basename of its `argv[0]`, a login shell's
+/// leading `-` dropped.
+pub(crate) fn program(pid: u32) -> Option<String> {
+    let argv0 = argv(pid)?.into_iter().next()?;
+    let name = std::path::Path::new(&argv0)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    Some(name.trim_start_matches('-').to_owned())
+}
+
 /// The terminal `pid` runs on: its controlling terminal.
 #[cfg(target_os = "macos")]
 pub(crate) fn tty(pid: u32) -> Option<std::path::PathBuf> {

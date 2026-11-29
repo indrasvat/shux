@@ -183,15 +183,17 @@ pub(crate) async fn await_handoff(
     }
 }
 
-/// The program the pane's first process runs now, by `argv[0]` (a login
-/// shell's leading `-` dropped).
-fn leader_name(pid: u32) -> Option<String> {
-    let argv0 = crate::procinfo::argv(pid)?.into_iter().next()?;
-    let name = Path::new(&argv0)
-        .file_name()?
-        .to_string_lossy()
-        .into_owned();
-    Some(name.trim_start_matches('-').to_owned())
+/// `pid` runs `program`: as itself, or as `node …/program` (npm installs).
+fn runs_program(pid: u32, program: Option<&str>) -> bool {
+    let (Some(program), Some(argv)) = (program, crate::procinfo::argv(pid)) else {
+        return false;
+    };
+    let base = |i: usize| {
+        argv.get(i)
+            .and_then(|a| Path::new(a).file_name())
+            .and_then(|n| n.to_str())
+    };
+    base(0) == Some(program) || (base(0) == Some("node") && base(1) == Some(program))
 }
 
 /// A shell-quoted word: `'…'`, with each `'` as `'\''`.
@@ -210,17 +212,66 @@ pub(crate) async fn hand_off(
     cancel: tokio_util::sync::CancellationToken,
 ) {
     let outcome = type_line(pane, &plan, &io, &cancel).await;
-    let mut state = io.lock().await;
-    if let Err(why) = outcome {
-        let program = &plan.argv[0];
-        tracing::warn!(%pane, program, "resume: not handed off: {why}");
-        state.pending_notices.remove(&pane);
-        if let Some(vt) = state.vts.get_mut(&pane) {
-            let line = format!("\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n");
-            vt.process(line.as_bytes());
+    {
+        let mut state = io.lock().await;
+        if let Err(why) = &outcome {
+            let program = &plan.argv[0];
+            tracing::warn!(%pane, program, "resume: not handed off: {why}");
+            state.pending_notices.remove(&pane);
+            if let Some(vt) = state.vts.get_mut(&pane) {
+                let line = format!("\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n");
+                vt.process(line.as_bytes());
+            }
         }
+        state.end_handoff(pane);
     }
-    state.end_handoff(pane);
+    if outcome.is_ok() {
+        adopt_when_running(pane, &plan.argv, &io, &cancel).await;
+    }
+}
+
+/// Once the pane's foreground program is the one just resumed, record it as
+/// the pane's program to resume. A shell back at its prompt means the exec
+/// failed: nothing is recorded, so it is not tried again.
+pub(crate) async fn adopt_when_running(
+    pane: PaneId,
+    command: &[String],
+    io: &Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut wake = io.lock().await.boundaries_moved.subscribe();
+    let program = Path::new(&command[0])
+        .file_name()
+        .map(|p| p.to_string_lossy().into_owned());
+    while !cancel.is_cancelled() && tokio::time::Instant::now() < deadline {
+        {
+            let mut state = io.lock().await;
+            let Some(front) = state.front(pane, true) else {
+                return;
+            };
+            if crate::run_framing::ready_for_a_line(&front) {
+                return;
+            }
+            let group = front.program.and_then(|p| u32::try_from(p.group).ok());
+            if let Some(pid) = group.filter(|&g| runs_program(g, program.as_deref())) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let adopted = state
+                    .resume
+                    .get_mut(&pane)
+                    .and_then(|r| r.adopt(pid, command, now));
+                if let Some(record) = adopted {
+                    crate::program_resume::save(&state.persist, pane, Some(record));
+                }
+                return;
+            }
+        }
+        let next =
+            (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
+        let _ = tokio::time::timeout_at(next, wake.changed()).await;
+    }
 }
 
 async fn type_line(
@@ -256,53 +307,62 @@ async fn type_line(
     let line = format!(" {} __resume-exec {}\n", quote(helper), quote(path));
     let deadline = tokio::time::Instant::now() + HANDOFF_PATIENCE;
     let mut wake = io.lock().await.boundaries_moved.subscribe();
-    let writer = loop {
-        if cancel.is_cancelled() {
-            return Err("the daemon is stopping".into());
-        }
-        {
-            let state = io.lock().await;
-            wake.borrow_and_update();
-            // A startup file may exec another program in the shell's place:
-            // the line is only ever typed into bash or zsh.
-            let leader = state
-                .pty_pids
-                .get(&pane)
-                .copied()
-                .ok_or("the pane went away")?;
-            if let Some(name) =
-                leader_name(leader).filter(|n| !matches!(n.as_str(), "bash" | "zsh"))
+    loop {
+        let writer = loop {
+            if cancel.is_cancelled() {
+                return Err("the daemon is stopping".into());
+            }
             {
-                return Err(format!("the pane's program is now {name}, not a shell"));
-            }
-            let ready = state
-                .front(pane, true)
-                .is_some_and(|front| crate::run_framing::ready_for_a_line(&front));
-            if ready {
-                break state
-                    .writers
+                let state = io.lock().await;
+                wake.borrow_and_update();
+                // A startup file may exec another program in the shell's place:
+                // the line is only ever typed into bash or zsh.
+                let leader = state
+                    .pty_pids
                     .get(&pane)
-                    .cloned()
+                    .copied()
                     .ok_or("the pane went away")?;
+                if let Some(name) = crate::procinfo::program(leader)
+                    .filter(|n| !matches!(n.as_str(), "bash" | "zsh"))
+                {
+                    return Err(format!("the pane's program is now {name}, not a shell"));
+                }
+                let ready = state
+                    .front(pane, true)
+                    .is_some_and(|front| crate::run_framing::ready_for_a_line(&front));
+                if ready {
+                    break state
+                        .writers
+                        .get(&pane)
+                        .cloned()
+                        .ok_or("the pane went away")?;
+                }
             }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the shell's prompt did not come within a minute".into());
+            }
+            let next = (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL)
+                .min(deadline);
+            let _ = tokio::time::timeout_at(next, wake.changed()).await;
+        };
+        let permit = writer
+            .reserve(line.len())
+            .await
+            .map_err(|_| "the pane went away")?;
+        // Checked again under the lock the line is queued under: keys a
+        // person typed while room was awaited win, and the wait goes on.
+        let mut state = io.lock().await;
+        if !state
+            .front(pane, true)
+            .is_some_and(|front| crate::run_framing::ready_for_a_line(&front))
+        {
+            drop(permit);
+            continue;
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("the shell's prompt did not come within a minute".into());
+        if !state.send_outside_paste(pane, permit, line.clone().into_bytes()) {
+            return Err("the pane went away".into());
         }
-        let next =
-            (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
-        let _ = tokio::time::timeout_at(next, wake.changed()).await;
-    };
-    let permit = writer
-        .reserve(line.len())
-        .await
-        .map_err(|_| "the pane went away")?;
-    if !io
-        .lock()
-        .await
-        .send_outside_paste(pane, permit, line.into_bytes())
-    {
-        return Err("the pane went away".into());
+        break;
     }
     // The helper removes the file as it takes the command; then it execs.
     while file.exists() {

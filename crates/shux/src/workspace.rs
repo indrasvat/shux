@@ -841,7 +841,7 @@ pub(crate) async fn sample_cwds(
         .filter_map(|(pane, r)| r.owner_exited().map(|_| *pane))
         .collect();
     for pane in exited {
-        state.persist.set_resume(pane, None);
+        crate::program_resume::save(&state.persist, pane, None);
     }
 }
 
@@ -972,6 +972,16 @@ async fn restore_one(
             None,
         ),
     };
+    // A program resumes only where it ran: that directory gone since the
+    // decision, the pane gets a shell and says why.
+    if plan
+        .as_ref()
+        .and_then(|p| p.cwd.as_ref())
+        .is_some_and(|c| !c.is_dir())
+    {
+        let program = plan.take().map_or_else(String::new, |p| p.argv[0].clone());
+        notice = format!("{NOTICE}\x1b[33mshux: {program} was not resumed: cwd_gone\x1b[0m\r\n");
+    }
     let candidates: Vec<PathBuf> = plan
         .as_ref()
         .and_then(|p| p.cwd.clone())
@@ -1009,13 +1019,25 @@ async fn restore_one(
         .await;
         match spawned {
             Ok(()) => {
-                if let Some(plan) = plan.take().filter(|p| !p.first_process) {
-                    tokio::spawn(crate::resume_restore::hand_off(
-                        pane,
-                        plan,
-                        io.clone(),
-                        cancel.clone(),
-                    ));
+                match plan.take() {
+                    Some(plan) if plan.first_process => {
+                        let (io, cancel) = (io.clone(), cancel.clone());
+                        tokio::spawn(async move {
+                            crate::resume_restore::adopt_when_running(
+                                pane, &plan.argv, &io, &cancel,
+                            )
+                            .await;
+                        });
+                    }
+                    Some(plan) => {
+                        tokio::spawn(crate::resume_restore::hand_off(
+                            pane,
+                            plan,
+                            io.clone(),
+                            cancel.clone(),
+                        ));
+                    }
+                    None => {}
                 }
                 return;
             }

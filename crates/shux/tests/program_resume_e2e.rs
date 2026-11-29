@@ -13,12 +13,12 @@ const ID: &str = "015d3962-6f9e-45c3-92bc-c7cef5068215";
 const OUTER: &str = "outer-terminal-token-must-not-leak";
 
 /// Every call carries the stub's PATH and an outer terminal's token: whichever
-/// call starts a daemon gives it both.
+/// call starts a daemon gives it both. Only system directories follow the
+/// stub, so a real `claude` on this machine can never be the one that runs.
 fn shux(env: &Env, args: &[&str]) -> std::process::Output {
     let path = format!(
-        "{}:{}",
-        env.path("bin").display(),
-        std::env::var("PATH").unwrap()
+        "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+        env.path("bin").display()
     );
     env.shux()
         .env("PATH", path)
@@ -105,7 +105,11 @@ fn fixture() -> Env {
     let bin = env.path("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let log = env.path("stub.log");
-    let stub = format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec cat\n", log.display());
+    // It goes on running as `claude`, as the real one would.
+    let stub = format!(
+        "#!/bin/bash\necho \"$*\" >> '{}'\nexec -a claude cat\n",
+        log.display()
+    );
     std::fs::write(bin.join("claude"), stub).unwrap();
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -244,6 +248,16 @@ fn a_reported_agent_comes_back_once_after_kill_9_and_quitting_it_leaves_the_shel
     let held: Value = serde_json::from_slice(&held.stdout).expect("json");
     assert_eq!(held["error"]["data"]["reason"], "other_program", "{held}");
 
+    // The resumed program has not reported for itself (Codex reports only at
+    // its first message): a second restart still brings it back.
+    shux_testkit::wait_until("the resumed program to be recorded", || {
+        resume(&env, &p2)["trusted"] == true && saved(&env).contains(ID)
+    });
+    kill_daemon(&env);
+    let p2 = pane(&env, "rz");
+    shux_testkit::wait_until("a second resume", || stub_runs(&env).len() == 2);
+    assert_eq!(stub_runs(&env)[1], format!("--resume {ID}"));
+
     // Quitting it (EOF to the stub) leaves the shell, in the pane's directory.
     ok(
         &env,
@@ -259,11 +273,37 @@ fn a_reported_agent_comes_back_once_after_kill_9_and_quitting_it_leaves_the_shel
     assert!(back.ends_with(work.to_str().unwrap()), "{back}");
     env.assert_colour_probe(&p2);
 
-    // Consumed before it launched: a second restart resumes nothing.
+    // Quit, it is not brought back: the next restart gives a shell.
+    shux_testkit::wait_until("the quit program's record to go", || {
+        resume(&env, &p2).is_null() && !saved(&env).contains(ID)
+    });
     kill_daemon(&env);
     let p3 = pane(&env, "rz");
     assert_eq!(run(&env, "rz", &p3, "echo sh\"\"ell-$((6*7))"), "shell-42");
-    assert_eq!(stub_runs(&env).len(), 1, "never retried");
+    assert_eq!(stub_runs(&env).len(), 2, "a quit program stays quit");
+}
+
+/// A resume whose program cannot start is not tried again on a later restart.
+#[test]
+fn a_resume_that_fails_to_start_is_never_retried() {
+    let mut env = fixture();
+    let p = start(&mut env, "rf");
+    recorded(&env, "rf", &p);
+    kill_daemon(&env);
+    std::fs::remove_file(env.path("bin/claude")).unwrap();
+    let p2 = pane(&env, "rf");
+    shux_testkit::wait_until("the failed start to be reported", || {
+        ok(&env, &["pane", "capture", "-s", "rf", "-p", &p2]).contains("could not resume")
+    });
+    assert_eq!(run(&env, "rf", &p2, "echo sh\"\"ell-$((6*7))"), "shell-42");
+    kill_daemon(&env);
+    let p3 = pane(&env, "rf");
+    assert_eq!(run(&env, "rf", &p3, "echo sh\"\"ell-$((6*7))"), "shell-42");
+    let screen = ok(&env, &["pane", "capture", "-s", "rf", "-p", &p3]);
+    assert!(
+        !screen.contains("could not resume"),
+        "tried again: {screen}"
+    );
 }
 
 #[test]

@@ -163,7 +163,7 @@ impl PaneResume {
                                 argv.into_iter().map(|a| a.into_string().ok()).collect()
                             }),
                             first_process: pid == self.leader,
-                            under_leader: info.ppid == self.leader,
+                            under_leader: info.ppid == self.leader && runs_a_shell(self.leader),
                             reported_at: report.time,
                         };
                         if self.record.as_ref() == Some(&record) {
@@ -187,6 +187,35 @@ impl PaneResume {
 
     pub(crate) fn record(&self) -> Option<&PResume> {
         self.record.as_ref()
+    }
+
+    /// The record of a program shux itself just resumed as `command`, now
+    /// running as `pid`: until it reports again (Codex reports only at its
+    /// first message), a second restart brings it back the same way.
+    pub(crate) fn adopt(&mut self, pid: u32, command: &[String], now: u64) -> Option<PResume> {
+        let info = crate::procinfo::info(pid)?;
+        let record = PResume {
+            owner: ProcessId {
+                pid: i32::try_from(pid).ok()?,
+                start_token: info.start,
+                boot: crate::workspace::boot_id().unwrap_or_default(),
+            },
+            uid: info.uid,
+            reported: command.get(..3)?.to_vec(),
+            cwd: None,
+            owner_cwd: crate::pane_cwd::sample(pid, info.start).map(|c| PathRepr::from_path(&c)),
+            launch: crate::procinfo::argv(pid)
+                .and_then(|argv| argv.into_iter().map(|a| a.into_string().ok()).collect()),
+            first_process: pid == self.leader,
+            under_leader: info.ppid == self.leader && runs_a_shell(self.leader),
+            reported_at: now,
+        };
+        // A report that arrived since is the program's own word: it wins.
+        if self.record.is_some() {
+            return None;
+        }
+        self.record = Some(record.clone());
+        Some(record)
     }
 
     fn drop_owner(&mut self, pid: u32) -> Option<Change> {
@@ -214,6 +243,17 @@ impl PaneResume {
     }
 }
 
+/// `pid` runs a shell, by its argv: an agent under anything else (a sandbox,
+/// `nix develop`) would come back without it.
+fn runs_a_shell(pid: u32) -> bool {
+    crate::procinfo::program(pid).is_some_and(|p| {
+        matches!(
+            p.as_str(),
+            "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" | "tcsh" | "csh" | "nu"
+        )
+    })
+}
+
 /// Applies the reports one read of `pane` carried, and saves what changed.
 pub(crate) fn on_reports(
     state: &mut crate::pane_io::PaneIoState,
@@ -234,10 +274,27 @@ pub(crate) fn on_reports(
         }
     }
     match changed {
-        Some(Change::Set(record)) => state.persist.set_resume(pane, Some(record)),
-        Some(Change::Cleared) => state.persist.set_resume(pane, None),
+        Some(Change::Set(record)) => save(&state.persist, pane, Some(record)),
+        Some(Change::Cleared) => save(&state.persist, pane, None),
         None => {}
     }
+}
+
+/// Records `pane`'s record and saves at once: a crash inside the save
+/// debounce must not bring back a conversation the program just replaced or
+/// cleared. Flushes are answered in order, so the last change is what stays.
+pub(crate) fn save(
+    persist: &crate::workspace::Persist,
+    pane: shux_core::model::PaneId,
+    record: Option<PResume>,
+) {
+    persist.set_resume(pane, record);
+    let persist = persist.clone();
+    tokio::spawn(async move {
+        if let Err(e) = persist.flush().await {
+            tracing::warn!(%pane, "resume: the record was not saved: {e}");
+        }
+    });
 }
 
 #[cfg(test)]

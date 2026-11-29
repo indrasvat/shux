@@ -84,9 +84,10 @@ pub(crate) fn without_hook(agent: &str, mut root: Value) -> Option<Value> {
         .get_mut("hooks")?
         .get_mut("SessionStart")?
         .as_array_mut()?;
-    let before = groups.len();
+    // Compared whole: a handler can share its group with someone else's.
+    let before = groups.clone();
     strip(groups);
-    (groups.len() != before).then_some(root)
+    (*groups != before).then_some(root)
 }
 
 /// Removes shux's handlers, and any group they leave empty.
@@ -192,6 +193,16 @@ mod tests {
             .flat_map(|g| g["hooks"].as_array().unwrap().iter())
             .map(|h| h["command"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn uninstall_removes_a_handler_that_shares_its_group() {
+        let shared = json!({ "hooks": { "SessionStart": [{ "hooks": [
+            { "type": "command", "command": "peon.sh" },
+            { "type": "command", "command": command("claude") },
+        ] }] } });
+        let back = without_hook("claude", shared).expect("the handler is removed");
+        assert_eq!(handlers(&back), ["peon.sh".to_owned()]);
     }
 
     #[test]
