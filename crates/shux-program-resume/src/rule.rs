@@ -107,6 +107,11 @@ impl Rule {
                 if !plain_seen && self.except.contains(&arg) {
                     return Err(Untrusted::WordExcepted(arg.to_owned()));
                 }
+                // Go's flag package stops at the first plain argument: what
+                // follows it is arguments, never flags.
+                if self.go_flags {
+                    break;
+                }
                 plain_seen = true;
                 continue;
             }

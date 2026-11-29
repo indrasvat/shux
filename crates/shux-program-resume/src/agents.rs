@@ -304,6 +304,19 @@ mod tests {
     }
 
     #[test]
+    fn agy_stops_reading_flags_at_its_first_word() {
+        // Go's flag package stops at the first plain argument: here the flag
+        // was part of the prompt, and must not come back as a flag.
+        assert_eq!(
+            agy().rebuild(
+                &s(&["agy", "--conversation", ID]),
+                &s(&["agy", "fix it", "-dangerously-skip-permissions"])
+            ),
+            Ok(s(&["agy", "--conversation", ID]))
+        );
+    }
+
+    #[test]
     fn agy_reads_go_style_flags() {
         let rule = agy();
         let report = s(&["agy", "--conversation", ID]);

@@ -95,19 +95,21 @@ pub(crate) fn plan(record: &PResume, cfg: &ResumeConfig, loaded: bool) -> Result
             | shux_program_resume::Untrusted::WordExcepted(f) => format!("{}: {f}", u.code()),
             _ => u.code().to_owned(),
         })?;
-    let cwd = match &record.cwd {
-        Some(reported) => {
-            let dir = reported.to_path().filter(|d| d.is_dir());
-            Some(dir.ok_or("cwd_gone: the directory the program asked for is gone")?)
+    // The directory the program ran in, resolved: the one checked below is the
+    // one it starts in, whatever a link there points at later. A program
+    // never resumes somewhere it did not run.
+    let cwd = match record.cwd.as_ref().or(record.owner_cwd.as_ref()) {
+        Some(dir) => {
+            let at = dir
+                .to_path()
+                .and_then(|d| d.canonicalize().ok())
+                .filter(|d| d.is_dir());
+            Some(at.ok_or("cwd_gone: the directory the program ran in is gone")?)
         }
-        None => record
-            .owner_cwd
-            .as_ref()
-            .and_then(|c| c.to_path())
-            .filter(|d| d.is_dir()),
+        None => None,
     };
     if !dirs.is_empty() {
-        let at = cwd.as_deref().and_then(|c| c.canonicalize().ok());
+        let at = cwd.clone();
         let allowed = at.is_some_and(|at| {
             dirs.iter()
                 .filter_map(|d| expand(d))
@@ -181,6 +183,17 @@ pub(crate) async fn await_handoff(
     }
 }
 
+/// The program the pane's first process runs now, by `argv[0]` (a login
+/// shell's leading `-` dropped).
+fn leader_name(pid: u32) -> Option<String> {
+    let argv0 = crate::procinfo::argv(pid)?.into_iter().next()?;
+    let name = Path::new(&argv0)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    Some(name.trim_start_matches('-').to_owned())
+}
+
 /// A shell-quoted word: `'…'`, with each `'` as `'\''`.
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -250,6 +263,18 @@ async fn type_line(
         {
             let state = io.lock().await;
             wake.borrow_and_update();
+            // A startup file may exec another program in the shell's place:
+            // the line is only ever typed into bash or zsh.
+            let leader = state
+                .pty_pids
+                .get(&pane)
+                .copied()
+                .ok_or("the pane went away")?;
+            if let Some(name) =
+                leader_name(leader).filter(|n| !matches!(n.as_str(), "bash" | "zsh"))
+            {
+                return Err(format!("the pane's program is now {name}, not a shell"));
+            }
             let ready = state
                 .front(pane, true)
                 .is_some_and(|front| crate::run_framing::ready_for_a_line(&front));
@@ -330,7 +355,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.argv, ["claude", "--resume", ID, "--model", "opus"]);
-        assert_eq!(p.cwd.as_deref(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(p.cwd, std::env::temp_dir().canonicalize().ok());
     }
 
     #[test]
@@ -435,6 +460,44 @@ mod tests {
             },
         );
         assert!(why(&ok, &elsewhere, true).starts_with("dir_not_allowed"));
+    }
+
+    #[test]
+    fn a_gone_owner_cwd_is_refused_like_a_gone_reported_one() {
+        let r = PResume {
+            owner_cwd: Some(PathRepr::from_path(Path::new("/no/such/dir"))),
+            ..record(&["claude"])
+        };
+        assert!(
+            plan(&r, &ResumeConfig::default(), true)
+                .unwrap_err()
+                .starts_with("cwd_gone")
+        );
+    }
+
+    #[test]
+    fn the_allowed_directory_is_the_one_that_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("allowed");
+        std::fs::create_dir(&allowed).unwrap();
+        let link = root.path().join("lnk");
+        std::os::unix::fs::symlink(&allowed, &link).unwrap();
+        let mut cfg = ResumeConfig::default();
+        cfg.trust.insert(
+            "claude".into(),
+            TrustConfig {
+                dir: vec![allowed.to_str().unwrap().into()],
+                ..Default::default()
+            },
+        );
+        let r = PResume {
+            cwd: Some(PathRepr::from_path(&link)),
+            ..record(&["claude"])
+        };
+        assert_eq!(
+            plan(&r, &cfg, true).unwrap().cwd,
+            Some(allowed.canonicalize().unwrap())
+        );
     }
 
     #[test]

@@ -125,6 +125,10 @@ fn write(path: &Path, value: &Value) -> anyhow::Result<()> {
     let dir = path.parent().context("the hook file has no directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mode = std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+    // A file its owner made read-only is not shux's to replace.
+    if path.exists() && mode & 0o200 == 0 {
+        bail!("{} is read-only; left as it is", path.display());
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
@@ -249,6 +253,17 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(read(&real).unwrap(), Some(json!({ "a": 1 })));
+    }
+
+    #[test]
+    fn a_read_only_hook_file_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(write(&path, &json!({ "a": 1 })).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 
     #[test]

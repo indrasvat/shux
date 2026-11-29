@@ -320,3 +320,34 @@ fn a_daemon_started_directly_passes_no_inherited_token_on() {
     });
     assert_eq!(got, "none");
 }
+
+/// A shell whose startup file execs another program is no longer a shell: the
+/// handoff line is never typed into what replaced it.
+#[test]
+fn the_handoff_is_never_typed_into_a_program_that_replaced_the_shell() {
+    let mut env = fixture();
+    let p = start(&mut env, "rx");
+    recorded(&env, "rx", &p);
+    kill_daemon(&env);
+    let rc = env.path("exec-sleep.rc");
+    std::fs::write(&rc, "stty -icanon -echo\nexec sleep 300\n").unwrap();
+    std::fs::write(
+        env.path("config/shux/config.toml"),
+        format!(
+            "[shell]\ncommand = [\"bash\", \"--noprofile\", \"--rcfile\", \"{}\", \"-i\"]\n",
+            rc.display()
+        ),
+    )
+    .unwrap();
+    let p2 = pane(&env, "rx");
+    let screen = shux_testkit::wait_for("the handoff to give up", || {
+        let s = ok(&env, &["pane", "capture", "-s", "rx", "-p", &p2]);
+        s.contains("was not resumed").then_some(s)
+    });
+    assert!(screen.contains("not a shell"), "{screen}");
+    assert!(
+        !screen.contains("__resume-exec"),
+        "the line was typed: {screen}"
+    );
+    assert!(stub_runs(&env).is_empty());
+}
