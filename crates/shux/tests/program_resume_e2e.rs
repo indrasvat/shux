@@ -1,0 +1,287 @@
+//! Program resume (#322), end to end: a real daemon, a real bash pane, the
+//! shipped reporter run by a process named `claude`, `kill -9` of the daemon,
+//! and the real next daemon handing the rebuilt command to the restored shell.
+//! The `claude` the restore launches is a stub on PATH that records its argv,
+//! so the test proves what runs without needing Claude Code itself.
+
+mod pane_e2e;
+
+use pane_e2e::{COLOUR_PROBE, Env};
+use serde_json::Value;
+
+const ID: &str = "015d3962-6f9e-45c3-92bc-c7cef5068215";
+const OUTER: &str = "outer-terminal-token-must-not-leak";
+
+/// Every call carries the stub's PATH and an outer terminal's token: whichever
+/// call starts a daemon gives it both.
+fn shux(env: &Env, args: &[&str]) -> std::process::Output {
+    let path = format!(
+        "{}:{}",
+        env.path("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    env.shux()
+        .env("PATH", path)
+        .env("OSC7577_TOKEN", OUTER)
+        .args(args)
+        .output()
+        .expect("spawn shux")
+}
+
+#[track_caller]
+fn ok(env: &Env, args: &[&str]) -> String {
+    let out = shux(env, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[track_caller]
+fn json(env: &Env, args: &[&str]) -> Value {
+    let mut full = vec!["--format", "json"];
+    full.extend_from_slice(args);
+    let out = ok(env, &full);
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}"))
+}
+
+fn pane(env: &Env, session: &str) -> String {
+    json(env, &["pane", "list", "-s", session])[0]["id"]
+        .as_str()
+        .expect("pane id")
+        .to_owned()
+}
+
+fn kill_daemon(env: &Env) {
+    let pid: i32 = std::fs::read_to_string(env.path("runtime/shux/shux.pid"))
+        .expect("pidfile")
+        .trim()
+        .parse()
+        .expect("pid");
+    // SAFETY: plain kill(2) on a pid this fixture's pidfile names.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    shux_testkit::wait_until("the killed daemon to go", || unsafe {
+        libc::kill(pid, 0) != 0
+    });
+}
+
+fn saved(env: &Env) -> String {
+    std::fs::read_dir(env.path("state/shux/servers"))
+        .ok()
+        .and_then(|mut d| d.next())
+        .and_then(|e| std::fs::read_to_string(e.ok()?.path().join("workspace.json")).ok())
+        .unwrap_or_default()
+}
+
+fn run(env: &Env, session: &str, pane: &str, cmd: &str) -> String {
+    let args = [
+        "pane",
+        "run",
+        "-s",
+        session,
+        "-p",
+        pane,
+        "--timeout",
+        "60s",
+        "--boundaries",
+        "markers",
+        "-c",
+        cmd,
+    ];
+    json(env, &args)["stdout"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+/// Panes run a plain interactive bash; a `claude` stub on PATH appends its
+/// argv to `stub.log` and waits for input.
+fn fixture() -> Env {
+    let env = Env::new(100, 30);
+    let bin = env.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = env.path("stub.log");
+    let stub = format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec cat\n", log.display());
+    std::fs::write(bin.join("claude"), stub).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        env.path("config/shux/config.toml"),
+        "[shell]\ncommand = [\"bash\", \"--noprofile\", \"--norc\", \"-i\"]\n",
+    )
+    .unwrap();
+    env
+}
+
+fn start(env: &mut Env, session: &str) -> String {
+    ok(env, &["session", "create", session, "-d"]);
+    env.owns(session);
+    pane(env, session)
+}
+
+/// From the pane's shell, a process named `claude` runs the shipped reporter
+/// with a hook's JSON, then stays alive: the record's owner.
+fn report(env: &Env, session: &str, pane: &str) {
+    let shux = env!("CARGO_BIN_EXE_shux");
+    let script = format!(
+        "printf '{{\"session_id\":\"{ID}\"}}' | '{shux}' __report-resume claude && exec cat"
+    );
+    let line = format!(
+        "(exec -a claude bash -c '{}') &",
+        script.replace('\'', r"'\''")
+    );
+    ok(
+        env,
+        &[
+            "pane",
+            "send-keys",
+            "-s",
+            session,
+            "-p",
+            pane,
+            "--text",
+            &line,
+        ],
+    );
+    ok(
+        env,
+        &[
+            "pane",
+            "send-keys",
+            "-s",
+            session,
+            "-p",
+            pane,
+            "--data",
+            "Cg==",
+        ],
+    );
+}
+
+fn resume(env: &Env, pane: &str) -> Value {
+    json(env, &["pane", "status", pane])["result"]["resume"].clone()
+}
+
+fn stub_runs(env: &Env) -> Vec<String> {
+    std::fs::read_to_string(env.path("stub.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn recorded(env: &Env, session: &str, pane: &str) -> i32 {
+    report(env, session, pane);
+    shux_testkit::wait_until("the report to be accepted", || {
+        resume(env, pane)["trusted"] == true
+    });
+    assert_eq!(resume(env, pane)["program"], "claude");
+    shux_testkit::wait_until("the record to be saved", || saved(env).contains(ID));
+    resume(env, pane)["pid"].as_i64().expect("owner pid") as i32
+}
+
+#[test]
+fn a_reported_agent_comes_back_once_after_kill_9_and_quitting_it_leaves_the_shell() {
+    let mut env = fixture();
+    let p = start(&mut env, "rz");
+    // Every pane gets its own token; the outer terminal's never reaches it.
+    // Read into a file, never onto the screen: the capture check below would
+    // otherwise find this test's own print.
+    run(&env, "rz", &p, "printf %s \"$OSC7577_TOKEN\" > token.txt");
+    let token = std::fs::read_to_string(env.work("token.txt")).unwrap();
+    assert!(token.len() >= 22, "pane token {token:?}");
+    assert_ne!(token, OUTER);
+
+    let owner = recorded(&env, "rz", &p);
+    let status = ok(&env, &["--format", "json", "pane", "status", &p]);
+    let screen = ok(&env, &["pane", "capture", "-s", "rz", "-p", &p]);
+    for (what, text) in [
+        ("pane status", status),
+        ("capture", screen),
+        ("workspace.json", saved(&env)),
+    ] {
+        assert!(!text.contains(&token), "the token is in {what}");
+    }
+
+    kill_daemon(&env);
+    // The next command starts a daemon that restores the pane and resumes it.
+    let p2 = pane(&env, "rz");
+    shux_testkit::wait_until("the stub to be launched", || !stub_runs(&env).is_empty());
+    assert_eq!(
+        stub_runs(&env),
+        [format!("--resume {ID}")],
+        "rebuilt from the rule, nothing else"
+    );
+    shux_testkit::wait_until("the old claude to be gone", || unsafe {
+        libc::kill(owner, 0) != 0
+    });
+
+    // After the handoff, automation is admitted against what holds the pane:
+    // the resumed program, so a line for the shell is refused, not typed.
+    let held = shux(
+        &env,
+        &[
+            "--format",
+            "json",
+            "pane",
+            "run",
+            "-s",
+            "rz",
+            "-p",
+            &p2,
+            "--timeout",
+            "5s",
+            "-c",
+            "true",
+        ],
+    );
+    let held: Value = serde_json::from_slice(&held.stdout).expect("json");
+    assert_eq!(held["error"]["data"]["reason"], "other_program", "{held}");
+
+    // Quitting it (EOF to the stub) leaves the shell, in the pane's directory.
+    ok(
+        &env,
+        &["pane", "send-keys", "-s", "rz", "-p", &p2, "--data", "BA=="],
+    );
+    let back = run(
+        &env,
+        "rz",
+        &p2,
+        &format!("printf '{COLOUR_PROBE}\\n'; pwd -P"),
+    );
+    let work = env.path("work").canonicalize().unwrap();
+    assert!(back.ends_with(work.to_str().unwrap()), "{back}");
+    env.assert_colour_probe(&p2);
+
+    // Consumed before it launched: a second restart resumes nothing.
+    kill_daemon(&env);
+    let p3 = pane(&env, "rz");
+    assert_eq!(run(&env, "rz", &p3, "echo sh\"\"ell-$((6*7))"), "shell-42");
+    assert_eq!(stub_runs(&env).len(), 1, "never retried");
+}
+
+#[test]
+fn a_broken_config_at_start_resumes_nothing_and_says_why() {
+    let mut env = fixture();
+    let p = start(&mut env, "rb");
+    recorded(&env, "rb", &p);
+    kill_daemon(&env);
+    std::fs::write(
+        env.path("config/shux/config.toml"),
+        "[resume]\nprograms = tru\n",
+    )
+    .unwrap();
+    let p2 = pane(&env, "rb");
+    assert_eq!(
+        run(&env, "rb", &p2, "echo sh\"\"ell-$((6*7))"),
+        "shell-42",
+        "a working shell"
+    );
+    assert!(stub_runs(&env).is_empty(), "nothing resumed");
+    let screen = ok(&env, &["pane", "capture", "-s", "rb", "-p", &p2]);
+    assert!(screen.contains("config_invalid"), "{screen}");
+}

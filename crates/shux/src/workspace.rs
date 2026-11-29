@@ -905,7 +905,18 @@ async fn decide_resume(
         );
     }
     let (cfg, loaded) = crate::pane_spawn::daemon_resume_policy();
-    let plan = crate::resume_restore::plan(&record, &cfg, loaded);
+    let plan = crate::resume_restore::plan(&record, &cfg, loaded).and_then(|plan| {
+        // The handoff needs a line editor at the prompt; anything else would
+        // hold automation back for nothing.
+        let shell = crate::pane_spawn::default_shell_name();
+        if plan.first_process || matches!(shell.as_str(), "bash" | "zsh") {
+            Ok(plan)
+        } else {
+            Err(format!(
+                "shell_unsupported: {shell} (resume runs through bash or zsh)"
+            ))
+        }
+    });
     if plan.is_ok() {
         persist.set_resume(pane, None);
         if let Err(e) = persist.flush().await {

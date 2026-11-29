@@ -241,6 +241,12 @@ sessions. `daemon stop` and `daemon stop --discard` (which also forgets the save
 workspace) act on every session on that daemon, so use them only on one you started in
 your own `XDG_RUNTIME_DIR`. Details: [references/daemon.md](references/daemon.md).
 
+**Coding agents come back too**, in the same conversation, once their session-start hook
+is installed (`shux resume install claude|codex|grok|agy`). A restored pane that resumes
+one holds `send-keys` and `pane run` until the agent is running; `pane status` reports
+under `.result.resume` what a pane would resume, and `reason` when it would not. Details:
+[references/daemon.md](references/daemon.md#coding-agents-come-back-in-their-pane).
+
 - **Kill scratch sessions explicitly.** `lens run` reaps its scratch session on `--ttl`
   and at `--max-runtime`, but that is a backstop, not your cleanup — a run that ends
   early still holds the session until the TTL expires.

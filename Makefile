@@ -815,6 +815,10 @@ test-gauntlet-all: ## Run the whole task-084 gauntlet SERIALLY (6 cells; long). 
 check-fuzz-lock: ## fuzz/Cargo.lock records the workspace crates at the workspace version
 	@bash scripts/sync-fuzz-lock.sh --check
 
+.PHONY: sync-fuzz-lock
+sync-fuzz-lock: ## Bring fuzz/Cargo.lock in step with the workspace (after adding a crate or dependency)
+	@bash scripts/sync-fuzz-lock.sh
+
 check-lens-frozen: ## Enforce the lens frozen-path test-integrity trailer (§16.2)
 	@bash scripts/check-lens-frozen.sh "$(MSG)"
 

@@ -3,6 +3,7 @@
 ## Contents
 
 - [The workspace survives the daemon](#the-workspace-survives-the-daemon)
+- [Coding agents come back in their pane](#coding-agents-come-back-in-their-pane)
 - [Stopping cleanly](#stopping-cleanly)
 - [After an upgrade: keep working](#after-an-upgrade-keep-working)
 
@@ -16,8 +17,9 @@ starts it; `version`, `daemon status`, `daemon stop`, `daemon upgrade` and `conf
 commands don't.
 
 - **Each restored pane gets a fresh shell** in its last directory, started with the new
-  daemon's `$SHELL` and environment. Running programs and scrollback are not restored. A
-  pane started with `-- <argv>` comes back as a shell, not as that program.
+  daemon's `$SHELL` and environment. Scrollback is not restored, and neither are running
+  programs, except coding agents that reported how to resume (next section). A pane
+  started with `-- <argv>` comes back as a shell, not as that program.
 - **Programs left by a killed daemon** keep running until the next daemon starts. It
   then stops each recorded shell's process group, but only when that shell is provably
   the one recorded (same boot, same start time); a program that left the group survives.
@@ -48,6 +50,40 @@ before turning it off if you don't want that.
 
 Restore needs a local filesystem (working locks, atomic rename, directory fsync); NFS is
 not supported.
+
+## Coding agents come back in their pane
+
+A pane running Claude Code, Codex, Grok or agy comes back running it, in the same
+conversation, after any restart that restores the workspace. The agent reports how to
+resume itself over OSC 7577 from its session-start hook, which you install once per agent:
+
+```bash
+shux resume install claude      # or: codex, grok, agy. Idempotent; keeps your other hooks
+shux --format json pane status "$P" | jq .result.resume   # what this pane would resume, and why not
+```
+
+- **What runs is rebuilt, never replayed.** shux builds `claude --resume <id>` (or the
+  agent's equivalent) from a built-in rule plus the flags the agent was really started
+  with, read from the OS: flags that shape the session (`--model`, permission modes)
+  come back, flags that pick or start one (`-c`, a prompt) don't, and a flag the rule
+  doesn't list, or a run like `claude -p`, is not resumed. `reason` in `pane status`
+  says which check failed.
+- **Quitting the resumed agent leaves your shell**, started as usual, with your startup
+  files run. A pane whose first program was the agent itself comes back as that.
+- **Automation waits for the handoff**: `send-keys` and `pane run` sent while a resumed
+  agent is being started wait (up to a minute), then reach the agent or the shell, never
+  the line shux typed. Refused with reason `resuming` if it takes longer.
+- **Once per report.** A resume is recorded as used before it runs: if it fails, or the
+  daemon dies with it, the next restart gives that pane a shell.
+- **bash and zsh only** for an agent started from a shell; others get a shell and the
+  reason `shell_unsupported`.
+- **Codex**: start it with `--no-daemon`. By default it runs hooks in one background
+  process shared by every pane, and the hook then can't tell which pane it is in (it
+  fails loudly rather than guess). Codex also asks you to trust a new hook once.
+- **Off switches**: `[resume] programs = false`, or `[resume.trust.<agent>] enabled =
+  false`; `[resume.trust.<agent>] dir = ["~/code"]` limits where an agent resumes, and
+  `[resume.trust.<agent>.flags] "--flag" = "drop"` changes one flag. A `config.toml` that
+  fails to load at daemon start resumes nothing (`reason: config_invalid`).
 
 ## Stopping cleanly
 

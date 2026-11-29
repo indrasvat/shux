@@ -756,6 +756,18 @@ pub(crate) fn daemon_resume_config() -> shux_core::config::ResumeConfig {
         .unwrap_or_default()
 }
 
+/// The name of the shell a pane with no command of its own starts:
+/// `[shell].command`, else `$SHELL`, else `sh`.
+pub(crate) fn default_shell_name() -> String {
+    let program = configured_shell_argv(&daemon_shell_config())
+        .and_then(|a| a.into_iter().next())
+        .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "sh".to_owned());
+    std::path::Path::new(&program)
+        .file_name()
+        .map_or(program.clone(), |n| n.to_string_lossy().into_owned())
+}
+
 /// The live `[resume]` section and whether it came from a config that loaded;
 /// outside the daemon there is none, and nothing resumes.
 pub(crate) fn daemon_resume_policy() -> (shux_core::config::ResumeConfig, bool) {
