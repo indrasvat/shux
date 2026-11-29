@@ -1,3 +1,10 @@
+# [0.68.0](https://github.com/indrasvat/shux/compare/v0.67.0...v0.68.0) (2026-11-29)
+
+
+### Features
+
+* **cli:** one pane flag, one timeout format, output paths in --help ([#335](https://github.com/indrasvat/shux/issues/335)) ([8d50882](https://github.com/indrasvat/shux/commit/8d50882b0ccda4f380df2f9de9cce33c49dc0694)), closes [#334](https://github.com/indrasvat/shux/issues/334)
+
 # [0.67.0](https://github.com/indrasvat/shux/compare/v0.66.1...v0.67.0) (2026-11-28)
 
 
