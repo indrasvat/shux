@@ -62,11 +62,18 @@ fn a_report_that_did_not_arrive_whole_is_never_handed_on() {
 }
 
 #[test]
-fn pending_reports_are_bounded() {
+fn pending_reports_are_bounded_and_keep_the_newest() {
     let mut vt = VirtualTerminal::new(24, 80);
-    let many: Vec<u8> = (0..100).flat_map(|_| report(true)).collect();
+    let big = |i: usize| format!("\x1b]7577;{i:04}{}\x1b\\", "a".repeat(3000)).into_bytes();
+    let many: Vec<u8> = (0..100).flat_map(big).collect();
     vt.process_with_responses(&many);
-    assert_eq!(vt.take_resume_reports().len(), 16);
+    let kept = vt.take_resume_reports();
+    assert!(kept.iter().map(Vec::len).sum::<usize>() <= 64 * 1024);
+    assert!(
+        kept.last().unwrap().starts_with(b"0099"),
+        "the newest is kept"
+    );
+    assert!(kept.len() < 100);
 }
 
 fn text() -> impl Strategy<Value = Vec<u8>> {
@@ -96,4 +103,13 @@ proptest! {
         b.process_with_responses(&with[at..]);
         prop_assert_eq!(frame(&a), frame(&b));
     }
+}
+
+#[test]
+fn unverified_junk_never_crowds_out_a_later_report_in_the_same_read() {
+    let mut vt = VirtualTerminal::new(24, 80);
+    let mut bytes = b"\x1b]7577;junk\x1b\\".repeat(16);
+    bytes.extend(report(true));
+    vt.process_with_responses(&bytes);
+    assert!(vt.take_resume_reports().iter().any(|r| r == BODY));
 }

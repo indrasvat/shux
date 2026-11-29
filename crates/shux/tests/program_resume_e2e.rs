@@ -287,3 +287,36 @@ fn a_broken_config_at_start_resumes_nothing_and_says_why() {
     let screen = ok(&env, &["pane", "capture", "-s", "rb", "-p", &p2]);
     assert!(screen.contains("config_invalid"), "{screen}");
 }
+
+/// A daemon started any way, not only by a client's auto-start, passes no
+/// inherited token to what it runs: a status-bar segment sees none.
+#[test]
+fn a_daemon_started_directly_passes_no_inherited_token_on() {
+    let env = Env::new(80, 24);
+    let seen = env.path("segment-env.txt");
+    std::fs::write(
+        env.path("config/shux/config.toml"),
+        format!(
+            "[[statusbar.segment]]\nzone = \"left\"\ninterval_ms = 1000\ncommand = [\"sh\", \"-c\", \"printf %s \\\"${{OSC7577_TOKEN:-none}}\\\" > '{}'\"]\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    let out = env
+        .shux()
+        .env("OSC7577_TOKEN", OUTER)
+        .arg("__daemon")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = shux_testkit::wait_for("the segment to run", || {
+        std::fs::read_to_string(&seen)
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    assert_eq!(got, "none");
+}

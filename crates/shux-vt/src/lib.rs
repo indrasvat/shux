@@ -90,9 +90,9 @@ pub const SYNC_UPDATE_TIMEOUT_MS: u64 = 150;
 /// Alacritty's `SYNC_BUFFER_SIZE`.
 pub const SYNC_UPDATE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
-/// OSC 7577 reports kept between drains; past this they are ignored, as the
-/// spec allows a terminal to ignore any report.
-const MAX_PENDING_RESUME_REPORTS: usize = 16;
+/// OSC 7577 report bytes kept between drains: well over one PTY read, which a
+/// pane drains after, so only a terminal nobody drains loses any, its oldest.
+const MAX_PENDING_RESUME_BYTES: usize = 64 * 1024;
 
 use crate::parser::{DcsState, LastGraphic};
 
@@ -1089,8 +1089,10 @@ impl VirtualTerminal {
         // Resume reports never slice: they change nothing vte sees.
         status_cuts.retain_mut(|c| match &mut c.action {
             program_status::CutAction::Resume { raw } => {
-                if self.resume_reports.len() < MAX_PENDING_RESUME_REPORTS {
-                    self.resume_reports.push(std::mem::take(raw));
+                self.resume_reports.push(std::mem::take(raw));
+                let mut held: usize = self.resume_reports.iter().map(Vec::len).sum();
+                while held > MAX_PENDING_RESUME_BYTES {
+                    held -= self.resume_reports.remove(0).len();
                 }
                 false
             }

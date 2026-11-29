@@ -109,13 +109,22 @@ impl PaneResume {
             use sha2::{Digest, Sha256};
             Sha256::digest(raw).into()
         };
-        let window = shux_program_resume::wire::TIME_WINDOW_SECS;
+        // A report verifies while its time is within the window of the clock,
+        // so a digest kept twice that long outlives any copy that could still
+        // verify, however far ahead its time was.
+        let window = 2 * shux_program_resume::wire::TIME_WINDOW_SECS;
         self.seen.retain(|(_, at)| at.abs_diff(now) <= window);
-        if self.seen.iter().any(|(d, _)| *d == digest) {
-            return None;
-        }
         let outcome = shux_program_resume::decode(raw, self.token.as_bytes(), now);
-        if !matches!(outcome, Outcome::Ignore(_)) {
+        // Only a set is refused when sent again: a clear or a reject can only
+        // remove a record, and a program may clear twice in one second.
+        if let Outcome::Accept(shux_program_resume::Report {
+            action: Action::Set { .. },
+            ..
+        }) = &outcome
+        {
+            if self.seen.iter().any(|(d, _)| *d == digest) {
+                return None;
+            }
             self.seen.push_back((digest, now));
         }
         match outcome {
@@ -313,6 +322,35 @@ mod tests {
             p.on_report(&set(&p, me, NOW + 1, "b"), NOW + 1, false),
             Some(Change::Set(_))
         ));
+    }
+
+    #[test]
+    fn a_programs_second_clear_in_the_same_second_is_honoured() {
+        let (mut p, me) = pane();
+        assert!(p.on_report(&set(&p, me, NOW, "a"), NOW, false).is_some());
+        assert_eq!(
+            p.on_report(&clear(&p, me, NOW), NOW, false),
+            Some(Change::Cleared)
+        );
+        assert!(p.on_report(&set(&p, me, NOW, "b"), NOW, false).is_some());
+        assert_eq!(
+            p.on_report(&clear(&p, me, NOW), NOW, false),
+            Some(Change::Cleared)
+        );
+        assert!(p.record().is_none());
+    }
+
+    #[test]
+    fn a_future_dated_replay_after_the_receipt_window_never_undoes_a_clear() {
+        let (mut p, me) = pane();
+        let first = set(&p, me, NOW + 40, "a");
+        assert!(p.on_report(&first, NOW, false).is_some());
+        assert_eq!(
+            p.on_report(&clear(&p, me, NOW + 40), NOW, false),
+            Some(Change::Cleared)
+        );
+        assert_eq!(p.on_report(&first, NOW + 61, false), None);
+        assert!(p.record().is_none());
     }
 
     #[test]
