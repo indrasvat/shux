@@ -533,12 +533,7 @@ pub async fn resolve_pane_target(
         data: Some(serde_json::json!({ "detail": message })),
         message,
     };
-    let named = match (target.positional.as_deref(), target.pane.as_deref()) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(usage(format!("pane given twice: {a} and -p {b}")));
-        }
-        (a, b) => a.or(b),
-    };
+    let named = target.named().map_err(usage)?;
     let Some(session) = target.session.as_deref() else {
         return named.map(str::to_string).ok_or_else(|| {
             usage("name a pane: -p PANE, or -s SESSION [-w WINDOW] for its active pane".into())

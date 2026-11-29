@@ -27,12 +27,16 @@ pub async fn handle_pane_status(
     pane: &str,
     format: OutputFormat,
 ) -> anyhow::Result<()> {
-    let result = rpc_call(
-        stream,
-        "pane.status",
-        serde_json::json!({ "pane_id": pane }),
-    )
-    .await?;
+    let result = or_exit(
+        rpc_call(
+            stream,
+            "pane.status",
+            serde_json::json!({ "pane_id": pane }),
+        )
+        .await,
+        "status",
+        format,
+    )?;
     match format {
         OutputFormat::Json => print_json(&result)?,
         OutputFormat::Text => crate::style::print_pane_status(&result),
@@ -157,18 +161,39 @@ pub(super) fn or_exit<T>(
     }
 }
 
-/// The pane `target` names, or the verb's usage error (exit 2).
+/// The pane `target` names. A failure exits as the verb's own would: no such
+/// pane is 3 for the lens verbs and 2 for the waits, a usage error is 2, and
+/// a daemon that went away is 3.
 pub async fn target_pane(
     stream: &mut tokio::net::UnixStream,
     target: &super::args::PaneTarget,
     verb: &str,
     format: OutputFormat,
-) -> anyhow::Result<String> {
-    or_exit(
-        super::resolve::resolve_pane_target(stream, target).await,
-        verb,
-        format,
-    )
+) -> String {
+    let lens = matches!(verb, "glance" | "checkpoint" | "diff" | "wait-settled");
+    match super::resolve::resolve_pane_target(stream, target).await {
+        Ok(pane) => pane,
+        Err(RpcClientError::Rpc {
+            code,
+            message,
+            data,
+        }) => {
+            let exit = match code {
+                -32004 if !lens => 2,
+                code => super::lens::lens_checkpoint_exit_code(code),
+            };
+            super::lens::lens_emit_error_and_exit(format, verb, code, &message, data, exit)
+        }
+        Err(other) => wait_unreachable(verb, other.into(), format),
+    }
+}
+
+/// Refuse a pane named twice, before anything connects to a daemon.
+pub fn check_pane_target(target: &super::args::PaneTarget, verb: &str, format: OutputFormat) {
+    if let Err(message) = target.named() {
+        let data = Some(serde_json::json!({ "detail": message }));
+        super::lens::lens_emit_error_and_exit(format, verb, -32602, &message, data, 2);
+    }
 }
 
 /// `pane.wait_status`'s params: `match`, `id` and `after` only when given.

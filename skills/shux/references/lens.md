@@ -21,8 +21,8 @@ by revision) → **drive** it (`pane.send_keys`, already in your toolbox) →
 
 ## The five verbs
 
-`lens run` is the only `lens` subcommand (`shux lens glance` and the like don't
-exist). The other four are `pane` verbs that name the pane with `-p` like every pane
+`lens run` is the only `lens` verb in the loop (`lens gate` is the CI one; `shux lens
+glance` and the like don't exist). The other four are `pane` verbs that name the pane with `-p` like every pane
 verb: `pane wait-settled`, `pane glance`, `pane checkpoint`, `pane diff`. `shux lens
 --help` prints the loop; each verb's `--help` has its flags.
 
@@ -59,7 +59,7 @@ anywhere in this loop. If you're tempted to add one, use `wait-settled` (for
 **"Settled" is not "process finished."** It means "quiet for `--quiet`". A
 process that dribbles output with gaps *longer* than `--quiet` will report
 settled=true between dribbles. If you need "the whole operation is done",
-pair `wait-settled` with `pane wait-for <sentinel>` — wait for the sentinel
+pair `wait-settled` with `pane wait-for --text <sentinel>` — wait for the sentinel
 first, then settle to get a clean frame.
 
 ## `lens run` in depth

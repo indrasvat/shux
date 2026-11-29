@@ -86,8 +86,8 @@ pub enum Command {
     },
 
     /// The lens composite verb — spawn a command in a hidden, self-cleaning
-    /// scratch session. Mirrors `lens.run` RPC (lens PRD §8). `lens` is a
-    /// CLI noun for exactly this ONE verb (`run`); the other four verbs of
+    /// scratch session. Mirrors `lens.run` RPC (lens PRD §8). `lens` holds
+    /// `run` and the CI check `gate`; the other four verbs of
     /// the run→settle→glance→drive→diff loop are pane primitives under
     /// `shux pane …` (`wait-settled`, `glance`, `send-keys`, `diff`) — see
     /// `shux lens --help` for the full recipe.
@@ -1106,7 +1106,8 @@ pub fn parse_mask_rect(s: &str) -> Result<(u16, u16, u16), String> {
 
 /// The pane a verb acts on: `-p PANE` as on every pane verb, or the older
 /// positional `PANE`; `-s` (and `-w`) alone means that window's active pane.
-#[derive(clap::Args, Debug, Clone)]
+#[derive(clap::Args, Debug)]
+#[group(id = "pane_target", required = true, multiple = true, args = ["positional", "pane", "session"])]
 pub struct PaneTarget {
     /// Pane id, positionally (same as `-p`)
     #[arg(value_name = "PANE")]
@@ -1116,13 +1117,44 @@ pub struct PaneTarget {
     #[arg(short, long = "pane", value_name = "PANE")]
     pub pane: Option<String>,
 
-    /// Session name or id; with `-p`, the pane must be in it. Alone: its active pane
+    /// Session name or id. With `-p`, the pane must be live in it (a removed
+    /// pane is found by its full id without `-s`). Alone: the active pane,
+    /// rarely the one you want in a split window
     #[arg(short, long)]
     pub session: Option<String>,
 
     /// Window number, name or id in `--session`; default: the active window
     #[arg(short, long, requires = "session")]
     pub window: Option<String>,
+}
+
+impl PaneTarget {
+    /// The pane named positionally or by `-p`; `Err` when the two disagree.
+    pub fn named(&self) -> Result<Option<&str>, String> {
+        match (self.positional.as_deref(), self.pane.as_deref()) {
+            (Some(a), Some(b)) if a != b => Err(format!(
+                "pane given twice, as {a} and as -p {b}: name it once"
+            )),
+            (a, b) => Ok(a.or(b)),
+        }
+    }
+}
+
+impl PaneCommand {
+    /// The [`PaneTarget`] of a verb that takes one, with the verb's name.
+    pub fn pane_target(&self) -> Option<(&PaneTarget, &'static str)> {
+        match self {
+            PaneCommand::Status { target } => Some((target, "status")),
+            PaneCommand::WaitStatus { target, .. } => Some((target, "wait-status")),
+            PaneCommand::WaitCommand { target, .. } => Some((target, "wait-command")),
+            PaneCommand::WaitExit { target, .. } => Some((target, "wait-exit")),
+            PaneCommand::WaitSettled { target, .. } => Some((target, "wait-settled")),
+            PaneCommand::Glance { target, .. } => Some((target, "glance")),
+            PaneCommand::Checkpoint { target } => Some((target, "checkpoint")),
+            PaneCommand::Diff { target, .. } => Some((target, "diff")),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -1872,8 +1904,8 @@ pub enum PaneCommand {
     /// Exit 0 matched, 1 timeout, 2 bad arguments or no such pane.
     #[command(name = "wait-for", after_help = shapes::WAIT_FOR)]
     WaitFor {
-        /// Session id-or-name. Combined with --window / --pane to
-        /// resolve a pane. With session alone, targets the active pane.
+        /// Session id-or-name. With --pane, the pane must be in it (and in
+        /// --window). With session alone, targets the active pane.
         #[arg(short, long)]
         session: Option<String>,
         /// Window number (from 1, as `window list` and the status bar show it), name, or id (full UUID or short form).
@@ -1925,8 +1957,8 @@ THE LENS LOOP (run \u{2192} settle \u{2192} glance \u{2192} drive \u{2192} diff)
   shux pane send-keys -s SID -p PANE -t ...   drive the pane (keystrokes)
   shux pane diff -p PANE --since REV prove exactly what changed, with PNG proof
 
-`lens` is a CLI noun for exactly ONE verb (`run`) \u{2014} the other four verbs
-above are pane primitives under `shux pane \u{2026}`, not `shux lens \u{2026}`.";
+In this loop `lens` has one verb (`run`; `lens gate` is the CI check) \u{2014} the other four
+verbs above are pane primitives under `shux pane \u{2026}`, not `shux lens \u{2026}`.";
 
 #[derive(Subcommand, Debug)]
 #[command(after_help = LENS_LOOP_RECIPE)]

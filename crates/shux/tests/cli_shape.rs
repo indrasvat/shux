@@ -33,25 +33,41 @@ fn probe_pane(env: &mut Env, name: &str) -> String {
     pane
 }
 
+fn pane_ids(env: &Env, session: &str, window: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(&env.ok(&[
+        "--format", "json", "pane", "list", "-s", session, "-w", window,
+    ]))
+    .expect("json");
+    v.as_array()
+        .expect("array")
+        .iter()
+        .map(|p| p["id"].as_str().expect("id").to_string())
+        .collect()
+}
+
 // ── one way to name a pane ───────────────────────────────────────────────────
 
-/// `-p` (with `-s`, with a short id, or `-s` alone for the active pane) names
-/// the same pane as the positional form, on every verb that took only that.
+/// `-p` (with `-s`, `-w`, a short id, or `-s -w` alone for that window's active
+/// pane) names the same pane as the positional form, on every verb that took
+/// only that, in a session where the active pane is another one.
 #[test]
 fn every_pane_verb_takes_the_pane_as_dash_p() {
     let mut env = Env::new(80, 24);
     let pane = probe_pane(&mut env, "a");
     let short = &pane[..8];
+    // Window 2 is active afterwards, so `-s a` alone names its pane, not `pane`.
+    env.ok(&["window", "create", "-s", "a", "--", "sleep", "900"]);
+    let other = pane_ids(&env, "a", "2").remove(0);
 
     let rev = |args: &[&str]| -> u64 {
-        let mut full = vec!["--format", "json", "pane"];
-        full.extend_from_slice(args);
-        let v: Value = serde_json::from_str(&env.ok(&full)).expect("json");
+        let v: Value =
+            serde_json::from_str(&env.ok(&[&["--format", "json", "pane"], args].concat()))
+                .expect("json");
         v["result"]["revision"]
             .as_u64()
             .unwrap_or_else(|| panic!("{v}"))
     };
-    let checkpoint = rev(&["checkpoint", "-p", &pane]);
+    let checkpoint = rev(&["checkpoint", "-p", &pane]).to_string();
     rev(&["wait-settled", "-s", "a", "-p", short, "--timeout", "10s"]);
     env.ok(&[
         "pane",
@@ -63,26 +79,29 @@ fn every_pane_verb_takes_the_pane_as_dash_p() {
         "-p",
         short,
         "--since",
-        &checkpoint.to_string(),
+        &checkpoint,
     ]);
-    let text = env.ok(&["pane", "glance", "-s", "a", "--text-only"]);
+    let glance = |target: &[&str]| env.ok(&[&["pane", "glance", "--text-only"], target].concat());
+    assert!(glance(&["-s", "a", "-w", "1"]).contains("shape-ready"));
     assert!(
-        text.contains("shape-ready"),
-        "glance -s a named another pane:\n{text}"
+        !glance(&["-s", "a"]).contains("shape-ready"),
+        "-s alone is window 2's pane"
     );
 
     // Each wait reports the pane it resolved; the id must be the full one.
-    let targets: [&[&str]; 3] = [
-        &["-p", &pane],
-        &["-s", "a", "-p", short],
-        &["-s", "a", "-w", "1"],
+    let targets: [(&[&str], &str); 5] = [
+        (&[pane.as_str()], &pane),
+        (&["-p", &pane], &pane),
+        (&["-s", "a", "-w", "1", "-p", short], &pane),
+        (&["-s", "a", "-w", "1"], &pane),
+        (&["-s", "a"], &other),
     ];
-    for target in targets {
+    for (target, want) in targets {
         let status = env.run(&[&["--format", "json", "pane", "status"], target].concat());
         assert_eq!(exit(&status), 0, "pane status {target:?}");
         assert_eq!(
             json_of(&status)["result"]["pane_id"],
-            pane.as_str(),
+            want,
             "status {target:?}"
         );
         for wait in [
@@ -90,9 +109,7 @@ fn every_pane_verb_takes_the_pane_as_dash_p() {
             &["wait-command", "--timeout", "10ms"],
             &["wait-status", "--state", "blocked", "--timeout", "10ms"],
         ] {
-            let mut args = vec!["--format", "json", "pane", wait[0]];
-            args.extend_from_slice(target);
-            args.extend_from_slice(&wait[1..]);
+            let args = [&["--format", "json", "pane", wait[0]], target, &wait[1..]].concat();
             let out = env.run(&args);
             // Exit 1 is the wait's own timeout: the pane was found and waited on.
             assert_eq!(
@@ -101,51 +118,104 @@ fn every_pane_verb_takes_the_pane_as_dash_p() {
                 "{args:?}: {}",
                 String::from_utf8_lossy(&out.stdout)
             );
-            assert_eq!(
-                json_of(&out)["result"]["pane_id"],
-                pane.as_str(),
-                "{args:?}"
-            );
+            assert_eq!(json_of(&out)["result"]["pane_id"], want, "{args:?}");
         }
     }
 }
 
-/// Two names for the pane must agree, `-s` must hold it, and a pane must be
-/// named somehow: each is a usage error, exit 2, before anything is waited on.
+/// Two names for the pane must agree, and `-s`/`-w` must hold it: a usage
+/// error is 2, no such pane is 2 for a wait and 3 for a lens verb, as an
+/// unknown pane id already was.
 #[test]
 fn a_pane_named_two_ways_must_name_one_pane() {
     let mut env = Env::new(80, 24);
     let a = probe_pane(&mut env, "a");
     let b = probe_pane(&mut env, "b");
+    env.ok(&["window", "create", "-s", "a", "--", "sleep", "900"]);
 
     env.ok(&["pane", "status", &a, "-p", &a]);
-    for args in [
-        vec!["pane", "status", &a, "-p", &b],
-        vec!["pane", "wait-command", &a, "-p", &b, "--timeout", "1s"],
-        vec!["pane", "glance", "--text-only", "-s", "b", "-p", &a],
-        vec!["pane", "checkpoint"],
-        vec!["pane", "wait-exit", "-w", "1"],
+    for (args, want) in [
+        (vec!["pane", "status", &a, "-p", &b], 2),
+        (
+            vec!["pane", "wait-command", &a, "-p", &b, "--timeout", "1s"],
+            2,
+        ),
+        (vec!["pane", "status", "-s", "b", "-p", &a], 2),
+        (vec!["pane", "status", "-s", "a", "-w", "2", "-p", &a], 2),
+        (
+            vec![
+                "pane",
+                "wait-for",
+                "-s",
+                "b",
+                "-p",
+                &a,
+                "--text",
+                "shape-ready",
+            ],
+            2,
+        ),
+        (
+            vec!["pane", "glance", "--text-only", "-s", "b", "-p", &a],
+            3,
+        ),
+        (vec!["pane", "glance", "--text-only", "-p", "ffffffff"], 3),
+        (vec!["pane", "status", "-p", "ffffffff"], 2),
     ] {
         let out = env.run(&args);
         assert_eq!(
             exit(&out),
-            2,
-            "{args:?} was not refused:\n{}{}",
+            want,
+            "{args:?}:\n{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
     }
 }
 
+/// A pane that is not named, or named twice, is refused before a daemon is
+/// started for it.
+#[test]
+fn a_refused_target_starts_no_daemon() {
+    let env = Env::new(80, 24);
+    for args in [
+        &["pane", "checkpoint"][..],
+        &["pane", "wait-exit", "-w", "1"],
+        &["pane", "status", "aaaa1111", "-p", "bbbb2222"],
+        &[
+            "--format",
+            "json",
+            "pane",
+            "wait-command",
+            "aaaa1111",
+            "-p",
+            "bbbb2222",
+        ],
+    ] {
+        let out = env.run(args);
+        assert_eq!(
+            exit(&out),
+            2,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let pidfile = env.path("runtime/shux/shux.pid");
+    assert!(!pidfile.exists(), "a refused command started a daemon");
+}
+
 // ── one timeout format ───────────────────────────────────────────────────────
 
-/// `wait-for` takes `--timeout <duration>` like every other wait; the old
-/// `--timeout-ms` still works but is no longer what `--help` teaches.
+/// `wait-for` takes `--timeout <duration>` like every other wait, and the
+/// value reaches the daemon; the old `--timeout-ms` still works but is no
+/// longer what `--help` teaches.
 #[test]
 fn wait_for_takes_a_duration_timeout() {
     let mut env = Env::new(80, 24);
     let pane = probe_pane(&mut env, "a");
     let never = [
+        "--format",
+        "json",
         "pane",
         "wait-for",
         "-s",
@@ -156,28 +226,19 @@ fn wait_for_takes_a_duration_timeout() {
         "never-on-screen",
     ];
 
-    for timeout in [&["--timeout", "50ms"][..], &["--timeout-ms", "50"]] {
+    for (timeout, ms) in [
+        (&["--timeout", "50ms"][..], 50),
+        (&["--timeout", "1s"], 1000),
+        (&["--timeout-ms", "70"], 70),
+    ] {
         let out = env.run(&[&never[..], timeout].concat());
         assert_eq!(exit(&out), 1, "{timeout:?} did not time out as a wait");
+        assert_eq!(
+            json_of(&out)["error"]["data"]["timeout_ms"],
+            ms,
+            "{timeout:?}"
+        );
     }
-    let found = env.run(&[
-        "pane",
-        "wait-for",
-        "-s",
-        "a",
-        "-p",
-        &pane,
-        "--text",
-        "shape-ready",
-        "--timeout",
-        "1m",
-    ]);
-    assert_eq!(
-        exit(&found),
-        0,
-        "{}",
-        String::from_utf8_lossy(&found.stderr)
-    );
     for refused in [
         &["--timeout", "2h"][..],
         &["--timeout", "1s", "--timeout-ms", "50"],
@@ -196,23 +257,52 @@ fn wait_for_takes_a_duration_timeout() {
 
 // ── output shapes in --help ──────────────────────────────────────────────────
 
+/// Paths each verb's help must keep: the ones agents guessed wrong most.
+const REQUIRED: &[(&str, &str)] = &[
+    ("session create", ".id"),
+    ("session create", ".window_id"),
+    ("session create", ".pane_id"),
+    ("session list", ".sessions[].id"),
+    ("window create", ".pane_id"),
+    ("window list", ".[].id"),
+    ("pane list", ".[].id"),
+    ("pane split", ".pane.id"),
+    ("pane run", ".exit_code"),
+    ("pane run", ".stdout"),
+    ("pane capture", ".text"),
+    ("pane status", ".result.as_of"),
+    ("pane wait-command", ".result.exit_code"),
+    ("pane wait-exit", ".result.exit_code"),
+    ("pane wait-exit", ".result.signal"),
+];
+
 /// The paths a verb's `--help` lists under "Output (--format json):", each
-/// with the flag that adds it (`(--wait)`), if any.
+/// with the condition that adds it (`(--wait)`, `(signal)`), if any.
 fn documented_paths(help: &str) -> Vec<(Option<String>, String)> {
     let section = help
         .split_once("Output (--format json):")
         .unwrap_or_else(|| panic!("no output section in:\n{help}"))
         .1;
-    let paths: Vec<_> = section
+    let lines: Vec<&str> = section
         .lines()
         .skip(1)
         .take_while(|l| !l.trim().is_empty())
+        .collect();
+    for line in &lines {
+        // A longer line is two run together, or wraps: either hides a path.
+        assert!(
+            line.chars().count() <= 80,
+            "output line over 80 columns: {line:?}"
+        );
+    }
+    let paths: Vec<_> = lines
+        .iter()
         .filter_map(|l| {
             let mut words = l.split_whitespace();
             let path = words.next().filter(|w| w.starts_with('.'))?;
             let variant = words
                 .next()
-                .filter(|w| w.starts_with("(--"))
+                .filter(|w| w.starts_with('(') && w.ends_with(')'))
                 .map(|w| w.trim_matches(['(', ')']).to_string());
             Some((variant, path.to_string()))
         })
@@ -224,22 +314,27 @@ fn documented_paths(help: &str) -> Vec<(Option<String>, String)> {
     paths
 }
 
-/// Walk `.a.b`, `.a[]` (first element) and `.[]`; `None` when absent or null.
-fn lookup<'v>(v: &'v Value, path: &str) -> Option<&'v Value> {
-    let mut cur = v;
-    for seg in path.trim_start_matches('.').split('.') {
-        let (field, each) = match seg.strip_suffix("[]") {
-            Some(f) => (f, true),
-            None => (seg, false),
-        };
-        if !field.is_empty() {
-            cur = cur.get(field)?;
-        }
-        if each {
-            cur = cur.as_array()?.first()?;
-        }
+/// Whether `.a.b`, `.a[]` (every element) and `.[]` are all present and non-null.
+fn present(v: &Value, segs: &[&str]) -> bool {
+    let Some((seg, rest)) = segs.split_first() else {
+        return !v.is_null();
+    };
+    let (field, each) = match seg.strip_suffix("[]") {
+        Some(f) => (f, true),
+        None => (*seg, false),
+    };
+    let v = if field.is_empty() {
+        Some(v)
+    } else {
+        v.get(field)
+    };
+    match (v, each) {
+        (None, _) => false,
+        (Some(v), false) => present(v, rest),
+        (Some(v), true) => v
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|e| present(e, rest))),
     }
-    (!cur.is_null()).then_some(cur)
 }
 
 /// A bash that sources the shell integration (needs 4.4+ for PS0).
@@ -282,9 +377,7 @@ fn integrated_shell(env: &mut Env, name: &str) -> String {
         "-i",
     ]);
     env.owns(name);
-    let v: Value = serde_json::from_str(&env.ok(&["--format", "json", "pane", "list", "-s", name]))
-        .expect("json");
-    let pane = v[0]["id"].as_str().expect("pane id").to_string();
+    let pane = pane_ids(env, name, "1").remove(0);
     env.wait_for(name, &pane, "shape-prompt");
     pane
 }
@@ -297,26 +390,9 @@ fn as_of(env: &Env, pane: &str) -> String {
 }
 
 fn type_line(env: &Env, session: &str, pane: &str, line: &str) {
-    env.ok(&[
-        "pane",
-        "send-keys",
-        "-s",
-        session,
-        "-p",
-        pane,
-        "--text",
-        line,
-    ]);
-    env.ok(&[
-        "pane",
-        "send-keys",
-        "-s",
-        session,
-        "-p",
-        pane,
-        "--data",
-        "DQ==",
-    ]);
+    for keys in [["--text", line], ["--data", "DQ=="]] {
+        env.ok(&[&["pane", "send-keys", "-s", session, "-p", pane], &keys[..]].concat());
+    }
 }
 
 /// Every path a listed verb's `--help` promises is non-null in what the real
@@ -326,64 +402,50 @@ fn help_names_the_json_paths_the_output_carries() {
     let mut env = Env::new(80, 24);
     let pane = probe_pane(&mut env, "a");
     let sh = integrated_shell(&mut env, "sh");
+    for s in ["c", "cw", "sig"] {
+        env.owns(s);
+    }
 
-    // Each run: verb, the flag its paths need (None: the plain run), its JSON.
-    let mut runs: Vec<(&str, Option<&str>, Value)> = Vec::new();
-    let mut run = |verb: &'static str, variant: Option<&'static str>, args: &[&str], want: i32| {
+    // Each run: the condition its paths need (None: the plain run), its JSON.
+    // The verb is the run's first two words.
+    let mut runs: Vec<(String, Option<&str>, Value)> = Vec::new();
+    let mut run = |variant: Option<&'static str>, args: &[&str]| {
         let out = env.run(&[&["--format", "json"], args].concat());
         assert_eq!(
             exit(&out),
-            want,
+            0,
             "{args:?}: {}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         let v = json_of(&out);
-        runs.push((verb, variant, v.clone()));
+        runs.push((args[..2].join(" "), variant, v.clone()));
         v
     };
 
     run(
-        "session create",
         None,
         &["session", "create", "c", "-d", "--", "sleep", "900"],
-        0,
     );
     run(
-        "session create",
         Some("--wait"),
         &["session", "create", "cw", "-d", "--wait", "--", "true"],
-        0,
     );
-    run("session list", None, &["session", "list"], 0);
+    run(None, &["session", "list"]);
+    run(None, &["window", "create", "-s", "c", "--", "sleep", "900"]);
     run(
-        "window create",
-        None,
-        &["window", "create", "-s", "c", "--", "sleep", "900"],
-        0,
+        Some("--wait"),
+        &["window", "create", "-s", "c", "--wait", "--", "true"],
     );
-    run("window list", None, &["window", "list", "-s", "c"], 0);
-    run("pane list", None, &["pane", "list", "-s", "c"], 0);
-    run(
-        "pane split",
-        None,
-        &["pane", "split", "-s", "c", "--", "sleep", "900"],
-        0,
-    );
+    run(None, &["window", "list", "-s", "c"]);
+    run(None, &["pane", "list", "-s", "c"]);
+    run(None, &["pane", "split", "-s", "c", "--", "sleep", "900"]);
     let split = run(
-        "pane split",
         Some("--wait"),
         &["pane", "split", "-s", "c", "--wait", "--", "true"],
-        0,
     );
+    run(None, &["pane", "capture", "-s", "a", "-p", &pane]);
     run(
-        "pane capture",
-        None,
-        &["pane", "capture", "-s", "a", "-p", &pane],
-        0,
-    );
-    run(
-        "pane wait-for",
         None,
         &[
             "pane",
@@ -395,24 +457,38 @@ fn help_names_the_json_paths_the_output_carries() {
             "--text",
             "shape-ready",
         ],
-        0,
     );
     run(
-        "pane wait-settled",
         None,
         &["pane", "wait-settled", "-p", &pane, "--timeout", "10s"],
-        0,
     );
-    let exited = split["result"]["pane_id"].as_str().map(str::to_string);
-    let exited = exited.unwrap_or_else(|| panic!("split --wait gave no pane: {split}"));
+    let exited = split["result"]["pane_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{split}"))
+        .to_string();
     run(
-        "pane wait-exit",
         None,
         &["pane", "wait-exit", "-p", &exited, "--timeout", "1m"],
-        0,
+    );
+    let killed = run(
+        None,
+        &[
+            "session",
+            "create",
+            "sig",
+            "-d",
+            "--",
+            "sh",
+            "-c",
+            "kill -TERM $$",
+        ],
+    );
+    let killed = killed["pane_id"].as_str().expect("pane_id").to_string();
+    run(
+        Some("signal"),
+        &["pane", "wait-exit", "-p", &killed, "--timeout", "1m"],
     );
     run(
-        "pane run",
         None,
         &[
             "pane",
@@ -426,14 +502,20 @@ fn help_names_the_json_paths_the_output_carries() {
             "-c",
             "echo shape-run",
         ],
-        0,
     );
-    run("pane status", None, &["pane", "status", "-p", &sh], 0);
+    let started = run(
+        Some("--async"),
+        &[
+            "pane", "run", "-s", "sh", "-p", &sh, "--async", "-c", "true",
+        ],
+    );
+    assert_eq!(started["state"], "running", "{started}");
+    run(None, &["pane", "status", "-p", &sh]);
 
+    // The async run above must end before the shell takes another line.
     let after = as_of(&env, &sh);
     type_line(&env, "sh", &sh, "echo shape-typed");
     let cmd = run(
-        "pane wait-command",
         Some("--output"),
         &[
             "pane",
@@ -446,9 +528,7 @@ fn help_names_the_json_paths_the_output_carries() {
             "1m",
             "--output",
         ],
-        0,
     );
-
     type_line(
         &env,
         "sh",
@@ -456,7 +536,6 @@ fn help_names_the_json_paths_the_output_carries() {
         "printf '\\033]7501;state=done:id=shape-1\\033\\\\'",
     );
     let status = run(
-        "pane wait-status",
         Some("--id"),
         &[
             "pane",
@@ -470,20 +549,22 @@ fn help_names_the_json_paths_the_output_carries() {
             "--timeout",
             "1m",
         ],
-        0,
     );
-    runs.push(("pane wait-status", None, status));
-    // `--output` only adds `stdout`: one run covers both.
-    runs.push(("pane wait-command", None, cmd));
-    for s in ["c", "cw"] {
-        env.owns(s);
-    }
+    // `--output` and `--id` only add fields: one run covers both.
+    runs.push(("pane wait-command".into(), None, cmd));
+    runs.push(("pane wait-status".into(), None, status));
 
-    let verbs: Vec<&str> = {
-        let mut v: Vec<&str> = runs.iter().map(|r| r.0).collect();
-        v.dedup();
-        v
-    };
+    let mut verbs: Vec<&str> = runs.iter().map(|r| r.0.as_str()).collect();
+    verbs.sort_unstable();
+    verbs.dedup();
+    for (verb, path) in REQUIRED {
+        assert!(verbs.contains(verb), "{verb} is required but never run");
+        let help = env.ok(&[verb.split(' ').collect::<Vec<_>>(), vec!["--help"]].concat());
+        assert!(
+            documented_paths(&help).iter().any(|(_, p)| p == path),
+            "`{verb} --help` no longer documents {path}"
+        );
+    }
     for verb in verbs {
         let help = env.ok(&[verb.split(' ').collect::<Vec<_>>(), vec!["--help"]].concat());
         for (variant, path) in documented_paths(&help) {
@@ -493,8 +574,9 @@ fn help_names_the_json_paths_the_output_carries() {
                 .unwrap_or_else(|| {
                     panic!("`{verb} --help` documents {path} for {variant:?}, which no run covers")
                 });
+            let segs: Vec<&str> = path.trim_start_matches('.').split('.').collect();
             assert!(
-                lookup(out, &path).is_some(),
+                present(out, &segs),
                 "`{verb} --help` says {path} ({variant:?}), but the output has none:\n{out:#}"
             );
         }

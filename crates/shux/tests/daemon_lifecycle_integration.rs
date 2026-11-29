@@ -1703,8 +1703,15 @@ fn a_rebind_does_not_follow_a_runtime_dir_replaced_by_a_symlink() {
     reaper
         .0
         .push(wait_for_pid_file(&dir.join("shux.pid")) as i32);
-    delete_live_dir(&dir);
-    std::os::unix::fs::symlink(elsewhere.path(), &dir).expect("plant symlink");
+    // The daemon can recreate the directory between the delete and the link.
+    for pass in 0.. {
+        delete_live_dir(&dir);
+        match std::os::unix::fs::symlink(elsewhere.path(), &dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && pass < 100 => {}
+            Err(e) => panic!("plant symlink: {e}"),
+        }
+    }
     // A refused rebind leaves no trace, and the deleted dir took every socket
     // with it, so nothing can be ordered after the daemon's checks. Three
     // check intervals (`shux_rpc::uds::CHECK_INTERVAL`) is the fence that is

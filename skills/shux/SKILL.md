@@ -28,9 +28,11 @@ built-in rasterizer that returns any pane as a PNG with no terminal emulator in 
 - **Never send `exit`**: it kills the pane's shell.
 - **Put `set -o pipefail` before a piped wait.** shux's exit code is the wait's result,
   and `| jq` throws it away.
-- **For flags and output shapes, run `shux <noun> <verb> --help`.** It lists every flag,
-  and the verbs agents parse end with "Output (--format json)", which gives the paths to
-  ids and results. A wrong path gives `null`, not an error.
+- **For flags and output shapes, run `shux <noun> <verb> --help`.** It lists every flag.
+  `session`/`window`/`pane` create, list, split, run, capture, status and the waits end
+  with "Output (--format json)", which gives the paths to ids and results and when each
+  is present. Lens verbs and snapshots: [references/lens.md](references/lens.md) and
+  [references/api.md](references/api.md). A wrong path gives `null`, not an error.
 
 ## When to reach for it
 
@@ -178,10 +180,11 @@ The first command started after the floor is returned; pass its `.result.started
 Enter. Output eviction, `no_integration`, shell states:
 [references/run.md](references/run.md#pane-wait-command).
 
-Every wait and `pane run` take `--timeout` as a duration (`30s`, `10m`, `1h`). `pane
-run`, `wait-command`, `wait-status` and `wait-for` take at most an hour, and a longer one
-is refused, never shortened: for longer runs, wait again from the returned `started`.
-`wait-exit` takes any timeout, or none.
+Every wait and `pane run` take `--timeout` as a duration: write the unit (`30s`, `10m`,
+`1h`), because a bare number is milliseconds on the waits and seconds on `pane run`.
+`pane run`, `wait-command`, `wait-status` and `wait-for` take at most an hour,
+`wait-settled` 600s, and a longer one is refused, never shortened. For a longer run, wait
+again with the same `--after`. `wait-exit` takes any timeout, or none.
 
 **Which route when:**
 
