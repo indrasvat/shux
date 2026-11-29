@@ -296,6 +296,12 @@ fn a_resume_that_fails_to_start_is_never_retried() {
         ok(&env, &["pane", "capture", "-s", "rf", "-p", &p2]).contains("could not resume")
     });
     assert_eq!(run(&env, "rf", &p2, "echo sh\"\"ell-$((6*7))"), "shell-42");
+    let last = &json(&env, &["pane", "status", &p2])["result"]["last_restore"];
+    assert_eq!(last["resumed"], false, "{last}");
+    assert!(
+        last["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "{last}"
+    );
     kill_daemon(&env);
     let p3 = pane(&env, "rf");
     assert_eq!(run(&env, "rf", &p3, "echo sh\"\"ell-$((6*7))"), "shell-42");
@@ -517,4 +523,16 @@ fn resume_install_reports_in_json_and_whether_it_changed_anything() {
         "{error}"
     );
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{\"hooks\": [");
+    // In text, the same error reads as itself: no daemon or RPC was involved.
+    let out = env
+        .shux()
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .args(["resume", "install", "claude"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("not valid JSON"), "{text}");
+    assert!(!text.contains("RPC"), "{text}");
 }

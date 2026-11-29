@@ -214,11 +214,18 @@ pub(crate) async fn hand_off(
     let outcome = type_line(pane, &plan, &io, &cancel).await;
     // Automation stays held until the resumed program is seen running (or
     // the shell is back): a launcher still starting it is neither.
-    if outcome.is_ok() {
-        adopt_when_running(pane, &plan.argv, &io, &cancel).await;
-    }
+    let shell_back = outcome.is_ok() && !adopt_when_running(pane, &plan.argv, &io, &cancel).await;
     let mut state = io.lock().await;
     let program = plan.argv[0].clone();
+    if shell_back {
+        // The helper said why on screen, above the shell's prompt.
+        let why = "the shell was back before the program was seen running".to_string();
+        state
+            .restore_outcomes
+            .insert(pane, Outcome::refused(program, why));
+        state.end_handoff(pane);
+        return;
+    }
     if let Err(why) = &outcome {
         tracing::warn!(%pane, program, "resume: not handed off: {why}");
         state.pending_notices.remove(&pane);
@@ -265,13 +272,14 @@ impl Outcome {
 
 /// Once the pane's foreground program is the one just resumed, record it as
 /// the pane's program to resume. A shell back at its prompt means the exec
-/// failed: nothing is recorded, so it is not tried again.
-pub(crate) async fn adopt_when_running(
+/// failed: nothing is recorded, so it is not tried again, and this returns
+/// false.
+async fn adopt_when_running(
     pane: PaneId,
     command: &[String],
     io: &Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
     cancel: &tokio_util::sync::CancellationToken,
-) {
+) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut wake = io.lock().await.boundaries_moved.subscribe();
     let program = Path::new(&command[0])
@@ -281,7 +289,7 @@ pub(crate) async fn adopt_when_running(
         {
             let mut state = io.lock().await;
             let Some(front) = state.front(pane, true) else {
-                return;
+                return true;
             };
             // The program first: one that is the pane's first process reads in
             // raw mode, as a shell at its prompt does.
@@ -297,16 +305,18 @@ pub(crate) async fn adopt_when_running(
                 if let Some(record) = adopted {
                     crate::program_resume::save(&state.persist, pane, Some(record));
                 }
-                return;
+                return true;
             }
             if crate::run_framing::ready_for_a_line(&front) {
-                return;
+                return false;
             }
         }
         let next =
             (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
         let _ = tokio::time::timeout_at(next, wake.changed()).await;
     }
+    // Still starting, or a launcher that runs it under another name.
+    true
 }
 
 async fn type_line(

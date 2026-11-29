@@ -145,11 +145,13 @@ fn write(path: &Path, value: &Value) -> anyhow::Result<()> {
 
 /// A failed install or uninstall in the error shape every command uses, so
 /// `--format json` prints `{"error": {code, message}}` on stdout.
+/// `detail` is what text mode prints, as the plain message.
 pub(crate) fn as_error(e: anyhow::Error) -> anyhow::Error {
+    let message = format!("{e:#}");
     anyhow::Error::new(crate::cli::rpc::RpcClientError::Rpc {
         code: -32603,
-        message: format!("{e:#}"),
-        data: None,
+        data: Some(serde_json::json!({ "detail": message })),
+        message,
     })
 }
 
