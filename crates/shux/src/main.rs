@@ -33,6 +33,15 @@ fn main() {
     } else if let Some(Command::__share_supervise { cloudflared, port }) = &args.command {
         // Internal: exec'd by the daemon to run the share tunnel.
         shux::share::tunnel::supervise(cloudflared, *port)
+    } else if let Some(Command::__report_resume { program }) = &args.command {
+        // Internal: run by an agent's session-start hook; never talks to the daemon.
+        shux::resume_report::report(program, std::io::stdin().lock())
+    } else if let Some(Command::__resume_exec { file }) = &args.command {
+        // Internal: typed into a restored pane's shell; becomes the program.
+        shux::resume_report::exec_handoff(file).map_err(|e| {
+            shux::style::print_error(&format!("shux could not resume the program: {e:#}"));
+            std::process::exit(127)
+        })
     } else {
         // Normal CLI client mode
         end_on_a_failed_print();

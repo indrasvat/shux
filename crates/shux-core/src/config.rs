@@ -50,6 +50,8 @@ pub struct Config {
     #[serde(default)]
     pub restore: RestoreConfig,
     #[serde(default)]
+    pub resume: ResumeConfig,
+    #[serde(default)]
     pub shell: ShellConfig,
     #[serde(default)]
     pub statusbar: StatusBarConfig,
@@ -169,6 +171,47 @@ impl Default for RestoreConfig {
     }
 }
 
+/// `[resume]`: which programs come back running after a restart (OSC 7577,
+/// issue #322). Separate from `[restore]`, which brings back the panes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeConfig {
+    /// Resume trusted programs when the workspace is restored. Off, panes come
+    /// back as shells; reports are still recorded, so turning it back on
+    /// resumes them on the next restart.
+    #[serde(default = "default_true")]
+    pub programs: bool,
+    /// Accept reports while the daemon runs as root.
+    #[serde(default)]
+    pub allow_root: bool,
+    /// Changes to the built-in rules, by rule name (`claude`, `codex`, …).
+    #[serde(default)]
+    pub trust: std::collections::BTreeMap<String, TrustConfig>,
+}
+
+impl Default for ResumeConfig {
+    fn default() -> Self {
+        Self {
+            programs: true,
+            allow_root: false,
+            trust: Default::default(),
+        }
+    }
+}
+
+/// `[resume.trust.<rule>]`: one change to a built-in rule.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrustConfig {
+    /// False: never resume this program.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// The directories it may be resumed in (and below); empty means any.
+    #[serde(default)]
+    pub dir: Vec<String>,
+    /// One flag's action: `"keep"`, `"drop"` or `"refuse"`.
+    #[serde(default)]
+    pub flags: std::collections::BTreeMap<String, String>,
+}
+
 impl Default for ProgramStatusConfig {
     fn default() -> Self {
         Self {
@@ -269,6 +312,9 @@ fn default_interval_ms() -> u64 {
 pub struct ConfigHandle {
     inner: Arc<ArcSwap<Config>>,
     notify: Arc<Notify>,
+    /// Some load read the file the user wrote (or found none). False while
+    /// only the defaults a broken file fell back to are in force.
+    loaded: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ConfigHandle {
@@ -276,10 +322,17 @@ impl ConfigHandle {
     /// `Config::default()`. If it exists but parses incorrectly, returns
     /// `Config::default()` and logs a warning.
     pub fn load_or_default(path: &Path) -> Self {
-        let cfg = read_config(path);
+        let (cfg, loaded) = match try_read_config(path) {
+            Ok(cfg) => (cfg, true),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "config: load failed, using defaults");
+                (Config::default(), false)
+            }
+        };
         Self {
             inner: Arc::new(ArcSwap::from(Arc::new(cfg))),
             notify: Arc::new(Notify::new()),
+            loaded: Arc::new(std::sync::atomic::AtomicBool::new(loaded)),
         }
     }
 
@@ -288,9 +341,17 @@ impl ConfigHandle {
         self.inner.load_full()
     }
 
+    /// Whether the config in force came from a successful load. A setting
+    /// that must fail closed (resuming programs) reads this.
+    pub fn loaded(&self) -> bool {
+        self.loaded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Replace the config in-place. Used by the hot-reload watcher.
     pub fn replace(&self, new: Config) {
         self.inner.store(Arc::new(new));
+        self.loaded
+            .store(true, std::sync::atomic::Ordering::Release);
         self.notify.notify_waiters();
     }
 
@@ -350,14 +411,6 @@ fn try_read_config(path: &Path) -> Result<Config, LoadError> {
         }
         ConfigFile::Present(read) => read.map(|c| *c),
     }
-}
-
-/// Startup read: with nothing loaded yet, a broken file means defaults.
-fn read_config(path: &Path) -> Config {
-    try_read_config(path).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, path = %path.display(), "config: load failed, using defaults");
-        Config::default()
-    })
 }
 
 /// How long a missing or empty config file may stay that way before it
@@ -547,6 +600,28 @@ mod tests {
         let h = ConfigHandle::load_or_default(&path);
         let cfg = h.current();
         assert_eq!(cfg.appearance.border_style, "rounded");
+    }
+
+    #[test]
+    fn only_a_successful_load_counts_as_loaded() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(
+            ConfigHandle::load_or_default(&path).loaded(),
+            "no file is a load"
+        );
+        std::fs::write(&path, "[resume]\nprograms = false\n").unwrap();
+        let good = ConfigHandle::load_or_default(&path);
+        assert!(good.loaded());
+        assert!(!good.current().resume.programs);
+        // A broken file falls back to defaults, which turn resume on: a
+        // setting that must fail closed asks `loaded` first.
+        std::fs::write(&path, "[resume]\nprograms = fals\n").unwrap();
+        let broken = ConfigHandle::load_or_default(&path);
+        assert!(!broken.loaded());
+        assert!(broken.current().resume.programs);
+        broken.replace(Config::default());
+        assert!(broken.loaded(), "a later good reload counts");
     }
 
     #[test]

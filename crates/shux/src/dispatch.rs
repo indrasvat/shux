@@ -163,6 +163,7 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
             Command::Version
                 | Command::Daemon { .. }
                 | Command::Config { .. }
+                | Command::Resume { .. }
                 | Command::Init { .. }
                 | Command::ShellIntegration { .. }
                 | Command::Plugin {
@@ -1147,6 +1148,15 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
 
         Some(Command::Version) => cli::handle_version(&socket_path, args.format).await,
 
+        Some(Command::Resume { command }) => match command {
+            cli::ResumeCommand::Install { agent } => {
+                cli::resume::handle_install(&agent, args.format).map_err(cli::resume::as_error)
+            }
+            cli::ResumeCommand::Uninstall { agent } => {
+                cli::resume::handle_uninstall(&agent, args.format).map_err(cli::resume::as_error)
+            }
+        },
+
         Some(Command::Config { command: cfg_cmd }) => match cfg_cmd {
             cli::ConfigCommand::Init { force } => cli::handle_config_init(force),
             cli::ConfigCommand::ResetHints => cli::handle_config_reset_hints(),
@@ -1271,7 +1281,12 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
             Ok(())
         }
 
-        Some(Command::__daemon | Command::__share_supervise { .. }) => {
+        Some(
+            Command::__daemon
+            | Command::__share_supervise { .. }
+            | Command::__report_resume { .. }
+            | Command::__resume_exec { .. },
+        ) => {
             unreachable!("handled above")
         }
     }

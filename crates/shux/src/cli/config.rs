@@ -93,10 +93,27 @@ status_bar = true
 # Bring the workspace back when the daemon restarts (a crash, kill -9, a
 # reboot, `daemon stop`, `daemon upgrade --force`): sessions, windows, the
 # split layout, titles and focus, with a fresh shell in each pane's last
-# directory. Programs and scrollback are not kept. Read at daemon start.
-# false: nothing is saved or restored; what was saved stays until
+# directory. Scrollback is not kept; programs, see [resume]. Read at daemon
+# start. false: nothing is saved or restored; what was saved stays until
 # `shux daemon stop --discard`.
 workspace = true
+
+[resume]
+# Bring coding agents back in their pane, in the same conversation, when the
+# workspace is restored: Claude Code, Codex, Grok and agy, each once its
+# session-start hook is installed (`shux resume install <agent>`). The command
+# is rebuilt from a built-in rule and the flags the agent was started with;
+# nothing the agent reported runs as it was sent. If this file fails to load
+# when the daemon starts, nothing is resumed.
+programs = true
+# Accept reports while the daemon runs as root.
+allow_root = false
+# Change a built-in rule (claude, codex, grok, agy):
+# [resume.trust.claude]
+# enabled = false                 # never resume it
+# dir = ["~/code"]                # only in these directories, and below
+# [resume.trust.claude.flags]
+# "--dangerously-skip-permissions" = "drop"   # keep | drop | refuse
 
 [keybindings]
 # Optional attach key overrides. Keys use the same notation as prefix:

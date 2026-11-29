@@ -140,6 +140,24 @@ fn refusal(front: &Front) -> Option<Refusal> {
     }
 }
 
+/// The pane's own shell reads a fresh line now, with or without its marks:
+/// nothing else would read it, and the shell's line editor holds the terminal
+/// in raw mode (readline, zle and ble.sh all do at a prompt; a startup file
+/// asking a question reads in line mode, and is waited out).
+pub(crate) fn ready_for_a_line(front: &Front) -> bool {
+    if refusal(front).is_some() {
+        return false;
+    }
+    let Some(program) = front.program else {
+        return false;
+    };
+    match front.shell {
+        ShellState::AtPrompt => front.no_line_editor || !program.canonical,
+        ShellState::Unknown => program.leader && !program.canonical,
+        ShellState::Running | ShellState::Between => false,
+    }
+}
+
 /// Whether a pane's argv runs a shell: empty runs the user's login shell.
 pub(crate) fn runs_a_shell(argv: &[String]) -> bool {
     const SHELLS: &[&str] = &[
@@ -163,7 +181,36 @@ pub(crate) fn runs_a_shell(argv: &[String]) -> bool {
 
 /// Whether the leader of process group `group` is a shell.
 pub(crate) fn group_is_a_shell(group: i32) -> bool {
-    process_name(group).is_some_and(|name| runs_a_shell(&[name]))
+    // By argv, not by name: `bash /path/to/launcher` is a program, not a
+    // shell reading its prompt.
+    let argv = u32::try_from(group).ok().and_then(crate::procinfo::argv);
+    match argv.and_then(|a| {
+        a.into_iter()
+            .map(|s| s.into_string().ok())
+            .collect::<Option<Vec<_>>>()
+    }) {
+        Some(argv) => interactive_shell(&argv),
+        None => process_name(group).is_some_and(|name| runs_a_shell(&[name])),
+    }
+}
+
+/// A shell reading its prompt: no `-c`, and no script operand.
+pub(crate) fn interactive_shell(argv: &[String]) -> bool {
+    if argv.is_empty() || !runs_a_shell(argv) {
+        return false;
+    }
+    let mut args = argv[1..].iter();
+    while let Some(arg) = args.next() {
+        if matches!(
+            arg.as_str(),
+            "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O"
+        ) {
+            args.next();
+        } else if !arg.starts_with('-') && !arg.starts_with('+') {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -191,6 +238,34 @@ fn process_name(_pid: i32) -> Option<String> {
 mod tests {
     use super::*;
     use Boundaries::{Markers, Osc133};
+
+    #[test]
+    fn a_shell_running_a_script_is_not_a_shell_at_its_prompt() {
+        // `claude` installed as a bash launcher (an asdf shim, a wrapper): a
+        // line typed for the shell would reach the program it starts.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("launcher");
+        std::fs::write(&script, "read _\n").unwrap();
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = Child(
+            std::process::Command::new("/bin/bash")
+                .arg(&script)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        shux_testkit::wait_until("the launcher's argv to be readable", || {
+            crate::procinfo::argv(pid).is_some_and(|a| a.len() == 2)
+        });
+        assert!(!group_is_a_shell(pid as i32));
+    }
     use ShellState::{AtPrompt, Between, Running, Unknown};
 
     fn front(shell: ShellState) -> Front {

@@ -1906,8 +1906,8 @@ impl<'a> vte::Perform for VtHandler<'a> {
         match params[0] {
             // Program status and prompt marks are framed from raw bytes by
             // `program_status::OscStatusScanner`; vte cannot tell ST from an
-            // aborted string.
-            b"7501" | b"133" => {}
+            // aborted string. OSC 7577 too, from its exact bytes.
+            b"7501" | b"133" | b"7577" => {}
             // OSC 0 -- Set Icon Name and Window Title.
             // OSC 2 -- Set Window Title.
             b"0" | b"2" => {

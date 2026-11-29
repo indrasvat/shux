@@ -1633,6 +1633,7 @@ dependencies = [
  "sha2",
  "shux-core",
  "shux-plugin",
+ "shux-program-resume",
  "shux-program-status",
  "shux-pty",
  "shux-raster",
@@ -1694,6 +1695,15 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "shux-program-resume"
+version = "0.68.0"
+dependencies = [
+ "base64",
+ "proptest",
+ "sha2",
 ]
 
 [[package]]

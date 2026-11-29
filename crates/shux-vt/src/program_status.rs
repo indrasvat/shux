@@ -161,6 +161,9 @@ pub(crate) enum CutAction {
     CommandStart,
     /// OSC 133 `D[;exit]`: it ended; `None` when no exit code came with it.
     CommandEnd { exit_code: Option<i32> },
+    /// OSC 7577: the body after `7577;` exactly as received, control bytes
+    /// included, because its mac covers those bytes.
+    Resume { raw: Vec<u8> },
 }
 
 /// Body bytes kept past [`MAX_SEQUENCE_BYTES`]: enough to know a `133;C` or
@@ -186,6 +189,8 @@ pub(crate) struct OscStatusScanner {
     state: ScanState,
     /// The OSC body as vte would retain it: ignored C0 bytes are not stored.
     body: Vec<u8>,
+    /// The same body as received, for OSC 7577; empty once poisoned.
+    raw: Vec<u8>,
     /// Wire length of the current sequence, from `ESC ]` on.
     raw_len: usize,
     /// Past [`MAX_SEQUENCE_BYTES`]: tracked to its end, never cut.
@@ -274,6 +279,7 @@ impl OscStatusScanner {
     fn reset(&mut self, state: ScanState) {
         self.state = state;
         self.body.clear();
+        self.raw.clear();
         self.raw_len = 0;
         self.poisoned = false;
     }
@@ -289,6 +295,7 @@ impl OscStatusScanner {
         if self.poisoned || self.raw_len > MAX_SEQUENCE_BYTES {
             // Filled up to the prefix whatever the reads: the same bytes
             // classify the same way however they were cut.
+            self.raw = Vec::new();
             self.body.truncate(POISONED_PREFIX);
             let room = POISONED_PREFIX - self.body.len();
             self.body.extend(kept.take(room));
@@ -296,6 +303,7 @@ impl OscStatusScanner {
             return;
         }
         self.body.extend(kept);
+        self.raw.extend_from_slice(span);
     }
 
     fn finish(&mut self, end: usize, bel: bool, cuts: &mut Vec<StatusCut>) {
@@ -310,6 +318,8 @@ impl OscStatusScanner {
                 }),
                 _ => None,
             }
+        } else if let Some(raw) = self.raw.strip_prefix(b"7577;") {
+            Some(CutAction::Resume { raw: raw.to_vec() })
         } else {
             classify(&self.body, bel)
         };

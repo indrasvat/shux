@@ -116,6 +116,9 @@ pub const OUTER_TERMINAL_IDENTITY_VARS: &[&str] = &[
     // `code file` from a pane) and the `VSCODE_GIT_ASKPASS_*` trio.
     "VSCODE_INJECTION",
     "VSCODE_SHELL_INTEGRATION",
+    // The outer terminal's OSC 7577 secret: a pane that kept it could make the
+    // OUTER terminal resume a command. shux sets its own per pane.
+    "OSC7577_TOKEN",
 ];
 
 /// Vendor prefixes whose whole family names the outer terminal -- prefixes, so

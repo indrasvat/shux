@@ -345,6 +345,7 @@ async fn run_pane_pty_task(
                                 break;
                             }
                             let boundaries_moved = state.boundaries_moved.clone();
+                            let mut resume_reports = Vec::new();
                             let (vt_title, terminal_responses, rev_state, alt_switched, status) =
                                 if let Some(vt) = state.vts.get_mut(&pane_id) {
                                     // LENS-R-032/DEC-4: detect an alt-screen
@@ -358,6 +359,7 @@ async fn run_pane_pty_task(
                                     let alt_before = vt.is_alternate_screen();
                                     let marks_before = vt.boundary_marks();
                                     let responses = vt.process_with_responses(data);
+                                    resume_reports = vt.take_resume_reports();
                                     if vt.boundary_marks() != marks_before {
                                         boundaries_moved.send_modify(|n| *n += 1);
                                     }
@@ -381,6 +383,9 @@ async fn run_pane_pty_task(
                                 };
                             if let (Some(status), Some(channel)) = (status, state.status.get(&pane_id)) {
                                 channel.publish(status);
+                            }
+                            if !resume_reports.is_empty() {
+                                crate::program_resume::on_reports(&mut state, pane_id, resume_reports);
                             }
                             // LENS-R-003: publish in the same critical section as
                             // the grid mutation, once per Class-A batch.
@@ -741,6 +746,28 @@ pub(crate) fn daemon_shell_config() -> shux_core::config::ShellConfig {
         .get()
         .map(|h| h.current().shell.clone())
         .unwrap_or_default()
+}
+
+/// The name of the shell a pane with no command of its own starts:
+/// `[shell].command`, else `$SHELL`, else `sh`.
+pub(crate) fn default_shell_name() -> String {
+    let program = configured_shell_argv(&daemon_shell_config())
+        .and_then(|a| a.into_iter().next())
+        .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "sh".to_owned());
+    std::path::Path::new(&program)
+        .file_name()
+        .map_or(program.clone(), |n| n.to_string_lossy().into_owned())
+}
+
+/// The live `[resume]` section and whether it came from a config that loaded;
+/// outside the daemon there is none, and nothing resumes.
+pub(crate) fn daemon_resume_policy() -> (shux_core::config::ResumeConfig, bool) {
+    DAEMON_CONFIG
+        .get()
+        .map_or((Default::default(), false), |h| {
+            (h.current().resume.clone(), h.loaded())
+        })
 }
 
 /// The live outline style, or `None` outside the daemon.
@@ -1184,6 +1211,15 @@ async fn spawn_pane_pty_unshared(
             .env
             .insert(0, ("SHUX_PANE_ID".to_string(), pane_id.to_string()));
     }
+    // A fresh OSC 7577 token per incarnation, last so no caller entry overrides
+    // it. A cleared environment (lens scratch) gets none: nothing there resumes.
+    let token = if env_clear {
+        None
+    } else {
+        let token = crate::program_resume::Token::mint().map_err(shux_pty::PtyError::Spawn)?;
+        config.env.push(token.env());
+        Some(token)
+    };
     config.env_clear = env_clear;
     let mut handle = shux_pty::handle::PtyHandle::spawn(&config)?;
     let input = handle.input_writer()?;
@@ -1284,6 +1320,17 @@ async fn spawn_pane_pty_unshared(
             vt.process(notice.as_bytes());
         }
         state.persist.note_process(pane_id, pid);
+        state.resumed_leaders.remove(&pane_id);
+        match token {
+            Some(token) => {
+                state
+                    .resume
+                    .insert(pane_id, crate::program_resume::PaneResume::new(token, pid));
+            }
+            None => {
+                state.resume.remove(&pane_id);
+            }
+        }
         let replaced = state.vts.insert(pane_id, vt).is_some();
         state.status_sealed.remove(&pane_id);
         state.revisions.insert(pane_id, rev_tx);

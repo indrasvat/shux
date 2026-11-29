@@ -10,6 +10,7 @@ members = [
     "crates/shux-ui",
     "crates/shux-raster",
     "crates/shux-program-status",
+    "crates/shux-program-resume",
     "crates/shux-testkit",
 ]
 # lens T-tier seeded-bug demo app is a standalone crate (its own Cargo.toml

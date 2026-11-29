@@ -57,6 +57,10 @@ enum Msg {
         done: oneshot::Sender<()>,
     },
     RestoreFinished,
+    /// Save what the panes' extras say now; answered once it is on disk.
+    Flush {
+        done: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 struct Shared {
@@ -79,7 +83,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// This boot of the machine: a process recorded under another boot is not
 /// the process now holding its pid, whatever its start time says.
-fn boot_id() -> Option<String> {
+pub(crate) fn boot_id() -> Option<String> {
     static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BOOT.get_or_init(read_boot_id).clone()
 }
@@ -186,7 +190,29 @@ impl Persist {
                 start_token,
                 boot,
             });
-        self.update(pane, |e| e.process = process);
+        // A record belongs to the program that reported it, never to a new one.
+        self.update(pane, |e| {
+            e.process = process;
+            e.resume = None;
+        });
+    }
+
+    /// `pane`'s OSC 7577 record: set by an accepted report, cleared by a
+    /// clear, a reject or its owner's exit.
+    pub(crate) fn set_resume(&self, pane: PaneId, record: Option<shux_core::persist::PResume>) {
+        self.update(pane, |e| e.resume = record);
+    }
+
+    /// Save now, and answer once every change made before the call is on disk.
+    pub(crate) async fn flush(&self) -> Result<(), String> {
+        let Some(tx) = &self.0.tx else { return Ok(()) };
+        let (done, saved) = oneshot::channel();
+        if tx.send(Msg::Flush { done }).is_err() {
+            return Err("the workspace is no longer saved".to_owned());
+        }
+        saved
+            .await
+            .unwrap_or_else(|_| Err("the workspace writer stopped".to_owned()))
     }
 
     /// The shell `sampled` in `pane` is in `cwd`; dropped if `pane` has a
@@ -271,6 +297,8 @@ struct Writer {
     last: Option<Vec<u8>>,
     /// The version a close made durable: no older graph is saved over it.
     floor: u64,
+    /// The graph that close left, for a flush that finds the live graph older.
+    closed: Option<Arc<SessionGraphSnapshot>>,
     /// Nothing more is saved until the saved workspace can be deleted.
     poisoned: bool,
     /// The restore marker is to go; retried with every save until it does.
@@ -430,8 +458,24 @@ impl Writer {
                             Ok(()) => Ok(()),
                             Err(e) => self.forget(&e).await,
                         };
+                        if out.is_ok() && after.version >= self.floor {
+                            self.floor = after.version;
+                            self.closed = Some(after);
+                        }
+                        let _ = done.send(out);
+                    }
+                    Some(Msg::Flush { done }) => {
+                        // The newer of the live graph and the last durable
+                        // close: `write` skips one older than the floor, and
+                        // a flush must write, not skip.
+                        let live = self.state.load_full();
+                        let snap = match &self.closed {
+                            Some(closed) if live.version < closed.version => Arc::clone(closed),
+                            _ => live,
+                        };
+                        let out = self.save(&snap).await.map_err(|e| e.to_string());
                         if out.is_ok() {
-                            self.floor = self.floor.max(after.version);
+                            first_dirty = None;
                         }
                         let _ = done.send(out);
                     }
@@ -748,6 +792,7 @@ impl Boot {
             state,
             last: None,
             floor: 0,
+            closed: None,
             poisoned: false,
             clear_marker: false,
             max_bytes,
@@ -787,6 +832,17 @@ pub(crate) async fn sample_cwds(
     for (pane, sampled, cwd) in found {
         persist.note_cwd(pane, &sampled, cwd);
     }
+    // A record whose owner exited on its own resumes nothing. This runs while
+    // the daemon is up, so a program ended by its stop or crash keeps its record.
+    let mut state = io_state.lock().await;
+    let exited: Vec<PaneId> = state
+        .resume
+        .iter_mut()
+        .filter_map(|(pane, r)| r.owner_exited().map(|_| *pane))
+        .collect();
+    for pane in exited {
+        crate::program_resume::save(&state.persist, pane, None);
+    }
 }
 
 /// Sample on a fixed cadence, and as soon as a shell reports a command
@@ -820,30 +876,157 @@ const RESTORE_CONCURRENCY: usize = 8;
 /// Start a shell in every restored pane: first reap whatever shells a killed
 /// daemon left running, then start each in its last directory, its spawn
 /// directory or `$HOME`, whichever still exists and starts.
-/// Start a restored pane's shell in the first of `candidates` that works. A
-/// pane closed meanwhile is left alone; one no directory works for becomes
-/// an exited pane that says why, never a pane with no program at all.
+/// End a program a killed daemon left running, by its pid: it may not lead a
+/// group (job control off), and its shell's group may be gone already. Only
+/// one proven to be it (this boot, same start) is signalled. True once gone.
+async fn end_owner(owner: &ProcessId) -> bool {
+    // kill(2) with 0 or a negative pid signals a group: never that.
+    if owner.pid <= 0 {
+        return true;
+    }
+    let pid = owner.pid;
+    for (signal, grace) in [(libc::SIGTERM, 500u64), (libc::SIGKILL, 2000)] {
+        if !still_running(owner) {
+            return true;
+        }
+        // SAFETY: kill(2) on a pid proven, just now, to be the recorded process.
+        unsafe { libc::kill(pid, signal) };
+        let deadline = std::time::Instant::now() + Duration::from_millis(grace);
+        while std::time::Instant::now() < deadline && still_running(owner) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "re-checks the process through the signal's grace period"
+            )]
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    !still_running(owner)
+}
+
+/// Whether a pane's recorded program may come back, decided once per restart.
+/// The record is consumed, durably, before anything is launched: a resume
+/// that fails, or crashes the daemon, is never tried again.
+async fn decide_resume(
+    persist: &Persist,
+    pane: PaneId,
+    record: shux_core::persist::PResume,
+) -> (String, Result<crate::resume_restore::Plan, String>) {
+    let program =
+        crate::resume_restore::program_name(&record).unwrap_or_else(|| "the program".to_owned());
+    // The old program outlived a killed daemon: end it, and resume only once
+    // it is proven gone, so the pane never runs two of it.
+    reap_orphan(&record.owner).await;
+    if !end_owner(&record.owner).await {
+        return (
+            program,
+            Err("old_program_running: the previous one is still running".into()),
+        );
+    }
+    let (cfg, loaded) = crate::pane_spawn::daemon_resume_policy();
+    // It resolves directories on disk.
+    let planned =
+        tokio::task::spawn_blocking(move || crate::resume_restore::plan(&record, &cfg, loaded))
+            .await
+            .unwrap_or_else(|e| Err(format!("plan_failed: {e}")));
+    let plan = planned.and_then(|plan| {
+        // The handoff needs a line editor at the prompt; anything else would
+        // hold automation back for nothing.
+        let shell = crate::pane_spawn::default_shell_name();
+        if plan.first_process || matches!(shell.as_str(), "bash" | "zsh") {
+            Ok(plan)
+        } else {
+            Err(format!(
+                "shell_unsupported: {shell} (resume runs through bash or zsh)"
+            ))
+        }
+    });
+    if plan.is_ok() {
+        persist.set_resume(pane, None);
+        if let Err(e) = persist.flush().await {
+            return (
+                program,
+                Err(format!("save_failed: could not record the attempt: {e}")),
+            );
+        }
+    }
+    (program, plan)
+}
+
+/// Start a restored pane's shell, or its resumed program, in the first of
+/// `candidates` that works. A pane closed meanwhile is left alone; one no
+/// directory works for becomes an exited pane that says why, never a pane
+/// with no program at all.
 async fn restore_one(
     pane: PaneId,
     candidates: Vec<PathBuf>,
+    resume: Option<(String, Result<crate::resume_restore::Plan, String>)>,
     io: &Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
     graph: &shux_core::graph::GraphHandle,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     let gone = || !graph.snapshot().panes.contains_key(&pane);
     let mut why = "no directory it can start in exists".to_string();
-    for cwd in candidates.into_iter().filter(|c| c.is_dir()) {
+    // Why a program was not resumed: drawn above the shell's first prompt,
+    // and kept for `pane status`, which a shell clearing its screen cannot
+    // erase.
+    let refused = |program: &str, why: &str| {
+        (
+            format!("{NOTICE}\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n"),
+            Some(crate::resume_restore::Outcome::refused(
+                program.to_owned(),
+                why.to_owned(),
+            )),
+        )
+    };
+    let (mut notice, mut plan, mut outcome) = match resume {
+        None => (NOTICE.to_string(), None, None),
+        Some((program, Ok(plan))) => (
+            format!("{NOTICE}\x1b[2mshux: resuming {program}\x1b[0m\r\n"),
+            Some(plan),
+            None,
+        ),
+        Some((program, Err(why))) => {
+            let (notice, outcome) = refused(&program, &why);
+            (notice, None, outcome)
+        }
+    };
+    // A program resumes only where it ran: that directory gone since the
+    // decision, the pane gets a shell and says why.
+    if plan
+        .as_ref()
+        .and_then(|p| p.cwd.as_ref())
+        .is_some_and(|c| !c.is_dir())
+    {
+        let program = plan.take().map_or_else(String::new, |p| p.argv[0].clone());
+        (notice, outcome) = refused(&program, "cwd_gone");
+    }
+    let candidates: Vec<PathBuf> = plan
+        .as_ref()
+        .and_then(|p| p.cwd.clone())
+        .into_iter()
+        .chain(candidates)
+        .collect();
+    let mut tries = candidates.into_iter().filter(|c| c.is_dir()).peekable();
+    while let Some(cwd) = tries.peek().cloned() {
         if cancel.is_cancelled() || gone() {
             return;
         }
-        io.lock()
-            .await
-            .pending_notices
-            .insert(pane, NOTICE.to_string());
+        let first = plan
+            .as_ref()
+            .filter(|p| p.first_process)
+            .map(|p| p.argv.clone());
+        {
+            let mut state = io.lock().await;
+            state.pending_notices.insert(pane, notice.clone());
+            if plan.as_ref().is_some_and(|p| !p.first_process) {
+                // Before the shell exists, so no automation reaches it first.
+                state.handoffs.insert(pane);
+            }
+        }
         let spawned = crate::pane_spawn::spawn_pane_pty(
             pane,
             cwd.clone(),
-            Vec::new(),
+            first.clone().unwrap_or_default(),
             shux_pty::handle::PtySize::default(),
             Vec::new(),
             false,
@@ -853,13 +1036,64 @@ async fn restore_one(
         )
         .await;
         match spawned {
-            Ok(()) => return,
+            Ok(()) => {
+                match plan.take() {
+                    Some(plan) if plan.first_process => {
+                        let resumed = crate::resume_restore::Outcome::resumed(plan.argv[0].clone());
+                        let mut state = io.lock().await;
+                        state.restore_outcomes.insert(pane, resumed);
+                        state.resumed_leaders.insert(pane);
+                        // The pane's leader is the program just spawned: recorded
+                        // now, not once it shows the agent's name.
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let leader = state.pty_pids.get(&pane).copied();
+                        let adopted = leader.and_then(|pid| {
+                            state
+                                .resume
+                                .get_mut(&pane)?
+                                .adopt(pid, &plan.argv, now, true)
+                        });
+                        if let Some(record) = adopted {
+                            crate::program_resume::save(&state.persist, pane, Some(record));
+                        }
+                    }
+                    Some(plan) => {
+                        tokio::spawn(crate::resume_restore::hand_off(
+                            pane,
+                            plan,
+                            io.clone(),
+                            cancel.clone(),
+                        ));
+                    }
+                    None => {
+                        if let Some(outcome) = outcome.take() {
+                            io.lock().await.restore_outcomes.insert(pane, outcome);
+                        }
+                    }
+                }
+                return;
+            }
+            Err(e) if first.is_some() => {
+                // The program itself would not start: a shell, in the same
+                // directory, says so.
+                tracing::warn!(%pane, "restore: the resumed program did not start: {e}");
+                let program = first
+                    .as_ref()
+                    .map_or("the program", |argv| argv[0].as_str());
+                let failed = crate::pane_spawn::spawn_failure_message(&e);
+                (notice, outcome) = refused(program, &format!("it did not start: {failed}"));
+                plan = None;
+            }
             Err(e) => {
                 tracing::warn!(%pane, cwd = %cwd.display(), "restore: shell did not start: {e}");
                 why = crate::pane_spawn::spawn_failure_message(&e);
+                tries.next();
             }
         }
     }
+    io.lock().await.end_handoff(pane);
     if gone() {
         return;
     }
@@ -906,9 +1140,15 @@ pub(crate) async fn restore_panes(
             graph.clone(),
             cancel.clone(),
         );
+        let record = persist.extras(pane).resume;
+        let persist = persist.clone();
         spawns.spawn(async move {
             if let Ok(_slot) = slots.acquire_owned().await {
-                restore_one(pane, candidates, &io, &graph, &cancel).await;
+                let resume = match record {
+                    Some(record) => Some(decide_resume(&persist, pane, record).await),
+                    None => None,
+                };
+                restore_one(pane, candidates, resume, &io, &graph, &cancel).await;
             }
             let mut state = io.lock().await;
             state.pending_notices.remove(&pane);
@@ -1216,6 +1456,7 @@ mod tests {
         restore_one(
             gone,
             vec![dir.path().to_path_buf()],
+            None,
             &h.io,
             &h.graph,
             &tokio_util::sync::CancellationToken::new(),
