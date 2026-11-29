@@ -391,3 +391,40 @@ fn the_handoff_is_never_typed_into_a_program_that_replaced_the_shell() {
     );
     assert!(stub_runs(&env).is_empty());
 }
+
+/// An agent that was a pane's first process comes back as that, and is still
+/// brought back by a second restart before it reports for itself.
+#[test]
+fn a_first_process_agent_comes_back_as_the_pane_and_again() {
+    let mut env = fixture();
+    let shux = env!("CARGO_BIN_EXE_shux");
+    let script = format!(
+        "printf '{{\"session_id\":\"{ID}\"}}' | '{shux}' __report-resume claude && exec cat"
+    );
+    let first = format!("exec -a claude bash -c '{}'", script.replace('\'', r"'\''"));
+    ok(
+        &env,
+        &["session", "create", "rp", "-d", "--", "bash", "-c", &first],
+    );
+    env.owns("rp");
+    let p = pane(&env, "rp");
+    shux_testkit::wait_until("the report to be accepted", || {
+        resume(&env, &p)["trusted"] == true
+    });
+    shux_testkit::wait_until("the record to be saved", || saved(&env).contains(ID));
+    kill_daemon(&env);
+    // A real agent's UI reads its terminal in raw mode, as a shell's prompt does.
+    let stub = format!(
+        "#!/bin/bash\necho \"$*\" >> '{}'\nstty raw -echo\nexec -a claude cat\n",
+        env.path("stub.log").display()
+    );
+    std::fs::write(env.path("bin/claude"), stub).unwrap();
+    let p2 = pane(&env, "rp");
+    shux_testkit::wait_until("the first resume", || stub_runs(&env).len() == 1);
+    shux_testkit::wait_until("the resumed program to be recorded", || {
+        resume(&env, &p2)["trusted"] == true && saved(&env).contains(ID)
+    });
+    kill_daemon(&env);
+    pane(&env, "rp");
+    shux_testkit::wait_until("a second resume", || stub_runs(&env).len() == 2);
+}

@@ -250,9 +250,8 @@ pub(crate) async fn adopt_when_running(
             let Some(front) = state.front(pane, true) else {
                 return;
             };
-            if crate::run_framing::ready_for_a_line(&front) {
-                return;
-            }
+            // The program first: one that is the pane's first process reads in
+            // raw mode, as a shell at its prompt does.
             let group = front.program.and_then(|p| u32::try_from(p.group).ok());
             if let Some(pid) = group.filter(|&g| runs_program(g, program.as_deref())) {
                 let now = std::time::SystemTime::now()
@@ -265,6 +264,9 @@ pub(crate) async fn adopt_when_running(
                 if let Some(record) = adopted {
                     crate::program_resume::save(&state.persist, pane, Some(record));
                 }
+                return;
+            }
+            if crate::run_framing::ready_for_a_line(&front) {
                 return;
             }
         }
@@ -345,10 +347,15 @@ async fn type_line(
                 .min(deadline);
             let _ = tokio::time::timeout_at(next, wake.changed()).await;
         };
-        let permit = writer
-            .reserve(line.len())
-            .await
-            .map_err(|_| "the pane went away")?;
+        // A pane whose input never drains must not hold the handoff open.
+        let permit = tokio::select! {
+            room = tokio::time::timeout_at(deadline, writer.reserve(line.len())) => match room {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err("the pane went away".into()),
+                Err(_) => return Err("the pane took no input within a minute".into()),
+            },
+            () = cancel.cancelled() => return Err("the daemon is stopping".into()),
+        };
         // Checked again under the lock the line is queued under: keys a
         // person typed while room was awaited win, and the wait goes on.
         let mut state = io.lock().await;

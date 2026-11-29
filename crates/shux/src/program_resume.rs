@@ -74,6 +74,9 @@ pub(crate) struct PaneResume {
     seen: std::collections::VecDeque<([u8; 32], u64)>,
     /// The pane's one record: the last accepted report wins.
     record: Option<PResume>,
+    /// A program in this pane has reported since it started: what it said
+    /// stands, and shux never adopts in its place.
+    decided: bool,
 }
 
 /// What a batch of reports did to a pane's record.
@@ -93,6 +96,7 @@ impl PaneResume {
             last_time: Default::default(),
             seen: Default::default(),
             record: None,
+            decided: false,
         }
     }
 
@@ -145,6 +149,7 @@ impl PaneResume {
                     return None;
                 }
                 self.last_time.insert(key, report.time);
+                self.decided = true;
                 match report.action {
                     Action::Clear => self.drop_owner(pid),
                     Action::Set { argv, cwd } => {
@@ -211,7 +216,7 @@ impl PaneResume {
             reported_at: now,
         };
         // A report that arrived since is the program's own word: it wins.
-        if self.record.is_some() {
+        if self.decided || self.record.is_some() {
             return None;
         }
         self.record = Some(record.clone());
@@ -243,15 +248,36 @@ impl PaneResume {
     }
 }
 
-/// `pid` runs a shell, by its argv: an agent under anything else (a sandbox,
-/// `nix develop`) would come back without it.
+/// `pid` runs an interactive shell, by its argv: an agent under anything else
+/// (a sandbox, `nix develop`, a shell running a script) would come back
+/// without it.
 fn runs_a_shell(pid: u32) -> bool {
-    crate::procinfo::program(pid).is_some_and(|p| {
-        matches!(
-            p.as_str(),
-            "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" | "tcsh" | "csh" | "nu"
-        )
-    })
+    crate::procinfo::argv(pid)
+        .and_then(|argv| {
+            argv.into_iter()
+                .map(|a| a.into_string().ok())
+                .collect::<Option<Vec<_>>>()
+        })
+        .is_some_and(|argv| interactive_shell(&argv))
+}
+
+/// A shell reading its prompt: no `-c`, and no script operand.
+fn interactive_shell(argv: &[String]) -> bool {
+    if argv.is_empty() || !crate::run_framing::runs_a_shell(argv) {
+        return false;
+    }
+    let mut args = argv[1..].iter();
+    while let Some(arg) = args.next() {
+        if matches!(
+            arg.as_str(),
+            "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O"
+        ) {
+            args.next();
+        } else if !arg.starts_with('-') && !arg.starts_with('+') {
+            return false;
+        }
+    }
+    true
 }
 
 /// Applies the reports one read of `pane` carried, and saves what changed.
@@ -407,6 +433,38 @@ mod tests {
             Some(Change::Cleared)
         );
         assert_eq!(p.on_report(&first, NOW + 61, false), None);
+        assert!(p.record().is_none());
+    }
+
+    #[test]
+    fn only_a_shell_at_its_prompt_counts_as_one() {
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(interactive_shell(&v(&["-bash"])));
+        assert!(interactive_shell(&v(&["/bin/zsh", "-l", "-i"])));
+        assert!(interactive_shell(&v(&[
+            "bash",
+            "--noprofile",
+            "--rcfile",
+            "/x/rc",
+            "-i"
+        ])));
+        assert!(interactive_shell(&v(&["zsh", "-o", "vi", "-i"])));
+        assert!(!interactive_shell(&v(&["bash", "run.sh"])), "a script");
+        assert!(!interactive_shell(&v(&["bash", "-c", "x"])));
+        assert!(!interactive_shell(&v(&["nix", "develop"])));
+    }
+
+    #[test]
+    fn adoption_never_overrides_the_programs_own_decision() {
+        let (mut p, me) = pane();
+        let command = ["claude", "--resume", "a"].map(String::from);
+        // The resumed program cleared its record before shux saw it running.
+        assert!(p.on_report(&set(&p, me, NOW, "a"), NOW, false).is_some());
+        assert_eq!(
+            p.on_report(&clear(&p, me, NOW), NOW, false),
+            Some(Change::Cleared)
+        );
+        assert_eq!(p.adopt(me, &command, NOW), None);
         assert!(p.record().is_none());
     }
 
