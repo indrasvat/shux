@@ -67,7 +67,9 @@ shux --format json pane status "$P" | jq .result.resume   # what this pane would
   with, read from the OS: flags that shape the session (`--model`, permission modes)
   come back, flags that pick or start one (`-c`, a prompt) don't, and a flag the rule
   doesn't list, or a run like `claude -p`, is not resumed. `reason` in `pane status`
-  says which check failed.
+  says which check failed. After a restart, `.result.last_restore` (`program`,
+  `resumed`, `reason`) says how that pane's restore went, even once the shell has
+  cleared the line shux drew above its prompt.
 - **Quitting the resumed agent leaves your shell**, started as usual, with your startup
   files run. A pane whose first program was the agent itself comes back as that.
 - **Automation waits for the handoff**: `send-keys` and `pane run` sent while a resumed

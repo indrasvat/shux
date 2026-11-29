@@ -234,6 +234,9 @@ pub struct PaneIoState {
     pub(crate) handoffs: std::collections::HashSet<shux_core::model::PaneId>,
     /// Bumped when a handoff ends.
     pub(crate) handoff_ended: tokio::sync::watch::Sender<u64>,
+    /// How the last restore went for each pane whose program it could have
+    /// resumed: kept for `pane status`, where no shell redraw can erase it.
+    pub(crate) restore_outcomes: HashMap<shux_core::model::PaneId, crate::resume_restore::Outcome>,
 }
 
 /// A generation counter every attach render loop watches. A bump wakes every
@@ -313,6 +316,7 @@ impl PaneIoState {
             resume: HashMap::new(),
             handoffs: Default::default(),
             handoff_ended: tokio::sync::watch::Sender::new(0),
+            restore_outcomes: HashMap::new(),
         }
     }
 
@@ -721,6 +725,7 @@ impl PaneIoState {
                 self.open_pastes.remove(pane_id);
                 self.resume.remove(pane_id);
                 self.end_handoff(*pane_id);
+                self.restore_outcomes.remove(pane_id);
             }
         }
         (self.render_pulse.clone(), done)

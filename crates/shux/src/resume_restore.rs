@@ -218,8 +218,8 @@ pub(crate) async fn hand_off(
         adopt_when_running(pane, &plan.argv, &io, &cancel).await;
     }
     let mut state = io.lock().await;
+    let program = plan.argv[0].clone();
     if let Err(why) = &outcome {
-        let program = &plan.argv[0];
         tracing::warn!(%pane, program, "resume: not handed off: {why}");
         state.pending_notices.remove(&pane);
         if let Some(vt) = state.vts.get_mut(&pane) {
@@ -227,36 +227,39 @@ pub(crate) async fn hand_off(
             vt.process(line.as_bytes());
         }
     }
+    let outcome = match outcome {
+        Ok(()) => Outcome::resumed(program),
+        Err(why) => Outcome::refused(program, why),
+    };
+    state.restore_outcomes.insert(pane, outcome);
     state.end_handoff(pane);
 }
 
-/// Draws `line` into `pane` once its shell has drawn its first prompt: a
-/// shell that clears the screen as it starts (ble.sh, starship) would erase
-/// it earlier. Never sent to the program.
-pub(crate) async fn notice_after_prompt(
-    pane: PaneId,
-    line: String,
-    io: Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
-    cancel: tokio_util::sync::CancellationToken,
-) {
-    let deadline = tokio::time::Instant::now() + HANDOFF_PATIENCE;
-    let mut wake = io.lock().await.boundaries_moved.subscribe();
-    while !cancel.is_cancelled() {
-        {
-            let mut state = io.lock().await;
-            let ready = state
-                .front(pane, true)
-                .is_some_and(|front| crate::run_framing::ready_for_a_line(&front));
-            if ready || tokio::time::Instant::now() >= deadline {
-                if let Some(vt) = state.vts.get_mut(&pane) {
-                    vt.process(line.as_bytes());
-                }
-                return;
-            }
+/// How a restore went for a pane whose program it could have resumed: what
+/// `pane status` reports as `last_restore`. A notice drawn into the pane can
+/// be erased by a shell that clears the screen as it starts; this cannot.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Outcome {
+    pub(crate) program: String,
+    pub(crate) resumed: bool,
+    pub(crate) reason: Option<String>,
+}
+
+impl Outcome {
+    pub(crate) fn resumed(program: String) -> Self {
+        Self {
+            program,
+            resumed: true,
+            reason: None,
         }
-        let next =
-            (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
-        let _ = tokio::time::timeout_at(next, wake.changed()).await;
+    }
+
+    pub(crate) fn refused(program: String, reason: String) -> Self {
+        Self {
+            program,
+            resumed: false,
+            reason: Some(reason),
+        }
     }
 }
 

@@ -1150,10 +1150,10 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
 
         Some(Command::Resume { command }) => match command {
             cli::ResumeCommand::Install { agent } => {
-                cli::resume::handle_install(&agent, args.format)
+                cli::resume::handle_install(&agent, args.format).map_err(cli::resume::as_error)
             }
             cli::ResumeCommand::Uninstall { agent } => {
-                cli::resume::handle_uninstall(&agent, args.format)
+                cli::resume::handle_uninstall(&agent, args.format).map_err(cli::resume::as_error)
             }
         },
 

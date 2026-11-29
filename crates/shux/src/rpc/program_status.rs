@@ -71,6 +71,7 @@ pub(crate) fn register_program_status_methods(
                         .map(crate::resume_restore::describe);
                     Ok(json!({
                         "resume": resume,
+                        "last_restore": state.restore_outcomes.get(&pane_id),
                         "pane_id": pane_id.to_string(),
                         "enabled": publication.enabled,
                         "seen": publication.seen,

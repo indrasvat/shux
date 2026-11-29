@@ -143,6 +143,16 @@ fn write(path: &Path, value: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A failed install or uninstall in the error shape every command uses, so
+/// `--format json` prints `{"error": {code, message}}` on stdout.
+pub(crate) fn as_error(e: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(crate::cli::rpc::RpcClientError::Rpc {
+        code: -32603,
+        message: format!("{e:#}"),
+        data: None,
+    })
+}
+
 /// What an install or uninstall did, in the format asked for.
 fn report(
     format: OutputFormat,

@@ -431,8 +431,9 @@ fn a_first_process_agent_comes_back_as_the_pane_and_again() {
     shux_testkit::wait_until("a second resume", || stub_runs(&env).len() == 2);
 }
 
-/// A shell that clears the screen as it starts (ble.sh, starship) does not
-/// erase why its pane's program was not resumed.
+/// A shell that clears the screen as it starts (ble.sh, starship) erases the
+/// notice drawn above its prompt; `pane status` still says why the pane's
+/// program was not resumed.
 #[test]
 fn why_a_resume_was_refused_survives_a_shell_that_clears_the_screen() {
     let mut env = fixture();
@@ -451,10 +452,16 @@ fn why_a_resume_was_refused_survives_a_shell_that_clears_the_screen() {
     .unwrap();
     let p2 = pane(&env, "rc");
     assert_eq!(run(&env, "rc", &p2, "echo sh\"\"ell-$((6*7))"), "shell-42");
-    shux_testkit::wait_until("why it was not resumed, on screen", || {
-        ok(&env, &["pane", "capture", "-s", "rc", "-p", &p2])
-            .contains("was not resumed: resume_off")
-    });
+    let last = &json(&env, &["pane", "status", &p2])["result"]["last_restore"];
+    assert_eq!(last["program"], "claude", "{last}");
+    assert_eq!(last["resumed"], false);
+    assert!(
+        last["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("resume_off"),
+        "{last}"
+    );
     assert!(stub_runs(&env).is_empty());
 }
 
@@ -487,4 +494,24 @@ fn resume_install_reports_in_json_and_whether_it_changed_anything() {
         false,
         "installing again changes nothing"
     );
+    // A file it cannot read is left alone, and the error is JSON too.
+    let settings = home.join(".claude/settings.json");
+    std::fs::write(&settings, "{\"hooks\": [").unwrap();
+    let out = env
+        .shux()
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .args(["--format", "json", "resume", "install", "claude"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error: Value = serde_json::from_slice(&out.stdout).expect("a JSON error on stdout");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not valid JSON"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{\"hooks\": [");
 }
