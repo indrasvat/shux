@@ -877,13 +877,15 @@
   border-radius: 50%; background: var(--paper); border: 2px solid var(--moss);
   box-sizing: border-box;
 }
+/* Paper-safe inks for small text: --crit, --accent and --moss fall under 4.5:1 on --paper. */
+#restart { --rs-crit: #a83631; --rs-accent: #a5441b; --rs-moss: #45683a; }
 .rs-line li.down::before { border-color: var(--crit); background: var(--crit); }
 .rs-line li.back::before { background: var(--moss); box-shadow: 0 0 0 5px var(--moss-soft); }
 .rs-line .t {
   display: block; font-family: var(--font-mono); font-size: 12.5px;
   color: var(--ink-on-paper); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.rs-line li.down .t { color: var(--crit); }
+.rs-line li.down .t { color: var(--rs-crit); }
 .rs-line .d { display: block; margin-top: 4px; font-size: 13.5px; line-height: 1.45; color: var(--ink2-on-paper); }
 @media (max-width: 760px) {
   .rs-line { grid-template-columns: minmax(0, 1fr); gap: var(--s-4); }
@@ -926,14 +928,15 @@
 }
 @media (max-width: 900px) { .rs-grid { grid-template-columns: minmax(0, 1fr); gap: var(--s-5); } }
 .rs-grid pre { margin: 0; font-size: 12.5px; padding: 16px 18px; min-width: 0; white-space: pre; overflow-x: auto; }
-.rs-grid .ok { color: var(--moss); }
+.rs-grid .ok { color: var(--rs-moss); }
+#restart .rs-note { opacity: 1; color: var(--ink2-on-paper); }
 .rs-facts { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--s-4); }
 .rs-facts li {
   display: grid; grid-template-columns: 22px 1fr; gap: var(--s-2);
   font-size: 14.5px; line-height: 1.55; color: var(--ink2-on-paper);
 }
 .rs-facts li b { color: var(--ink-on-paper); font-weight: 600; }
-.rs-facts .glyph { font-family: var(--font-mono); color: var(--accent); padding-top: 1px; }
+.rs-facts .glyph { font-family: var(--font-mono); color: var(--rs-accent); padding-top: 1px; }
 </style>
 </head>
 <body>
@@ -1309,18 +1312,19 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
     <p class="eyebrow">survives the daemon</p>
     <h2 class="measure"><code>kill -9</code> the daemon.<br>Your agents don't lose the thread.</h2>
     <p class="lede" style="margin-top:var(--s-3)">
-      A crash, a reboot, an upgrade, a <code style="white-space:nowrap">kill -9</code>: the next
-      <b>shux</b> command brings back every session, window and pane, each in
-      its own directory. A pane that was running <b>Claude Code, Codex, Grok
-      or agy</b> comes back running it, in the same conversation. Nothing to
+      A crash, a reboot, a forced upgrade, a <code style="white-space:nowrap">kill -9</code>:
+      the next <b>shux</b> command starts a new daemon, and it brings back
+      every session, window and pane, each in its last directory. A pane that
+      was running <b>Claude Code, Codex, Grok or agy</b> with its hook
+      installed comes back running it, in the same conversation. Nothing to
       retype, no session id to find.
     </p>
 
     <ol class="rs-line" aria-label="What happens, in order">
       <li><span class="t">claude answers</span><span class="d">Its session-start hook told shux how to resume it.</span></li>
-      <li class="down"><span class="t">kill -9 &lt;daemon&gt;</span><span class="d">Every pane's process goes with it.</span></li>
-      <li><span class="t">shux session attach work</span><span class="d">The next command restores the workspace.</span></li>
-      <li class="back"><span class="t">claude --resume c0618e76…</span><span class="d">Same conversation, same flags. The old process is gone.</span></li>
+      <li class="down"><span class="t">kill -9 &lt;daemon&gt;</span><span class="d">The daemon is gone. The programs it left are stopped by the next one.</span></li>
+      <li><span class="t">shux session attach work</span><span class="d">A new daemon starts and restores the workspace.</span></li>
+      <li class="back"><span class="t">claude --resume c0618e76…</span><span class="d">Same conversation, rebuilt from the flags it was started with.</span></li>
     </ol>
 
     <figure class="rs-shot">
@@ -1333,11 +1337,11 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
         <a class="zoom-link" href="/screenshots/resume-2x.png">
           <picture>
             <source media="(max-width: 560px)" srcset="/screenshots/resume-m.png" width="697" height="551">
-            <img src="/screenshots/resume-2x.png" alt="A shux window attached after the daemon was killed with kill -9. Left pane: shux says it restored the pane and is resuming claude, types one line, and Claude Code comes back showing the earlier question and its answer. Right pane: shux pane status reports last_restore with program claude and resumed true." width="2304" height="1102" loading="lazy" decoding="async">
+            <img src="/screenshots/resume-2x.png" alt="A shux pane after the daemon was killed with kill -9: shux says it restored the pane and is resuming claude, types one line, and Claude Code comes back showing the earlier question and its answer." width="2304" height="1102" loading="lazy" decoding="async">
           </picture>
         </a>
       </div>
-      <figcaption><span class="dot"></span> a real capture: Claude Code back in its conversation; the right pane asks shux what happened.</figcaption>
+      <figcaption><span class="dot"></span> a real capture: Claude Code back in its conversation. In the full shot, the next pane asks shux, and last_restore says resumed: true.</figcaption>
     </figure>
 
     <div class="rs-grid">
@@ -1350,16 +1354,17 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
     | jq -c .result.last_restore</span>
 {"program":"claude","reason":null,"resumed":true}</code></pre>
       <ul class="rs-facts">
-        <li><span class="glyph">↻</span><span><b>Rebuilt, never replayed.</b> The agent reports only its session id. The command comes back from the flags it was really started with, through a rule per agent.</span></li>
-        <li><span class="glyph">1×</span><span><b>Once.</b> Each report is used once, so a resume that fails is never tried again.</span></li>
-        <li><span class="glyph">?</span><span><b>Says why not.</b> A pane that isn't resumed gets your shell, with one line above the prompt saying why.</span></li>
-        <li><span class="glyph">◌</span><span><b>Fails closed.</b> A report counts only from your own process in that pane, signed with that pane's key. A config that fails to load resumes nothing.</span></li>
+        <li><span class="glyph">↻</span><span><b>Rebuilt, never replayed.</b> The report gives only the conversation id. The command is rebuilt from the flags the agent was really started with, read from the OS, through a rule per agent.</span></li>
+        <li><span class="glyph">1×</span><span><b>Once.</b> A resume's record is used up before it launches, so one that fails is never tried again.</span></li>
+        <li><span class="glyph">?</span><span><b>Says why not.</b> A pane that isn't resumed gets your shell, and <code>last_restore</code> keeps the reason.</span></li>
+        <li><span class="glyph">◌</span><span><b>Fails closed.</b> A report must carry that pane's key and name a live process of yours in that pane. A config that fails to load resumes no agent.</span></li>
       </ul>
     </div>
 
-    <p class="target" style="margin-top:var(--s-5)">
-      Codex comes back when started with --no-daemon: its shared background
-      process runs every pane's hooks, so it can't say which pane it is in.
+    <p class="target rs-note" style="margin-top:var(--s-5)">
+      Codex asks you to approve the new hook once, and resumes only when
+      started with --no-daemon: its shared background process runs every
+      pane's hooks, so it can't say which pane it is in.
     </p>
   </div>
 </section>
