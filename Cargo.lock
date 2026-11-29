@@ -1697,6 +1697,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shux-program-resume"
+version = "0.67.0"
+dependencies = [
+ "base64",
+ "proptest",
+ "sha2",
+]
+
+[[package]]
 name = "shux-program-status"
 version = "0.68.0"
 dependencies = [

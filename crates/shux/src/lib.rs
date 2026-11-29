@@ -46,6 +46,8 @@ pub mod pane_record;
 pub mod pane_record_fuzz;
 pub mod pane_spawn;
 pub mod patience;
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by program_resume"))]
+pub(crate) mod procinfo;
 pub mod program_status;
 pub mod rpc;
 pub(crate) mod run_framing;
