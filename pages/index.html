@@ -10,7 +10,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="/styles/site.css">
+<!-- /styles/* is cached as immutable: bump v= whenever site.css changes. -->
+<link rel="stylesheet" href="/styles/site.css?v=2026-11-29">
 
 <!-- Favicon. SVG works in every modern browser; .ico fallback for old Safari. -->
 <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
@@ -778,7 +779,7 @@
 }
 @media (max-width: 900px) { .share-grid { grid-template-columns: minmax(0, 1fr); gap: var(--s-5); } }
 .share-cmd, .share-shot { min-width: 0; }
-.share-cmd pre { margin: 0; font-size: 12.5px; padding: 16px 18px; white-space: pre; overflow-x: auto; }
+.share-cmd pre, .rs-grid pre { margin: 0; font-size: 12.5px; padding: 16px 18px; white-space: pre; overflow-x: auto; }
 .share-cmd .ok { color: var(--moss); }
 .share-cmd .link { color: var(--shared); }
 .share-cmd .mask { letter-spacing: 0.12em; color: var(--ink-4); }
@@ -810,11 +811,11 @@
   padding: 9px 12px; border-bottom: 1px solid rgba(236,228,210,0.08);
   background: linear-gradient(180deg, #221d18, #1a1612);
 }
-.browser-bar .pills { display: flex; gap: 6px; }
-.browser-bar .pills span { width: 10px; height: 10px; border-radius: 50%; background: var(--ink-4); }
-.browser-bar .pills span:first-child { background: #d4524b; }
-.browser-bar .pills span:nth-child(2) { background: #d8a93b; }
-.browser-bar .pills span:nth-child(3) { background: var(--moss); }
+.browser-bar .pills, .term-bar .pills { display: flex; gap: 6px; }
+.browser-bar .pills span, .term-bar .pills span { width: 10px; height: 10px; border-radius: 50%; background: var(--ink-4); }
+.browser-bar .pills span:first-child, .term-bar .pills span:first-child { background: #d4524b; }
+.browser-bar .pills span:nth-child(2), .term-bar .pills span:nth-child(2) { background: #d8a93b; }
+.browser-bar .pills span:nth-child(3), .term-bar .pills span:nth-child(3) { background: var(--moss); }
 .browser-bar .addr {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-family: var(--font-mono); font-size: 11px; color: var(--ink-3);
@@ -822,7 +823,7 @@
   border-radius: 999px; padding: 4px 12px;
 }
 .browser-bar .addr b { color: var(--ink-2); font-weight: 500; }
-.browser img { display: block; width: 100%; height: auto; }
+.browser img, .term img { display: block; width: 100%; height: auto; }
 .share-shot figcaption {
   position: relative; z-index: 1;
   font-family: var(--font-mono); font-size: 11px; color: var(--ink-3);
@@ -855,6 +856,81 @@
   .host-bar .left .hide-s { display: none; }
   .browser { transform: none; }
 }
+
+/* ── Restart: the daemon dies, the agents carry on. ── */
+.rs-line {
+  list-style: none; padding: 0; margin: var(--s-6) 0 0;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  position: relative;
+}
+.rs-line::before {
+  /* The rail: solid where work runs, broken where the daemon is gone. */
+  content: ""; position: absolute; left: 7px; right: 7px; top: 7px; height: 2px;
+  background: linear-gradient(90deg, var(--moss) 0 25%, transparent 25% 50%, var(--moss) 50%);
+}
+.rs-line::after {
+  content: ""; position: absolute; left: 25%; width: 25%; top: 7px; height: 2px;
+  background: repeating-linear-gradient(90deg, var(--crit) 0 6px, transparent 6px 11px);
+}
+.rs-line li { position: relative; padding: 26px var(--s-4) 0 0; }
+.rs-line li::before {
+  content: ""; position: absolute; left: 0; top: 0; width: 16px; height: 16px;
+  border-radius: 50%; background: var(--paper); border: 2px solid var(--moss);
+  box-sizing: border-box;
+}
+/* Paper-safe inks for small text: --crit, --accent and --moss fall under 4.5:1 on --paper. */
+#restart { --rs-crit: #a83631; --rs-accent: #a5441b; --rs-moss: #45683a; }
+.rs-line li.down::before { border-color: var(--crit); background: var(--crit); }
+.rs-line li.back::before { background: var(--moss); box-shadow: 0 0 0 5px var(--moss-soft); }
+.rs-line .t {
+  display: block; font-family: var(--font-mono); font-size: 12.5px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rs-line li.down .t { color: var(--rs-crit); }
+.rs-line .d { display: block; margin-top: 4px; font-size: 13.5px; line-height: 1.45; color: var(--ink2-on-paper); }
+@media (max-width: 900px) {
+  .rs-line { grid-template-columns: minmax(0, 1fr); gap: var(--s-4); }
+  .rs-line::before, .rs-line::after { display: none; }
+  .rs-line li { padding: 0 0 0 30px; }
+}
+
+.rs-shot { margin: var(--s-6) 0 0; }
+.term {
+  border-radius: 10px; overflow: hidden; background: #0f111a;
+  border: 1px solid rgba(29,24,19,0.22);
+  box-shadow: 0 50px 80px -46px rgba(29,24,19,0.55), 0 12px 28px -18px rgba(29,24,19,0.45);
+}
+.term-bar {
+  display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+  background: linear-gradient(180deg, #23252f, #1a1c25);
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  font-family: var(--font-mono); font-size: 11.5px; color: #9aa0b4;
+}
+.term-bar .title { flex: 1; min-width: 0; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.term-bar .title b { color: #d6d9e4; font-weight: 500; }
+.term-bar .after { color: #a6da95; white-space: nowrap; }
+.term a.zoom-link { display: block; border: 0; cursor: zoom-in; }
+.rs-shot figcaption {
+  font-family: var(--font-mono); font-size: 11px; color: var(--ink2-on-paper);
+  margin-top: var(--s-3); display: flex; align-items: flex-start; gap: 8px; line-height: 1.5;
+}
+.rs-shot figcaption .dot { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: var(--moss); flex: 0 0 auto; }
+@media (max-width: 560px) { .term-bar .after { display: none; } }
+
+.rs-grid {
+  display: grid; gap: var(--s-6); margin-top: var(--s-7);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start;
+}
+@media (max-width: 900px) { .rs-grid { grid-template-columns: minmax(0, 1fr); gap: var(--s-5); } }
+.rs-grid .ok { color: var(--rs-moss); }
+.rs-note { opacity: 1; align-items: flex-start; }
+.rs-facts { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--s-4); }
+.rs-facts li {
+  display: grid; grid-template-columns: 22px 1fr; gap: var(--s-2);
+  font-size: 14.5px; line-height: 1.55; color: var(--ink2-on-paper);
+}
+.rs-facts li b { color: var(--ink-on-paper); font-weight: 600; }
+.rs-facts .glyph { font-family: var(--font-mono); color: var(--rs-accent); padding-top: 1px; }
 </style>
 </head>
 <body>
@@ -869,6 +945,7 @@
     <a href="#lens"><span class="lbl">lens</span></a>
     <a href="#gate"><span class="lbl">gate</span></a>
     <a href="#share"><span class="lbl">share</span></a>
+    <a href="#restart"><span class="lbl">restart</span></a>
     <a href="#replaces"><span class="lbl">replaces</span></a>
     <a href="#plugins"><span class="lbl">plugins</span></a>
     <a href="#quickstart"><span class="lbl">install</span></a>
@@ -1220,6 +1297,69 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
       <span class="badge"><span class="pulse"></span>◉ shared · 1 watching</span>
     </div>
     <p class="host-note">Your status bar says so the whole time: amber <code>◉ shared · 0 watching</code> the moment a link exists. Needs <code>cloudflared</code>. Done? <code>shux share stop</code>.</p>
+  </div>
+</section>
+
+<!-- ─── Restart: sessions and agents survive the daemon ─ -->
+<section class="section invert" id="restart">
+  <div class="wrap">
+    <p class="eyebrow">survives the daemon</p>
+    <h2 class="measure"><code>kill -9</code> the daemon.<br>Your agents don't lose the thread.</h2>
+    <p class="lede" style="margin-top:var(--s-3)">
+      A crash, a reboot, a forced upgrade, a <code style="white-space:nowrap">kill -9</code>:
+      the next <b>shux</b> command that needs a daemon starts one, and it
+      brings back every session, window and pane, each in its last directory
+      if that still exists. Once its hook is installed, a pane that was
+      running <b>Claude Code, Codex, Grok or agy</b> can come back running it,
+      in the same conversation. Nothing to retype, no session id to find.
+    </p>
+
+    <ol class="rs-line" aria-label="What happens, in order">
+      <li><span class="t">claude answers</span><span class="d">Its session-start hook told shux how to resume it.</span></li>
+      <li class="down"><span class="t">kill -9 &lt;daemon&gt;</span><span class="d">The daemon is gone. The next one stops what it can prove it left running.</span></li>
+      <li><span class="t">shux session attach work</span><span class="d">A new daemon starts and restores the workspace.</span></li>
+      <li class="back"><span class="t">claude --resume c0618e76…</span><span class="d">Same conversation, rebuilt from the flags it was started with.</span></li>
+    </ol>
+
+    <figure class="rs-shot">
+      <div class="term">
+        <div class="term-bar">
+          <div class="pills"><span></span><span></span><span></span></div>
+          <div class="title"><b>shux session attach work</b></div>
+          <div class="after">after kill -9</div>
+        </div>
+        <a class="zoom-link" href="/screenshots/resume-2x.png">
+          <picture>
+            <source media="(max-width: 560px)" srcset="/screenshots/resume-m.png" width="697" height="551">
+            <img src="/screenshots/resume-2x.png" alt="A shux pane after the daemon was killed with kill -9: shux says it restored the pane and is resuming claude, types one line, and Claude Code comes back showing the earlier question and its answer." width="2304" height="1102" loading="lazy" decoding="async">
+          </picture>
+        </a>
+      </div>
+      <figcaption><span class="dot"></span> a real capture: Claude Code back in its conversation. In the full shot, the next pane asks shux, and last_restore says resumed: true.</figcaption>
+    </figure>
+
+    <div class="rs-grid">
+      <pre><code><span style="color:var(--code-comment)"># once per agent: adds its session-start hook, nothing else</span>
+<span style="color:var(--rs-accent)">$ shux resume install claude</span>      <span style="color:var(--code-comment)"># codex · grok · agy</span>
+<span class="ok">✓</span> Installed the claude resume hook in ~/.claude/settings.json
+
+<span style="color:var(--code-comment)"># after a restart: did it come back, and if not, why</span>
+<span style="color:var(--rs-accent)">$ shux pane status -p 9635316a --format json \
+    | jq -c .result.last_restore</span>
+{"program":"claude","reason":null,"resumed":true}</code></pre>
+      <ul class="rs-facts">
+        <li><span class="glyph">↻</span><span><b>Rebuilt, never replayed.</b> The agent's report adds only its conversation id to the command. The rest is rebuilt from the flags the agent was really started with, read from the OS, through a rule per agent.</span></li>
+        <li><span class="glyph">1×</span><span><b>Once.</b> A resume's record is used up before it launches, so one that fails is never tried again.</span></li>
+        <li><span class="glyph">?</span><span><b>Says why not.</b> A pane whose agent isn't resumed gets your shell, and <code>last_restore</code> keeps the reason.</span></li>
+        <li><span class="glyph">◌</span><span><b>Fails closed.</b> A report must be signed with that pane's key and name a live process of yours in that pane. A config that fails to load resumes no agent.</span></li>
+      </ul>
+    </div>
+
+    <p class="target rs-note" style="margin-top:var(--s-5)">
+      Codex asks you to approve the new hook once, and resumes only when
+      started with --no-daemon: its shared background process runs every
+      pane's hooks, so it can't say which pane it is in.
+    </p>
   </div>
 </section>
 
