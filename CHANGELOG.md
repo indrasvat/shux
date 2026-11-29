@@ -1,3 +1,10 @@
+# [0.69.0](https://github.com/indrasvat/shux/compare/v0.68.0...v0.69.0) (2026-11-29)
+
+
+### Features
+
+* **resume:** coding agents come back in their pane after a daemon restart ([#337](https://github.com/indrasvat/shux/issues/337)) ([3668934](https://github.com/indrasvat/shux/commit/3668934251590000ee0df52a3374b3e43b57916b)), closes [#322](https://github.com/indrasvat/shux/issues/322)
+
 # [0.68.0](https://github.com/indrasvat/shux/compare/v0.67.0...v0.68.0) (2026-11-29)
 
 
