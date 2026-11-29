@@ -1,5 +1,8 @@
 # Templates — declarative workspace specs
 
+Contents: Single pane · Splits · Multi-window workspace · Schema · Atomicity contract ·
+Validation · What templates can't do yet.
+
 `shux state apply foo.toml` ships an atomic batch of typed Ops to `state.apply`.
 The template file describes what the workspace should look like; the
 lowerer (`crates/shux/src/template.rs`) turns it into back-ref'd ops.

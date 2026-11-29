@@ -1,5 +1,7 @@
 # `shux share`: read-only browser links
 
+Contents: Delivery: never printed inside shux · RPCs · Errors · Events · Lifecycle.
+
 A link shows one session, live and read-only, in a guest's browser, through a
 Cloudflare quick tunnel that the daemon starts on the first link and closes
 when nothing can use it any more. No keys, paste, clicks or resize from the

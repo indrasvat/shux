@@ -1,5 +1,8 @@
 # lens — the pixel-perfect agent verify loop
 
+Contents: The five verbs · The canonical loop · `lens run` in depth · Checkpoints and
+diff · Exit codes · Output formats · Secrets · When lens is the wrong tool.
+
 You built or fixed a TUI. Text capture can't see it: color, alignment,
 focus highlight, glyph width, and "is the border actually broken at column
 80" are all invisible to `pane.capture`. `lens` is the loop that closes

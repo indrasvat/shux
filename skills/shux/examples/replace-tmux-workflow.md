@@ -104,7 +104,7 @@ shux's attached client uses Alt+h/j/k/l for directional pane focus
 by default. From outside the attached client, drive programmatically:
 
 ```bash
-shux pane focus -s name --direction right
+shux pane focus-dir -s name --direction right
 ```
 
 ## tmux `prefix + z` to zoom

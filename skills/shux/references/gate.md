@@ -1,5 +1,8 @@
 # `shux lens gate` — visual regression gate for terminal UIs
 
+Contents: Exit codes · The scenario file · The normal loop · Reading a failure · The
+sandbox · xfail · Blessing is guarded · Clean up the daemon · Gotchas.
+
 `lens run`/`glance`/`diff` prove a change worked **once, by hand**. `lens gate` is the
 CI form: a committed TOML **scenario** drives a TUI in a deterministic sandbox, captures
 named frames, and compares them to **committed goldens**. A regression fails the build
