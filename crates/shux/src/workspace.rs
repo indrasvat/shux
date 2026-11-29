@@ -961,16 +961,21 @@ async fn restore_one(
 ) {
     let gone = || !graph.snapshot().panes.contains_key(&pane);
     let mut why = "no directory it can start in exists".to_string();
-    let (mut notice, mut plan) = match resume {
-        None => (NOTICE.to_string(), None),
+    let refused = |program: &str, why: &str| {
+        Some(format!(
+            "\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n"
+        ))
+    };
+    // Why nothing was resumed is drawn after the shell's first prompt, where
+    // a shell that clears the screen as it starts cannot erase it.
+    let (mut notice, mut plan, mut refusal) = match resume {
+        None => (NOTICE.to_string(), None, None),
         Some((program, Ok(plan))) => (
             format!("{NOTICE}\x1b[2mshux: resuming {program}\x1b[0m\r\n"),
             Some(plan),
-        ),
-        Some((program, Err(why))) => (
-            format!("{NOTICE}\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n"),
             None,
         ),
+        Some((program, Err(why))) => (NOTICE.to_string(), None, refused(&program, &why)),
     };
     // A program resumes only where it ran: that directory gone since the
     // decision, the pane gets a shell and says why.
@@ -980,7 +985,8 @@ async fn restore_one(
         .is_some_and(|c| !c.is_dir())
     {
         let program = plan.take().map_or_else(String::new, |p| p.argv[0].clone());
-        notice = format!("{NOTICE}\x1b[33mshux: {program} was not resumed: cwd_gone\x1b[0m\r\n");
+        notice = NOTICE.to_string();
+        refusal = refused(&program, "cwd_gone");
     }
     let candidates: Vec<PathBuf> = plan
         .as_ref()
@@ -1037,7 +1043,16 @@ async fn restore_one(
                             cancel.clone(),
                         ));
                     }
-                    None => {}
+                    None => {
+                        if let Some(line) = refusal.take() {
+                            tokio::spawn(crate::resume_restore::notice_after_prompt(
+                                pane,
+                                line,
+                                io.clone(),
+                                cancel.clone(),
+                            ));
+                        }
+                    }
                 }
                 return;
             }
@@ -1049,8 +1064,8 @@ async fn restore_one(
                     .as_ref()
                     .map_or("the program", |argv| argv[0].as_str());
                 let failed = crate::pane_spawn::spawn_failure_message(&e);
-                notice =
-                    format!("{NOTICE}\x1b[33mshux: {program} did not start: {failed}\x1b[0m\r\n");
+                notice = NOTICE.to_string();
+                refusal = refused(program, &format!("it did not start: {failed}"));
                 plan = None;
             }
             Err(e) => {

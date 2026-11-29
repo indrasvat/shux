@@ -1149,8 +1149,12 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         Some(Command::Version) => cli::handle_version(&socket_path, args.format).await,
 
         Some(Command::Resume { command }) => match command {
-            cli::ResumeCommand::Install { agent } => cli::resume::handle_install(&agent),
-            cli::ResumeCommand::Uninstall { agent } => cli::resume::handle_uninstall(&agent),
+            cli::ResumeCommand::Install { agent } => {
+                cli::resume::handle_install(&agent, args.format)
+            }
+            cli::ResumeCommand::Uninstall { agent } => {
+                cli::resume::handle_uninstall(&agent, args.format)
+            }
         },
 
         Some(Command::Config { command: cfg_cmd }) => match cfg_cmd {

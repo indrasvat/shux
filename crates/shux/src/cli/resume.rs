@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
+use crate::cli::OutputFormat;
 use crate::style;
 
 /// The hook command: does nothing where shux is not installed, so an agent
@@ -142,15 +143,47 @@ fn write(path: &Path, value: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn handle_install(agent: &str) -> anyhow::Result<()> {
+/// What an install or uninstall did, in the format asked for.
+fn report(
+    format: OutputFormat,
+    action: &str,
+    agent: &str,
+    path: &Path,
+    changed: bool,
+) -> anyhow::Result<()> {
+    let shown = path.display().to_string();
+    match format {
+        OutputFormat::Json => {
+            let doc =
+                json!({ "action": action, "agent": agent, "path": shown, "changed": changed });
+            println!("{}", style::json_safe(&serde_json::to_string_pretty(&doc)?));
+        }
+        OutputFormat::Plain => println!("{action}\t{agent}\t{shown}\t{changed}"),
+        OutputFormat::Text => {
+            let what = match (action, changed) {
+                ("install", true) => format!("Installed the {agent} resume hook in"),
+                ("install", false) => format!("The {agent} resume hook is already in"),
+                (_, true) => format!("Removed the {agent} resume hook from"),
+                (_, false) => format!("No {agent} resume hook in"),
+            };
+            style::print_success(&what, &shown, None)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_install(agent: &str, format: OutputFormat) -> anyhow::Result<()> {
     let path = hook_file(agent)?;
-    let value = with_hook(agent, read(&path)?)?;
-    write(&path, &value)?;
-    style::print_success(
-        &format!("Installed the {agent} resume hook in"),
-        &path.display().to_string(),
-        None,
-    )?;
+    let existing = read(&path)?;
+    let value = with_hook(agent, existing.clone())?;
+    let changed = existing.as_ref() != Some(&value);
+    if changed {
+        write(&path, &value)?;
+    }
+    report(format, "install", agent, &path, changed)?;
+    if !matches!(format, OutputFormat::Text) {
+        return Ok(());
+    }
     match agent {
         "codex" => style::print_hint(
             "codex asks you to trust a new hook the next time it starts (Review hooks). \
@@ -164,21 +197,16 @@ pub fn handle_install(agent: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn handle_uninstall(agent: &str) -> anyhow::Result<()> {
+pub fn handle_uninstall(agent: &str, format: OutputFormat) -> anyhow::Result<()> {
     let path = hook_file(agent)?;
-    let shown = path.display().to_string();
-    match read(&path)?.and_then(|v| without_hook(agent, v)) {
+    let changed = match read(&path)?.and_then(|v| without_hook(agent, v)) {
         Some(value) => {
             write(&path, &value)?;
-            style::print_success(
-                &format!("Removed the {agent} resume hook from"),
-                &shown,
-                None,
-            )?;
+            true
         }
-        None => style::print_success(&format!("No {agent} resume hook in"), &shown, None)?,
-    }
-    Ok(())
+        None => false,
+    };
+    report(format, "uninstall", agent, &path, changed)
 }
 
 #[cfg(test)]

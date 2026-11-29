@@ -258,26 +258,7 @@ fn runs_a_shell(pid: u32) -> bool {
                 .map(|a| a.into_string().ok())
                 .collect::<Option<Vec<_>>>()
         })
-        .is_some_and(|argv| interactive_shell(&argv))
-}
-
-/// A shell reading its prompt: no `-c`, and no script operand.
-fn interactive_shell(argv: &[String]) -> bool {
-    if argv.is_empty() || !crate::run_framing::runs_a_shell(argv) {
-        return false;
-    }
-    let mut args = argv[1..].iter();
-    while let Some(arg) = args.next() {
-        if matches!(
-            arg.as_str(),
-            "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O"
-        ) {
-            args.next();
-        } else if !arg.starts_with('-') && !arg.starts_with('+') {
-            return false;
-        }
-    }
-    true
+        .is_some_and(|argv| crate::run_framing::interactive_shell(&argv))
 }
 
 /// Applies the reports one read of `pane` carried, and saves what changed.
@@ -439,19 +420,30 @@ mod tests {
     #[test]
     fn only_a_shell_at_its_prompt_counts_as_one() {
         let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert!(interactive_shell(&v(&["-bash"])));
-        assert!(interactive_shell(&v(&["/bin/zsh", "-l", "-i"])));
-        assert!(interactive_shell(&v(&[
+        assert!(crate::run_framing::interactive_shell(&v(&["-bash"])));
+        assert!(crate::run_framing::interactive_shell(&v(&[
+            "/bin/zsh", "-l", "-i"
+        ])));
+        assert!(crate::run_framing::interactive_shell(&v(&[
             "bash",
             "--noprofile",
             "--rcfile",
             "/x/rc",
             "-i"
         ])));
-        assert!(interactive_shell(&v(&["zsh", "-o", "vi", "-i"])));
-        assert!(!interactive_shell(&v(&["bash", "run.sh"])), "a script");
-        assert!(!interactive_shell(&v(&["bash", "-c", "x"])));
-        assert!(!interactive_shell(&v(&["nix", "develop"])));
+        assert!(crate::run_framing::interactive_shell(&v(&[
+            "zsh", "-o", "vi", "-i"
+        ])));
+        assert!(
+            !crate::run_framing::interactive_shell(&v(&["bash", "run.sh"])),
+            "a script"
+        );
+        assert!(!crate::run_framing::interactive_shell(&v(&[
+            "bash", "-c", "x"
+        ])));
+        assert!(!crate::run_framing::interactive_shell(&v(&[
+            "nix", "develop"
+        ])));
     }
 
     #[test]

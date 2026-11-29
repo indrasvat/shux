@@ -212,21 +212,51 @@ pub(crate) async fn hand_off(
     cancel: tokio_util::sync::CancellationToken,
 ) {
     let outcome = type_line(pane, &plan, &io, &cancel).await;
-    {
-        let mut state = io.lock().await;
-        if let Err(why) = &outcome {
-            let program = &plan.argv[0];
-            tracing::warn!(%pane, program, "resume: not handed off: {why}");
-            state.pending_notices.remove(&pane);
-            if let Some(vt) = state.vts.get_mut(&pane) {
-                let line = format!("\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n");
-                vt.process(line.as_bytes());
-            }
-        }
-        state.end_handoff(pane);
-    }
+    // Automation stays held until the resumed program is seen running (or
+    // the shell is back): a launcher still starting it is neither.
     if outcome.is_ok() {
         adopt_when_running(pane, &plan.argv, &io, &cancel).await;
+    }
+    let mut state = io.lock().await;
+    if let Err(why) = &outcome {
+        let program = &plan.argv[0];
+        tracing::warn!(%pane, program, "resume: not handed off: {why}");
+        state.pending_notices.remove(&pane);
+        if let Some(vt) = state.vts.get_mut(&pane) {
+            let line = format!("\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n");
+            vt.process(line.as_bytes());
+        }
+    }
+    state.end_handoff(pane);
+}
+
+/// Draws `line` into `pane` once its shell has drawn its first prompt: a
+/// shell that clears the screen as it starts (ble.sh, starship) would erase
+/// it earlier. Never sent to the program.
+pub(crate) async fn notice_after_prompt(
+    pane: PaneId,
+    line: String,
+    io: Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let deadline = tokio::time::Instant::now() + HANDOFF_PATIENCE;
+    let mut wake = io.lock().await.boundaries_moved.subscribe();
+    while !cancel.is_cancelled() {
+        {
+            let mut state = io.lock().await;
+            let ready = state
+                .front(pane, true)
+                .is_some_and(|front| crate::run_framing::ready_for_a_line(&front));
+            if ready || tokio::time::Instant::now() >= deadline {
+                if let Some(vt) = state.vts.get_mut(&pane) {
+                    vt.process(line.as_bytes());
+                }
+                return;
+            }
+        }
+        let next =
+            (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
+        let _ = tokio::time::timeout_at(next, wake.changed()).await;
     }
 }
 

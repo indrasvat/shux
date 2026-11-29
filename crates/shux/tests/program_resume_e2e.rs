@@ -428,3 +428,61 @@ fn a_first_process_agent_comes_back_as_the_pane_and_again() {
     pane(&env, "rp");
     shux_testkit::wait_until("a second resume", || stub_runs(&env).len() == 2);
 }
+
+/// A shell that clears the screen as it starts (ble.sh, starship) does not
+/// erase why its pane's program was not resumed.
+#[test]
+fn why_a_resume_was_refused_survives_a_shell_that_clears_the_screen() {
+    let mut env = fixture();
+    let p = start(&mut env, "rc");
+    recorded(&env, "rc", &p);
+    kill_daemon(&env);
+    let rc = env.path("clears.rc");
+    std::fs::write(&rc, "printf '\\033[H\\033[2J'\n").unwrap();
+    std::fs::write(
+        env.path("config/shux/config.toml"),
+        format!(
+            "[shell]\ncommand = [\"bash\", \"--noprofile\", \"--rcfile\", \"{}\", \"-i\"]\n[resume]\nprograms = false\n",
+            rc.display()
+        ),
+    )
+    .unwrap();
+    let p2 = pane(&env, "rc");
+    assert_eq!(run(&env, "rc", &p2, "echo sh\"\"ell-$((6*7))"), "shell-42");
+    shux_testkit::wait_until("why it was not resumed, on screen", || {
+        ok(&env, &["pane", "capture", "-s", "rc", "-p", &p2])
+            .contains("was not resumed: resume_off")
+    });
+    assert!(stub_runs(&env).is_empty());
+}
+
+/// `resume install` speaks JSON when asked, and says when it changed nothing.
+#[test]
+fn resume_install_reports_in_json_and_whether_it_changed_anything() {
+    let env = Env::new(80, 24);
+    let home = env.path("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let install = || {
+        let out = env
+            .shux()
+            .env("HOME", &home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .args(["--format", "json", "resume", "install", "claude"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).expect("JSON on stdout")
+    };
+    let first = install();
+    assert_eq!(first["changed"], true);
+    assert_eq!(first["agent"], "claude");
+    assert_eq!(
+        install()["changed"],
+        false,
+        "installing again changes nothing"
+    );
+}
