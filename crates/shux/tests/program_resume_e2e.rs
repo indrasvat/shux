@@ -324,8 +324,10 @@ fn a_broken_config_at_start_resumes_nothing_and_says_why() {
         "a working shell"
     );
     assert!(stub_runs(&env).is_empty(), "nothing resumed");
-    let screen = ok(&env, &["pane", "capture", "-s", "rb", "-p", &p2]);
-    assert!(screen.contains("config_invalid"), "{screen}");
+    // Drawn after the shell's first prompt.
+    shux_testkit::wait_until("why it was not resumed, on screen", || {
+        ok(&env, &["pane", "capture", "-s", "rb", "-p", &p2]).contains("config_invalid")
+    });
 }
 
 /// A daemon started any way, not only by a client's auto-start, passes no
