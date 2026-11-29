@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context as _, bail};
 
 /// The agents a hook can report for, as `__report-resume` names them.
-pub const AGENTS: [&str; 4] = ["claude", "codex", "grok", "agy"];
+pub const AGENTS: [&str; 4] = shux_program_resume::BUILTIN;
 
 /// Reports for the nearest ancestor running `agent`, with the session id from
 /// the hook's JSON on `hook_input`. Does nothing outside a terminal that

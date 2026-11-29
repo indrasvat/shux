@@ -876,9 +876,33 @@ const RESTORE_CONCURRENCY: usize = 8;
 /// Start a shell in every restored pane: first reap whatever shells a killed
 /// daemon left running, then start each in its last directory, its spawn
 /// directory or `$HOME`, whichever still exists and starts.
-/// Start a restored pane's shell in the first of `candidates` that works. A
-/// pane closed meanwhile is left alone; one no directory works for becomes
-/// an exited pane that says why, never a pane with no program at all.
+/// End a program a killed daemon left running, by its pid: it may not lead a
+/// group (job control off), and its shell's group may be gone already. Only
+/// one proven to be it (this boot, same start) is signalled. True once gone.
+async fn end_owner(owner: &ProcessId) -> bool {
+    // kill(2) with 0 or a negative pid signals a group: never that.
+    if owner.pid <= 0 {
+        return true;
+    }
+    let pid = owner.pid;
+    for (signal, grace) in [(libc::SIGTERM, 500u64), (libc::SIGKILL, 2000)] {
+        if !still_running(owner) {
+            return true;
+        }
+        // SAFETY: kill(2) on a pid proven, just now, to be the recorded process.
+        unsafe { libc::kill(pid, signal) };
+        let deadline = std::time::Instant::now() + Duration::from_millis(grace);
+        while std::time::Instant::now() < deadline && still_running(owner) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "re-checks the process through the signal's grace period"
+            )]
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    !still_running(owner)
+}
+
 /// Whether a pane's recorded program may come back, decided once per restart.
 /// The record is consumed, durably, before anything is launched: a resume
 /// that fails, or crashes the daemon, is never tried again.
@@ -887,18 +911,12 @@ async fn decide_resume(
     pane: PaneId,
     record: shux_core::persist::PResume,
 ) -> (String, Result<crate::resume_restore::Plan, String>) {
-    let program = record
-        .reported
-        .first()
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .map_or_else(
-            || "the program".to_owned(),
-            |p| p.to_string_lossy().into_owned(),
-        );
+    let program =
+        crate::resume_restore::program_name(&record).unwrap_or_else(|| "the program".to_owned());
     // The old program outlived a killed daemon: end it, and resume only once
     // it is proven gone, so the pane never runs two of it.
     reap_orphan(&record.owner).await;
-    if still_running(&record.owner) {
+    if !end_owner(&record.owner).await {
         return (
             program,
             Err("old_program_running: the previous one is still running".into()),
@@ -929,6 +947,10 @@ async fn decide_resume(
     (program, plan)
 }
 
+/// Start a restored pane's shell, or its resumed program, in the first of
+/// `candidates` that works. A pane closed meanwhile is left alone; one no
+/// directory works for becomes an exited pane that says why, never a pane
+/// with no program at all.
 async fn restore_one(
     pane: PaneId,
     candidates: Vec<PathBuf>,
@@ -939,7 +961,7 @@ async fn restore_one(
 ) {
     let gone = || !graph.snapshot().panes.contains_key(&pane);
     let mut why = "no directory it can start in exists".to_string();
-    let (notice, mut plan) = match resume {
+    let (mut notice, mut plan) = match resume {
         None => (NOTICE.to_string(), None),
         Some((program, Ok(plan))) => (
             format!("{NOTICE}\x1b[2mshux: resuming {program}\x1b[0m\r\n"),
@@ -956,7 +978,8 @@ async fn restore_one(
         .into_iter()
         .chain(candidates)
         .collect();
-    for cwd in candidates.into_iter().filter(|c| c.is_dir()) {
+    let mut tries = candidates.into_iter().filter(|c| c.is_dir()).peekable();
+    while let Some(cwd) = tries.peek().cloned() {
         if cancel.is_cancelled() || gone() {
             return;
         }
@@ -997,13 +1020,21 @@ async fn restore_one(
                 return;
             }
             Err(e) if first.is_some() => {
-                // The program itself would not start: the pane gets a shell.
+                // The program itself would not start: a shell, in the same
+                // directory, says so.
                 tracing::warn!(%pane, "restore: the resumed program did not start: {e}");
+                let program = first
+                    .as_ref()
+                    .map_or("the program", |argv| argv[0].as_str());
+                let failed = crate::pane_spawn::spawn_failure_message(&e);
+                notice =
+                    format!("{NOTICE}\x1b[33mshux: {program} did not start: {failed}\x1b[0m\r\n");
                 plan = None;
             }
             Err(e) => {
                 tracing::warn!(%pane, cwd = %cwd.display(), "restore: shell did not start: {e}");
                 why = crate::pane_spawn::spawn_failure_message(&e);
+                tries.next();
             }
         }
     }

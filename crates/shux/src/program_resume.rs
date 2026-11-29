@@ -211,7 +211,7 @@ pub(crate) fn on_reports(
     pane: shux_core::model::PaneId,
     reports: Vec<Vec<u8>>,
 ) {
-    let accept_root = crate::pane_spawn::daemon_resume_config().allow_root;
+    let accept_root = crate::pane_spawn::daemon_resume_policy().0.allow_root;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

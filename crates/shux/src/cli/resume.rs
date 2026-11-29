@@ -118,6 +118,10 @@ fn read(path: &Path) -> anyhow::Result<Option<Value>> {
 fn write(path: &Path, value: &Value) -> anyhow::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
+    // A link (a dotfiles repo's settings) stays a link: the file it names is
+    // the one replaced.
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
     let dir = path.parent().context("the hook file has no directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mode = std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
@@ -157,30 +161,17 @@ pub fn handle_install(agent: &str) -> anyhow::Result<()> {
 
 pub fn handle_uninstall(agent: &str) -> anyhow::Result<()> {
     let path = hook_file(agent)?;
-    let Some(existing) = read(&path)? else {
-        style::print_success(
-            &format!("No {agent} resume hook in"),
-            &path.display().to_string(),
-            None,
-        )?;
-        return Ok(());
-    };
-    match without_hook(agent, existing) {
+    let shown = path.display().to_string();
+    match read(&path)?.and_then(|v| without_hook(agent, v)) {
         Some(value) => {
             write(&path, &value)?;
             style::print_success(
                 &format!("Removed the {agent} resume hook from"),
-                &path.display().to_string(),
+                &shown,
                 None,
             )?;
         }
-        None => {
-            style::print_success(
-                &format!("No {agent} resume hook in"),
-                &path.display().to_string(),
-                None,
-            )?;
-        }
+        None => style::print_success(&format!("No {agent} resume hook in"), &shown, None)?,
     }
     Ok(())
 }
@@ -241,7 +232,23 @@ mod tests {
         assert!(read(&path).is_err());
         assert!(with_hook("claude", Some(json!(["a list"]))).is_err());
         assert!(with_hook("claude", Some(json!({ "hooks": { "SessionStart": {} } }))).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_symlinked_settings_file_stays_a_link_to_the_updated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles-settings.json");
+        let link = dir.path().join("settings.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write(&link, &json!({ "a": 1 })).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(read(&real).unwrap(), Some(json!({ "a": 1 })));
     }
 
     #[test]

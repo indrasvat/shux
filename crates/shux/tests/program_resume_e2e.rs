@@ -124,14 +124,16 @@ fn start(env: &mut Env, session: &str) -> String {
 }
 
 /// From the pane's shell, a process named `claude` runs the shipped reporter
-/// with a hook's JSON, then stays alive: the record's owner.
+/// with a hook's JSON, then stays alive: the record's owner. It ignores HUP
+/// and TERM and, with job control off, leads no group of its own, so after
+/// `kill -9` only an end by its own pid stops it.
 fn report(env: &Env, session: &str, pane: &str) {
     let shux = env!("CARGO_BIN_EXE_shux");
     let script = format!(
-        "printf '{{\"session_id\":\"{ID}\"}}' | '{shux}' __report-resume claude && exec cat"
+        "trap \"\" HUP TERM; printf '{{\"session_id\":\"{ID}\"}}' | '{shux}' __report-resume claude && exec sleep 86400 < /dev/null"
     );
     let line = format!(
-        "(exec -a claude bash -c '{}') &",
+        "set +m; (exec -a claude bash -c '{}') &",
         script.replace('\'', r"'\''")
     );
     ok(

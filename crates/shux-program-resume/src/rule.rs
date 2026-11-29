@@ -35,7 +35,6 @@ pub struct Flag {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
-    pub name: &'static str,
     /// The program, by the basename of `argv[0]`.
     pub program: &'static str,
     /// The flag that takes the session id: the command is `program <flag> <uuid>`.

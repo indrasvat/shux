@@ -720,9 +720,7 @@ impl PaneIoState {
                 self.status_sealed.remove(pane_id);
                 self.open_pastes.remove(pane_id);
                 self.resume.remove(pane_id);
-                if self.handoffs.remove(pane_id) {
-                    self.handoff_ended.send_modify(|n| *n += 1);
-                }
+                self.end_handoff(*pane_id);
             }
         }
         (self.render_pulse.clone(), done)

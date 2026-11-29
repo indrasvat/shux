@@ -748,14 +748,6 @@ pub(crate) fn daemon_shell_config() -> shux_core::config::ShellConfig {
         .unwrap_or_default()
 }
 
-/// The live `[resume]` section, or defaults outside the daemon.
-pub(crate) fn daemon_resume_config() -> shux_core::config::ResumeConfig {
-    DAEMON_CONFIG
-        .get()
-        .map(|h| h.current().resume.clone())
-        .unwrap_or_default()
-}
-
 /// The name of the shell a pane with no command of its own starts:
 /// `[shell].command`, else `$SHELL`, else `sh`.
 pub(crate) fn default_shell_name() -> String {

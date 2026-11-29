@@ -15,7 +15,7 @@ pub mod wire;
 pub use rule::{Arity, Flag, FlagAction, Rule, Untrusted};
 
 /// The names of the rules shux ships.
-pub const BUILTIN: &[&str] = &["claude", "codex", "grok", "agy"];
+pub const BUILTIN: [&str; 4] = ["claude", "codex", "grok", "agy"];
 
 /// A built-in rule by name.
 pub fn builtin(name: &str) -> Option<Rule> {

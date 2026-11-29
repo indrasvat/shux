@@ -17,13 +17,18 @@ pub(crate) const HANDOFF_PATIENCE: Duration = Duration::from_secs(60);
 /// What a restart runs in a pane in place of a bare shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
-    pub(crate) program: &'static str,
     /// Rebuilt from the rule and the launch argv; never the report's argv.
     pub(crate) argv: Vec<String>,
     /// Where to start it; `None` uses the pane's usual directories.
     pub(crate) cwd: Option<PathBuf>,
     /// The program was the pane's first process: it comes back as that.
     pub(crate) first_process: bool,
+}
+
+/// The reported program's name: the basename of the report's `argv[0]`.
+pub(crate) fn program_name(record: &PResume) -> Option<String> {
+    let first = record.reported.first()?;
+    Some(Path::new(first).file_name()?.to_string_lossy().into_owned())
 }
 
 /// Whether `record` may be resumed under `cfg`, and how. `Err` names why not,
@@ -43,19 +48,19 @@ pub(crate) fn plan(record: &PResume, cfg: &ResumeConfig, loaded: bool) -> Result
     if record.uid != euid {
         return Err("other_user: the program ran as another user".into());
     }
-    let name = record
-        .reported
-        .first()
-        .and_then(|p| Path::new(p).file_name())
-        .and_then(|p| p.to_str())
-        .unwrap_or_default();
+    let name = program_name(record).unwrap_or_default();
+    let name = name.as_str();
     let mut rule =
         shux_program_resume::builtin(name).ok_or("no_rule: no rule names this program")?;
-    let program = rule.program;
     let mut dirs = Vec::new();
     if let Some(trust) = cfg.trust.get(name) {
         if trust.enabled == Some(false) {
             return Err(format!("rule_off: [resume.trust.{name}] enabled = false"));
+        }
+        // The check `config validate` makes: a rule with a mistake is left out.
+        let flags = trust.flags.keys();
+        if let Some(m) = crate::program_resume::trust_mistakes(name, &trust.dir, flags).first() {
+            return Err(format!("rule_invalid: {m}"));
         }
         for (flag, action) in &trust.flags {
             let action = match action.as_str() {
@@ -115,7 +120,6 @@ pub(crate) fn plan(record: &PResume, cfg: &ResumeConfig, loaded: bool) -> Result
         }
     }
     Ok(Plan {
-        program,
         argv,
         cwd,
         first_process: record.first_process,
@@ -126,14 +130,9 @@ pub(crate) fn plan(record: &PResume, cfg: &ResumeConfig, loaded: bool) -> Result
 /// restart now would resume it. Never its arguments, which may hold secrets.
 pub(crate) fn describe(record: &PResume) -> serde_json::Value {
     let (cfg, loaded) = crate::pane_spawn::daemon_resume_policy();
-    let program = record
-        .reported
-        .first()
-        .and_then(|p| Path::new(p).file_name())
-        .map(|p| p.to_string_lossy().into_owned());
     let decision = plan(record, &cfg, loaded);
     serde_json::json!({
-        "program": program,
+        "program": program_name(record),
         "pid": record.owner.pid,
         "reported_at": record.reported_at,
         "trusted": decision.is_ok(),
@@ -200,13 +199,11 @@ pub(crate) async fn hand_off(
     let outcome = type_line(pane, &plan, &io, &cancel).await;
     let mut state = io.lock().await;
     if let Err(why) = outcome {
-        tracing::warn!(%pane, program = plan.program, "resume: not handed off: {why}");
+        let program = &plan.argv[0];
+        tracing::warn!(%pane, program, "resume: not handed off: {why}");
         state.pending_notices.remove(&pane);
         if let Some(vt) = state.vts.get_mut(&pane) {
-            let line = format!(
-                "\x1b[33mshux: {} was not resumed: {why}\x1b[0m\r\n",
-                plan.program
-            );
+            let line = format!("\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n");
             vt.process(line.as_bytes());
         }
     }
@@ -418,6 +415,17 @@ mod tests {
             why(&ok, &typo, true).starts_with("rule_invalid"),
             "a mistake leaves the rule out"
         );
+        // A relative dir would resolve against the daemon's own directory and
+        // widen the rule: a mistake leaves it out, as `config validate` says.
+        let mut relative = cfg.clone();
+        relative.trust.insert(
+            "claude".into(),
+            TrustConfig {
+                dir: vec![".".into()],
+                ..Default::default()
+            },
+        );
+        assert!(why(&ok, &relative, true).starts_with("rule_invalid"));
         let mut elsewhere = cfg.clone();
         elsewhere.trust.insert(
             "claude".into(),

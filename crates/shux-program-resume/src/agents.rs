@@ -19,7 +19,6 @@ pub fn codex() -> Rule {
     use Arity::{Many, None, One};
     use FlagAction::{Drop, Keep, Refuse};
     Rule {
-        name: "codex",
         program: "codex",
         resume_flag: "resume",
         go_flags: false,
@@ -94,7 +93,6 @@ pub fn grok() -> Rule {
     use Arity::{None, One, Optional};
     use FlagAction::{Drop, Keep, Refuse};
     Rule {
-        name: "grok",
         program: "grok",
         resume_flag: "--resume",
         go_flags: false,
@@ -208,7 +206,6 @@ pub fn agy() -> Rule {
     use Arity::{None, One};
     use FlagAction::{Drop, Keep, Refuse};
     Rule {
-        name: "agy",
         program: "agy",
         resume_flag: "--conversation",
         go_flags: true,
