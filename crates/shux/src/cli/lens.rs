@@ -275,7 +275,8 @@ pub async fn handle_pane_wait_settled(
             }
             std::process::exit(lens_wait_settled_exit_code(code));
         }
-        Err(other) => Err(other.into()),
+        // Exit 1 is a timeout here, so a lost daemon must not fall through to it.
+        Err(other) => super::wait_unreachable("wait-settled", other.into(), format),
     }
 }
 

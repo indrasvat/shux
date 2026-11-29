@@ -347,7 +347,19 @@ pub async fn handle_wait_for(
 
     let mut params = serde_json::Map::new();
     if let Some(p) = pane {
-        params.insert("pane_id".into(), serde_json::Value::String(p.to_string()));
+        let p = match session {
+            Some(s) => {
+                let target = super::args::PaneTarget {
+                    positional: None,
+                    pane: Some(p.to_string()),
+                    session: Some(s.to_string()),
+                    window: window.map(str::to_string),
+                };
+                super::program_status::target_pane(stream, &target, "wait-for", format).await
+            }
+            None => p.to_string(),
+        };
+        params.insert("pane_id".into(), serde_json::Value::String(p));
     } else if let Some(s) = session {
         let sid = super::program_status::or_exit(
             resolve_session_id(stream, s).await,

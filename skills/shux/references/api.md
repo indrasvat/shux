@@ -345,7 +345,7 @@ pane.wait_command { "pane_id": "uuid", "after": 41, "timeout_ms": 30000, "output
   it is by every terminal's shell integration. Trust `exit_code` only as far as
   you trust what the pane prints.
 
-CLI: `shux pane wait-command <PANE> [--after AS_OF] [--timeout 30s] [--output]`.
+CLI: `shux pane wait-command -p <PANE> [--after AS_OF] [--timeout 30s] [--output]`.
 - Exit 0: the command ended, whatever its own code (read `exit_code`).
 - Exit 1: timeout.
 - Exit 2: bad arguments, or no such pane.
@@ -486,7 +486,7 @@ hidden_input, full_screen, hint }`; nothing was typed.
   every pane's program has); a target equal to it is refused, `reason:
   "own_pane"`, here and in `pane.send_keys`.
 - A `timed_out` result carries `hint`: the exact command to run next
-  (`shux pane wait-command <PANE> --after <as_of> --output` for OSC 133,
+  (`shux pane wait-command -p <PANE> --after <as_of> --output` for OSC 133,
   `shux pane command-cancel <ID>` for markers).
 - CLI: `shux pane command-status <ID>` and `shux pane command-cancel <ID>`
   mirror `pane.command_status` and `pane.command_cancel`.
@@ -522,7 +522,7 @@ daemon has never seen is a `-32004` not-found error; a pane removed since is
 answered from event history when named by its full id. `Public`, like
 `pane.list`.
 
-CLI: `shux pane wait-exit <PANE> [--timeout D]` exits with its own code,
+CLI: `shux pane wait-exit -p <PANE> [--timeout D]` exits with its own code,
 not the program's: 0 exited (read `exit_code` / `signal`), 1 timeout,
 2 bad arguments or no such pane, 3 daemon gone, `not_started` or
 `unknown`, 4 killed. JSON is `{"result": …}` or `{"error": …}`.

@@ -15,8 +15,8 @@ RUN=$(shux --format json lens run --size 120x30 -- ./target/debug/my-tui)
 PANE=$(echo "$RUN" | jq -r .result.pane_id)
 SID=$(echo "$RUN"  | jq -r .result.session_id)
 
-shux pane wait-settled "$PANE" --quiet 300ms --timeout 10s
-shux pane glance "$PANE" --png before.png --checkpoint
+shux pane wait-settled -p "$PANE" --quiet 300ms --timeout 10s
+shux pane glance -p "$PANE" --png before.png --checkpoint
 ```
 
 Open `before.png` (or hand it to a vision-capable reviewer — see
@@ -40,8 +40,8 @@ RUN=$(shux --format json lens run --size 120x30 -- ./target/debug/my-tui)
 PANE=$(echo "$RUN" | jq -r .result.pane_id)
 SID=$(echo "$RUN"  | jq -r .result.session_id)
 
-shux pane wait-settled "$PANE" --quiet 300ms --timeout 10s
-AFTER=$(shux --format json pane glance "$PANE" --checkpoint --png after.png)
+shux pane wait-settled -p "$PANE" --quiet 300ms --timeout 10s
+AFTER=$(shux --format json pane glance -p "$PANE" --checkpoint --png after.png)
 ```
 
 ## 4. Diff — prove it, don't just assert it
@@ -57,8 +57,8 @@ cells you expected and nothing else:
 ```bash
 REV=$(echo "$AFTER" | jq -r .result.revision)
 shux pane send-keys -s "$SID" -p "$PANE" --text 'j'
-shux pane wait-settled "$PANE" --quiet 300ms --timeout 10s
-shux pane diff "$PANE" --since "$REV" --heat move.png
+shux pane wait-settled -p "$PANE" --quiet 300ms --timeout 10s
+shux pane diff -p "$PANE" --since "$REV" --heat move.png
 ```
 
 `move.png` overlays the changed cells in red and desaturates everything

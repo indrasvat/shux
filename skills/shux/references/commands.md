@@ -1,8 +1,8 @@
 # Every shux command
 
-One line per command, so you know it exists and where to read more. For flags and
-arguments, the installed binary is the authority: run `shux <noun> <verb> --help`
-(`-h` for the short form). Every `--help` here only prints; none starts a daemon or
+One line per command, so you know it exists and where to read more. For flags,
+arguments and where the ids sit in `--format json` output, the installed binary is the
+authority: run `shux <noun> <verb> --help` (`-h` for the short form). Every `--help` here only prints; none starts a daemon or
 changes anything. A unit test fails the build when a command is missing from this
 table or listed here but gone from the CLI. Hidden internal commands and short aliases
 (`ses`, `win`) are left out.

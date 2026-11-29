@@ -551,6 +551,9 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         }
 
         Some(Command::Pane { command }) => {
+            if let Some((target, verb)) = command.pane_target() {
+                cli::check_pane_target(target, verb, args.format);
+            }
             let mut stream = match client::ensure_daemon_running_at(&socket_path).await {
                 Ok(stream) => stream,
                 // The waits keep exit 1 for a timeout, so they report this themselves.
@@ -563,6 +566,9 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     }
                     PaneCommand::WaitCommand { .. } => {
                         cli::wait_unreachable("wait-command", e.into(), args.format)
+                    }
+                    PaneCommand::WaitSettled { .. } => {
+                        cli::wait_unreachable("wait-settled", e.into(), args.format)
                     }
                     PaneCommand::Run { .. } => {
                         cli::wait_unreachable("pane run", e.into(), args.format)
@@ -832,9 +838,11 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     regex,
                     absent,
                     lines,
+                    timeout,
                     timeout_ms,
                     poll_ms,
                 } => {
+                    let timeout_ms = timeout_ms.unwrap_or(timeout);
                     cli::handle_wait_for(
                         &mut stream,
                         session.as_deref(),
@@ -867,7 +875,7 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     .await
                 }
                 PaneCommand::Glance {
-                    pane,
+                    target,
                     png,
                     text_only,
                     no_cursor,
@@ -876,6 +884,7 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     cells_out,
                     masks,
                 } => {
+                    let pane = cli::target_pane(&mut stream, &target, "glance", args.format).await;
                     cli::handle_pane_glance(
                         &mut stream,
                         &pane,
@@ -891,12 +900,14 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     .await
                 }
                 PaneCommand::WaitSettled {
-                    pane,
+                    target,
                     quiet,
                     timeout,
                     hold_ms,
                     stable_frames,
                 } => {
+                    let pane =
+                        cli::target_pane(&mut stream, &target, "wait-settled", args.format).await;
                     cli::handle_pane_wait_settled(
                         &mut stream,
                         &pane,
@@ -908,17 +919,20 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     )
                     .await
                 }
-                PaneCommand::Status { pane } => {
+                PaneCommand::Status { target } => {
+                    let pane = cli::target_pane(&mut stream, &target, "status", args.format).await;
                     cli::handle_pane_status(&mut stream, &pane, args.format).await
                 }
                 PaneCommand::WaitStatus {
-                    pane,
+                    target,
                     states,
                     matching,
                     id,
                     after,
                     timeout,
                 } => {
+                    let pane =
+                        cli::target_pane(&mut stream, &target, "wait-status", args.format).await;
                     let wait = cli::StatusWait {
                         states: &states,
                         matching: matching.as_deref(),
@@ -949,11 +963,13 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     .await
                 }
                 PaneCommand::WaitCommand {
-                    pane,
+                    target,
                     after,
                     timeout,
                     output,
                 } => {
+                    let pane =
+                        cli::target_pane(&mut stream, &target, "wait-command", args.format).await;
                     cli::handle_pane_wait_command(
                         &mut stream,
                         &pane,
@@ -964,18 +980,23 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     )
                     .await
                 }
-                PaneCommand::WaitExit { pane, timeout } => {
+                PaneCommand::WaitExit { target, timeout } => {
+                    let pane =
+                        cli::target_pane(&mut stream, &target, "wait-exit", args.format).await;
                     cli::handle_pane_wait_exit(&mut stream, &pane, timeout, args.format).await
                 }
-                PaneCommand::Checkpoint { pane } => {
+                PaneCommand::Checkpoint { target } => {
+                    let pane =
+                        cli::target_pane(&mut stream, &target, "checkpoint", args.format).await;
                     cli::handle_pane_checkpoint(&mut stream, &pane, args.format).await
                 }
                 PaneCommand::Diff {
-                    pane,
+                    target,
                     since,
                     heat,
                     no_row_text,
                 } => {
+                    let pane = cli::target_pane(&mut stream, &target, "diff", args.format).await;
                     cli::handle_pane_diff(&mut stream, &pane, since, heat, no_row_text, args.format)
                         .await
                 }

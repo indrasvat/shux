@@ -1606,6 +1606,18 @@ fn a_daemon_whose_attach_socket_was_unlinked_serves_it_again() {
     });
 }
 
+/// Delete a runtime dir a live daemon may be writing into: one pass can find
+/// it refilled, so delete until it is gone.
+fn delete_live_dir(dir: &std::path::Path) {
+    for pass in 0.. {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && pass < 100 => {}
+            Err(e) => panic!("delete runtime dir: {e}"),
+        }
+    }
+}
+
 /// A client racing the deletion of the whole runtime dir must not leave two
 /// daemons behind: the one whose lock file went with the directory either
 /// takes a fresh lock again or gives way.
@@ -1625,7 +1637,7 @@ fn deleting_the_runtime_dir_strands_no_daemon() {
             "round {round}: no daemon"
         );
         settle_daemon_count(&socket, 1, &mut reaper);
-        std::fs::remove_dir_all(&dir).expect("delete runtime dir");
+        delete_live_dir(&dir);
         let out = run_bin(&bin, runtime.path(), None, &["session", "list"]);
         assert!(
             out.status.success(),
@@ -1691,8 +1703,15 @@ fn a_rebind_does_not_follow_a_runtime_dir_replaced_by_a_symlink() {
     reaper
         .0
         .push(wait_for_pid_file(&dir.join("shux.pid")) as i32);
-    std::fs::remove_dir_all(&dir).expect("delete runtime dir");
-    std::os::unix::fs::symlink(elsewhere.path(), &dir).expect("plant symlink");
+    // The daemon can recreate the directory between the delete and the link.
+    for pass in 0.. {
+        delete_live_dir(&dir);
+        match std::os::unix::fs::symlink(elsewhere.path(), &dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && pass < 100 => {}
+            Err(e) => panic!("plant symlink: {e}"),
+        }
+    }
     // A refused rebind leaves no trace, and the deleted dir took every socket
     // with it, so nothing can be ordered after the daemon's checks. Three
     // check intervals (`shux_rpc::uds::CHECK_INTERVAL`) is the fence that is

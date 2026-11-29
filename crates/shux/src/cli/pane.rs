@@ -1161,6 +1161,10 @@ mod tests {
             session(),
             windows(),
             serde_json::json!({"pane_id": pane, "text": "ready\n", "lines": 1}),
+            // wait-for checks the pane is in `-s dev` first.
+            session(),
+            windows(),
+            serde_json::json!([{"id": pane}]),
             serde_json::json!({"pane_id": pane, "matched": true, "elapsed_ms": 12, "absent": false}),
             session(),
             windows(),

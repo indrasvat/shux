@@ -98,7 +98,13 @@ pub async fn resolve_session_id(
     if let Ok(parsed) = uuid::Uuid::parse_str(session_name) {
         return resolve_uuid_shaped_session(stream, session_name, parsed).await;
     }
-    let result = rpc_call(stream, "session.list", serde_json::json!({})).await?;
+    // Scratch too, as the id and prefix paths: an exact name is still exact.
+    let result = rpc_call(
+        stream,
+        "session.list",
+        serde_json::json!({ "include_scratch": true }),
+    )
+    .await?;
     let sessions = result
         .get("sessions")
         .and_then(|v| v.as_array())
@@ -433,6 +439,16 @@ pub async fn validate_pane_belongs_to_session(
     session_name: &str,
     pane_id: &str,
 ) -> Result<String, RpcClientError> {
+    pane_in(stream, session_name, None, pane_id).await
+}
+
+/// [`validate_pane_belongs_to_session`], within one window when `window` is given.
+async fn pane_in(
+    stream: &mut tokio::net::UnixStream,
+    session_name: &str,
+    window: Option<&str>,
+    pane_id: &str,
+) -> Result<String, RpcClientError> {
     use shux_core::idref::{ParsedRef, RefKind, parse_ref};
 
     let parsed = parse_ref(RefKind::Pane, pane_id).map_err(|e| RpcClientError::Rpc {
@@ -465,11 +481,18 @@ pub async fn validate_pane_belongs_to_session(
         });
     };
 
+    let only = match window {
+        Some(w) => Some(resolve_window_id(stream, &session_id, w).await?.0),
+        None => None,
+    };
     let mut hits: Vec<String> = Vec::new();
     for window in windows {
         let Some(window_id) = window.get("id").and_then(|v| v.as_str()) else {
             continue;
         };
+        if only.as_deref().is_some_and(|w| w != window_id) {
+            continue;
+        }
         let panes = rpc_call(
             stream,
             "pane.list",
@@ -502,6 +525,49 @@ pub async fn validate_pane_belongs_to_session(
             Some(session_name),
         )),
     }
+}
+
+/// The pane a [`PaneTarget`](super::args::PaneTarget) names. Without `-s` the
+/// id goes to the daemon as typed; with it, the pane must be in that session
+/// (and window), and `-s` alone means the window's active pane.
+pub async fn resolve_pane_target(
+    stream: &mut tokio::net::UnixStream,
+    target: &super::args::PaneTarget,
+) -> Result<String, RpcClientError> {
+    let usage = |message: String| RpcClientError::Rpc {
+        code: -32602,
+        data: Some(serde_json::json!({ "detail": message })),
+        message,
+    };
+    let named = target.named().map_err(usage)?;
+    let Some(session) = target.session.as_deref() else {
+        return named.map(str::to_string).ok_or_else(|| {
+            usage("name a pane: -p PANE, or -s SESSION [-w WINDOW] for its active pane".into())
+        });
+    };
+    let window = target.window.as_deref();
+    if let Some(pane) = named {
+        return pane_in(stream, session, window, pane).await;
+    }
+    let (session_id, window_id) = resolve_pane_window_id(stream, session, window).await?;
+    let windows = rpc_call(
+        stream,
+        "window.list",
+        serde_json::json!({ "session_id": session_id }),
+    )
+    .await?;
+    windows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|w| w.get("id").and_then(|v| v.as_str()) == Some(window_id.as_str()))
+        .and_then(|w| w.get("active_pane_id").and_then(|v| v.as_str()))
+        .map(str::to_string)
+        .ok_or_else(|| RpcClientError::Rpc {
+            code: -32004,
+            message: format!("no active pane in session {session}"),
+            data: None,
+        })
 }
 
 #[cfg(test)]
@@ -660,10 +726,10 @@ mod tests {
         let resolved = resolve_session_id(&mut client, "abcd1234").await.unwrap();
         assert_eq!(resolved, real);
         let requests = finish_rpc_script(client, task, requests).await;
-        // Name lookup first (default visibility), then the prefix pass with
-        // scratch included — visibility is not authorization.
+        // Name lookup first, then the prefix pass; both see scratch sessions —
+        // visibility is not authorization.
         assert_eq!(requests[0]["method"], "session.list");
-        assert!(requests[0]["params"].get("include_scratch").is_none());
+        assert_eq!(requests[0]["params"]["include_scratch"], true);
         assert_eq!(requests[1]["params"]["include_scratch"], true);
     }
 

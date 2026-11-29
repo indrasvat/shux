@@ -19,28 +19,12 @@ by revision) → **drive** it (`pane.send_keys`, already in your toolbox) →
 **diff** (prove exactly which cells changed, with PNG proof) → fix → re-glance
 → done, with pixels.
 
-## The five verbs, exact grammar
+## The five verbs
 
-Four of the five are `pane` subcommands that take the pane **as a bare
-positional UUID** — not `-s/--session` like the pre-lens pane commands.
-Only `lens run` is a `lens` subcommand (there is exactly one: `run`; do not
-guess at `shux lens glance` or similar, they don't exist):
-
-```bash
-shux lens run [--size CxR] [--ttl DUR] [--max-runtime DUR] \
-              [--env KEY=VALUE]... [--cwd PATH] [--wait] -- <argv...>
-
-shux pane wait-settled <PANE> [--quiet DUR] [--timeout DUR]
-shux pane glance       <PANE> [--png PATH] [--text-only] [--no-cursor] [--checkpoint]
-shux pane checkpoint   <PANE>
-shux pane diff         <PANE> --since REV [--heat PATH] [--no-row-text]
-```
-
-`shux lens` / `shux lens --help` prints this five-verb recipe on its own —
-run it if you forget the shape mid-session.
-
-`DUR` is a human duration everywhere in lens: `300ms`, `2s`, `1h`. RPC
-fields underneath are always milliseconds; the CLI normalizes for you.
+`lens run` is the only `lens` verb in the loop (`lens gate` is the CI one; `shux lens
+glance` and the like don't exist). The other four are `pane` verbs that name the pane with `-p` like every pane
+verb: `pane wait-settled`, `pane glance`, `pane checkpoint`, `pane diff`. `shux lens
+--help` prints the loop; each verb's `--help` has its flags.
 
 ## The canonical loop (this is what E1 looks like end to end)
 
@@ -51,18 +35,18 @@ PANE=$(echo "$RUN" | jq -r .result.pane_id)
 SID=$(echo "$RUN"  | jq -r .result.session_id)
 
 # 2. settle — block until the first frame stops repainting (NOT a sleep).
-shux pane wait-settled "$PANE" --quiet 300ms --timeout 10s
+shux pane wait-settled -p "$PANE" --quiet 300ms --timeout 10s
 
 # 3. glance — atomic PNG + text + revision of that exact frame.
-BEFORE=$(shux --format json pane glance "$PANE" --checkpoint --png before.png)
+BEFORE=$(shux --format json pane glance -p "$PANE" --checkpoint --png before.png)
 REV=$(echo "$BEFORE" | jq -r .result.revision)
 
 # 4. drive — ordinary pane.send_keys, nothing new here.
 shux pane send-keys -s "$SID" -p "$PANE" --text 'q'
-shux pane wait-settled "$PANE" --quiet 300ms --timeout 10s
+shux pane wait-settled -p "$PANE" --quiet 300ms --timeout 10s
 
 # 5. diff — exactly what changed, with a heat-map PNG as proof.
-shux pane diff "$PANE" --since "$REV" --heat delta.png
+shux pane diff -p "$PANE" --since "$REV" --heat delta.png
 
 shux session kill "$SID"     # or let --ttl reap it
 ```
@@ -75,7 +59,7 @@ anywhere in this loop. If you're tempted to add one, use `wait-settled` (for
 **"Settled" is not "process finished."** It means "quiet for `--quiet`". A
 process that dribbles output with gaps *longer* than `--quiet` will report
 settled=true between dribbles. If you need "the whole operation is done",
-pair `wait-settled` with `pane wait-for <sentinel>` — wait for the sentinel
+pair `wait-settled` with `pane wait-for --text <sentinel>` — wait for the sentinel
 first, then settle to get a clean frame.
 
 ## `lens run` in depth
@@ -167,9 +151,9 @@ checkpoint never refreshes its recency). Re-checkpointing the exact current
 revision with no intervening change is a no-op, not a new slot.
 
 ```bash
-shux pane checkpoint <PANE>              # → { result: { revision, evicted_revision } }
-shux pane diff <PANE> --since <REV>      # → { result: <delta> }, exit 0 regardless of size
-shux pane diff <PANE> --since <REV> --heat delta.png   # + a heat-map PNG
+shux pane checkpoint -p <PANE>              # → { result: { revision, evicted_revision } }
+shux pane diff -p <PANE> --since <REV>      # → { result: <delta> }, exit 0 regardless of size
+shux pane diff -p <PANE> --since <REV> --heat delta.png   # + a heat-map PNG
 ```
 
 Note the `result` envelope: every lens verb wraps its `--format json` payload, so it is

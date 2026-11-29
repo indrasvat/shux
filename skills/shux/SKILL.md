@@ -14,40 +14,25 @@ npx skills add indrasvat/shux --global --yes
 shux is a terminal multiplexer (sessions, windows, panes) driven by JSON-RPC, with a
 built-in rasterizer that returns any pane as a PNG with no terminal emulator in the loop.
 
-## Read this first: how commands are shaped
+## Read this first
 
-Most failed shux commands, in past agent sessions, got one of these wrong.
-
-**Each shell call starts fresh.** `export XDG_RUNTIME_DIR=/tmp/<short>` in every call
-(and leave `SHUX_SOCKET` unset), or it talks to another daemon, or starts a new one.
-
-| Commands | The pane is | Their `--format json` answer is |
-|---|---|---|
-| `pane status`, `wait-command`, `wait-status`, `wait-exit`, `wait-settled`, `glance`, `checkpoint`, `diff` | positional: `shux pane wait-exit <PANE>` | wrapped: `jq .result.exit_code` |
-| every other verb: `pane run`, `wait-for`, `send-keys`, `capture`, `snapshot`, `kill`, … | `-s <session> -p <pane>`, plus `-w <window>` | bare: `jq .stdout` |
-
-Leave out `-p` or `-w` and the verb acts on the session's **active** pane or window, often
-not the one you mean. `-w 1` is the window **number** as `window list` shows it.
-`pane split -d vertical` puts the new pane beside the old one; `-d horizontal`, below it.
-
-- `session create --format json` returns `.id` (the session), `.window_id` and `.pane_id`;
-  there is no `.session_id` field. `pane split` returns `.pane.id`; `window create`
-  returns `.id` and `.pane_id`.
-- `session list --format json` wraps `.sessions`: `jq -r '.sessions[].id'`. `pane list`
-  and `window list` return a bare JSON array: `jq -r '.[].id'`.
-- A wrong path gives `null`, not an error. A failure is `{"error": {code, message, data}}`.
-- **Timeouts differ:** `wait-for --timeout-ms 15000` (milliseconds); `pane run --timeout
-  60` (seconds, or `2m`); `wait-command`, `wait-status`, `wait-exit --timeout 10m`
-  (a duration, at most 1h; `wait-exit` any); `wait-settled --timeout 10s` (at most 600s).
-- **Typing:** one line per `send-keys --text`, then submit with C-j (`--data Cg==`):
-  Enter can leave ble.sh waiting in `-- MULTILINE --`. Never send `exit`; it kills the
-  pane's shell. `pane wait-for -s S -p P --text 'ready'` takes its needle by flag, not a
-  positional argument.
-- **Never `sleep` and re-capture.** Every kind of wait has a command; see *Which route
-  when* below. shux's exit code is the wait's, and `| jq` hides it: use `set -o pipefail`.
-- **Not real:** `send-keys --key`, `capture --scrollback`, `window create --title` (it's
-  `--name`), `pane set-title` (it's `pane title`), `session rename OLD NEW` (it's `-s OLD
-  -n NEW`). Anything else: `shux <noun> <verb> --help`.
+- **Export `XDG_RUNTIME_DIR=/tmp/<short>` in every shell call**, with `SHUX_SOCKET`
+  unset; otherwise the command talks to another daemon, or starts a new one.
+- **Always pass `-p <pane>`, and `-w <window>` where a verb takes it.** Without them a
+  verb acts on the session's active pane or window, which is often not the one you mean.
+  `-w 1` is the window **number** as `window list` shows it. `pane split -d vertical`
+  puts the new pane beside the old one; `-d horizontal`, below it.
+- **Submit typed lines with C-j** (`send-keys --data Cg==`), one line per `--text`.
+- **Never `sleep` and re-capture.** Every kind of wait has its own command (see *Which
+  route when* below).
+- **Never send `exit`**: it kills the pane's shell.
+- **Put `set -o pipefail` before a piped wait.** shux's exit code is the wait's result,
+  and `| jq` throws it away.
+- **For flags and output shapes, run `shux <noun> <verb> --help`.** It lists every flag.
+  `session`/`window`/`pane` create, list, split, run, capture, status and the waits end
+  with "Output (--format json)", which gives the paths to ids and results and when each
+  is present. Lens verbs and snapshots: [references/lens.md](references/lens.md) and
+  [references/api.md](references/api.md). A wrong path gives `null`, not an error.
 
 ## When to reach for it
 
@@ -95,12 +80,12 @@ RESP=$(shux --format json session create demo -d --title demo -- lazygit)
 PID=$(echo "$RESP" | jq -r .pane_id)
 
 # 2. Drive it.
-shux pane set-size  -s demo --cols 200 --rows 60
-shux pane send-keys -s demo --text 'j'           # text input
-shux pane send-keys -s demo --data 'Gw=='        # base64 control (here: Esc)
+shux pane set-size  -s demo -p "$PID" --cols 200 --rows 60
+shux pane send-keys -s demo -p "$PID" --text 'j'      # text input
+shux pane send-keys -s demo -p "$PID" --data 'Gw=='   # base64 control (here: Esc)
 
 # 3. Get a PNG back.
-shux --format json pane snapshot -s demo \
+shux --format json pane snapshot -s demo -p "$PID" \
   | jq -r .png_base64 | base64 -d > frame.png
 
 # Tear down when done.
@@ -142,7 +127,7 @@ P=$(echo "$R" | jq -r .result.pane_id)
 shux pane capture -s job -p "$P"                                  # the output is still there
 shux session kill job
 
-shux pane wait-exit "$P" --timeout 10m                            # or wait on a pane you already have
+shux pane wait-exit -p "$P" --timeout 10m                         # or wait on a pane you already have
 ```
 
 ## Run a command in a live shell and get its output
@@ -183,9 +168,9 @@ typed needs nothing printed and no marker: read the floor, send the command,
 wait. `--output` also returns what it wrote.
 
 ```bash
-AS_OF=$(shux --format json pane status "$P" | jq .result.as_of)
+AS_OF=$(shux --format json pane status -p "$P" | jq .result.as_of)
 shux pane send-keys -s dev -p "$P" --text 'make test' && shux pane send-keys -s dev -p "$P" --data Cg==
-R=$(shux --format json pane wait-command "$P" --after "$AS_OF" --timeout 10m --output)
+R=$(shux --format json pane wait-command -p "$P" --after "$AS_OF" --timeout 10m --output)
 echo "$R" | jq .result.exit_code                # that command's own exit code
 echo "$R" | jq -r .result.stdout                # exactly what it wrote, however long
 ```
@@ -195,11 +180,11 @@ The first command started after the floor is returned; pass its `.result.started
 Enter. Output eviction, `no_integration`, shell states:
 [references/run.md](references/run.md#pane-wait-command).
 
-**`pane run`, `wait-command`, `wait-status` and `wait-for` take at most an
-hour** (`--timeout 1h`; `--timeout-ms 3600000` for `wait-for`, `--timeout
-3600` for `pane run`), and a longer one is refused with the same error, never
-shortened. For longer runs, wait again from the returned `started`.
-`wait-exit` takes any timeout, or none.
+Every wait and `pane run` take `--timeout` as a duration: write the unit (`30s`, `10m`,
+`1h`), because a bare number is milliseconds on the waits and seconds on `pane run`.
+`pane run`, `wait-command`, `wait-status` and `wait-for` take at most an hour,
+`wait-settled` 600s, and a longer one is refused, never shortened. For a longer command,
+run `wait-command` again with the same `--after`. `wait-exit` takes any timeout, or none.
 
 **Which route when:**
 
@@ -220,7 +205,7 @@ a plain `--state done` also matches the `done` an earlier command left.
 ```bash
 shux pane send-keys -s dev -p "$P" --text 'make deploy && s=done || s=error; printf "\033]7501;state=$s:id=deploy-7\033\\"'
 shux pane send-keys -s dev -p "$P" --data DQ==
-R=$(shux --format json pane wait-status "$P" --id deploy-7 --state done,error --timeout 10m)
+R=$(shux --format json pane wait-status -p "$P" --id deploy-7 --state done,error --timeout 10m)
 echo "$R" | jq -r .result.reported.state      # done, or error if make failed
 ```
 
@@ -331,12 +316,12 @@ this recipe on demand:
 RUN=$(shux --format json lens run --size 120x30 -- ./my-tui)
 PANE=$(echo "$RUN" | jq -r .result.pane_id)
 
-shux pane wait-settled "$PANE" --quiet 300ms --timeout 10s
-REV=$(shux --format json pane glance "$PANE" --checkpoint --png before.png | jq -r .result.revision)
+shux pane wait-settled -p "$PANE" --quiet 300ms --timeout 10s
+REV=$(shux --format json pane glance -p "$PANE" --checkpoint --png before.png | jq -r .result.revision)
 
 shux pane send-keys -s "$(echo "$RUN" | jq -r .result.session_id)" -p "$PANE" --text 'q'
-shux pane wait-settled "$PANE" --quiet 300ms --timeout 10s
-shux pane diff "$PANE" --since "$REV" --heat delta.png
+shux pane wait-settled -p "$PANE" --quiet 300ms --timeout 10s
+shux pane diff -p "$PANE" --since "$REV" --heat delta.png
 
 shux session kill "$(echo "$RUN" | jq -r .result.session_id)"
 ```
@@ -409,15 +394,15 @@ active window?                     → session.snapshot (shux session snapshot)
 Need plain text of the screen?     → pane.capture    (shux pane capture)
 Need to block until text appears?  → pane.wait_for   (shux pane wait-for --text|--regex)
 Need to know when an agent in a
-pane is blocked on you or done?    → pane.wait_status (shux pane wait-status <PANE> --state blocked,done)
+pane is blocked on you or done?    → pane.wait_status (shux pane wait-status -p <PANE> --state blocked,done)
 Need one command's output and exit
-code from a shell that exists?     → pane.run_command (shux pane run -s S -c '<cmd>')
+code from a shell that exists?     → pane.run_command (shux pane run -s S -p P -c '<cmd>')
 Need to wait for one command typed
-into a shell, by its own report?   → pane.wait_status (shux pane wait-status <PANE> --id <ID> --state done,error)
+into a shell, by its own report?   → pane.wait_status (shux pane wait-status -p <PANE> --id <ID> --state done,error)
 Need a typed command's end, exit
-code and output, with no marker?   → pane.wait_command (shux pane wait-command <PANE> --after <AS_OF> --output)
+code and output, with no marker?   → pane.wait_command (shux pane wait-command -p <PANE> --after <AS_OF> --output)
 Need a program's exit code (a
-test run, a build)?                → pane.wait_exit  (shux pane split --wait -- <argv>, or pane wait-exit <PANE>)
+test run, a build)?                → pane.wait_exit  (shux pane split --wait -- <argv>, or pane wait-exit -p <PANE>)
 Need live sampled PTY output?      → pane.output.watch (sealed data-plane, sampled)
 Need a byte-exact transcript?      → shux pane record --to FILE (lossless recorder)
 Need repeatable TUI QA evidence?   → Sightline verifier; read references/sightline.md
@@ -427,11 +412,11 @@ Need to STOP a TUI regressing —
 a CI check against committed
 golden frames?                     → shux lens gate scenario.toml; read references/gate.md
 Need to block until a pane stops
-repainting (not "process exited")? → pane.wait_settled (shux pane wait-settled <PANE>)
+repainting (not "process exited")? → pane.wait_settled (shux pane wait-settled -p <PANE>)
 Need atomic PNG+text+revision of
-one frame (no glance/capture tear)?→ pane.glance (shux pane glance <PANE> --checkpoint)
+one frame (no glance/capture tear)?→ pane.glance (shux pane glance -p <PANE> --checkpoint)
 Need exactly which cells changed,
-with proof?                        → pane.checkpoint + pane.diff_since (shux pane diff <PANE> --since REV)
+with proof?                        → pane.checkpoint + pane.diff_since (shux pane diff -p <PANE> --since REV)
 Want raw RPC for a new method?     → shux rpc call <method> --params @file
 ```
 
@@ -489,7 +474,7 @@ it reads off a screen.
 - `-w` digits are a window's **number**, never a name; anything else is a name, then an
   id or a 4+ character id prefix. An unnamed window is called after what it runs (`nvim`,
   then `nvim-2`), and `--name 3` is refused.
-- `lens run` answers in a `.result` envelope too: `jq -r .result.pane_id`.
+- `lens run` answers in a `.result` envelope: `jq -r .result.pane_id`.
 - `session kill` and the `-s/--session` flag on every `pane`/`window` subcommand (incl. snapshots) accept a session NAME **or** a UUID — including the `session_id` a `lens run` response hands you for its scratch session. UUID-shaped input (hyphenated or 32-hex) resolves as an ID first, falling back to a session NAMED that string; the ID wins when both match (warning printed). Exceptions: `session rename`, `session save`, and `session attach` are NAME-only.
 - `lens run`, `pane glance`, and `pane diff --heat` output can contain whatever the pane displays, including secrets. No automated redaction — don't glance/diff a pane you didn't spawn yourself unless asked to.
 - `shux state apply foo.toml` atomically commits the graph but PTY spawn outcomes are reported per-pane in `spawn_results`. A spawn failure does not roll back the graph.
