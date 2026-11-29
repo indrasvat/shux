@@ -1,3 +1,10 @@
+# [0.70.0](https://github.com/indrasvat/shux/compare/v0.69.0...v0.70.0) (2026-11-29)
+
+
+### Features
+
+* **website:** show sessions and agents surviving a daemon restart ([#339](https://github.com/indrasvat/shux/issues/339)) ([3049ee0](https://github.com/indrasvat/shux/commit/3049ee0bdb4f33479e22b5a526577948413aeb06)), closes [#331](https://github.com/indrasvat/shux/issues/331) [#337](https://github.com/indrasvat/shux/issues/337) [#338](https://github.com/indrasvat/shux/issues/338) [#338](https://github.com/indrasvat/shux/issues/338)
+
 # [0.69.0](https://github.com/indrasvat/shux/compare/v0.68.0...v0.69.0) (2026-11-29)
 
 
