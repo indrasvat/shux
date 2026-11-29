@@ -53,42 +53,54 @@ pub(crate) fn register_program_status_methods(
                 async move {
                     let params = params.unwrap_or_default();
                     let pane_id = resolve_pane_id_from_params(&gh, &params)?;
-                    let state = io.lock().await;
-                    let vt = state
-                        .vts
-                        .get(&pane_id)
-                        .ok_or_else(|| RpcError::not_found("pane VT", &pane_id.to_string()))?;
-                    // One lock hold: summary and records describe the same instant.
-                    let publication = vt.program_status_publication();
-                    let records = vt
-                        .program_status_records()
-                        .map(|r| r.records)
-                        .unwrap_or_default();
-                    let resume = state
-                        .resume
-                        .get(&pane_id)
-                        .and_then(|r| r.record())
-                        .map(crate::resume_restore::describe);
-                    Ok(json!({
-                        "resume": resume,
-                        "last_restore": state.restore_outcomes.get(&pane_id),
-                        "pane_id": pane_id.to_string(),
-                        "enabled": publication.enabled,
-                        "seen": publication.seen,
-                        "generation": publication.generation,
-                        "summary": publication.summary,
-                        "records": records,
-                        // Read in the same hold: a later report or command is
-                        // stamped above it.
-                        "as_of": shux_vt::program_status_as_of(),
-                        "commands": {
-                            "seen": vt.commands_seen(),
-                            "running": vt.command_running(),
-                            "shell": vt.shell_state().as_str(),
-                            "line_pending": vt.line_pending(),
-                            "input_present": vt.input_present(),
-                        },
-                    }))
+                    let (mut result, record) = {
+                        let state = io.lock().await;
+                        let vt = state
+                            .vts
+                            .get(&pane_id)
+                            .ok_or_else(|| RpcError::not_found("pane VT", &pane_id.to_string()))?;
+                        // One lock hold: summary and records describe the same instant.
+                        let publication = vt.program_status_publication();
+                        let records = vt
+                            .program_status_records()
+                            .map(|r| r.records)
+                            .unwrap_or_default();
+                        let record = state.resume.get(&pane_id).and_then(|r| r.record()).cloned();
+                        (
+                            json!({
+                                "resume": null,
+                                "last_restore": state.restore_outcomes.get(&pane_id),
+                                "pane_id": pane_id.to_string(),
+                                "enabled": publication.enabled,
+                                "seen": publication.seen,
+                                "generation": publication.generation,
+                                "summary": publication.summary,
+                                "records": records,
+                                // Read in the same hold: a later report or command is
+                                // stamped above it.
+                                "as_of": shux_vt::program_status_as_of(),
+                                "commands": {
+                                    "seen": vt.commands_seen(),
+                                    "running": vt.command_running(),
+                                    "shell": vt.shell_state().as_str(),
+                                    "line_pending": vt.line_pending(),
+                                    "input_present": vt.input_present(),
+                                },
+                            }),
+                            record,
+                        )
+                    };
+                    // Deciding resolves directories on disk: never under the pane lock.
+                    if let Some(record) = record {
+                        result["resume"] = tokio::task::spawn_blocking(move || {
+                            crate::resume_restore::describe(&record)
+                        })
+                        .await
+                        .map_err(|e| {
+                            RpcError::internal(&format!("describing the resume record: {e}"))
+                        })?;
+                    }
+                    Ok(result)
                 }
             },
         )

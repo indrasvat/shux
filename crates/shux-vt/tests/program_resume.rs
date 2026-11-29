@@ -76,6 +76,17 @@ fn pending_reports_are_bounded_and_keep_the_newest() {
     assert!(kept.len() < 100);
 }
 
+#[test]
+fn empty_reports_count_against_the_bound() {
+    let mut vt = VirtualTerminal::new(24, 80);
+    vt.process_with_responses(&b"\x1b]7577;\x1b\\".repeat(100_000));
+    let kept = vt.take_resume_reports().len();
+    assert!(
+        kept * std::mem::size_of::<Vec<u8>>() <= 64 * 1024,
+        "{kept} kept"
+    );
+}
+
 fn text() -> impl Strategy<Value = Vec<u8>> {
     prop::collection::vec(
         prop_oneof![4 => 0x20u8..0x7f, 1 => Just(b'\n'), 1 => Just(0x1b)],

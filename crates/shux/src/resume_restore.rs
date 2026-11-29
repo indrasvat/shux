@@ -211,32 +211,28 @@ pub(crate) async fn hand_off(
     io: Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let outcome = type_line(pane, &plan, &io, &cancel).await;
+    let typed = type_line(pane, &plan, &io, &cancel).await;
     // Automation stays held until the resumed program is seen running (or
     // the shell is back): a launcher still starting it is neither.
-    let shell_back = outcome.is_ok() && !adopt_when_running(pane, &plan.argv, &io, &cancel).await;
+    let seen = match typed {
+        Ok(()) => adopt_when_running(pane, &plan.argv, &io, &cancel).await,
+        Err(_) => Ok(()),
+    };
     let mut state = io.lock().await;
     let program = plan.argv[0].clone();
-    if shell_back {
-        // The helper said why on screen, above the shell's prompt.
-        let why = "the shell was back before the program was seen running".to_string();
-        state
-            .restore_outcomes
-            .insert(pane, Outcome::refused(program, why));
-        state.end_handoff(pane);
-        return;
-    }
-    if let Err(why) = &outcome {
-        tracing::warn!(%pane, program, "resume: not handed off: {why}");
-        state.pending_notices.remove(&pane);
-        if let Some(vt) = state.vts.get_mut(&pane) {
-            let line = format!("\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n");
-            vt.process(line.as_bytes());
+    let outcome = match (typed, seen) {
+        (Err(why), _) => {
+            tracing::warn!(%pane, program, "resume: not handed off: {why}");
+            state.pending_notices.remove(&pane);
+            if let Some(vt) = state.vts.get_mut(&pane) {
+                let line = format!("\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n");
+                vt.process(line.as_bytes());
+            }
+            Outcome::refused(program, why)
         }
-    }
-    let outcome = match outcome {
-        Ok(()) => Outcome::resumed(program),
-        Err(why) => Outcome::refused(program, why),
+        // Nothing drawn: a live shell or program owns the screen now.
+        (Ok(()), Err(why)) => Outcome::refused(program, why),
+        (Ok(()), Ok(())) => Outcome::resumed(program),
     };
     state.restore_outcomes.insert(pane, outcome);
     state.end_handoff(pane);
@@ -271,16 +267,16 @@ impl Outcome {
 }
 
 /// Once the pane's foreground program is the one just resumed, record it as
-/// the pane's program to resume. A shell back at its prompt means the exec
-/// failed: nothing is recorded, so it is not tried again, and this returns
-/// false.
+/// the pane's program to resume. `Err` says why it was not seen running: a
+/// shell back at its prompt (the exec failed; nothing is recorded, so it is
+/// not tried again), or neither within the patience automation waits.
 async fn adopt_when_running(
     pane: PaneId,
     command: &[String],
     io: &Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
     cancel: &tokio_util::sync::CancellationToken,
-) -> bool {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + HANDOFF_PATIENCE;
     let mut wake = io.lock().await.boundaries_moved.subscribe();
     let program = Path::new(&command[0])
         .file_name()
@@ -289,7 +285,7 @@ async fn adopt_when_running(
         {
             let mut state = io.lock().await;
             let Some(front) = state.front(pane, true) else {
-                return true;
+                return Err("pane_gone: the pane closed while it started".into());
             };
             // The program first: one that is the pane's first process reads in
             // raw mode, as a shell at its prompt does.
@@ -305,18 +301,24 @@ async fn adopt_when_running(
                 if let Some(record) = adopted {
                     crate::program_resume::save(&state.persist, pane, Some(record));
                 }
-                return true;
+                return Ok(());
             }
             if crate::run_framing::ready_for_a_line(&front) {
-                return false;
+                return Err("not_started: the shell was back before the program ran".into());
             }
         }
         let next =
             (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
         let _ = tokio::time::timeout_at(next, wake.changed()).await;
     }
+    if cancel.is_cancelled() {
+        return Err("stopping: the daemon stopped while it started".into());
+    }
     // Still starting, or a launcher that runs it under another name.
-    true
+    Err(format!(
+        "unconfirmed: not seen running within {} s",
+        HANDOFF_PATIENCE.as_secs()
+    ))
 }
 
 async fn type_line(

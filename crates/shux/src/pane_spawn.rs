@@ -1320,6 +1320,7 @@ async fn spawn_pane_pty_unshared(
             vt.process(notice.as_bytes());
         }
         state.persist.note_process(pane_id, pid);
+        state.resumed_leaders.remove(&pane_id);
         match token {
             Some(token) => {
                 state

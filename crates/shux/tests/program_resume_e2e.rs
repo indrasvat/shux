@@ -445,6 +445,18 @@ fn a_first_process_agent_comes_back_as_the_pane_and_again() {
     shux_testkit::wait_until("the resumed program to be recorded", || {
         resume(&env, &p2)["trusted"] == true && saved(&env).contains(ID)
     });
+    // The pane's program is the agent, not a shell: `pane run` types nothing.
+    let out = env
+        .shux()
+        .args(["--format", "json", "pane", "run", "-s", "rp", "-p", &p2])
+        .args(["--timeout", "20s", "-c", "true"])
+        .output()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&out.stdout).expect("a JSON reply");
+    assert_eq!(
+        refused["error"]["data"]["reason"], "not_a_shell",
+        "{refused}"
+    );
     kill_daemon(&env);
     pane(&env, "rp");
     shux_testkit::wait_until("a second resume", || stub_runs(&env).len() == 2);

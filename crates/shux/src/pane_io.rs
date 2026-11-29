@@ -237,6 +237,10 @@ pub struct PaneIoState {
     /// How the last restore went for each pane whose program it could have
     /// resumed: kept for `pane status`, where no shell redraw can erase it.
     pub(crate) restore_outcomes: HashMap<shux_core::model::PaneId, crate::resume_restore::Outcome>,
+    /// Panes a restore started with their program as the first process: the
+    /// pane's recorded command is empty (a shell), but its leader is not one.
+    /// Cleared when the pane's PTY is replaced.
+    pub(crate) resumed_leaders: std::collections::HashSet<shux_core::model::PaneId>,
 }
 
 /// A generation counter every attach render loop watches. A bump wakes every
@@ -317,6 +321,7 @@ impl PaneIoState {
             handoffs: Default::default(),
             handoff_ended: tokio::sync::watch::Sender::new(0),
             restore_outcomes: HashMap::new(),
+            resumed_leaders: Default::default(),
         }
     }
 
@@ -510,7 +515,7 @@ impl PaneIoState {
             no_line_editor: vt.prompt_editor() == Some(shux_vt::LineEditor::None),
             full_screen: vt.is_alternate_screen(),
             // `env … bash`, `bash -c 'exec bash'`: the argv hides the shell.
-            pane_is_shell: pane_is_shell
+            pane_is_shell: (pane_is_shell && !self.resumed_leaders.contains(&pane_id))
                 || program.is_some_and(|p| crate::run_framing::group_is_a_shell(p.group)),
         })
     }
@@ -726,6 +731,7 @@ impl PaneIoState {
                 self.resume.remove(pane_id);
                 self.end_handoff(*pane_id);
                 self.restore_outcomes.remove(pane_id);
+                self.resumed_leaders.remove(pane_id);
             }
         }
         (self.render_pulse.clone(), done)

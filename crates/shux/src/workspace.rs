@@ -923,7 +923,12 @@ async fn decide_resume(
         );
     }
     let (cfg, loaded) = crate::pane_spawn::daemon_resume_policy();
-    let plan = crate::resume_restore::plan(&record, &cfg, loaded).and_then(|plan| {
+    // It resolves directories on disk.
+    let planned =
+        tokio::task::spawn_blocking(move || crate::resume_restore::plan(&record, &cfg, loaded))
+            .await
+            .unwrap_or_else(|e| Err(format!("plan_failed: {e}")));
+    let plan = planned.and_then(|plan| {
         // The handoff needs a line editor at the prompt; anything else would
         // hold automation back for nothing.
         let shell = crate::pane_spawn::default_shell_name();
@@ -1037,6 +1042,7 @@ async fn restore_one(
                         let resumed = crate::resume_restore::Outcome::resumed(plan.argv[0].clone());
                         let mut state = io.lock().await;
                         state.restore_outcomes.insert(pane, resumed);
+                        state.resumed_leaders.insert(pane);
                         // The pane's leader is the program just spawned: recorded
                         // now, not once it shows the agent's name.
                         let now = std::time::SystemTime::now()

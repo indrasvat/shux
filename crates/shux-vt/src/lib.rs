@@ -137,7 +137,9 @@ pub struct VirtualTerminal {
     status_scanner: program_status::OscStatusScanner,
     /// OSC 7577 report bodies, as received, not yet taken by the pane's
     /// owner. The VT never interprets them: verifying needs the pane's token.
-    resume_reports: Vec<Vec<u8>>,
+    resume_reports: std::collections::VecDeque<Vec<u8>>,
+    /// What `resume_reports` costs to hold: each body plus its `Vec`.
+    resume_held: usize,
     commands: commands::CommandBoundaries,
     /// The absolute row the last prompt started on.
     prompt_row: Option<u64>,
@@ -333,7 +335,8 @@ impl VirtualTerminal {
             apc_scanner: graphics::apc::ApcScanner::default(),
             apc_cut_slicing: true,
             status_scanner: program_status::OscStatusScanner::default(),
-            resume_reports: Vec::new(),
+            resume_reports: std::collections::VecDeque::new(),
+            resume_held: 0,
             commands: commands::CommandBoundaries::default(),
             prompt_row: None,
             program_status: None,
@@ -781,7 +784,8 @@ impl VirtualTerminal {
 
     /// OSC 7577 report bodies received since the last call, in stream order.
     pub fn take_resume_reports(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.resume_reports)
+        self.resume_held = 0;
+        std::mem::take(&mut self.resume_reports).into()
     }
 
     /// The text-free view the daemon forwards to the session graph. Every
@@ -1089,10 +1093,15 @@ impl VirtualTerminal {
         // Resume reports never slice: they change nothing vte sees.
         status_cuts.retain_mut(|c| match &mut c.action {
             program_status::CutAction::Resume { raw } => {
-                self.resume_reports.push(std::mem::take(raw));
-                let mut held: usize = self.resume_reports.iter().map(Vec::len).sum();
-                while held > MAX_PENDING_RESUME_BYTES {
-                    held -= self.resume_reports.remove(0).len();
+                let cost = |r: &Vec<u8>| r.len() + std::mem::size_of::<Vec<u8>>();
+                let report = std::mem::take(raw);
+                self.resume_held += cost(&report);
+                self.resume_reports.push_back(report);
+                while self.resume_held > MAX_PENDING_RESUME_BYTES {
+                    let Some(oldest) = self.resume_reports.pop_front() else {
+                        break;
+                    };
+                    self.resume_held -= cost(&oldest);
                 }
                 false
             }
