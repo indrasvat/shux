@@ -1313,16 +1313,16 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
     <h2 class="measure"><code>kill -9</code> the daemon.<br>Your agents don't lose the thread.</h2>
     <p class="lede" style="margin-top:var(--s-3)">
       A crash, a reboot, a forced upgrade, a <code style="white-space:nowrap">kill -9</code>:
-      the next <b>shux</b> command starts a new daemon, and it brings back
-      every session, window and pane, each in its last directory. A pane that
-      was running <b>Claude Code, Codex, Grok or agy</b> with its hook
-      installed comes back running it, in the same conversation. Nothing to
-      retype, no session id to find.
+      the next <b>shux</b> command that needs a daemon starts one, and it
+      brings back every session, window and pane, each in its last directory
+      if that still exists. Once its hook is installed, a pane that was
+      running <b>Claude Code, Codex, Grok or agy</b> can come back running it,
+      in the same conversation. Nothing to retype, no session id to find.
     </p>
 
     <ol class="rs-line" aria-label="What happens, in order">
       <li><span class="t">claude answers</span><span class="d">Its session-start hook told shux how to resume it.</span></li>
-      <li class="down"><span class="t">kill -9 &lt;daemon&gt;</span><span class="d">The daemon is gone. The programs it left are stopped by the next one.</span></li>
+      <li class="down"><span class="t">kill -9 &lt;daemon&gt;</span><span class="d">The daemon is gone. The next one stops what it can prove it left running.</span></li>
       <li><span class="t">shux session attach work</span><span class="d">A new daemon starts and restores the workspace.</span></li>
       <li class="back"><span class="t">claude --resume c0618e76…</span><span class="d">Same conversation, rebuilt from the flags it was started with.</span></li>
     </ol>
@@ -1346,18 +1346,18 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
 
     <div class="rs-grid">
       <pre><code><span style="color:var(--code-comment)"># once per agent: adds its session-start hook, nothing else</span>
-<span style="color:var(--accent)">$ shux resume install claude</span>      <span style="color:var(--code-comment)"># codex · grok · agy</span>
+<span style="color:var(--rs-accent)">$ shux resume install claude</span>      <span style="color:var(--code-comment)"># codex · grok · agy</span>
 <span class="ok">✓</span> Installed the claude resume hook in ~/.claude/settings.json
 
 <span style="color:var(--code-comment)"># after a restart: did it come back, and if not, why</span>
-<span style="color:var(--accent)">$ shux pane status -p 9635316a --format json \
+<span style="color:var(--rs-accent)">$ shux pane status -p 9635316a --format json \
     | jq -c .result.last_restore</span>
 {"program":"claude","reason":null,"resumed":true}</code></pre>
       <ul class="rs-facts">
-        <li><span class="glyph">↻</span><span><b>Rebuilt, never replayed.</b> The report gives only the conversation id. The command is rebuilt from the flags the agent was really started with, read from the OS, through a rule per agent.</span></li>
+        <li><span class="glyph">↻</span><span><b>Rebuilt, never replayed.</b> The agent's report adds only its conversation id to the command. The rest is rebuilt from the flags the agent was really started with, read from the OS, through a rule per agent.</span></li>
         <li><span class="glyph">1×</span><span><b>Once.</b> A resume's record is used up before it launches, so one that fails is never tried again.</span></li>
-        <li><span class="glyph">?</span><span><b>Says why not.</b> A pane that isn't resumed gets your shell, and <code>last_restore</code> keeps the reason.</span></li>
-        <li><span class="glyph">◌</span><span><b>Fails closed.</b> A report must carry that pane's key and name a live process of yours in that pane. A config that fails to load resumes no agent.</span></li>
+        <li><span class="glyph">?</span><span><b>Says why not.</b> A pane whose agent isn't resumed gets your shell, and <code>last_restore</code> keeps the reason.</span></li>
+        <li><span class="glyph">◌</span><span><b>Fails closed.</b> A report must be signed with that pane's key and name a live process of yours in that pane. A config that fails to load resumes no agent.</span></li>
       </ul>
     </div>
 
