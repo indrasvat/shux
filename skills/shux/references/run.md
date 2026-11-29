@@ -51,7 +51,7 @@ running) are waited out first, up to `--timeout`:
 - **Keep waiting, don't re-run.** After `timed_out` with `boundaries: osc133`,
   wait for the same command's end with its output. `as_of` is a sequence
   stamp (not a time) read just before the line was typed:
-  `shux --format json pane wait-command "$P" --after "$(jq .as_of <<<"$R")" --timeout 1h --output`
+  `shux --format json pane wait-command -p "$P" --after "$(jq .as_of <<<"$R")" --timeout 1h --output`
   The `pane run` result is frozen at its timeout (`pane command-status` keeps
   returning it); only `wait-command` reports the command's own end. Its
   answer is under `.result` and says `outcome` where `pane run` says `state`:
@@ -108,7 +108,7 @@ The wait counts a report even if the record moves on at once (`done`, then
 read the floor, send the command, and pass it: only a newer report counts.
 
 ```bash
-AS_OF=$(shux --format json pane status "$P" | jq .result.as_of)
+AS_OF=$(shux --format json pane status -p "$P" | jq .result.as_of)
 # ...send the command as above...
-shux pane wait-status "$P" --id deploy-7 --after "$AS_OF" --state done,error
+shux pane wait-status -p "$P" --id deploy-7 --after "$AS_OF" --state done,error
 ```

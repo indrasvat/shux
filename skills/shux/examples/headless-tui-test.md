@@ -83,8 +83,8 @@ to open. To see what was actually captured, render the same command:
 ```bash
 RUN=$(shux --format json lens run --size 100x30 -- myapp --fixtures tests/fixtures)
 PANE=$(echo "$RUN" | jq -r .result.pane_id)
-shux pane wait-settled "$PANE" --quiet 300ms
-shux pane glance "$PANE" --png baseline-preview.png     # <- open this
+shux pane wait-settled -p "$PANE" --quiet 300ms
+shux pane glance -p "$PANE" --png baseline-preview.png     # <- open this
 shux session kill "$(echo "$RUN" | jq -r .result.session_id)"
 
 git add goldens/ myapp.toml && git commit -m "test: gate myapp rendering"

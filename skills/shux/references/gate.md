@@ -154,8 +154,8 @@ To eyeball what a fresh baseline actually captured, render the same command inst
 ```bash
 RUN=$(shux --format json lens run --size 96x26 -- <your command>)
 PANE=$(echo "$RUN" | jq -r .result.pane_id)
-shux pane wait-settled "$PANE" --quiet 300ms
-shux pane glance "$PANE" --png baseline-preview.png
+shux pane wait-settled -p "$PANE" --quiet 300ms
+shux pane glance -p "$PANE" --png baseline-preview.png
 shux session kill "$(echo "$RUN" | jq -r .result.session_id)"
 ```
 
