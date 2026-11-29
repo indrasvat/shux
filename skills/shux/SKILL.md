@@ -183,8 +183,8 @@ Enter. Output eviction, `no_integration`, shell states:
 Every wait and `pane run` take `--timeout` as a duration: write the unit (`30s`, `10m`,
 `1h`), because a bare number is milliseconds on the waits and seconds on `pane run`.
 `pane run`, `wait-command`, `wait-status` and `wait-for` take at most an hour,
-`wait-settled` 600s, and a longer one is refused, never shortened. For a longer run, wait
-again with the same `--after`. `wait-exit` takes any timeout, or none.
+`wait-settled` 600s, and a longer one is refused, never shortened. For a longer command,
+run `wait-command` again with the same `--after`. `wait-exit` takes any timeout, or none.
 
 **Which route when:**
 

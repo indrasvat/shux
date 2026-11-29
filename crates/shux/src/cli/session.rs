@@ -355,11 +355,7 @@ pub async fn handle_wait_for(
                     session: Some(s.to_string()),
                     window: window.map(str::to_string),
                 };
-                super::program_status::or_exit(
-                    super::resolve::resolve_pane_target(stream, &target).await,
-                    "wait-for",
-                    format,
-                )?
+                super::program_status::target_pane(stream, &target, "wait-for", format).await
             }
             None => p.to_string(),
         };

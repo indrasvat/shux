@@ -503,6 +503,7 @@ fn help_names_the_json_paths_the_output_carries() {
             "echo shape-run",
         ],
     );
+    let before_async = as_of(&env, &sh);
     let started = run(
         Some("--async"),
         &[
@@ -512,7 +513,23 @@ fn help_names_the_json_paths_the_output_carries() {
     assert_eq!(started["state"], "running", "{started}");
     run(None, &["pane", "status", "-p", &sh]);
 
-    // The async run above must end before the shell takes another line.
+    // The async run must end before the floor for the typed command is read.
+    let waited = env.run(&[
+        "pane",
+        "wait-command",
+        "-p",
+        &sh,
+        "--after",
+        &before_async,
+        "--timeout",
+        "1m",
+    ]);
+    assert_eq!(
+        exit(&waited),
+        0,
+        "{}",
+        String::from_utf8_lossy(&waited.stderr)
+    );
     let after = as_of(&env, &sh);
     type_line(&env, "sh", &sh, "echo shape-typed");
     let cmd = run(
@@ -551,6 +568,11 @@ fn help_names_the_json_paths_the_output_carries() {
         ],
     );
     // `--output` and `--id` only add fields: one run covers both.
+    let typed = cmd["result"]["stdout"].as_str().unwrap_or_default();
+    assert!(
+        typed.contains("shape-typed"),
+        "waited for another command: {cmd}"
+    );
     runs.push(("pane wait-command".into(), None, cmd));
     runs.push(("pane wait-status".into(), None, status));
 

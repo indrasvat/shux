@@ -1909,7 +1909,7 @@ pub enum PaneCommand {
         #[arg(short, long)]
         session: Option<String>,
         /// Window number (from 1, as `window list` and the status bar show it), name, or id (full UUID or short form).
-        #[arg(short, long)]
+        #[arg(short, long, requires = "session")]
         window: Option<String>,
         /// Explicit pane id — full UUID or short form. REQUIRED for multi-pane workspaces
         /// — the active pane is rarely the one you want to wait on.

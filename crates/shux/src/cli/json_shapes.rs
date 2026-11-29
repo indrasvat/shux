@@ -99,7 +99,7 @@ Output (--format json):
   .result.pane_id
   .result.exit_code           its own code (`completed` only; null: unknown)
   .result.started             `completed` only: --after for the next command
-  .result.stdout (--output)   what it wrote (null with evicted: true)
+  .result.stdout (--output)   `completed`: what it wrote (null if evicted)
 A timeout gives .result.no_integration: true if the shell never reported.";
 
 pub const WAIT_EXIT: &str = "\
