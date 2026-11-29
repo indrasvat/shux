@@ -98,7 +98,13 @@ pub async fn resolve_session_id(
     if let Ok(parsed) = uuid::Uuid::parse_str(session_name) {
         return resolve_uuid_shaped_session(stream, session_name, parsed).await;
     }
-    let result = rpc_call(stream, "session.list", serde_json::json!({})).await?;
+    // Scratch too, as the id and prefix paths: an exact name is still exact.
+    let result = rpc_call(
+        stream,
+        "session.list",
+        serde_json::json!({ "include_scratch": true }),
+    )
+    .await?;
     let sessions = result
         .get("sessions")
         .and_then(|v| v.as_array())
@@ -720,10 +726,10 @@ mod tests {
         let resolved = resolve_session_id(&mut client, "abcd1234").await.unwrap();
         assert_eq!(resolved, real);
         let requests = finish_rpc_script(client, task, requests).await;
-        // Name lookup first (default visibility), then the prefix pass with
-        // scratch included — visibility is not authorization.
+        // Name lookup first, then the prefix pass; both see scratch sessions —
+        // visibility is not authorization.
         assert_eq!(requests[0]["method"], "session.list");
-        assert!(requests[0]["params"].get("include_scratch").is_none());
+        assert_eq!(requests[0]["params"]["include_scratch"], true);
         assert_eq!(requests[1]["params"]["include_scratch"], true);
     }
 

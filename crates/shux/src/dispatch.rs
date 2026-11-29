@@ -567,6 +567,9 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
                     PaneCommand::WaitCommand { .. } => {
                         cli::wait_unreachable("wait-command", e.into(), args.format)
                     }
+                    PaneCommand::WaitSettled { .. } => {
+                        cli::wait_unreachable("wait-settled", e.into(), args.format)
+                    }
                     PaneCommand::Run { .. } => {
                         cli::wait_unreachable("pane run", e.into(), args.format)
                     }

@@ -204,6 +204,75 @@ fn a_refused_target_starts_no_daemon() {
     assert!(!pidfile.exists(), "a refused command started a daemon");
 }
 
+/// A `lens run` scratch session is named by its name as well as its id, as
+/// before `-s` was checked against `-p`.
+#[test]
+fn a_scratch_session_is_found_by_name() {
+    let mut env = Env::new(80, 24);
+    let run: Value =
+        serde_json::from_str(&env.ok(&["--format", "json", "lens", "run", "--", "sleep", "900"]))
+            .expect("json");
+    let sid = run["result"]["session_id"].as_str().expect("session_id");
+    let pane = run["result"]["pane_id"].as_str().expect("pane_id");
+    let list: Value = serde_json::from_str(&env.ok(&[
+        "--format",
+        "json",
+        "session",
+        "list",
+        "--include-scratch",
+    ]))
+    .expect("json");
+    let name = list["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .and_then(|s| s["name"].as_str())
+        .expect("scratch name")
+        .to_string();
+    env.owns(&name);
+    for verb in [&["status"][..], &["wait-exit", "--timeout", "0"]] {
+        let args = [
+            &["--format", "json", "pane", verb[0], "-s", &name, "-p", pane],
+            &verb[1..],
+        ]
+        .concat();
+        let out = env.run(&args);
+        assert_ne!(
+            exit(&out),
+            2,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(json_of(&out)["result"]["pane_id"], pane, "{args:?}");
+    }
+}
+
+/// A daemon that cannot be reached is exit 3 on every wait, never 1, which
+/// is each wait's timeout.
+#[test]
+fn an_unreachable_daemon_is_not_a_timeout() {
+    let env = Env::new(80, 24);
+    for wait in ["wait-settled", "wait-exit", "wait-command"] {
+        let out = env.run(&[
+            "--socket",
+            "/dev/null/shux.sock",
+            "pane",
+            wait,
+            "-p",
+            "ffffffff",
+            "--timeout",
+            "1s",
+        ]);
+        assert_eq!(
+            exit(&out),
+            3,
+            "{wait}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 // ── one timeout format ───────────────────────────────────────────────────────
 
 /// `wait-for` takes `--timeout <duration>` like every other wait, and the
