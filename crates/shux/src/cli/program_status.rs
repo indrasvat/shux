@@ -157,6 +157,20 @@ pub(super) fn or_exit<T>(
     }
 }
 
+/// The pane `target` names, or the verb's usage error (exit 2).
+pub async fn target_pane(
+    stream: &mut tokio::net::UnixStream,
+    target: &super::args::PaneTarget,
+    verb: &str,
+    format: OutputFormat,
+) -> anyhow::Result<String> {
+    or_exit(
+        super::resolve::resolve_pane_target(stream, target).await,
+        verb,
+        format,
+    )
+}
+
 /// `pane.wait_status`'s params: `match`, `id` and `after` only when given.
 fn wait_status_params(pane: &str, states: &[&String], wait: &StatusWait<'_>) -> serde_json::Value {
     let mut params = serde_json::json!({

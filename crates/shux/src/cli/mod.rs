@@ -10,6 +10,7 @@ pub mod client;
 pub mod config;
 pub mod events;
 pub mod help;
+pub mod json_shapes;
 pub mod lens;
 pub mod pane;
 pub mod plugin;

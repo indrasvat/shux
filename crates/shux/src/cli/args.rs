@@ -4,6 +4,7 @@
 //! a change to an argument's shape cannot quietly change what it does.
 
 use super::help::*;
+use super::json_shapes as shapes;
 
 use std::path::PathBuf;
 
@@ -272,6 +273,7 @@ pub enum RpcCommand {
 #[derive(Subcommand, Debug)]
 pub enum SessionCommand {
     /// Create a new session.
+    #[command(after_help = shapes::SESSION_CREATE)]
     Create {
         /// Session name as a positional argument. Equivalent to `-s NAME`.
         #[arg(value_name = "NAME")]
@@ -321,7 +323,7 @@ pub enum SessionCommand {
     },
 
     /// List sessions.
-    #[command(alias = "ls")]
+    #[command(alias = "ls", after_help = shapes::SESSION_LIST)]
     List {
         /// Reveal scratch sessions (lens PRD §8, LENS-R-041). Omitted by
         /// default; entries are flagged `scratch: true` when this is set.
@@ -813,7 +815,7 @@ pub enum PluginCommand {
 #[derive(Subcommand, Debug)]
 pub enum WindowCommand {
     /// List windows in a session
-    #[command(alias = "ls")]
+    #[command(alias = "ls", after_help = shapes::WINDOW_LIST)]
     List {
         /// Session name or id (full UUID, or the short form `session list` prints)
         #[arg(short, long)]
@@ -821,6 +823,7 @@ pub enum WindowCommand {
     },
 
     /// Create a new window in a session. Mirrors `window.create` RPC.
+    #[command(after_help = shapes::WINDOW_CREATE)]
     Create {
         /// Session name or id (full UUID, or the short form `session list` prints)
         #[arg(short, long)]
@@ -1101,10 +1104,31 @@ pub fn parse_mask_rect(s: &str) -> Result<(u16, u16, u16), String> {
     Ok((row, col, width))
 }
 
+/// The pane a verb acts on: `-p PANE` as on every pane verb, or the older
+/// positional `PANE`; `-s` (and `-w`) alone means that window's active pane.
+#[derive(clap::Args, Debug, Clone)]
+pub struct PaneTarget {
+    /// Pane id, positionally (same as `-p`)
+    #[arg(value_name = "PANE")]
+    pub positional: Option<String>,
+
+    /// Pane id — full UUID or a unique prefix, such as the short form `pane list` prints
+    #[arg(short, long = "pane", value_name = "PANE")]
+    pub pane: Option<String>,
+
+    /// Session name or id; with `-p`, the pane must be in it. Alone: its active pane
+    #[arg(short, long)]
+    pub session: Option<String>,
+
+    /// Window number, name or id in `--session`; default: the active window
+    #[arg(short, long, requires = "session")]
+    pub window: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum PaneCommand {
     /// List panes in a window
-    #[command(alias = "ls")]
+    #[command(alias = "ls", after_help = shapes::PANE_LIST)]
     List {
         /// Session name or id (full UUID, or the short form `session list` prints)
         #[arg(short, long)]
@@ -1116,6 +1140,7 @@ pub enum PaneCommand {
     },
 
     /// Split a pane
+    #[command(after_help = shapes::PANE_SPLIT)]
     Split {
         /// Session name or id (full UUID, or the short form `session list` prints)
         #[arg(short, long)]
@@ -1130,7 +1155,8 @@ pub enum PaneCommand {
         #[arg(short, long)]
         pane: Option<String>,
 
-        /// Split direction: vertical, horizontal, or auto
+        /// Split direction: vertical (the new pane beside this one),
+        /// horizontal (below it), or auto
         #[arg(short, long)]
         direction: Option<String>,
 
@@ -1442,6 +1468,7 @@ pub enum PaneCommand {
     /// 1 timeout, 2 bad arguments or no such pane or session, 3 anything
     /// else: refused, not run, cancelled, the pane went away, or the daemon
     /// did. With `--async`, 0 once it is typed.
+    #[command(after_help = shapes::PANE_RUN)]
     Run {
         /// Session name or id (full UUID, or the short form `session list` prints)
         #[arg(short, long)]
@@ -1476,7 +1503,7 @@ pub enum PaneCommand {
 
         /// Timeout: whole seconds (`60`), or a duration in whole seconds
         /// (`60s`, `2m`, `1h`); at most 1h. Default 30s.
-        #[arg(long, default_value = "30", value_parser = parse_run_timeout_secs)]
+        #[arg(long, value_name = "DURATION", default_value = "30", value_parser = parse_run_timeout_secs)]
         timeout: u64,
 
         /// Run asynchronously (return command ID immediately)
@@ -1513,6 +1540,7 @@ pub enum PaneCommand {
     },
 
     /// Capture the current text content of a pane
+    #[command(after_help = shapes::PANE_CAPTURE)]
     Capture {
         /// Session name or id (full UUID, or the short form `session list` prints)
         #[arg(short, long)]
@@ -1566,10 +1594,8 @@ pub enum PaneCommand {
     /// PNG bytes are never printed to stdout: use `--png <path>` to save
     /// them, or `--format json` for base64 inside the RPC result.
     Glance {
-        /// Pane id — full UUID, or any unambiguous prefix of one such as
-        /// the 8-character short form `pane list` prints.
-        #[arg(value_name = "PANE")]
-        pane: String,
+        #[command(flatten)]
+        target: PaneTarget,
 
         /// Write the rendered PNG to this path. Conflicts with
         /// `--text-only` (which disables PNG rendering entirely) — clap
@@ -1614,13 +1640,10 @@ pub enum PaneCommand {
     /// means "quiet for --quiet", NOT "process finished": for slow-dripping
     /// output whose gaps exceed --quiet, pair this with `pane wait-for`
     /// (sentinel text). Exit 0 settled, exit 1 timeout.
-    #[command(name = "wait-settled")]
+    #[command(name = "wait-settled", after_help = shapes::WAIT_SETTLED)]
     WaitSettled {
-        /// Pane id — full UUID or any unambiguous prefix, such as the
-        /// 8-character short form `pane list` prints (mirrors the RPC
-        /// `pane_id`).
-        #[arg(value_name = "PANE")]
-        pane: String,
+        #[command(flatten)]
+        target: PaneTarget,
 
         /// Quiet window: settle once the pane has had this much silence.
         /// Human duration (`300ms`, `2s`); normalizes to ms. Range
@@ -1628,9 +1651,9 @@ pub enum PaneCommand {
         #[arg(long, default_value = "300ms", value_parser = parse_duration_ms)]
         quiet: u64,
 
-        /// Overall deadline. Human duration (`10s`, `2s`); normalizes to
-        /// ms. Range [quiet, 600s] — out of range → INVALID_PARAMS (exit 2).
-        #[arg(long, default_value = "10s", value_parser = parse_duration_ms)]
+        /// Deadline (`500ms`, `10s`, `2m`; a bare number is milliseconds);
+        /// from --quiet to 600s, else exit 2.
+        #[arg(long, value_name = "DURATION", default_value = "10s", value_parser = parse_duration_ms)]
         timeout: u64,
 
         /// Frame-content HOLD (task 083): settle once the presented frame has
@@ -1660,11 +1683,10 @@ pub enum PaneCommand {
     /// Show what a pane's programs report about themselves over OSC 7501
     /// (Claude Code, Codex, ...): the most urgent state, then every record
     /// with its title and message. Mirrors `pane.status`.
+    #[command(after_help = shapes::PANE_STATUS)]
     Status {
-        /// Pane id — full UUID or any unambiguous prefix, such as the
-        /// 8-character short form `pane list` prints.
-        #[arg(value_name = "PANE")]
-        pane: String,
+        #[command(flatten)]
+        target: PaneTarget,
     },
 
     /// Block until a pane's program status reaches one of the given states,
@@ -1678,11 +1700,10 @@ pub enum PaneCommand {
     /// Read `.result.as_of` from `shux --format json pane status` once the
     /// previous command with that id has finished, then pass
     /// `--after AS_OF` so only a newer report counts.
-    #[command(name = "wait-status")]
+    #[command(name = "wait-status", after_help = shapes::WAIT_STATUS)]
     WaitStatus {
-        /// Pane id — full UUID or any unambiguous prefix.
-        #[arg(value_name = "PANE")]
-        pane: String,
+        #[command(flatten)]
+        target: PaneTarget,
 
         /// States to wait for: idle, working, done, blocked, error.
         /// Comma-separated or repeated.
@@ -1703,9 +1724,9 @@ pub enum PaneCommand {
         #[arg(long, value_name = "AS_OF", requires = "id")]
         after: Option<u64>,
 
-        /// Deadline. Human duration (`30s`, `10m`); at most 1h, and a
-        /// longer one is refused.
-        #[arg(long, default_value = "30s", value_parser = parse_duration_ms)]
+        /// Deadline (`500ms`, `30s`, `10m`; a bare number is milliseconds); at
+        /// most 1h, and a longer one is refused.
+        #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = parse_duration_ms)]
         timeout: u64,
     },
 
@@ -1731,20 +1752,19 @@ pub enum PaneCommand {
     /// The boundaries travel in the pane's own output, so output that prints
     /// an OSC 133 sequence is read as one: trust `exit_code` as far as you
     /// trust what the pane prints.
-    #[command(name = "wait-command")]
+    #[command(name = "wait-command", after_help = shapes::WAIT_COMMAND)]
     WaitCommand {
-        /// Pane id — full UUID or a unique prefix of 4 or more characters.
-        #[arg(value_name = "PANE")]
-        pane: String,
+        #[command(flatten)]
+        target: PaneTarget,
 
         /// Floor: `as_of` from `pane status`, or a previous `started`.
         /// Default: now, which misses a command already sent.
         #[arg(long, value_name = "AS_OF")]
         after: Option<u64>,
 
-        /// Deadline. Human duration (`30s`, `10m`); at most 1h, and a
-        /// longer one is refused.
-        #[arg(long, default_value = "30s", value_parser = parse_duration_ms)]
+        /// Deadline (`500ms`, `30s`, `10m`; a bare number is milliseconds); at
+        /// most 1h, and a longer one is refused.
+        #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = parse_duration_ms)]
         timeout: u64,
 
         /// Also return what the command wrote, as `stdout`.
@@ -1759,15 +1779,14 @@ pub enum PaneCommand {
     /// running), 2 bad arguments or no such pane, 3 the daemon went away, the
     /// pane never ran a program, or its exit could not be observed, 4 the pane
     /// was killed before its program exited.
-    #[command(name = "wait-exit")]
+    #[command(name = "wait-exit", after_help = shapes::WAIT_EXIT)]
     WaitExit {
-        /// Pane id — full UUID or a unique prefix of 4 or more characters.
-        #[arg(value_name = "PANE")]
-        pane: String,
+        #[command(flatten)]
+        target: PaneTarget,
 
-        /// Deadline (`30s`, `10m`, `500ms`). Omitted waits as long as the
-        /// program runs; `0` checks once.
-        #[arg(long, value_parser = parse_duration_ms)]
+        /// Deadline (`500ms`, `30s`, `10m`; a bare number is milliseconds).
+        /// Omitted waits as long as the program runs; `0` checks once.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration_ms)]
         timeout: Option<u64>,
     },
 
@@ -1777,11 +1796,8 @@ pub enum PaneCommand {
     /// (FIFO). Re-checkpointing the same revision is a no-op. Prints the
     /// keyed revision and any evicted revision.
     Checkpoint {
-        /// Pane id — full UUID or any unambiguous prefix, such as the
-        /// 8-character short form `pane list` prints (mirrors the RPC
-        /// `pane_id`).
-        #[arg(value_name = "PANE")]
-        pane: String,
+        #[command(flatten)]
+        target: PaneTarget,
     },
 
     /// Diff the pane's current visible frame against a checkpointed revision.
@@ -1790,11 +1806,8 @@ pub enum PaneCommand {
     /// any delta (diff is data, not a verdict); exit 5 on STALE_REVISION /
     /// RESIZE_INVALIDATED / PAYLOAD_TOO_LARGE (oversized heat PNG).
     Diff {
-        /// Pane id — full UUID or any unambiguous prefix, such as the
-        /// 8-character short form `pane list` prints (mirrors the RPC
-        /// `pane_id`).
-        #[arg(value_name = "PANE")]
-        pane: String,
+        #[command(flatten)]
+        target: PaneTarget,
 
         /// The checkpointed revision to diff against (from `pane checkpoint`
         /// or a `--checkpoint` glance). Mirrors the RPC `since_revision`.
@@ -1857,7 +1870,7 @@ pub enum PaneCommand {
     /// needle at all.
     ///
     /// Exit 0 matched, 1 timeout, 2 bad arguments or no such pane.
-    #[command(name = "wait-for")]
+    #[command(name = "wait-for", after_help = shapes::WAIT_FOR)]
     WaitFor {
         /// Session id-or-name. Combined with --window / --pane to
         /// resolve a pane. With session alone, targets the active pane.
@@ -1887,10 +1900,13 @@ pub enum PaneCommand {
         /// How many recent lines to capture each poll. Default 200.
         #[arg(long, default_value_t = 200)]
         lines: u64,
-        /// Total timeout in milliseconds. Default 10000, at most 3600000 (1h);
-        /// a larger value is refused.
-        #[arg(long, default_value_t = 10_000)]
-        timeout_ms: u64,
+        /// Deadline (`500ms`, `30s`, `10m`; a bare number is milliseconds); at
+        /// most 1h, and a longer one is refused.
+        #[arg(long, value_name = "DURATION", default_value = "10s", value_parser = parse_duration_ms)]
+        timeout: u64,
+        /// The deadline in milliseconds; kept for old scripts.
+        #[arg(long, hide = true, conflicts_with = "timeout")]
+        timeout_ms: Option<u64>,
         /// Poll interval in milliseconds. Default 100, from 20 to 1000; a
         /// value outside is refused.
         #[arg(long, default_value_t = 100)]
@@ -1904,10 +1920,10 @@ pub enum PaneCommand {
 pub const LENS_LOOP_RECIPE: &str = "\
 THE LENS LOOP (run \u{2192} settle \u{2192} glance \u{2192} drive \u{2192} diff):
   shux lens run -- <argv...>         spawn a command in a hidden scratch session
-  shux pane wait-settled <pane>      block until the screen stops changing
-  shux pane glance <pane>            atomic {png, text, revision} of one frame
+  shux pane wait-settled -p PANE     block until the screen stops changing
+  shux pane glance -p PANE           atomic {png, text, revision} of one frame
   shux pane send-keys -s SID -p PANE -t ...   drive the pane (keystrokes)
-  shux pane diff <pane> --since REV  prove exactly what changed, with PNG proof
+  shux pane diff -p PANE --since REV prove exactly what changed, with PNG proof
 
 `lens` is a CLI noun for exactly ONE verb (`run`) \u{2014} the other four verbs
 above are pane primitives under `shux pane \u{2026}`, not `shux lens \u{2026}`.";
