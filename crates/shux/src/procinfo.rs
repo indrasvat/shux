@@ -37,6 +37,51 @@ pub(crate) fn info(pid: u32) -> Option<ProcInfo> {
     })
 }
 
+/// The terminal `pid` runs on: its controlling terminal.
+#[cfg(target_os = "macos")]
+pub(crate) fn tty(pid: u32) -> Option<std::path::PathBuf> {
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: as in `info`.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            i32::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut bsd).cast(),
+            size,
+        )
+    };
+    if ret != size || bsd.e_tdev == u32::MAX {
+        return None;
+    }
+    // SAFETY: devname returns NULL or a NUL-terminated name in a static
+    // buffer, copied out at once; this process reads it from one thread.
+    let name = unsafe { libc::devname(bsd.e_tdev as libc::dev_t, libc::S_IFCHR) };
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: non-null, NUL-terminated (above).
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok()?;
+    Some(std::path::Path::new("/dev").join(name))
+}
+
+/// The terminal `pid` runs on: the first of its stdin, stdout and stderr
+/// that is one.
+#[cfg(target_os = "linux")]
+pub(crate) fn tty(pid: u32) -> Option<std::path::PathBuf> {
+    (0..3).find_map(|fd| {
+        let path = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+        let s = path.to_str()?;
+        (s.starts_with("/dev/pts/") || s.starts_with("/dev/tty")).then_some(path)
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn tty(_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn info(pid: u32) -> Option<ProcInfo> {
     use std::os::unix::fs::MetadataExt as _;

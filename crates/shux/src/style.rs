@@ -1377,6 +1377,12 @@ pub fn print_success(action: &str, subject: &str, id: Option<&str>) -> Printed {
     Ok(())
 }
 
+/// A dim follow-up line under a confirmation: what the user still has to do.
+pub fn print_hint(msg: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "  {}", muted(msg));
+}
+
 /// A command's output that could not be written: what it printed never
 /// arrived. Kept apart from other I/O errors so only a closed stdout, and not
 /// a daemon socket, ends the command the way a closed pipe does.

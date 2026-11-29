@@ -43,6 +43,8 @@ pub struct Rule {
     pub flags: Vec<Flag>,
     /// A first plain argument from this list means there is no session to resume.
     pub except: &'static [&'static str],
+    /// The program parses flags as Go's flag package does: `-name` is `--name`.
+    pub go_flags: bool,
 }
 
 /// Why a record is not resumed. The names match Rex's `untrusted_reason`s.
@@ -109,14 +111,21 @@ impl Rule {
                 plain_seen = true;
                 continue;
             }
+            // Go's flag package reads `-name` as `--name`.
+            let go_long = self.go_flags && !arg.starts_with("--") && arg.len() > 2;
             let (name, inline) = match arg.split_once('=') {
-                Some((name, value)) if arg.starts_with("--") => (name, Some(value)),
+                Some((name, value)) if arg.starts_with("--") || go_long => (name, Some(value)),
                 _ => (arg, None),
+            };
+            let lookup = if go_long {
+                format!("-{name}")
+            } else {
+                name.to_owned()
             };
             let flag = self
                 .flags
                 .iter()
-                .find(|f| f.names.contains(&name))
+                .find(|f| f.names.contains(&lookup.as_str()))
                 .ok_or_else(|| Untrusted::FlagNotListed(name.to_owned()))?;
             if flag.action == FlagAction::Refuse {
                 return Err(Untrusted::FlagRefused(name.to_owned()));

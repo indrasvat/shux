@@ -140,6 +140,24 @@ fn refusal(front: &Front) -> Option<Refusal> {
     }
 }
 
+/// The pane's own shell reads a fresh line now, with or without its marks:
+/// nothing else would read it, and the shell's line editor holds the terminal
+/// in raw mode (readline, zle and ble.sh all do at a prompt; a startup file
+/// asking a question reads in line mode, and is waited out).
+pub(crate) fn ready_for_a_line(front: &Front) -> bool {
+    if refusal(front).is_some() {
+        return false;
+    }
+    let Some(program) = front.program else {
+        return false;
+    };
+    match front.shell {
+        ShellState::AtPrompt => front.no_line_editor || !program.canonical,
+        ShellState::Unknown => program.leader && !program.canonical,
+        ShellState::Running | ShellState::Between => false,
+    }
+}
+
 /// Whether a pane's argv runs a shell: empty runs the user's login shell.
 pub(crate) fn runs_a_shell(argv: &[String]) -> bool {
     const SHELLS: &[&str] = &[

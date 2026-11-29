@@ -57,6 +57,10 @@ enum Msg {
         done: oneshot::Sender<()>,
     },
     RestoreFinished,
+    /// Save what the panes' extras say now; answered once it is on disk.
+    Flush {
+        done: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 struct Shared {
@@ -79,7 +83,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// This boot of the machine: a process recorded under another boot is not
 /// the process now holding its pid, whatever its start time says.
-fn boot_id() -> Option<String> {
+pub(crate) fn boot_id() -> Option<String> {
     static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BOOT.get_or_init(read_boot_id).clone()
 }
@@ -186,7 +190,29 @@ impl Persist {
                 start_token,
                 boot,
             });
-        self.update(pane, |e| e.process = process);
+        // A record belongs to the program that reported it, never to a new one.
+        self.update(pane, |e| {
+            e.process = process;
+            e.resume = None;
+        });
+    }
+
+    /// `pane`'s OSC 7577 record: set by an accepted report, cleared by a
+    /// clear, a reject or its owner's exit.
+    pub(crate) fn set_resume(&self, pane: PaneId, record: Option<shux_core::persist::PResume>) {
+        self.update(pane, |e| e.resume = record);
+    }
+
+    /// Save now, and answer once every change made before the call is on disk.
+    pub(crate) async fn flush(&self) -> Result<(), String> {
+        let Some(tx) = &self.0.tx else { return Ok(()) };
+        let (done, saved) = oneshot::channel();
+        if tx.send(Msg::Flush { done }).is_err() {
+            return Err("the workspace is no longer saved".to_owned());
+        }
+        saved
+            .await
+            .unwrap_or_else(|_| Err("the workspace writer stopped".to_owned()))
     }
 
     /// The shell `sampled` in `pane` is in `cwd`; dropped if `pane` has a
@@ -271,6 +297,8 @@ struct Writer {
     last: Option<Vec<u8>>,
     /// The version a close made durable: no older graph is saved over it.
     floor: u64,
+    /// The graph that close left, for a flush that finds the live graph older.
+    closed: Option<Arc<SessionGraphSnapshot>>,
     /// Nothing more is saved until the saved workspace can be deleted.
     poisoned: bool,
     /// The restore marker is to go; retried with every save until it does.
@@ -430,8 +458,24 @@ impl Writer {
                             Ok(()) => Ok(()),
                             Err(e) => self.forget(&e).await,
                         };
+                        if out.is_ok() && after.version >= self.floor {
+                            self.floor = after.version;
+                            self.closed = Some(after);
+                        }
+                        let _ = done.send(out);
+                    }
+                    Some(Msg::Flush { done }) => {
+                        // The newer of the live graph and the last durable
+                        // close: `write` skips one older than the floor, and
+                        // a flush must write, not skip.
+                        let live = self.state.load_full();
+                        let snap = match &self.closed {
+                            Some(closed) if live.version < closed.version => Arc::clone(closed),
+                            _ => live,
+                        };
+                        let out = self.save(&snap).await.map_err(|e| e.to_string());
                         if out.is_ok() {
-                            self.floor = self.floor.max(after.version);
+                            first_dirty = None;
                         }
                         let _ = done.send(out);
                     }
@@ -748,6 +792,7 @@ impl Boot {
             state,
             last: None,
             floor: 0,
+            closed: None,
             poisoned: false,
             clear_marker: false,
             max_bytes,
@@ -787,6 +832,17 @@ pub(crate) async fn sample_cwds(
     for (pane, sampled, cwd) in found {
         persist.note_cwd(pane, &sampled, cwd);
     }
+    // A record whose owner exited on its own resumes nothing. This runs while
+    // the daemon is up, so a program ended by its stop or crash keeps its record.
+    let mut state = io_state.lock().await;
+    let exited: Vec<PaneId> = state
+        .resume
+        .iter_mut()
+        .filter_map(|(pane, r)| r.owner_exited().map(|_| *pane))
+        .collect();
+    for pane in exited {
+        state.persist.set_resume(pane, None);
+    }
 }
 
 /// Sample on a fixed cadence, and as soon as a shell reports a command
@@ -823,27 +879,92 @@ const RESTORE_CONCURRENCY: usize = 8;
 /// Start a restored pane's shell in the first of `candidates` that works. A
 /// pane closed meanwhile is left alone; one no directory works for becomes
 /// an exited pane that says why, never a pane with no program at all.
+/// Whether a pane's recorded program may come back, decided once per restart.
+/// The record is consumed, durably, before anything is launched: a resume
+/// that fails, or crashes the daemon, is never tried again.
+async fn decide_resume(
+    persist: &Persist,
+    pane: PaneId,
+    record: shux_core::persist::PResume,
+) -> (String, Result<crate::resume_restore::Plan, String>) {
+    let program = record
+        .reported
+        .first()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .map_or_else(
+            || "the program".to_owned(),
+            |p| p.to_string_lossy().into_owned(),
+        );
+    // The old program outlived a killed daemon: end it, and resume only once
+    // it is proven gone, so the pane never runs two of it.
+    reap_orphan(&record.owner).await;
+    if still_running(&record.owner) {
+        return (
+            program,
+            Err("old_program_running: the previous one is still running".into()),
+        );
+    }
+    let (cfg, loaded) = crate::pane_spawn::daemon_resume_policy();
+    let plan = crate::resume_restore::plan(&record, &cfg, loaded);
+    if plan.is_ok() {
+        persist.set_resume(pane, None);
+        if let Err(e) = persist.flush().await {
+            return (
+                program,
+                Err(format!("save_failed: could not record the attempt: {e}")),
+            );
+        }
+    }
+    (program, plan)
+}
+
 async fn restore_one(
     pane: PaneId,
     candidates: Vec<PathBuf>,
+    resume: Option<(String, Result<crate::resume_restore::Plan, String>)>,
     io: &Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
     graph: &shux_core::graph::GraphHandle,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     let gone = || !graph.snapshot().panes.contains_key(&pane);
     let mut why = "no directory it can start in exists".to_string();
+    let (notice, mut plan) = match resume {
+        None => (NOTICE.to_string(), None),
+        Some((program, Ok(plan))) => (
+            format!("{NOTICE}\x1b[2mshux: resuming {program}\x1b[0m\r\n"),
+            Some(plan),
+        ),
+        Some((program, Err(why))) => (
+            format!("{NOTICE}\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n"),
+            None,
+        ),
+    };
+    let candidates: Vec<PathBuf> = plan
+        .as_ref()
+        .and_then(|p| p.cwd.clone())
+        .into_iter()
+        .chain(candidates)
+        .collect();
     for cwd in candidates.into_iter().filter(|c| c.is_dir()) {
         if cancel.is_cancelled() || gone() {
             return;
         }
-        io.lock()
-            .await
-            .pending_notices
-            .insert(pane, NOTICE.to_string());
+        let first = plan
+            .as_ref()
+            .filter(|p| p.first_process)
+            .map(|p| p.argv.clone());
+        {
+            let mut state = io.lock().await;
+            state.pending_notices.insert(pane, notice.clone());
+            if plan.as_ref().is_some_and(|p| !p.first_process) {
+                // Before the shell exists, so no automation reaches it first.
+                state.handoffs.insert(pane);
+            }
+        }
         let spawned = crate::pane_spawn::spawn_pane_pty(
             pane,
             cwd.clone(),
-            Vec::new(),
+            first.clone().unwrap_or_default(),
             shux_pty::handle::PtySize::default(),
             Vec::new(),
             false,
@@ -853,13 +974,29 @@ async fn restore_one(
         )
         .await;
         match spawned {
-            Ok(()) => return,
+            Ok(()) => {
+                if let Some(plan) = plan.take().filter(|p| !p.first_process) {
+                    tokio::spawn(crate::resume_restore::hand_off(
+                        pane,
+                        plan,
+                        io.clone(),
+                        cancel.clone(),
+                    ));
+                }
+                return;
+            }
+            Err(e) if first.is_some() => {
+                // The program itself would not start: the pane gets a shell.
+                tracing::warn!(%pane, "restore: the resumed program did not start: {e}");
+                plan = None;
+            }
             Err(e) => {
                 tracing::warn!(%pane, cwd = %cwd.display(), "restore: shell did not start: {e}");
                 why = crate::pane_spawn::spawn_failure_message(&e);
             }
         }
     }
+    io.lock().await.end_handoff(pane);
     if gone() {
         return;
     }
@@ -906,9 +1043,15 @@ pub(crate) async fn restore_panes(
             graph.clone(),
             cancel.clone(),
         );
+        let record = persist.extras(pane).resume;
+        let persist = persist.clone();
         spawns.spawn(async move {
             if let Ok(_slot) = slots.acquire_owned().await {
-                restore_one(pane, candidates, &io, &graph, &cancel).await;
+                let resume = match record {
+                    Some(record) => Some(decide_resume(&persist, pane, record).await),
+                    None => None,
+                };
+                restore_one(pane, candidates, resume, &io, &graph, &cancel).await;
             }
             let mut state = io.lock().await;
             state.pending_notices.remove(&pane);
@@ -1216,6 +1359,7 @@ mod tests {
         restore_one(
             gone,
             vec![dir.path().to_path_buf()],
+            None,
             &h.io,
             &h.graph,
             &tokio_util::sync::CancellationToken::new(),

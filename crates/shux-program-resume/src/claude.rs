@@ -19,6 +19,7 @@ pub fn rule() -> Rule {
         name: "claude",
         program: "claude",
         resume_flag: "--resume",
+        go_flags: false,
         except: &[
             "agents",
             "attach",

@@ -1,0 +1,455 @@
+//! Bringing a pane's program back after a restart (OSC 7577, issue #322):
+//! deciding from its record whether it may run, and handing its command to
+//! the pane's shell without building shell source from it.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use shux_core::config::ResumeConfig;
+use shux_core::model::PaneId;
+use shux_core::persist::PResume;
+
+/// How long a pane's shell may take to reach its first prompt, and automation
+/// may be held back for it.
+pub(crate) const HANDOFF_PATIENCE: Duration = Duration::from_secs(60);
+
+/// What a restart runs in a pane in place of a bare shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub(crate) program: &'static str,
+    /// Rebuilt from the rule and the launch argv; never the report's argv.
+    pub(crate) argv: Vec<String>,
+    /// Where to start it; `None` uses the pane's usual directories.
+    pub(crate) cwd: Option<PathBuf>,
+    /// The program was the pane's first process: it comes back as that.
+    pub(crate) first_process: bool,
+}
+
+/// Whether `record` may be resumed under `cfg`, and how. `Err` names why not,
+/// in Rex's `untrusted_reason` words where one fits.
+pub(crate) fn plan(record: &PResume, cfg: &ResumeConfig, loaded: bool) -> Result<Plan, String> {
+    if !loaded {
+        return Err("config_invalid: config.toml did not load, so nothing resumes".into());
+    }
+    if !cfg.programs {
+        return Err("resume_off: [resume] programs = false".into());
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && !cfg.allow_root {
+        return Err("root: the daemon runs as root and [resume] allow_root is off".into());
+    }
+    if record.uid != euid {
+        return Err("other_user: the program ran as another user".into());
+    }
+    let name = record
+        .reported
+        .first()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|p| p.to_str())
+        .unwrap_or_default();
+    let mut rule =
+        shux_program_resume::builtin(name).ok_or("no_rule: no rule names this program")?;
+    let program = rule.program;
+    let mut dirs = Vec::new();
+    if let Some(trust) = cfg.trust.get(name) {
+        if trust.enabled == Some(false) {
+            return Err(format!("rule_off: [resume.trust.{name}] enabled = false"));
+        }
+        for (flag, action) in &trust.flags {
+            let action = match action.as_str() {
+                "keep" => shux_program_resume::FlagAction::Keep,
+                "drop" => shux_program_resume::FlagAction::Drop,
+                "refuse" => shux_program_resume::FlagAction::Refuse,
+                _ => {
+                    return Err(format!(
+                        "rule_invalid: [resume.trust.{name}.flags] {flag} = {action:?}"
+                    ));
+                }
+            };
+            if !rule.set_flag(flag, action) {
+                return Err(format!("rule_invalid: the {name} rule has no flag {flag}"));
+            }
+        }
+        dirs = trust.dir.clone();
+    }
+    if !record.first_process && !record.under_leader {
+        return Err("wrapped: the program ran under something other than the pane's shell".into());
+    }
+    let launch = record
+        .launch
+        .as_ref()
+        .ok_or("launch_unreadable: its command line could not be read")?;
+    let argv = rule
+        .rebuild(&record.reported, launch)
+        .map_err(|u| match &u {
+            shux_program_resume::Untrusted::FlagNotListed(f)
+            | shux_program_resume::Untrusted::FlagRefused(f)
+            | shux_program_resume::Untrusted::FlagValue(f)
+            | shux_program_resume::Untrusted::WordExcepted(f) => format!("{}: {f}", u.code()),
+            _ => u.code().to_owned(),
+        })?;
+    let cwd = match &record.cwd {
+        Some(reported) => {
+            let dir = reported.to_path().filter(|d| d.is_dir());
+            Some(dir.ok_or("cwd_gone: the directory the program asked for is gone")?)
+        }
+        None => record
+            .owner_cwd
+            .as_ref()
+            .and_then(|c| c.to_path())
+            .filter(|d| d.is_dir()),
+    };
+    if !dirs.is_empty() {
+        let at = cwd.as_deref().and_then(|c| c.canonicalize().ok());
+        let allowed = at.is_some_and(|at| {
+            dirs.iter()
+                .filter_map(|d| expand(d))
+                .any(|d| at.starts_with(d))
+        });
+        if !allowed {
+            return Err(format!(
+                "dir_not_allowed: outside [resume.trust.{name}] dir"
+            ));
+        }
+    }
+    Ok(Plan {
+        program,
+        argv,
+        cwd,
+        first_process: record.first_process,
+    })
+}
+
+/// What `pane status` says of a pane's record: the program and whether a
+/// restart now would resume it. Never its arguments, which may hold secrets.
+pub(crate) fn describe(record: &PResume) -> serde_json::Value {
+    let (cfg, loaded) = crate::pane_spawn::daemon_resume_policy();
+    let program = record
+        .reported
+        .first()
+        .and_then(|p| Path::new(p).file_name())
+        .map(|p| p.to_string_lossy().into_owned());
+    let decision = plan(record, &cfg, loaded);
+    serde_json::json!({
+        "program": program,
+        "pid": record.owner.pid,
+        "reported_at": record.reported_at,
+        "trusted": decision.is_ok(),
+        "reason": decision.err(),
+    })
+}
+
+fn expand(dir: &str) -> Option<PathBuf> {
+    let path = match dir.strip_prefix('~') {
+        Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest.trim_start_matches('/')),
+        None => PathBuf::from(dir),
+    };
+    path.canonicalize().ok()
+}
+
+/// Waits, outside the io lock, until `pane` is not handing off a resumed
+/// program, so automation reaches the program or the shell, never the
+/// handoff. Refused at `deadline` with nothing typed.
+pub(crate) async fn await_handoff(
+    io: &tokio::sync::Mutex<crate::pane_io::PaneIoState>,
+    pane: PaneId,
+    deadline: tokio::time::Instant,
+) -> Result<(), shux_rpc::RpcError> {
+    loop {
+        let mut ended = {
+            let state = io.lock().await;
+            if !state.handoffs.contains(&pane) {
+                return Ok(());
+            }
+            state.handoff_ended.subscribe()
+        };
+        if tokio::time::timeout_at(deadline, ended.changed())
+            .await
+            .is_err()
+        {
+            return Err(shux_rpc::RpcError::with_message_and_data(
+                shux_rpc::ErrorCode::ResourceExhausted,
+                "the pane is still bringing its program back after a restart, so nothing was typed (resuming)",
+                serde_json::json!({
+                    "resource": "pane shell",
+                    "reason": "resuming",
+                    "hint": "retry once the program is back (pane status, pane wait-for)",
+                }),
+            ));
+        }
+    }
+}
+
+/// A shell-quoted word: `'…'`, with each `'` as `'\''`.
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Types the line that runs `plan` into `pane`'s shell at its first ready
+/// prompt, holding back automation (`send-keys`, `pane run`) until the
+/// helper has taken it. The command travels in a 0600 file the helper reads
+/// once; the typed line names only the helper and that file.
+pub(crate) async fn hand_off(
+    pane: PaneId,
+    plan: Plan,
+    io: Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let outcome = type_line(pane, &plan, &io, &cancel).await;
+    let mut state = io.lock().await;
+    if let Err(why) = outcome {
+        tracing::warn!(%pane, program = plan.program, "resume: not handed off: {why}");
+        state.pending_notices.remove(&pane);
+        if let Some(vt) = state.vts.get_mut(&pane) {
+            let line = format!(
+                "\x1b[33mshux: {} was not resumed: {why}\x1b[0m\r\n",
+                plan.program
+            );
+            vt.process(line.as_bytes());
+        }
+    }
+    state.end_handoff(pane);
+}
+
+async fn type_line(
+    pane: PaneId,
+    plan: &Plan,
+    io: &Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    let dir = tempfile::Builder::new()
+        .prefix("shux-resume-")
+        .tempdir()
+        .map_err(|e| format!("no private directory for the handoff: {e}"))?;
+    let file = dir.path().join("command.json");
+    let body = serde_json::json!({ "argv": plan.argv, "cwd": plan.cwd });
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .map_err(|e| format!("writing the handoff: {e}"))?;
+        f.write_all(body.to_string().as_bytes())
+            .map_err(|e| format!("writing the handoff: {e}"))?;
+    }
+    let helper = crate::kept_build::helper_exe()
+        .map_err(|e| format!("no shux binary to hand off with: {e}"))?;
+    let (Some(helper), Some(path)) = (helper.to_str(), file.to_str()) else {
+        return Err("the handoff paths are not UTF-8".into());
+    };
+    // A leading space keeps it out of the history of a shell that ignores those.
+    let line = format!(" {} __resume-exec {}\n", quote(helper), quote(path));
+    let deadline = tokio::time::Instant::now() + HANDOFF_PATIENCE;
+    let mut wake = io.lock().await.boundaries_moved.subscribe();
+    let writer = loop {
+        if cancel.is_cancelled() {
+            return Err("the daemon is stopping".into());
+        }
+        {
+            let state = io.lock().await;
+            wake.borrow_and_update();
+            let ready = state
+                .front(pane, true)
+                .is_some_and(|front| crate::run_framing::ready_for_a_line(&front));
+            if ready {
+                break state
+                    .writers
+                    .get(&pane)
+                    .cloned()
+                    .ok_or("the pane went away")?;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the shell's prompt did not come within a minute".into());
+        }
+        let next =
+            (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
+        let _ = tokio::time::timeout_at(next, wake.changed()).await;
+    };
+    let permit = writer
+        .reserve(line.len())
+        .await
+        .map_err(|_| "the pane went away")?;
+    if !io
+        .lock()
+        .await
+        .send_outside_paste(pane, permit, line.into_bytes())
+    {
+        return Err("the pane went away".into());
+    }
+    // The helper removes the file as it takes the command; then it execs.
+    while file.exists() {
+        if cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
+            return Err("the shell did not run the handoff".into());
+        }
+        let next =
+            (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
+        // A boundary in the pane or the repoll, whichever comes first.
+        if let Ok(Err(_)) = tokio::time::timeout_at(next, wake.changed()).await {
+            return Err("the pane went away".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shux_core::config::TrustConfig;
+    use shux_core::persist::{PathRepr, ProcessId};
+
+    const ID: &str = "015d3962-6f9e-45c3-92bc-c7cef5068215";
+
+    fn record(launch: &[&str]) -> PResume {
+        PResume {
+            owner: ProcessId {
+                pid: 4242,
+                start_token: 1,
+                boot: "b".into(),
+            },
+            // SAFETY: geteuid has no preconditions.
+            uid: unsafe { libc::geteuid() },
+            reported: vec!["claude".into(), "--resume".into(), ID.into()],
+            cwd: None,
+            owner_cwd: Some(PathRepr::from_path(&std::env::temp_dir())),
+            launch: Some(launch.iter().map(|a| (*a).to_owned()).collect()),
+            first_process: false,
+            under_leader: true,
+            reported_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_trusted_record_becomes_the_rebuilt_command() {
+        let p = plan(
+            &record(&["claude", "--model", "opus", "-c"]),
+            &ResumeConfig::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.argv, ["claude", "--resume", ID, "--model", "opus"]);
+        assert_eq!(p.cwd.as_deref(), Some(std::env::temp_dir().as_path()));
+    }
+
+    #[test]
+    fn every_check_fails_closed() {
+        let ok = record(&["claude"]);
+        let cfg = ResumeConfig::default();
+        let why = |r: &PResume, c: &ResumeConfig, loaded| plan(r, c, loaded).unwrap_err();
+        assert!(why(&ok, &cfg, false).starts_with("config_invalid"));
+        assert!(
+            why(
+                &ok,
+                &ResumeConfig {
+                    programs: false,
+                    ..cfg.clone()
+                },
+                true
+            )
+            .starts_with("resume_off")
+        );
+        assert!(
+            why(
+                &PResume {
+                    uid: ok.uid + 1,
+                    ..ok.clone()
+                },
+                &cfg,
+                true
+            )
+            .starts_with("other_user")
+        );
+        assert!(
+            why(
+                &PResume {
+                    under_leader: false,
+                    ..ok.clone()
+                },
+                &cfg,
+                true
+            )
+            .starts_with("wrapped")
+        );
+        assert!(
+            why(
+                &PResume {
+                    launch: None,
+                    ..ok.clone()
+                },
+                &cfg,
+                true
+            )
+            .starts_with("launch_unreadable")
+        );
+        let gone = PResume {
+            cwd: Some(PathRepr::from_path(Path::new("/no/such/dir"))),
+            ..ok.clone()
+        };
+        assert!(why(&gone, &cfg, true).starts_with("cwd_gone"));
+        let rm = PResume {
+            reported: vec!["rm".into(), "--resume".into(), ID.into()],
+            ..ok.clone()
+        };
+        assert!(why(&rm, &cfg, true).starts_with("no_rule"));
+        assert!(why(&record(&["claude", "-p", "x"]), &cfg, true).starts_with("flag_refused: -p"));
+        let mut off = cfg.clone();
+        off.trust.insert(
+            "claude".into(),
+            TrustConfig {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(why(&ok, &off, true).starts_with("rule_off"));
+        let mut typo = cfg.clone();
+        typo.trust.insert(
+            "claude".into(),
+            TrustConfig {
+                flags: [("--model".into(), "keeep".into())].into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            why(&ok, &typo, true).starts_with("rule_invalid"),
+            "a mistake leaves the rule out"
+        );
+        let mut elsewhere = cfg.clone();
+        elsewhere.trust.insert(
+            "claude".into(),
+            TrustConfig {
+                dir: vec!["/no/such/root".into()],
+                ..Default::default()
+            },
+        );
+        assert!(why(&ok, &elsewhere, true).starts_with("dir_not_allowed"));
+    }
+
+    #[test]
+    fn a_dropped_flag_stays_out_even_when_the_program_ran_with_it() {
+        let mut cfg = ResumeConfig::default();
+        cfg.trust.insert(
+            "claude".into(),
+            TrustConfig {
+                flags: [("--dangerously-skip-permissions".into(), "drop".into())].into(),
+                ..Default::default()
+            },
+        );
+        let p = plan(
+            &record(&["claude", "--dangerously-skip-permissions"]),
+            &cfg,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.argv, ["claude", "--resume", ID]);
+    }
+
+    #[test]
+    fn quoting_keeps_a_word_one_word() {
+        assert_eq!(quote("/a b/it's"), r"'/a b/it'\''s'");
+    }
+}

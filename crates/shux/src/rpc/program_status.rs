@@ -64,7 +64,13 @@ pub(crate) fn register_program_status_methods(
                         .program_status_records()
                         .map(|r| r.records)
                         .unwrap_or_default();
+                    let resume = state
+                        .resume
+                        .get(&pane_id)
+                        .and_then(|r| r.record())
+                        .map(crate::resume_restore::describe);
                     Ok(json!({
+                        "resume": resume,
                         "pane_id": pane_id.to_string(),
                         "enabled": publication.enabled,
                         "seen": publication.seen,

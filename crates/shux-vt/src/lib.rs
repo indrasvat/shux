@@ -90,6 +90,10 @@ pub const SYNC_UPDATE_TIMEOUT_MS: u64 = 150;
 /// Alacritty's `SYNC_BUFFER_SIZE`.
 pub const SYNC_UPDATE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
+/// OSC 7577 reports kept between drains; past this they are ignored, as the
+/// spec allows a terminal to ignore any report.
+const MAX_PENDING_RESUME_REPORTS: usize = 16;
+
 use crate::parser::{DcsState, LastGraphic};
 
 /// Per-pane virtual terminal.
@@ -131,6 +135,9 @@ pub struct VirtualTerminal {
     /// Frames OSC 7501 / OSC 133 from raw bytes. Runs even while program
     /// status is disabled, so enabling mid-sequence cannot misparse.
     status_scanner: program_status::OscStatusScanner,
+    /// OSC 7577 report bodies, as received, not yet taken by the pane's
+    /// owner. The VT never interprets them: verifying needs the pane's token.
+    resume_reports: Vec<Vec<u8>>,
     commands: commands::CommandBoundaries,
     /// The absolute row the last prompt started on.
     prompt_row: Option<u64>,
@@ -326,6 +333,7 @@ impl VirtualTerminal {
             apc_scanner: graphics::apc::ApcScanner::default(),
             apc_cut_slicing: true,
             status_scanner: program_status::OscStatusScanner::default(),
+            resume_reports: Vec::new(),
             commands: commands::CommandBoundaries::default(),
             prompt_row: None,
             program_status: None,
@@ -613,6 +621,8 @@ impl VirtualTerminal {
                     ps.on_prompt_start();
                 }
             }
+            // Taken out before slicing, in `process_with_responses`.
+            CutAction::Resume { .. } => {}
             CutAction::Report { payload, bel } => {
                 let Some(ps) = self.program_status.as_mut() else {
                     return;
@@ -767,6 +777,11 @@ impl VirtualTerminal {
 
     pub fn program_status_enabled(&self) -> bool {
         self.program_status.is_some()
+    }
+
+    /// OSC 7577 report bodies received since the last call, in stream order.
+    pub fn take_resume_reports(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.resume_reports)
     }
 
     /// The text-free view the daemon forwards to the session graph. Every
@@ -1071,6 +1086,16 @@ impl VirtualTerminal {
         // Program-status cuts slice the same way, so a reply queues at the
         // query's stream position: before the DA1 that follows it.
         let mut status_cuts = self.status_scanner.scan(bytes);
+        // Resume reports never slice: they change nothing vte sees.
+        status_cuts.retain_mut(|c| match &mut c.action {
+            program_status::CutAction::Resume { raw } => {
+                if self.resume_reports.len() < MAX_PENDING_RESUME_REPORTS {
+                    self.resume_reports.push(std::mem::take(raw));
+                }
+                false
+            }
+            _ => true,
+        });
         if self.program_status.is_none() {
             status_cuts.retain(|c| !matches!(c.action, program_status::CutAction::Report { .. }));
         }

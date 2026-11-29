@@ -46,6 +46,8 @@ mod strict {
         #[serde(default)]
         pub restore: Restore,
         #[serde(default)]
+        pub resume: Resume,
+        #[serde(default)]
         pub shell: Shell,
         #[serde(default)]
         pub statusbar: StatusBar,
@@ -58,6 +60,36 @@ mod strict {
     pub struct Restore {
         #[serde(default)]
         pub workspace: Option<bool>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Resume {
+        #[serde(default)]
+        pub programs: Option<bool>,
+        #[serde(default)]
+        pub allow_root: Option<bool>,
+        #[serde(default)]
+        pub trust: std::collections::BTreeMap<String, Trust>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Trust {
+        #[serde(default)]
+        pub enabled: Option<bool>,
+        #[serde(default)]
+        pub dir: Vec<String>,
+        #[serde(default)]
+        pub flags: std::collections::BTreeMap<String, FlagAction>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum FlagAction {
+        Keep,
+        Drop,
+        Refuse,
     }
 
     #[derive(Debug, Default, Deserialize)]
@@ -350,6 +382,18 @@ pub fn validate(path: &Path) -> std::io::Result<Vec<Diagnostic>> {
             }
             if let Some(fallbacks) = cfg.appearance.font_fallbacks.as_ref() {
                 validate_font_fallbacks(path, fallbacks, &mut diags);
+            }
+            for (name, trust) in &cfg.resume.trust {
+                let flags = trust.flags.keys();
+                for message in crate::program_resume::trust_mistakes(name, &trust.dir, flags) {
+                    diags.push(Diagnostic {
+                        file: path.to_path_buf(),
+                        line: None,
+                        column: None,
+                        context: format!("resume.trust.{name}"),
+                        message,
+                    });
+                }
             }
         }
         Err(err) => {

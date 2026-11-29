@@ -97,6 +97,8 @@ JSON shapes are in [api.md](api.md).
 | `shux config show` | Print the default config |
 | `shux config validate` | Check the config; prints `line:col` for each error, exit 1 on any |
 | `shux config reset-hints` | Bring back the first-launch hints for people (demos, recordings) |
+| `shux resume install` | Add an agent's (`claude`, `codex`, `grok`, `agy`) session-start hook so a restart brings it back in its pane — [daemon.md](daemon.md) |
+| `shux resume uninstall` | Remove that hook, leaving the agent's other hooks as they were |
 
 ## Plugins
 

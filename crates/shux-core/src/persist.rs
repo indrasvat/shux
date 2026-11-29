@@ -93,6 +93,34 @@ pub struct PPane {
     pub tags: BTreeMap<String, String>,
     pub theme: Option<String>,
     pub version: u64,
+    /// The OSC 7577 record a restart may resume (issue #322). Left out when
+    /// there is none, so such a file stays readable by builds before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<PResume>,
+}
+
+/// An accepted OSC 7577 report, with what the OS said about its owner then:
+/// a restart decides from these whether, and how, to resume it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PResume {
+    pub owner: ProcessId,
+    /// The owner's uid; a resume runs only as the same user.
+    pub uid: u32,
+    /// The report's argv. Trust rebuilds the command; this only names it.
+    pub reported: Vec<String>,
+    /// The report's `cwd`: if it is gone at restore, nothing resumes.
+    pub cwd: Option<PathRepr>,
+    /// The owner's directory when the report was accepted.
+    pub owner_cwd: Option<PathRepr>,
+    /// The owner's exact launch argv; `None` when it could not be read whole.
+    pub launch: Option<Vec<String>>,
+    /// The owner was the pane's first process.
+    pub first_process: bool,
+    /// The owner's parent was the pane's first process (its shell).
+    pub under_leader: bool,
+    /// The report's `time`, seconds since the Unix epoch.
+    pub reported_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +180,7 @@ impl PathRepr {
 pub struct PaneExtras {
     pub last_cwd: Option<PathBuf>,
     pub process: Option<ProcessId>,
+    pub resume: Option<PResume>,
 }
 
 /// A restored graph plus what its panes need to start again.
@@ -298,6 +327,7 @@ fn capture_pane(p: &Pane, extras: PaneExtras) -> PPane {
         tags: sorted(&p.tags),
         theme: p.theme.clone(),
         version: p.version,
+        resume: extras.resume,
     }
 }
 
@@ -549,6 +579,7 @@ pub fn rebuild(ws: &Workspace) -> Restored {
                     PaneExtras {
                         last_cwd: p.last_cwd.as_ref().and_then(PathRepr::to_path),
                         process: p.process.clone(),
+                        resume: p.resume.clone(),
                     },
                 );
                 snapshot.panes.insert(p.id, pane);
@@ -722,6 +753,22 @@ mod tests {
                 pid: i32::from(b) + 100,
                 start_token: u64::from(b) * 7,
                 boot: format!("boot-{b}"),
+            }),
+            resume: (b.is_multiple_of(5)).then(|| PResume {
+                owner: ProcessId {
+                    pid: i32::from(b) + 200,
+                    start_token: u64::from(b),
+                    boot: format!("boot-{b}"),
+                },
+                uid: 501,
+                reported: vec!["claude".into(), "--resume".into(), format!("id-{b}")],
+                cwd: (b.is_multiple_of(10)).then(|| PathRepr::from_path(&cwd(b))),
+                owner_cwd: Some(PathRepr::from_path(&cwd(b))),
+                launch: (!b.is_multiple_of(15))
+                    .then(|| vec!["claude".into(), "a b".into(), String::new()]),
+                first_process: b.is_multiple_of(4),
+                under_leader: true,
+                reported_at: 1_795_543_200 + u64::from(b),
             }),
         }
     }

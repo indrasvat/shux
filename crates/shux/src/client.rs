@@ -1182,6 +1182,8 @@ fn start_daemon_process(socket_path: &Path) -> Result<std::process::Child, Clien
     // The override is the starting client's; the daemon and its panes keep
     // the default.
     cmd.env_remove(crate::patience::PEER_PATIENCE_ENV);
+    // The starting pane's OSC 7577 token, so nothing the daemon runs inherits it.
+    cmd.env_remove(crate::program_resume::TOKEN_VAR);
 
     // Tell the daemon which socket to serve, explicitly: `--socket` is a
     // client-side flag and `SHUX_SOCKET` may be unset. Pass the endpoint,

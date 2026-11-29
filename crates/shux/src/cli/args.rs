@@ -176,6 +176,18 @@ pub enum Command {
         command: ConfigCommand,
     },
 
+    /// Have coding agents come back in their pane after a daemon restart
+    ///
+    /// A pane running Claude Code, Codex, Grok or agy reports, through the
+    /// agent's session-start hook, how to resume it (OSC 7577). When the
+    /// daemon restarts, a trusted agent comes back in the same conversation,
+    /// rebuilt from its built-in rule; see `[resume]` in `shux config show`.
+    /// `pane status` says, under `.result.resume`, what a pane would resume.
+    Resume {
+        #[command(subcommand)]
+        command: ResumeCommand,
+    },
+
     /// Scaffold a `.shux/` directory in the current project.
     ///
     /// Creates `.shux/{templates,scripts,goldens,out}/` and `.shux/.gitignore`
@@ -227,9 +239,17 @@ pub enum Command {
         reason = "the hidden subcommand's name is its argv spelling"
     )]
     __report_resume {
-        #[arg(value_parser = ["claude"])]
+        #[arg(value_parser = crate::resume_report::AGENTS)]
         program: String,
     },
+
+    /// Internal: typed by a restoring daemon to start a resumed program.
+    #[command(name = "__resume-exec", hide = true)]
+    #[expect(
+        non_camel_case_types,
+        reason = "the hidden subcommand's name is its argv spelling"
+    )]
+    __resume_exec { file: PathBuf },
 }
 
 /// `shux state <verb>` — bulk state operations. Mirrors `state.*` RPC.
@@ -492,6 +512,22 @@ pub enum DaemonCommand {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum ResumeCommand {
+    /// Add the agent's session-start hook that reports how to resume it.
+    /// Keeps every other hook in the file; installing again changes nothing.
+    Install {
+        #[arg(value_parser = crate::resume_report::AGENTS)]
+        agent: String,
+    },
+    /// Remove that hook, leaving the rest of the file as it was.
+    Uninstall {
+        #[arg(value_parser = crate::resume_report::AGENTS)]
+        agent: String,
+    },
+}
+
+/// `shux config <verb>`.
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
     /// Write a starter ~/.config/shux/config.toml, status-bar config inline.

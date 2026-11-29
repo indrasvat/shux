@@ -16,6 +16,7 @@ pub mod pane;
 pub mod plugin;
 pub mod program_status;
 pub mod resolve;
+pub mod resume;
 pub mod rpc;
 pub mod session;
 pub mod share;

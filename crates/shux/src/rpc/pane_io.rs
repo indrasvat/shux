@@ -243,6 +243,8 @@ pub(crate) fn register_pane_io_methods(
                     // Not held while waiting for room: it is a second copy.
                     drop(params);
                     let len = bytes.len();
+                    let patience = tokio::time::Instant::now() + crate::resume_restore::HANDOFF_PATIENCE;
+                    crate::resume_restore::await_handoff(&io, pane_id, patience).await?;
                     send_to_pane(&io, pane_id, bytes).await?;
 
                     Ok(serde_json::json!({
@@ -312,6 +314,10 @@ pub(crate) fn register_pane_io_methods(
                     let deadline = tokio::time::Instant::now() + timeout;
                     let command = command.to_string();
                     drop(params);
+                    // A resumed program is still being handed to the shell:
+                    // wait, then admit the line as always, against what now
+                    // holds the pane.
+                    crate::resume_restore::await_handoff(&io, pane_id, deadline).await?;
                     let pane_is_shell = gh
                         .snapshot()
                         .panes
