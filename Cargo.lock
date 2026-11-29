@@ -1633,6 +1633,7 @@ dependencies = [
  "sha2",
  "shux-core",
  "shux-plugin",
+ "shux-program-resume",
  "shux-program-status",
  "shux-pty",
  "shux-raster",

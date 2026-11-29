@@ -18,6 +18,7 @@ shux-core = { path = "../shux-core" }
 shux-pty = { path = "../shux-pty" }
 shux-vt = { path = "../shux-vt" }
 shux-program-status = { path = "../shux-program-status" }
+shux-program-resume = { path = "../shux-program-resume" }
 shux-rpc = { path = "../shux-rpc" }
 shux-plugin = { path = "../shux-plugin" }
 shux-ui = { path = "../shux-ui" }

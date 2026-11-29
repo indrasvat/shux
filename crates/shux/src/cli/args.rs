@@ -219,6 +219,17 @@ pub enum Command {
         #[arg(long)]
         port: u16,
     },
+
+    /// Internal: run by a program's hook to report how to resume it (OSC 7577).
+    #[command(name = "__report-resume", hide = true)]
+    #[expect(
+        non_camel_case_types,
+        reason = "the hidden subcommand's name is its argv spelling"
+    )]
+    __report_resume {
+        #[arg(value_parser = ["claude"])]
+        program: String,
+    },
 }
 
 /// `shux state <verb>` — bulk state operations. Mirrors `state.*` RPC.

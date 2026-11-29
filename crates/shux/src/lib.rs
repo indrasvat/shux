@@ -49,6 +49,7 @@ pub mod patience;
 #[cfg_attr(not(test), expect(dead_code, reason = "wired by program_resume"))]
 pub(crate) mod procinfo;
 pub mod program_status;
+pub mod resume_report;
 pub mod rpc;
 pub(crate) mod run_framing;
 pub mod session_meta;

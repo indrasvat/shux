@@ -1271,7 +1271,9 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
             Ok(())
         }
 
-        Some(Command::__daemon | Command::__share_supervise { .. }) => {
+        Some(
+            Command::__daemon | Command::__share_supervise { .. } | Command::__report_resume { .. },
+        ) => {
             unreachable!("handled above")
         }
     }

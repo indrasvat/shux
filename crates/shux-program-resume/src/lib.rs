@@ -7,6 +7,9 @@
 //! received bytes before anything is decoded, so a report that fails either is
 //! [`Outcome::Ignore`]d and can never touch a record.
 
+pub mod claude;
+pub mod rule;
 pub mod wire;
 
-pub use wire::{Action, IgnoreReason, Outcome, RejectReason, Report, decode};
+pub use rule::{Arity, Flag, FlagAction, Rule, Untrusted};
+pub use wire::{Action, IgnoreReason, Outcome, RejectReason, Report, decode, encode};

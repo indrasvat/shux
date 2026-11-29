@@ -33,6 +33,9 @@ fn main() {
     } else if let Some(Command::__share_supervise { cloudflared, port }) = &args.command {
         // Internal: exec'd by the daemon to run the share tunnel.
         shux::share::tunnel::supervise(cloudflared, *port)
+    } else if let Some(Command::__report_resume { .. }) = &args.command {
+        // Internal: run by Claude Code's SessionStart hook; never talks to the daemon.
+        shux::resume_report::claude(std::io::stdin().lock())
     } else {
         // Normal CLI client mode
         end_on_a_failed_print();

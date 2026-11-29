@@ -67,6 +67,27 @@ pub enum RejectReason {
     UnsupportedNeed,
 }
 
+/// The complete sequence reporting that `pid` resumes with `argv`, ST-terminated.
+pub fn encode(pid: u32, time: u64, argv: &[&str], token: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let args: Vec<String> = argv.iter().map(|a| b64.encode(a)).collect();
+    let body = format!("pid={pid}:time={time}:argv={}", args.join(","));
+    format!(
+        "\x1b]7577;{body}:mac={}\x1b\\",
+        hex_mac(body.as_bytes(), token)
+    )
+}
+
+fn hex_mac(body: &[u8], token: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(body);
+    h.update(b":");
+    h.update(token);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Decodes one report body, `raw`, against this terminal's `token` at `now`
 /// (seconds since the Unix epoch).
 pub fn decode(raw: &[u8], token: &[u8], now: u64) -> Outcome {
@@ -339,6 +360,33 @@ mod tests {
             at(wrap),
             Outcome::Accept(Report { pid: 90412, .. })
         ));
+    }
+
+    #[test]
+    fn what_encode_writes_decodes_to_the_same_report() {
+        let seq = encode(4242, T, &["claude", "--resume", "a b", ""], TOKEN);
+        assert_eq!(&seq[..7], "\x1b]7577;");
+        let body = seq[7..].strip_suffix("\x1b\\").expect("ST-terminated");
+        assert_eq!(
+            at(body),
+            Outcome::Accept(Report {
+                pid: 4242,
+                time: T,
+                action: Action::Set {
+                    argv: vec![
+                        "claude".into(),
+                        "--resume".into(),
+                        "a b".into(),
+                        String::new()
+                    ],
+                    cwd: None
+                }
+            })
+        );
+        assert!(
+            !seq.contains("dummy-token"),
+            "the token itself is never sent"
+        );
     }
 
     // The spec's "Invalid reports" table, plus the ignore cases it implies.
