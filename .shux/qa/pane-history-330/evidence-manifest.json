@@ -10,6 +10,11 @@
   "screenshots": [],
   "screenshots_note": "No PNG is committed: no tracked baseline exists for restored-scrollback scenes. The cell-for-cell colour test in crates/shux/tests/pane_history_e2e.rs is the oracle; before/after frames go in the PR comment.",
   "pixel_metrics": [
+    "pixel-metrics/a1-restore-120x40-pane.json",
+    "pixel-metrics/a2-restore-200x80-pane.json",
+    "pixel-metrics/a2-restored-vs-live-resize-61x50-pane.json",
+    "pixel-metrics/a3-sigkill-pane.json",
+    "pixel-metrics/a3-vim-altscreen-sigkill-pane.json",
     "neutrality/colour-probe-probe-120x40-pane.json",
     "neutrality/colour-probe-probe-120x40-window.json",
     "neutrality/colour-probe-probe-200x60-pane.json",
@@ -46,5 +51,5 @@
     "neutrality/live-ab-vivecaka-pane.json",
     "neutrality/live-ab-vivecaka-window.json"
   ],
-  "pixel_metrics_note": "Neutrality A/B of base vs head (live rich TUIs, replayed corpus, colour probes at 80x24/120x40/200x60), all 0/0; the corpus-goldens layer is in neutrality.json. Saved scrollback changes nothing a running pane draws."
+  "pixel_metrics_note": "The gate own restore metrics (pixel-metrics/): a pane before vs after a daemon restart at 120x40 and 200x80, a restored pane vs a live control after resize to 61x50, SIGKILL restarts with and without vim on the alternate screen; all 0/0. Then the neutrality A/B of base vs head, all 0/0."
 }
