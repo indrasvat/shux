@@ -25,10 +25,10 @@ commands don't.
   after a daemon restart` line separates it from the new prompt. It is the primary
   screen only: a pane that was in vim comes back with the shell lines from behind vim,
   in the shell's colours, not vim's. The rows are laid back as cells, never replayed, so
-  no old title, status report or command mark comes with them. A shell with shux's
-  integration (`shux shell-integration`) is saved without its idle prompt, so restarts
-  don't stack prompts; without it, each restart leaves the old prompt line above the
-  restore line.
+  no old title, status report or command mark comes with them. The pane is saved as it
+  showed, its last prompt included, so each restart leaves that old prompt line above
+  the restore line: shells mark where a prompt starts but not where it ends, so a prompt
+  can't be told from output a background job printed after it.
 - **`pane wait-for` never matches restored rows** or the restore line; `pane capture`,
   snapshots and copy mode show them. A shell that redraws over the lines above its first
   prompt can hide the restore line: ble.sh does, in any terminal. One that clears the

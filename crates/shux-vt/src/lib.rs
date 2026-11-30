@@ -147,12 +147,6 @@ pub struct VirtualTerminal {
     commands: commands::CommandBoundaries,
     /// The absolute row the last prompt started on.
     prompt_row: Option<u64>,
-    /// The cell the last prompt's first glyph went to: the next row's
-    /// first when a wrap was pending as it began.
-    prompt_start: (u64, usize),
-    /// A column change reflowed the grid since that prompt: its row number
-    /// may no longer name the prompt's row.
-    prompt_reflowed: bool,
     /// The default colours when the alternate screen was entered.
     primary_defaults: TerminalDefaultColors,
     /// `None` while program status is disabled.
@@ -351,8 +345,6 @@ impl VirtualTerminal {
             resume_held: 0,
             commands: commands::CommandBoundaries::default(),
             prompt_row: None,
-            prompt_start: (0, 0),
-            prompt_reflowed: false,
             primary_defaults: TerminalDefaultColors::default(),
             program_status: None,
             status_disabled_generation: program_status::disabled_generation(),
@@ -636,12 +628,6 @@ impl VirtualTerminal {
                 }
                 self.commands.on_prompt(len, self.grid.cols(), editor);
                 self.prompt_row = (!self.modes.alternate_screen).then(|| self.cursor_row_abs());
-                self.prompt_start = if self.cursor.auto_wrap_pending && self.modes.auto_wrap {
-                    (self.cursor_row_abs() + 1, 0)
-                } else {
-                    (self.cursor_row_abs(), self.cursor.col)
-                };
-                self.prompt_reflowed = false;
                 if let Some(ps) = self.program_status.as_mut() {
                     ps.on_prompt_start();
                 }
@@ -1448,7 +1434,6 @@ impl VirtualTerminal {
         // a resize event (avoids spurious bumps when the daemon re-fans an
         // unchanged winsize) — compare dims, which is not cell-value diffing.
         let dims_changed = rows != self.rows || cols != self.cols;
-        self.prompt_reflowed |= cols != self.cols;
         self.active_grapheme_cell = None;
         // A retired alternate-screen buffer is sized for the geometry it was
         // retired at. Rather than reason about a stale one surviving a reflow,
@@ -1573,7 +1558,6 @@ impl VirtualTerminal {
             size: (grid.rows(), grid.cols()),
             clears: grid.scrollback_clears(),
             defaults: self.primary_default_colors(),
-            idle_prompt: self.idle_prompt_span(),
         }
     }
 
@@ -1631,25 +1615,6 @@ impl VirtualTerminal {
         } else {
             self.default_colors
         }
-    }
-
-    /// The cells of a prompt the shell sits at with nothing typed: from its
-    /// first glyph to the cursor (absolute row, column; end exclusive), while
-    /// those positions are still to be trusted (no reflow since).
-    pub(crate) fn idle_prompt_span(&self) -> Option<((u64, usize), (u64, usize))> {
-        let idle = self.shell_state() == ShellState::AtPrompt
-            && self.prompt_row.is_some()
-            && !self.input_present()
-            && !self.line_pending()
-            && !self.prompt_reflowed
-            && !self.modes.alternate_screen
-            // A line ended after the prompt: output landed there, keep it.
-            && (self.cursor.col > 0 || self.cursor.auto_wrap_pending);
-        let end = (
-            self.cursor_row_abs(),
-            self.cursor.col + usize::from(self.cursor.auto_wrap_pending),
-        );
-        (idle && self.prompt_start <= end).then_some((self.prompt_start, end))
     }
 
     /// Capture visible-viewport text, matching iTerm2 `get_screen_contents`.

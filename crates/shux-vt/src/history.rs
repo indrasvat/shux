@@ -89,7 +89,6 @@ pub struct HistoryKey {
     pub(crate) size: (usize, usize),
     pub(crate) clears: u64,
     pub(crate) defaults: TerminalDefaultColors,
-    pub(crate) idle_prompt: Option<((u64, usize), (u64, usize))>,
 }
 
 impl HistoryKey {
@@ -113,29 +112,14 @@ pub struct PaneHistory {
 impl PaneHistory {
     /// The primary screen of `vt` and the shell's colours, even while a
     /// full-screen program has the alternate one: that is the shell's history
-    /// behind it. Left out: shux's notices, an idle prompt (the next shell
-    /// draws its own) and blank lines at the bottom.
+    /// behind it. Left out: shux's notices and blank lines at the bottom.
+    /// An idle prompt is kept: with no mark for where a prompt ends, its
+    /// cells can't be told from output printed after it.
     pub fn from_vt(vt: &VirtualTerminal) -> Self {
         let grid = vt.primary_grid();
-        let prompt = vt.idle_prompt_span();
         let mut lines = Vec::with_capacity(grid.lines().len());
-        for (abs, row) in (grid.evicted()..).zip(grid.lines()) {
-            let row = match prompt {
-                // Only the idle prompt's own cells go: what is left of other
-                // output on its rows stays.
-                Some(((sr, sc), (er, ec))) if (sr..=er).contains(&abs) => {
-                    let from = if abs == sr { sc } else { 0 };
-                    let to = if abs == er { ec } else { usize::MAX };
-                    let mut cells = row.cells.to_vec();
-                    let to = to.min(cells.len());
-                    cells[from.min(to)..to].fill(Cell::EMPTY);
-                    let mut kept = Row::from_cells(cells);
-                    kept.wrapped = row.wrapped && to < kept.len();
-                    kept
-                }
-                _ => row.clone(),
-            };
-            lines.extend(without_notice(&row));
+        for row in grid.lines() {
+            lines.extend(without_notice(row));
         }
         while lines
             .last()
@@ -843,75 +827,21 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_prompt_is_left_for_the_next_shell_to_draw() {
-        let prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+    fn what_follows_an_idle_prompt_is_saved_whole() {
+        // bash and ble.sh mark no prompt end (133;B): prompt and later output
+        // look alike, so nothing at the prompt is dropped.
+        let prompt = "\x1b]133;A\x07$ ";
         let session = format!("{prompt}cmd\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07{prompt}");
-        let mut vt = VirtualTerminal::new(6, 30);
-        vt.process(session.as_bytes());
-        assert_eq!(logical(PaneHistory::from_vt(&vt).lines()), ["$ cmd", "out"]);
-        vt.note_input(false, true);
-        vt.process(b"typed");
+        let saved = |tail: &str| {
+            let mut vt = VirtualTerminal::new(6, 30);
+            vt.process(format!("{session}{tail}").as_bytes());
+            logical(PaneHistory::from_vt(&vt).lines())
+        };
+        assert_eq!(saved(""), ["$ cmd", "out", "$"]);
         assert_eq!(
-            logical(PaneHistory::from_vt(&vt).lines()),
-            ["$ cmd", "out", "$ typed"],
-            "a prompt with input on it is kept"
-        );
-        let mut unterminated = VirtualTerminal::new(6, 30);
-        unterminated.process(
-            format!("{prompt}cmd\r\n\x1b]133;C\x07KEEP-ME\x1b]133;D;0\x07{prompt}").as_bytes(),
-        );
-        assert_eq!(
-            logical(PaneHistory::from_vt(&unterminated).lines()),
-            ["$ cmd", "KEEP-ME"],
-            "output on the prompt's row before it is kept"
-        );
-        let mut redrawn = VirtualTerminal::new(6, 30);
-        redrawn.process(
-            format!("{prompt}cmd\r\n\x1b]133;C\x07KEEP-ME-TOO\x1b]133;D;0\x07\r{prompt}")
-                .as_bytes(),
-        );
-        assert_eq!(
-            logical(PaneHistory::from_vt(&redrawn).lines()),
-            ["$ cmd", "  EP-ME-TOO"],
-            "a prompt drawn over the start of that row takes only its own cells"
-        );
-        let mut exact = VirtualTerminal::new(6, 10);
-        exact.process(
-            format!("{prompt}cmd\r\n\x1b]133;C\x070123456789\x1b]133;D;0\x07{prompt}").as_bytes(),
-        );
-        assert_eq!(
-            logical(PaneHistory::from_vt(&exact).lines()),
-            ["$ cmd", "0123456789"],
-            "output that filled the row is kept whole"
-        );
-        let mut linked = VirtualTerminal::new(6, 10);
-        linked.process(
-            format!(
-                "{prompt}cmd\r\n\x1b]133;C\x070123456789abcdefghijK\x1b]133;D;0\x1b[A\r{prompt}"
-            )
-            .as_bytes(),
-        );
-        assert_eq!(
-            logical(PaneHistory::from_vt(&linked).lines()),
-            ["$ cmd", "0123456789  cdefghijK"],
-            "a prompt drawn over the start of a wrapped row leaves the wrap"
-        );
-        let mut background = VirtualTerminal::new(6, 30);
-        background.process(format!("{session}BG-1\r\nBG-2\r\n").as_bytes());
-        assert_eq!(
-            logical(PaneHistory::from_vt(&background).lines()),
-            ["$ cmd", "out", "$ BG-1", "BG-2"],
-            "a background job's output at an idle prompt is kept"
-        );
-        let mut narrowed = VirtualTerminal::new(6, 30);
-        narrowed.process(session.as_bytes());
-        narrowed.resize(6, 12);
-        assert_eq!(
-            logical(PaneHistory::from_vt(&narrowed).lines())
-                .last()
-                .map(String::as_str),
-            Some("$"),
-            "after a reflow its row is not trusted"
+            saved("BG-1\r\nBG-2\r\nBG-PART"),
+            ["$ cmd", "out", "$ BG-1", "BG-2", "BG-PART"],
+            "a background job's output, its unfinished line too"
         );
     }
 }
