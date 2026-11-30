@@ -1240,38 +1240,7 @@ async fn spawn_pane_pty_unshared(
     let (resize_tx, resize_rx) = mpsc::channel::<ResizeRequest>(16);
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let mut vt = shux_vt::VirtualTerminal::new(size.rows as usize, size.cols as usize);
-    // A restored pane's saved scrollback, laid in before its program writes.
-    let history = io_state
-        .lock()
-        .await
-        .pending_histories
-        .get(&pane_id)
-        .cloned();
-    if let Some(history) = history {
-        let seeded = tokio::task::spawn_blocking(move || {
-            vt.seed_history(&history);
-            vt
-        })
-        .await;
-        vt = match seeded {
-            Ok(vt) => vt,
-            Err(e) => {
-                discard_child(handle);
-                return Err(shux_pty::PtyError::Spawn(std::io::Error::other(e)));
-            }
-        };
-    }
     let probe = handle.output_probe();
-    // LENS-R-003: seed the per-pane revision watch with the VT's initial
-    // (content_revision=1, last_mutation_ns=creation time). The initial
-    // receiver is dropped; P3 subscribers call `subscribe()` on the stored
-    // sender (send_if_modified still updates the retained value with no
-    // receivers attached).
-    let initial_rev = PaneRevision {
-        content_revision: vt.content_revision(),
-        last_mutation_ns: vt.last_mutation_ns(),
-    };
-    let (rev_tx, _rev_rx) = watch::channel(initial_rev);
 
     static NEXT_INCARNATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let incarnation = NEXT_INCARNATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1295,6 +1264,38 @@ async fn spawn_pane_pty_unshared(
             return Err(pane_gone(pane_id, &e));
         }
     }
+    // A restored pane's saved scrollback, laid in before its program's output
+    // is read, off the io lock.
+    let history = io_state
+        .lock()
+        .await
+        .pending_histories
+        .get(&pane_id)
+        .cloned();
+    if let Some(history) = history {
+        let seeded = tokio::task::spawn_blocking(move || {
+            vt.seed_history(&history);
+            vt
+        })
+        .await;
+        vt = match seeded {
+            Ok(vt) => vt,
+            Err(e) => {
+                discard_child(handle);
+                return Err(shux_pty::PtyError::Spawn(std::io::Error::other(e)));
+            }
+        };
+    }
+    // LENS-R-003: seed the per-pane revision watch with the VT's initial
+    // (content_revision=1, last_mutation_ns=creation time). The initial
+    // receiver is dropped; P3 subscribers call `subscribe()` on the stored
+    // sender (send_if_modified still updates the retained value with no
+    // receivers attached).
+    let initial_rev = PaneRevision {
+        content_revision: vt.content_revision(),
+        last_mutation_ns: vt.last_mutation_ns(),
+    };
+    let (rev_tx, _rev_rx) = watch::channel(initial_rev);
     let pane_shutdown;
     {
         let mut state = io_state.lock().await;
