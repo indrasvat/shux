@@ -17,9 +17,21 @@ starts it; `version`, `daemon status`, `daemon stop`, `daemon upgrade` and `conf
 commands don't.
 
 - **Each restored pane gets a fresh shell** in its last directory, started with the new
-  daemon's `$SHELL` and environment. Scrollback is not restored, and neither are running
-  programs, except coding agents that reported how to resume (next section). A pane
-  started with `-- <argv>` comes back as a shell, not as that program.
+  daemon's `$SHELL` and environment. Running programs are not restored, except coding
+  agents that reported how to resume (next section). A pane started with `-- <argv>`
+  comes back as a shell, not as that program.
+- **Its scrollback comes back above that shell**, cell for cell: colours, styles, wide
+  characters, links and soft wraps, which rewrap at a new width. One dim `shux: restored
+  after a daemon restart` line separates it from the new prompt. It is the primary
+  screen only: a pane that was in vim comes back with the shell lines from behind vim.
+  The rows are laid back as cells, never replayed, so no old title, status report or
+  command mark comes with them.
+- **`pane wait-for` never matches restored rows** or the restore line; `pane capture`,
+  snapshots and copy mode show them. A shell that redraws over the lines above its first
+  prompt can hide the restore line: ble.sh does, in any terminal.
+- **A pane whose saved scrollback can't be trusted** (cut short, damaged, from a newer
+  build, an impossible size) comes back as a plain shell that says `scrollback not
+  restored: <reason>`; the file goes to `quarantine/` and the other panes are unaffected.
 - **Programs left by a killed daemon** keep running until the next daemon starts. It
   then stops each recorded shell's process group, but only when that shell is provably
   the one recorded (same boot, same start time); a program that left the group survives.
@@ -47,6 +59,18 @@ shux window layout -s demo -w 1 --cols 120 --rows 40   # the split tree, to chec
 saved `workspace.json` then stays on disk untouched, and kills made while it is off are
 not recorded: turning it back on restores that older copy. Run `daemon stop --discard`
 before turning it off if you don't want that.
+
+**Scrollback can hold secrets a program printed**, so it is handled more strictly:
+
+- Each pane's is `history-<pane>.jsonl` (0600) beside `workspace.json`, saved at most
+  every 2 s while it changes, and once more at `daemon stop`. All panes together stay
+  under 32 MiB; a pane over its share loses its oldest rows first.
+- A clear (`clear`, ED 3, `reset`) deletes the saved copy before the cleared screen can
+  be seen, so a `kill -9` right after it brings none of it back.
+- Closing a pane deletes its file before the close returns.
+- `[restore] scrollback = false` deletes every saved scrollback at the next save, or at
+  the next start; so does `workspace = false`. `daemon stop --discard` deletes them too,
+  set-aside copies included.
 
 Restore needs a local filesystem (working locks, atomic rename, directory fsync); NFS is
 not supported.

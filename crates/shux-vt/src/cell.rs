@@ -116,6 +116,10 @@ pub struct CellMeta(u8);
 impl CellMeta {
     /// The blank a wrap left where a wide glyph did not fit.
     const WIDE_GAP: u8 = 0b0000_0001;
+    /// Laid back from a saved history (#330).
+    const RESTORED: u8 = 0b0000_0010;
+    /// Drawn by shux as a notice.
+    const NOTICE: u8 = 0b0000_0100;
 }
 
 /// Extended attributes that are rare enough to be heap-allocated.
@@ -216,6 +220,26 @@ impl Cell {
 
     pub(crate) fn is_wide_gap(&self) -> bool {
         self.meta.0 & CellMeta::WIDE_GAP != 0
+    }
+
+    /// Whether this cell was laid back from a saved history rather than drawn
+    /// by the pane's program. Any write replaces the cell, and the mark with it.
+    pub fn is_restored(&self) -> bool {
+        self.meta.0 & CellMeta::RESTORED != 0
+    }
+
+    pub(crate) fn mark_restored(&mut self) {
+        self.meta.0 |= CellMeta::RESTORED;
+    }
+
+    /// Whether shux drew this cell as a notice (the "restored" line), not
+    /// the pane's program. Never saved; any write replaces it.
+    pub fn is_notice(&self) -> bool {
+        self.meta.0 & CellMeta::NOTICE != 0
+    }
+
+    pub(crate) fn mark_notice(&mut self) {
+        self.meta.0 |= CellMeta::NOTICE;
     }
 
     /// Whether this cell is a wide character (width 2).

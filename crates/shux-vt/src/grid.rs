@@ -345,6 +345,18 @@ impl Row {
         }
     }
 
+    pub(crate) fn from_cells(cells: Vec<Cell>) -> Self {
+        Row {
+            cells: Arc::new(cells),
+            wrapped: false,
+        }
+    }
+
+    /// Whether any cell holds more than a default blank.
+    pub fn has_content(&self) -> bool {
+        row_has_content(self)
+    }
+
     /// Unshare and borrow the cells for writing.
     ///
     /// This is the ONLY way to mutate a row's cells, which is what makes the
@@ -758,6 +770,9 @@ pub struct Grid {
     /// history it remembers has shifted underneath it. Never decreases, so the
     /// difference between two readings is the number of lines that went.
     evicted: u64,
+    /// Times the scrollback was cleared (ED 3, RIS), so a saved copy of it
+    /// can be replaced at once.
+    clears: u64,
 }
 
 impl Clone for Grid {
@@ -772,6 +787,7 @@ impl Clone for Grid {
             evicted: self.evicted,
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
+            clears: self.clears,
         }
     }
 }
@@ -945,6 +961,7 @@ impl Grid {
             evicted: self.evicted.saturating_add(sb as u64),
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
+            clears: self.clears,
         }
     }
 }
@@ -966,6 +983,7 @@ impl Grid {
             mutations: 0,
             placements: Vec::new(),
             placed_bytes: 0,
+            clears: 0,
         }
     }
 
@@ -1037,6 +1055,7 @@ impl Grid {
         self.evicted = 0;
         self.placements.clear();
         self.placed_bytes = 0;
+        self.clears = 0;
     }
 
     /// Monotonic count of cell/scroll/clear write operations on this grid
@@ -1137,6 +1156,7 @@ impl Grid {
             evicted: self.evicted.saturating_add(self.scrollback_len() as u64),
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
+            clears: self.clears,
         }
     }
 
@@ -1221,6 +1241,12 @@ impl Grid {
     /// viewport without cloning the whole grid.
     pub fn row(&self, row: usize) -> Option<&Row> {
         self.raw.get(row)
+    }
+
+    /// A line by its index in [`Grid::lines`], to change its cells' marks.
+    /// Not a drawing path: nothing is marked dirty.
+    pub(crate) fn row_mut(&mut self, row: usize) -> Option<&mut Row> {
+        self.raw.get_mut(row)
     }
 
     /// Clamp a caller-supplied scroll region to rows that actually exist.
@@ -1713,6 +1739,49 @@ impl Grid {
             self.raw.pop_front();
         }
         self.evicted = self.evicted.saturating_add(sb as u64);
+        self.clears = self.clears.saturating_add(1);
+    }
+
+    /// How many times the scrollback has been cleared.
+    pub fn scrollback_clears(&self) -> u64 {
+        self.clears
+    }
+
+    /// Every line, oldest scrollback first.
+    pub fn lines(&self) -> impl ExactSizeIterator<Item = &Row> {
+        self.raw.iter()
+    }
+
+    /// Lay `lines` (each `cols` wide) into this blank grid as content, each
+    /// cell marked restored, with one blank line after them and blank lines
+    /// below to fill the screen. Returns the visible row of that first blank
+    /// line, where the cursor goes. The last line never soft-wraps into it.
+    pub(crate) fn seed(&mut self, lines: Vec<Row>) -> usize {
+        let mut raw: VecDeque<Row> = lines
+            .into_iter()
+            .map(|mut row| {
+                row.resize(self.cols, Cell::default());
+                row.cells_mut().iter_mut().for_each(Cell::mark_restored);
+                row
+            })
+            .collect();
+        if let Some(last) = raw.back_mut() {
+            last.wrapped = false;
+        }
+        raw.push_back(Row::new(self.cols));
+        let mut cursor = raw.len() - 1;
+        while raw.len() < self.rows {
+            raw.push_back(Row::new(self.cols));
+        }
+        let max_total = self.rows + self.config.max_scrollback;
+        let dropped = raw.len().saturating_sub(max_total);
+        raw.drain(..dropped);
+        cursor -= dropped;
+        self.evicted = self.evicted.saturating_add(dropped as u64);
+        self.raw = raw;
+        self.bump_mutations();
+        self.dirty.mark_all();
+        cursor - self.scrollback_len()
     }
 }
 

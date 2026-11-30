@@ -60,6 +60,8 @@ mod strict {
     pub struct Restore {
         #[serde(default)]
         pub workspace: Option<bool>,
+        #[serde(default)]
+        pub scrollback: Option<bool>,
     }
 
     #[derive(Debug, Default, Deserialize)]

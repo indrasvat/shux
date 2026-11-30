@@ -609,7 +609,9 @@ pub(crate) fn register_pane_io_methods(
                             let vt = state.vts.get(&pane_id).ok_or_else(|| {
                                 shux_rpc::RpcError::not_found("pane VT", &pane_id.to_string())
                             })?;
-                            let raw = vt.capture_text(Some(lines));
+                            // Rows laid back after a restart are not this
+                            // program's output: they never satisfy a wait.
+                            let raw = vt.capture_text_fresh(Some(lines));
                             shux_pty::strip_ansi(&raw)
                         };
 

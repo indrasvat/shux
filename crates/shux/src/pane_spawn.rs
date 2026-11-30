@@ -346,6 +346,7 @@ async fn run_pane_pty_task(
                             }
                             let boundaries_moved = state.boundaries_moved.clone();
                             let mut resume_reports = Vec::new();
+                            let mut cleared = None;
                             let (vt_title, terminal_responses, rev_state, alt_switched, status) =
                                 if let Some(vt) = state.vts.get_mut(&pane_id) {
                                     // LENS-R-032/DEC-4: detect an alt-screen
@@ -358,7 +359,10 @@ async fn run_pane_pty_task(
                                     // matching §4.2's "nets to no bump".
                                     let alt_before = vt.is_alternate_screen();
                                     let marks_before = vt.boundary_marks();
+                                    let clears_before = vt.history_key().clears();
                                     let responses = vt.process_with_responses(data);
+                                    let clears = vt.history_key().clears();
+                                    cleared = (clears != clears_before).then_some(clears);
                                     resume_reports = vt.take_resume_reports();
                                     if vt.boundary_marks() != marks_before {
                                         boundaries_moved.send_modify(|n| *n += 1);
@@ -381,6 +385,13 @@ async fn run_pane_pty_task(
                                 } else {
                                     (None, Vec::new(), None, false, None)
                                 };
+                            // Before the lock goes, so no one sees the cleared
+                            // screen while its old copy is still on disk.
+                            if let Some(clears) = cleared
+                                && let Some(files) = state.persist.history_files()
+                            {
+                                files.forget_cleared(pane_id, clears);
+                            }
                             if let (Some(status), Some(channel)) = (status, state.status.get(&pane_id)) {
                                 channel.publish(status);
                             }
@@ -1229,6 +1240,27 @@ async fn spawn_pane_pty_unshared(
     let (resize_tx, resize_rx) = mpsc::channel::<ResizeRequest>(16);
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let mut vt = shux_vt::VirtualTerminal::new(size.rows as usize, size.cols as usize);
+    // A restored pane's saved scrollback, laid in before its program writes.
+    let history = io_state
+        .lock()
+        .await
+        .pending_histories
+        .get(&pane_id)
+        .cloned();
+    if let Some(history) = history {
+        let seeded = tokio::task::spawn_blocking(move || {
+            vt.seed_history(&history);
+            vt
+        })
+        .await;
+        vt = match seeded {
+            Ok(vt) => vt,
+            Err(e) => {
+                discard_child(handle);
+                return Err(shux_pty::PtyError::Spawn(std::io::Error::other(e)));
+            }
+        };
+    }
     let probe = handle.output_probe();
     // LENS-R-003: seed the per-pane revision watch with the VT's initial
     // (content_revision=1, last_mutation_ns=creation time). The initial
@@ -1316,8 +1348,9 @@ async fn spawn_pane_pty_unshared(
         // Now resizable: a pane created from the CLI takes its rect.
         state.clients.touch();
         state.pty_done.insert(pane_id, done_rx);
+        state.pending_histories.remove(&pane_id);
         if let Some(notice) = state.pending_notices.remove(&pane_id) {
-            vt.process(notice.as_bytes());
+            vt.print_notice(&notice);
         }
         state.persist.note_process(pane_id, pid);
         state.resumed_leaders.remove(&pane_id);

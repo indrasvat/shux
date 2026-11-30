@@ -26,7 +26,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Cell, CellFlags, CellStyle, Color, ExtendedAttrs, UnderlineStyle};
 use crate::cursor::{Cursor, CursorShape};
-use crate::grid::Grid;
+use crate::grid::{Grid, Row};
 use crate::{TerminalDefaultColors, VirtualTerminal};
 
 /// Frozen schema version. Bump only with a `GATE-TEST-CHANGE:` trailer.
@@ -879,7 +879,11 @@ fn build_row_runs(grid: &Grid, r: usize, cols: usize, masks: &MaskSet) -> Vec<Ru
     // and would capture scrollback instead of the visible frame this function
     // documents — silently freezing the wrong rows for any scrolled pane (task-079
     // adversarial finding; `scrollback_len() == 0` ⇒ identical to the old code).
-    let row = grid.row(grid.scrollback_len() + r);
+    row_runs(grid.row(grid.scrollback_len() + r), r, cols, masks)
+}
+
+/// The runs of one row (`None`: a blank one); `r` is its visible index, for masks.
+pub(crate) fn row_runs(row: Option<&Row>, r: usize, cols: usize, masks: &MaskSet) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut cur: Option<RunBuilder> = None;
     let mut mask_start: Option<u16> = None;
@@ -1005,7 +1009,7 @@ fn build_row_runs(grid: &Grid, r: usize, cols: usize, masks: &MaskSet) -> Vec<Ru
 
 // ── Decode: run → cells ─────────────────────────────────────────────────────
 
-fn decode_run_into(run: &Run, line: &mut [Cell], cols: usize) {
+pub(crate) fn decode_run_into(run: &Run, line: &mut [Cell], cols: usize) {
     match run {
         Run::Mask { col, cells } => {
             // A masked cell decodes to a stable structural placeholder so

@@ -39,6 +39,7 @@ pub mod onboarding;
 pub mod pane_chrome;
 pub mod pane_command;
 pub mod pane_cwd;
+pub mod pane_history;
 pub mod pane_input;
 pub mod pane_io;
 pub mod pane_record;

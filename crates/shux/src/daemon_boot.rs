@@ -775,7 +775,8 @@ pub(crate) async fn run_rpc_server(
     let config_handle = shux_core::config::ConfigHandle::load_or_default(&config_path);
     let mut boot = crate::workspace::boot(
         &daemon::socket_key(&socket_path),
-        restore && config_handle.current().restore.workspace,
+        restore,
+        &config_handle.current().restore,
     )
     .await?;
     let restored = boot.restored.take();
@@ -1174,6 +1175,13 @@ pub(crate) async fn run_rpc_server(
     tokio::spawn(crate::workspace::run_cwd_sampler(
         shutdown_io_state.clone(),
         graph_handle.clone(),
+        workspace_cancel.clone(),
+    ));
+    tokio::spawn(crate::pane_history::run_saver(
+        shutdown_io_state.lock().await.history_saver.clone(),
+        shutdown_io_state.clone(),
+        graph_handle.clone(),
+        config_handle.clone(),
         workspace_cancel,
     ));
 

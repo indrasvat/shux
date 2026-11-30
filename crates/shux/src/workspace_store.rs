@@ -8,7 +8,8 @@
 //! | `workspace.json` | the last durable workspace |
 //! | `restoring` | present while a restore runs: how many have started |
 //! | `poisoned` | a close could neither be saved nor the workspace deleted |
-//! | `quarantine/` | workspaces a boot refused, kept as evidence |
+//! | `history-<pane>.jsonl` | that pane's scrollback (#330) |
+//! | `quarantine/` | workspaces and scrollbacks a boot refused, kept as evidence |
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -16,8 +17,15 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use shux_core::model::PaneId;
 
 const WORKSPACE: &str = "workspace.json";
+/// `history-<pane>.jsonl`: one pane's scrollback (#330).
+const HISTORY: &str = "history-";
+
+fn history_name(pane: PaneId) -> String {
+    format!("{HISTORY}{pane}.jsonl")
+}
 const RESTORING: &str = "restoring";
 const POISONED: &str = "poisoned";
 const OWNER: &str = "owner";
@@ -199,8 +207,11 @@ impl Store {
     /// The saved workspace, or `None` when there is none. Refuses a file over
     /// `limit` before reading it.
     pub fn read_workspace(&self, limit: u64) -> io::Result<Option<Vec<u8>>> {
-        let mut file = match open_regular(&self.dir.join(WORKSPACE), OpenOptions::new().read(true))
-        {
+        self.read_file(WORKSPACE, limit)
+    }
+
+    fn read_file(&self, name: &str, limit: u64) -> io::Result<Option<Vec<u8>>> {
+        let mut file = match open_regular(&self.dir.join(name), OpenOptions::new().read(true)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -209,7 +220,7 @@ impl Store {
         if len > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("workspace is {len} bytes, over {limit}"),
+                format!("{name} is {len} bytes, over {limit}"),
             ));
         }
         let mut bytes = Vec::with_capacity(len as usize);
@@ -274,6 +285,11 @@ impl Store {
 
     /// Move the workspace aside as `quarantine/<nanos>-<n>-<reason>.json`.
     pub fn quarantine(&self, reason: &str) -> io::Result<PathBuf> {
+        self.set_aside(WORKSPACE, reason, "json")
+    }
+
+    /// Move `name` aside as `quarantine/<nanos>-<n>-<reason>.<ext>`.
+    fn set_aside(&self, name: &str, reason: &str, ext: &str) -> io::Result<PathBuf> {
         let q = self.dir.join(QUARANTINE);
         own_dir(&q)?;
         // Fixed-width nanoseconds: names sort in the order they were made.
@@ -286,12 +302,12 @@ impl Store {
             .take(40)
             .collect();
         for n in 0..1000u32 {
-            let to = q.join(format!("{nanos:020}-{n:03}-{reason}.json"));
+            let to = q.join(format!("{nanos:020}-{n:03}-{reason}.{ext}"));
             // `link` refuses an existing name, so two quarantines at one
             // instant never overwrite each other's evidence.
-            match fs::hard_link(self.dir.join(WORKSPACE), &to) {
+            match fs::hard_link(self.dir.join(name), &to) {
                 Ok(()) => {
-                    self.remove(WORKSPACE)?;
+                    self.remove(name)?;
                     prune_quarantine(&q)?;
                     File::open(&q)?.sync_all()?;
                     return Ok(to);
@@ -308,7 +324,120 @@ impl Store {
     pub fn discard(&self) -> io::Result<()> {
         self.remove(WORKSPACE)?;
         self.remove(RESTORING)?;
-        self.remove(POISONED)
+        self.remove(POISONED)?;
+        self.discard_history()
+    }
+
+    /// The saved scrollback of `pane`, refused past `limit` bytes.
+    pub fn read_history(&self, pane: PaneId, limit: u64) -> io::Result<Option<Vec<u8>>> {
+        self.read_file(&history_name(pane), limit)
+    }
+
+    /// Write `pane`'s scrollback to a temporary file, synced, for
+    /// [`Store::commit_history`] to put in place.
+    pub fn stage_history(&self, pane: PaneId, bytes: &[u8]) -> io::Result<PathBuf> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        let tmp = self.dir.join(format!(".{}.tmp", history_name(pane)));
+        let _ = fs::remove_file(&tmp);
+        let mut file = open_regular(
+            &tmp,
+            OpenOptions::new().write(true).create_new(true).mode(0o600),
+        )?;
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(tmp)
+    }
+
+    /// Put a staged scrollback in place. Visible to the next start at once;
+    /// durable across a power cut once [`Store::sync_dir`] returns.
+    pub fn commit_history(&self, staged: &Path, pane: PaneId) -> io::Result<()> {
+        fs::rename(staged, self.dir.join(history_name(pane))).inspect_err(|_| {
+            let _ = fs::remove_file(staged);
+        })
+    }
+
+    pub fn sync_dir(&self) -> io::Result<()> {
+        self.dir_handle.sync_all()
+    }
+
+    /// Unlink `pane`'s scrollback. Gone for the next start as soon as this
+    /// returns; durable across a power cut after [`Store::sync_dir`].
+    pub fn unlink_history(&self, pane: PaneId) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_removes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+        match fs::remove_file(self.dir.join(history_name(pane))) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every saved scrollback: its pane and its size in bytes.
+    pub fn history_files(&self) -> io::Result<Vec<(PaneId, u64)>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(pane) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(HISTORY)?.strip_suffix(".jsonl"))
+                .and_then(|id| id.parse().ok())
+            else {
+                continue;
+            };
+            out.push((pane, entry.metadata()?.len()));
+        }
+        Ok(out)
+    }
+
+    /// Move `pane`'s scrollback aside as `quarantine/history-<nanos>-<n>-<reason>.jsonl`.
+    pub fn quarantine_history(&self, pane: PaneId, reason: &str) -> io::Result<PathBuf> {
+        self.set_aside(&history_name(pane), &format!("history-{reason}"), "jsonl")
+    }
+
+    /// Delete scrollbacks a killed daemon left half-written.
+    pub fn remove_staged_history(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&format!(".{HISTORY}")))
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete every saved scrollback: in place, half-written, and set aside.
+    pub fn discard_history(&self) -> io::Result<()> {
+        let saved = |name: &str| {
+            name.starts_with(HISTORY)
+                || name.starts_with(&format!(".{HISTORY}"))
+                || (name.contains("-history-") && name.ends_with(".jsonl"))
+        };
+        for dir in [self.dir.clone(), self.dir.join(QUARANTINE)] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name().to_str().is_some_and(saved) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+            File::open(&dir)?.sync_all()?;
+        }
+        Ok(())
     }
 
     fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {

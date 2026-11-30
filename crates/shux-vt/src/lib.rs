@@ -13,6 +13,7 @@ mod cursor;
 mod diff;
 mod graphics;
 mod grid;
+mod history;
 mod parser;
 mod program_status;
 mod screen;
@@ -46,6 +47,7 @@ pub use grid::{
     CellRect, ComposedPlacement, DirtyRegion, Grid, GridConfig, ImageGeometry, PixelRect,
     Placement, Row, visible_span,
 };
+pub use history::{HistoryError, HistoryKey, PaneHistory, SCHEMA as HISTORY_SCHEMA};
 pub use parser::{MouseMode, ScrollRegion, TerminalModes, VtHandler};
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
@@ -1532,6 +1534,73 @@ impl VirtualTerminal {
         self.grid.scrollback_len()
     }
 
+    /// The live primary screen, even while the alternate one is shown.
+    pub fn primary_grid(&self) -> &Grid {
+        match &self.alt_grid {
+            Some(primary) if self.modes.alternate_screen => primary,
+            _ => &self.grid,
+        }
+    }
+
+    /// Changes whenever what [`PaneHistory::from_vt`] would save changes.
+    pub fn history_key(&self) -> history::HistoryKey {
+        let grid = self.primary_grid();
+        HistoryKey {
+            mutations: grid.mutations(),
+            evicted: grid.evicted(),
+            size: (grid.rows(), grid.cols()),
+            clears: grid.scrollback_clears(),
+            defaults: self.default_colors,
+        }
+    }
+
+    /// Lay a saved history into this fresh terminal, before its program
+    /// writes anything: the lines at the size they were saved at, then the
+    /// cursor at the start of the next line, then a reflow to this
+    /// terminal's own size. The saved default colours come back too.
+    pub fn seed_history(&mut self, history: &PaneHistory) {
+        let (rows, cols) = (self.rows, self.cols);
+        let (saved_rows, saved_cols) = history.size();
+        self.resize(saved_rows, saved_cols);
+        let row = self.grid.seed(history.lines().to_vec());
+        self.cursor.row = row;
+        self.cursor.col = 0;
+        self.cursor.auto_wrap_pending = false;
+        self.default_colors = history.defaults();
+        self.resize(rows, cols);
+        self.record_class_a_batch();
+    }
+
+    /// [`Self::capture_text`] of what this terminal's own program drew:
+    /// cells laid back from a saved history read as blank.
+    pub fn capture_text_fresh(&self, lines: Option<usize>) -> String {
+        self.capture_text_where(lines, |cell| !cell.is_restored() && !cell.is_notice())
+    }
+
+    /// Draw `text` (it may carry SGR and CR/LF) as a shux notice: shown like
+    /// output, but never saved in a history and never matched by a wait.
+    pub fn print_notice(&mut self, text: &str) {
+        let start = self.grid.evicted() + (self.grid.scrollback_len() + self.cursor.row) as u64;
+        self.process(text.as_bytes());
+        let end = self.grid.evicted() + (self.grid.scrollback_len() + self.cursor.row) as u64;
+        let first = self.grid.evicted();
+        for abs in start.max(first)..=end {
+            let Some(row) = self.grid.row_mut((abs - first) as usize) else {
+                continue;
+            };
+            for cell in row.cells_mut() {
+                if *cell != Cell::EMPTY {
+                    cell.mark_notice();
+                }
+            }
+        }
+    }
+
+    /// The default colours the program set, live even under synchronized output.
+    pub(crate) fn live_default_colors(&self) -> TerminalDefaultColors {
+        self.default_colors
+    }
+
     /// Capture visible-viewport text, matching iTerm2 `get_screen_contents`.
     ///
     /// - `lines = None` → entire visible viewport, with trailing blank rows
@@ -1544,15 +1613,22 @@ impl VirtualTerminal {
     ///
     /// Returns `"\n"` when the viewport is entirely blank.
     pub fn capture_text(&self, lines: Option<usize>) -> String {
+        self.capture_text_where(lines, |_| true)
+    }
+
+    /// `capture_text`, reading cells `keep` refuses as blank.
+    fn capture_text_where(&self, lines: Option<usize>, keep: impl Fn(&Cell) -> bool) -> String {
         let grid = self.grid();
         let total_rows = grid.rows();
         if total_rows == 0 {
             return String::new();
         }
 
+        let shown =
+            |cell: &Cell| keep(cell) && !(cell.ch == ' ' && cell.style == Default::default());
         let last_content = (0..total_rows)
             .rev()
-            .find(|&r| !grid.visible_row(r).is_blank())
+            .find(|&r| grid.visible_row(r).cells.iter().any(shown))
             .unwrap_or(0);
         let end = last_content + 1;
         let start = match lines {
@@ -1569,7 +1645,11 @@ impl VirtualTerminal {
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                cell.push_display_text(&mut line);
+                if keep(cell) {
+                    cell.push_display_text(&mut line);
+                } else {
+                    line.push(' ');
+                }
             }
             output.push_str(line.trim_end());
             output.push('\n');
