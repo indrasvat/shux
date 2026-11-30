@@ -2233,9 +2233,15 @@ mod tests {
             let (io, graph) = (io.clone(), r.graph.clone());
             tokio::spawn(async move { save_before_teardown(&io, &graph).await })
         };
-        shux_testkit::wait_until_async("the stop to finish", || async { stop.is_finished() }).await;
+        let finished = shux_testkit::poll_until_async(Duration::from_secs(30), || async {
+            stop.is_finished()
+        })
+        .await;
+        // Released whatever happened, so a failure reports instead of hanging.
         stall.release();
         task.await.unwrap();
+        assert!(finished, "the stop waited on a save stuck on the disk");
+        stop.await.expect("the stop panicked");
     }
 
     /// A close is forgotten before it commits: a pass that starts in between

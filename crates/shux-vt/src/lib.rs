@@ -147,15 +147,14 @@ pub struct VirtualTerminal {
     commands: commands::CommandBoundaries,
     /// The absolute row the last prompt started on.
     prompt_row: Option<u64>,
-    /// The column it started at.
-    prompt_col: usize,
+    /// The cell the last prompt's first glyph went to: the next row's
+    /// first when a wrap was pending as it began.
+    prompt_start: (u64, usize),
     /// A column change reflowed the grid since that prompt: its row number
     /// may no longer name the prompt's row.
     prompt_reflowed: bool,
     /// The default colours when the alternate screen was entered.
     primary_defaults: TerminalDefaultColors,
-    /// shux is drawing a notice: none of it is the running command's output.
-    notice_drawing: bool,
     /// `None` while program status is disabled.
     program_status: Option<program_status::VtProgramStatus>,
     /// Generation of the last disable, or of construction.
@@ -352,10 +351,9 @@ impl VirtualTerminal {
             resume_held: 0,
             commands: commands::CommandBoundaries::default(),
             prompt_row: None,
-            prompt_col: 0,
+            prompt_start: (0, 0),
             prompt_reflowed: false,
             primary_defaults: TerminalDefaultColors::default(),
-            notice_drawing: false,
             program_status: None,
             status_disabled_generation: program_status::disabled_generation(),
             graphics: graphics::GraphicsSink::default(),
@@ -576,9 +574,7 @@ impl VirtualTerminal {
         if bytes.is_empty() {
             return;
         }
-        if !self.notice_drawing {
-            self.commands.capture(bytes);
-        }
+        self.commands.capture(bytes);
         let mut handler = VtHandler {
             grid: sync::Presented::new(&mut self.grid, &mut self.frozen_grid, &self.sync_armed),
             cursor: sync::Presented::new(
@@ -640,7 +636,11 @@ impl VirtualTerminal {
                 }
                 self.commands.on_prompt(len, self.grid.cols(), editor);
                 self.prompt_row = (!self.modes.alternate_screen).then(|| self.cursor_row_abs());
-                self.prompt_col = self.cursor.col;
+                self.prompt_start = if self.cursor.auto_wrap_pending && self.modes.auto_wrap {
+                    (self.cursor_row_abs() + 1, 0)
+                } else {
+                    (self.cursor_row_abs(), self.cursor.col)
+                };
                 self.prompt_reflowed = false;
                 if let Some(ps) = self.program_status.as_mut() {
                     ps.on_prompt_start();
@@ -1573,12 +1573,12 @@ impl VirtualTerminal {
             size: (grid.rows(), grid.cols()),
             clears: grid.scrollback_clears(),
             defaults: self.primary_default_colors(),
-            idle_prompt: self.idle_prompt_at(),
+            idle_prompt: self.idle_prompt_span(),
         }
     }
 
-    /// Lay a saved history into this fresh terminal, before its program
-    /// writes anything: the lines at the size they were saved at, then the
+    /// Lay a decoded history (its cells marked restored) into this fresh
+    /// terminal, before its program writes anything: the lines at the size they were saved at, then the
     /// cursor at the start of the next line, then a reflow to this
     /// terminal's own size. The saved default colours come back too.
     pub fn seed_history(&mut self, history: &PaneHistory) {
@@ -1600,16 +1600,12 @@ impl VirtualTerminal {
         self.capture_text_where(lines, |cell| !cell.is_restored() && !cell.is_notice())
     }
 
-    /// Draw `text` (it may carry SGR and CR/LF) as a shux notice: shown like
-    /// output, but never saved in a history and never matched by a wait.
+    /// Draw `text` (shux's own: SGR and CR/LF only) as a notice, on a fresh
+    /// terminal before its program writes: shown like output, but never
+    /// saved in a history and never matched by a wait.
     pub fn print_notice(&mut self, text: &str) {
-        // A line of its own: what the program drew on the cursor's line stays its.
-        let fresh_line = if self.cursor.col > 0 { "\r\n" } else { "" };
-        self.notice_drawing = true;
-        self.process(fresh_line.as_bytes());
         let start = self.cursor_row_abs();
         self.process(text.as_bytes());
-        self.notice_drawing = false;
         // The notice is not the program's stream: REP repeats nothing of it.
         self.last_graphic = None;
         self.active_grapheme_cell = None;
@@ -1637,17 +1633,21 @@ impl VirtualTerminal {
         }
     }
 
-    /// Where a prompt the shell sits at with nothing typed starts (absolute
-    /// row, column), while that position is still to be trusted (no reflow).
-    pub(crate) fn idle_prompt_at(&self) -> Option<(u64, usize)> {
+    /// The cells of a prompt the shell sits at with nothing typed: from its
+    /// first glyph to the cursor (absolute row, column; end exclusive), while
+    /// those positions are still to be trusted (no reflow since).
+    pub(crate) fn idle_prompt_span(&self) -> Option<((u64, usize), (u64, usize))> {
         let idle = self.shell_state() == ShellState::AtPrompt
+            && self.prompt_row.is_some()
             && !self.input_present()
             && !self.line_pending()
             && !self.prompt_reflowed
             && !self.modes.alternate_screen;
-        self.prompt_row
-            .filter(|row| idle && *row <= self.cursor_row_abs())
-            .map(|row| (row, self.prompt_col))
+        let end = (
+            self.cursor_row_abs(),
+            self.cursor.col + usize::from(self.cursor.auto_wrap_pending),
+        );
+        (idle && self.prompt_start <= end).then_some((self.prompt_start, end))
     }
 
     /// Capture visible-viewport text, matching iTerm2 `get_screen_contents`.

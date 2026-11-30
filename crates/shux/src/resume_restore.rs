@@ -225,9 +225,8 @@ pub(crate) async fn hand_off(
             tracing::warn!(%pane, program, "resume: not handed off: {why}");
             state.pending_notices.remove(&pane);
             if let Some(vt) = state.vts.get_mut(&pane) {
-                vt.print_notice(&format!(
-                    "\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n"
-                ));
+                let line = format!("\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n");
+                vt.process(line.as_bytes());
             }
             Outcome::refused(program, why)
         }
