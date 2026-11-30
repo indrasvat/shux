@@ -98,8 +98,8 @@ status_bar = true
 # except scrollback, which is deleted.
 workspace = true
 # Each pane's scrollback, in colour, above its restored shell. It can hold
-# secrets a program printed: files are 0600, a clear (`clear`, `reset`)
-# deletes the saved copy at once, and false deletes every saved copy.
+# secrets a program printed: files are 0600, clearing the scrollback (ED 3,
+# `reset`) deletes the saved copy at once, and false deletes every saved copy.
 scrollback = true
 
 [resume]

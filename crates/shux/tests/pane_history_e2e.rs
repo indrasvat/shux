@@ -518,35 +518,42 @@ fn a_second_restart_shows_one_notice() {
     env.assert_colour_probe(&pane);
 }
 
-/// Twenty panes of full scrollback stay under the disk cap, and each comes
-/// back with its newest rows.
+/// A pane whose shell cannot start again still shows its old rows above
+/// why, and keeps them for the restart after.
 #[test]
-fn twenty_full_scrollbacks_stay_under_the_cap() {
-    let mut env = Env::new(100, 30);
-    let mut panes = Vec::new();
-    for i in 0..20 {
-        let s = format!("p{i}");
-        let pane = env.pane_running(
-            &s,
-            &format!("i=0; while [ $i -lt 5100 ]; do printf '\\033[3%dm%05d pane {i} %s\\033[0m\\n' $((i % 8)) $i 'ROW-PADDING-ROW-PADDING-ROW-PADDING'; i=$((i+1)); done; echo DONE-{i}"),
-        );
-        panes.push((s, pane));
-    }
-    for (i, (s, pane)) in panes.iter().enumerate() {
-        env.wait_for(s, pane, &format!("DONE-{i}"));
-        wait_saved(&env, pane, &format!("DONE-{i}"));
-    }
-    let total: u64 = history_files(&env)
-        .iter()
-        .map(|f| std::fs::metadata(f).unwrap().len())
-        .sum();
-    assert!(total <= 32 << 20, "{total} bytes of scrollback on disk");
+fn a_shell_that_cannot_start_keeps_the_scrollback() {
+    let mut env = Env::new(80, 30);
+    let pane = printed(&mut env, "h");
     kill_daemon(&env);
-    for (i, (_, pane)) in panes.iter().enumerate() {
-        let rows = restored(&env, pane);
-        assert!(
-            rows.iter().any(|r| r.contains(&format!("05099 pane {i} "))),
-            "pane {i}: {rows:#?}"
-        );
-    }
+    let out = env
+        .shux()
+        .env("SHELL", "/nonexistent/shell")
+        .args(["--format", "json", "pane", "list", "-s", "h"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    shux_testkit::wait_until("the pane to be marked exited", || {
+        json(&env, &["pane", "list", "-s", "h"])[0]["exit_status"] == 127
+    });
+    let rows = env.glance_rows(&pane);
+    assert!(rows.iter().any(|r| r.contains("WORKLOAD-END")), "{rows:#?}");
+    assert!(
+        rows.iter().any(|r| r.contains("could not restart")),
+        "{rows:#?}"
+    );
+    // The final save runs while that pane holds only its failure.
+    env.ok(&["daemon", "stop"]);
+    let rows = restored(&env, &pane);
+    assert!(
+        rows.iter().any(|r| r.contains("WORKLOAD-END")),
+        "scrollback lost: {rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.contains("could not restart")),
+        "{rows:#?}"
+    );
 }

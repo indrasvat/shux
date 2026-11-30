@@ -414,6 +414,23 @@ fn the_handoff_is_never_typed_into_a_program_that_replaced_the_shell() {
         !screen.contains("__resume-exec"),
         "the line was typed: {screen}"
     );
+    // shux's line, not the program's output: no wait is satisfied by it.
+    ok(
+        &env,
+        &[
+            "pane",
+            "wait-for",
+            "-s",
+            "rx",
+            "-p",
+            &p2,
+            "--absent",
+            "--text",
+            "was not resumed",
+            "--timeout-ms",
+            "60000",
+        ],
+    );
     assert!(stub_runs(&env).is_empty());
 }
 

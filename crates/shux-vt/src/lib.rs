@@ -47,7 +47,9 @@ pub use grid::{
     CellRect, ComposedPlacement, DirtyRegion, Grid, GridConfig, ImageGeometry, PixelRect,
     Placement, Row, visible_span,
 };
-pub use history::{HistoryError, HistoryKey, PaneHistory, SCHEMA as HISTORY_SCHEMA};
+#[doc(hidden)]
+pub use history::fuzz_one as fuzz_history;
+pub use history::{HistoryError, HistoryKey, PaneHistory};
 pub use parser::{MouseMode, ScrollRegion, TerminalModes, VtHandler};
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
@@ -145,6 +147,11 @@ pub struct VirtualTerminal {
     commands: commands::CommandBoundaries,
     /// The absolute row the last prompt started on.
     prompt_row: Option<u64>,
+    /// A column change reflowed the grid since that prompt: its row number
+    /// may no longer name the prompt's row.
+    prompt_reflowed: bool,
+    /// The default colours when the alternate screen was entered.
+    primary_defaults: TerminalDefaultColors,
     /// `None` while program status is disabled.
     program_status: Option<program_status::VtProgramStatus>,
     /// Generation of the last disable, or of construction.
@@ -341,6 +348,8 @@ impl VirtualTerminal {
             resume_held: 0,
             commands: commands::CommandBoundaries::default(),
             prompt_row: None,
+            prompt_reflowed: false,
+            primary_defaults: TerminalDefaultColors::default(),
             program_status: None,
             status_disabled_generation: program_status::disabled_generation(),
             graphics: graphics::GraphicsSink::default(),
@@ -594,6 +603,7 @@ impl VirtualTerminal {
             reuse_retired_grids: self.reuse_retired_grids,
             program_status: &mut self.program_status,
             image_stores: &mut self.graphics.stores,
+            primary_defaults: &mut self.primary_defaults,
         };
         self.parser.advance(&mut handler, bytes);
     }
@@ -622,6 +632,7 @@ impl VirtualTerminal {
                 }
                 self.commands.on_prompt(len, self.grid.cols(), editor);
                 self.prompt_row = (!self.modes.alternate_screen).then(|| self.cursor_row_abs());
+                self.prompt_reflowed = false;
                 if let Some(ps) = self.program_status.as_mut() {
                     ps.on_prompt_start();
                 }
@@ -1428,6 +1439,7 @@ impl VirtualTerminal {
         // a resize event (avoids spurious bumps when the daemon re-fans an
         // unchanged winsize) — compare dims, which is not cell-value diffing.
         let dims_changed = rows != self.rows || cols != self.cols;
+        self.prompt_reflowed |= cols != self.cols;
         self.active_grapheme_cell = None;
         // A retired alternate-screen buffer is sized for the geometry it was
         // retired at. Rather than reason about a stale one surviving a reflow,
@@ -1509,6 +1521,7 @@ impl VirtualTerminal {
         self.active_grapheme_cell = None;
         if !self.modes.alternate_screen {
             self.screen_swap().enter(true);
+            self.primary_defaults = self.default_colors;
             self.modes.alternate_screen = true;
         }
     }
@@ -1550,7 +1563,8 @@ impl VirtualTerminal {
             evicted: grid.evicted(),
             size: (grid.rows(), grid.cols()),
             clears: grid.scrollback_clears(),
-            defaults: self.default_colors,
+            defaults: self.primary_default_colors(),
+            idle_prompt: self.idle_prompt_row(),
         }
     }
 
@@ -1580,9 +1594,12 @@ impl VirtualTerminal {
     /// Draw `text` (it may carry SGR and CR/LF) as a shux notice: shown like
     /// output, but never saved in a history and never matched by a wait.
     pub fn print_notice(&mut self, text: &str) {
-        let start = self.grid.evicted() + (self.grid.scrollback_len() + self.cursor.row) as u64;
+        let start = self.cursor_row_abs();
         self.process(text.as_bytes());
-        let end = self.grid.evicted() + (self.grid.scrollback_len() + self.cursor.row) as u64;
+        // The notice is not the program's stream: REP repeats nothing of it.
+        self.last_graphic = None;
+        self.active_grapheme_cell = None;
+        let end = self.cursor_row_abs();
         let first = self.grid.evicted();
         for abs in start.max(first)..=end {
             let Some(row) = self.grid.row_mut((abs - first) as usize) else {
@@ -1596,9 +1613,26 @@ impl VirtualTerminal {
         }
     }
 
-    /// The default colours the program set, live even under synchronized output.
-    pub(crate) fn live_default_colors(&self) -> TerminalDefaultColors {
-        self.default_colors
+    /// The primary screen's default colours: live, even under synchronized
+    /// output, or as they were when a full-screen program took the screen.
+    pub(crate) fn primary_default_colors(&self) -> TerminalDefaultColors {
+        if self.modes.alternate_screen {
+            self.primary_defaults
+        } else {
+            self.default_colors
+        }
+    }
+
+    /// The absolute row of a prompt the shell sits at with nothing typed,
+    /// while that row number is still to be trusted (no reflow since).
+    pub(crate) fn idle_prompt_row(&self) -> Option<u64> {
+        let idle = self.shell_state() == ShellState::AtPrompt
+            && !self.input_present()
+            && !self.line_pending()
+            && !self.prompt_reflowed
+            && !self.modes.alternate_screen;
+        self.prompt_row
+            .filter(|row| idle && *row <= self.cursor_row_abs())
     }
 
     /// Capture visible-viewport text, matching iTerm2 `get_screen_contents`.

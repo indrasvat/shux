@@ -352,11 +352,6 @@ impl Row {
         }
     }
 
-    /// Whether any cell holds more than a default blank.
-    pub fn has_content(&self) -> bool {
-        row_has_content(self)
-    }
-
     /// Unshare and borrow the cells for writing.
     ///
     /// This is the ONLY way to mutate a row's cells, which is what makes the

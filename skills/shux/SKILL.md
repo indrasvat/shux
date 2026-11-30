@@ -477,9 +477,10 @@ it reads off a screen.
   printed to stdout; JSON mode still includes `png_base64` even though the PNG file was
   written.
 - `pane wait-for` exits 0 matched, 1 timeout, 2 bad arguments or no such pane, like the
-  other waits. Use `--regex` for a regex needle. After a daemon restart it ignores the
-  restored scrollback and the restore line, though `capture` and snapshots show them:
-  a wait is satisfied only by what the new shell draws.
+  other waits. Use `--regex` for a regex needle. After a daemon restart it reads the
+  restored scrollback and shux's restore lines as blank, though `capture` and snapshots
+  show them: only what the new shell draws matches, and `--absent` holds while the
+  needle is only in restored rows.
 - `-w` digits are a window's **number**, never a name; anything else is a name, then an
   id or a 4+ character id prefix. An unnamed window is called after what it runs (`nvim`,
   then `nvim-2`), and `--name 3` is refused.

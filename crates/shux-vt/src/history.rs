@@ -15,7 +15,7 @@ use crate::grid::Row;
 use crate::parser::MAX_OSC_PAYLOAD_BYTES;
 
 /// The file format this build writes and reads.
-pub const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 1;
 const KIND: &str = "shux.pane-history";
 /// A pane is at most this many cells on a side (`pane.set_size`).
 const MAX_DIM: u16 = 1000;
@@ -57,7 +57,6 @@ struct Header {
     kind: String,
     pane: String,
     size: Size,
-    #[serde(default)]
     defaults: Defaults,
     lines: usize,
 }
@@ -90,6 +89,7 @@ pub struct HistoryKey {
     pub(crate) size: (usize, usize),
     pub(crate) clears: u64,
     pub(crate) defaults: TerminalDefaultColors,
+    pub(crate) idle_prompt: Option<u64>,
 }
 
 impl HistoryKey {
@@ -111,16 +111,17 @@ pub struct PaneHistory {
 }
 
 impl PaneHistory {
-    /// The primary screen of `vt`, even while a full-screen program has the
-    /// alternate one: that is the shell's history behind it. Blank lines at
-    /// the bottom are left out.
+    /// The primary screen of `vt` and the shell's colours, even while a
+    /// full-screen program has the alternate one: that is the shell's history
+    /// behind it. Left out: shux's notices, an idle prompt (the next shell
+    /// draws its own) and blank lines at the bottom.
     pub fn from_vt(vt: &VirtualTerminal) -> Self {
         let grid = vt.primary_grid();
-        let mut lines: Vec<Row> = grid
-            .lines()
-            .filter(|row| !is_notice_row(row))
-            .cloned()
-            .collect();
+        let end = vt
+            .idle_prompt_row()
+            .and_then(|abs| usize::try_from(abs.checked_sub(grid.evicted())?).ok())
+            .unwrap_or(usize::MAX);
+        let mut lines: Vec<Row> = grid.lines().take(end).filter_map(without_notice).collect();
         while lines
             .last()
             .is_some_and(|row| !row.wrapped && row.cells.iter().all(|c| *c == Cell::EMPTY))
@@ -130,7 +131,7 @@ impl PaneHistory {
         Self {
             rows: grid.rows(),
             cols: grid.cols(),
-            defaults: vt.live_default_colors(),
+            defaults: vt.primary_default_colors(),
             lines,
         }
     }
@@ -284,10 +285,56 @@ impl PaneHistory {
     }
 }
 
-/// A line holding only a shux notice: never saved, so restarts don't stack them.
-fn is_notice_row(row: &Row) -> bool {
-    row.cells.iter().any(Cell::is_notice)
-        && row.cells.iter().all(|c| c.is_notice() || *c == Cell::EMPTY)
+/// `row` without shux's notice cells, or `None` when nothing else is on it:
+/// notices are never saved, so restarts don't stack them.
+fn without_notice(row: &Row) -> Option<Row> {
+    if !row.cells.iter().any(Cell::is_notice) {
+        return Some(row.clone());
+    }
+    let cells: Vec<Cell> = row
+        .cells
+        .iter()
+        .map(|c| {
+            if c.is_notice() {
+                Cell::EMPTY
+            } else {
+                c.clone()
+            }
+        })
+        .collect();
+    // A notice starts its own line; what overwrote it does not wrap into
+    // whatever follows the notice.
+    let kept = Row::from_cells(cells);
+    kept.cells.iter().any(|c| *c != Cell::EMPTY).then_some(kept)
+}
+
+/// One fuzz case: any bytes a daemon might find as a pane's saved scrollback.
+/// Decoding never panics; one it accepts seeds a terminal whose cells and
+/// links hold no control character, and that saves back into a file that
+/// decodes again.
+#[doc(hidden)]
+pub fn fuzz_one(bytes: &[u8]) {
+    const PANE: &str = "00000000-0000-4000-8000-000000000000";
+    let Ok(history) = PaneHistory::decode(bytes, PANE) else {
+        return;
+    };
+    let mut vt = VirtualTerminal::new(24, 80);
+    vt.seed_history(&history);
+    for cell in vt.primary_grid().lines().flat_map(|r| r.cells.iter()) {
+        let link = cell
+            .extended
+            .as_deref()
+            .and_then(|e| e.hyperlink.as_deref());
+        assert!(
+            !cell.display_text().chars().any(char::is_control)
+                && !link.is_some_and(|l| l.chars().any(char::is_control)),
+            "a control character was laid into the grid: {cell:?}"
+        );
+    }
+    let again = PaneHistory::from_vt(&vt).encode(PANE, usize::MAX);
+    if let Err(e) = PaneHistory::decode(&again, PANE) {
+        panic!("a seeded history saved into one refused: {e}");
+    }
 }
 
 /// One saved line as a row `cols` wide. Runs must be in order, apart and
@@ -337,11 +384,15 @@ fn decode_line(line: &Line, cols: usize) -> Result<Row, String> {
         capture::decode_run_into(run, &mut cells, cols);
     }
     let gaps = line.gaps as usize;
-    if gaps > cols - next || (gaps > 0 && !line.wrapped) {
+    if gaps > cols || (gaps > 0 && !line.wrapped) {
         return Err(format!("{gaps} wrap gaps"));
     }
+    // A gap is a blank, styled as the pen was when the glyph wrapped.
     for cell in &mut cells[cols - gaps..] {
-        *cell = Cell::wide_gap(Cell::default());
+        if cell.ch != ' ' || cell.width != 1 || cell.grapheme().is_some() {
+            return Err(format!("a wrap gap holding {:?}", cell.ch));
+        }
+        *cell = Cell::wide_gap(cell.clone());
     }
     let mut row = Row::from_cells(cells);
     row.wrapped = line.wrapped;
@@ -662,6 +713,102 @@ mod tests {
             vt.history_key().clears(),
             k.clears() + 1,
             "RIS leaves it and clears"
+        );
+    }
+
+    #[test]
+    fn a_styled_line_whose_wide_glyph_wrapped_comes_back() {
+        for sgr in ["\x1b[31m", "\x1b[44m", "\x1b[1m"] {
+            let mut vt = VirtualTerminal::new(5, 10);
+            vt.process(format!("{sgr}xxxxxxxxx漢\x1b[0m\r\n$ ").as_bytes());
+            let saved = PaneHistory::from_vt(&vt);
+            let back = PaneHistory::decode(&saved.encode(PANE, usize::MAX), PANE)
+                .unwrap_or_else(|e| panic!("{sgr:?}: a real screen must decode: {e}"));
+            for (a, b) in saved.lines().iter().zip(back.lines()) {
+                assert_eq!(a.cells, b.cells, "{sgr:?}");
+                assert_eq!(a.wrapped, b.wrapped, "{sgr:?}");
+                let gaps = |r: &Row| r.cells.iter().filter(|c| c.is_wide_gap()).count();
+                assert_eq!(gaps(a), gaps(b), "{sgr:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_notice_row_partly_overwritten_is_still_never_saved() {
+        let mut vt = VirtualTerminal::new(6, 30);
+        vt.process(b"old\r\n");
+        let mut next = VirtualTerminal::new(6, 30);
+        next.seed_history(&round_trip(&vt));
+        next.print_notice("shux: restored\r\n");
+        next.process(b"\x1b[2;1HX$ ls\r\n");
+        let saved = logical(PaneHistory::from_vt(&next).lines());
+        assert!(!saved.iter().any(|l| l.contains("restored")), "{saved:?}");
+        assert!(saved.iter().any(|l| l == "X$ ls"), "{saved:?}");
+    }
+
+    #[test]
+    fn a_notice_leaves_no_state_the_program_can_replay() {
+        let mut vt = VirtualTerminal::new(6, 20);
+        vt.print_notice("NOTICE\r\n");
+        vt.process(b"\x1b[3b");
+        assert_eq!(
+            vt.capture_text_fresh(None).trim(),
+            "",
+            "REP repeated the notice's glyph"
+        );
+    }
+
+    #[test]
+    fn a_mark_the_program_joins_to_a_restored_glyph_is_fresh() {
+        let mut vt = VirtualTerminal::new(6, 20);
+        vt.process(b"old\r\n");
+        let mut next = VirtualTerminal::new(6, 20);
+        next.seed_history(&round_trip(&vt));
+        next.process("\x1b[1;2H\u{301}".as_bytes());
+        assert_eq!(next.capture_text_fresh(None).trim(), "o\u{301}");
+    }
+
+    #[test]
+    fn a_full_screen_programs_colours_do_not_come_back_on_the_shell() {
+        let mut vt = VirtualTerminal::new(6, 20);
+        vt.process(b"\x1b]11;rgb:00/00/40\x1b\\$ vim\r\n");
+        vt.process(b"\x1b[?1049h\x1b]11;rgb:80/00/00\x1b\\\x1b]10;rgb:ff/ff/00\x1b\\VIM");
+        let mut fresh = VirtualTerminal::new(6, 20);
+        fresh.seed_history(&round_trip(&vt));
+        let want = TerminalDefaultColors {
+            bg: Some([0, 0, 0x40]),
+            ..Default::default()
+        };
+        assert_eq!(
+            fresh.default_colors(),
+            want,
+            "the shell's colours, not vim's"
+        );
+    }
+
+    #[test]
+    fn an_idle_prompt_is_left_for_the_next_shell_to_draw() {
+        let prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+        let session = format!("{prompt}cmd\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07{prompt}");
+        let mut vt = VirtualTerminal::new(6, 30);
+        vt.process(session.as_bytes());
+        assert_eq!(logical(PaneHistory::from_vt(&vt).lines()), ["$ cmd", "out"]);
+        vt.note_input(false, true);
+        vt.process(b"typed");
+        assert_eq!(
+            logical(PaneHistory::from_vt(&vt).lines()),
+            ["$ cmd", "out", "$ typed"],
+            "a prompt with input on it is kept"
+        );
+        let mut narrowed = VirtualTerminal::new(6, 30);
+        narrowed.process(session.as_bytes());
+        narrowed.resize(6, 12);
+        assert_eq!(
+            logical(PaneHistory::from_vt(&narrowed).lines())
+                .last()
+                .map(String::as_str),
+            Some("$"),
+            "after a reflow its row is not trusted"
         );
     }
 }

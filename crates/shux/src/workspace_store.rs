@@ -26,6 +26,15 @@ const HISTORY: &str = "history-";
 fn history_name(pane: PaneId) -> String {
     format!("{HISTORY}{pane}.jsonl")
 }
+
+/// `reason` fit for a file name.
+fn safe_label(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(40)
+        .collect()
+}
 const RESTORING: &str = "restoring";
 const POISONED: &str = "poisoned";
 const OWNER: &str = "owner";
@@ -96,6 +105,9 @@ fn open_regular(path: &Path, opts: &mut OpenOptions) -> io::Result<File> {
 /// workspace refused on every boot cannot fill the disk.
 const QUARANTINE_KEEP: usize = 10;
 
+/// Keep the newest [`QUARANTINE_KEEP`] workspaces and, apart, the newest
+/// [`QUARANTINE_KEEP`] scrollbacks: refused scrollbacks never push out a
+/// workspace's evidence.
 fn prune_quarantine(q: &Path) -> io::Result<()> {
     let mut names: Vec<_> = fs::read_dir(q)?
         .filter_map(Result::ok)
@@ -103,11 +115,43 @@ fn prune_quarantine(q: &Path) -> io::Result<()> {
         .collect();
     // Fixed-width names: oldest first once sorted.
     names.sort();
-    let excess = names.len().saturating_sub(QUARANTINE_KEEP);
-    for name in names.into_iter().take(excess) {
-        fs::remove_file(q.join(name))?;
+    let (history, workspace): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .partition(|n| n.to_string_lossy().contains("-history-"));
+    for kind in [history, workspace] {
+        let excess = kind.len().saturating_sub(QUARANTINE_KEEP);
+        for name in kind.into_iter().take(excess) {
+            fs::remove_file(q.join(name))?;
+        }
     }
     Ok(())
+}
+
+/// Delete every copy of `pane`'s scrollback in the store at `dir`: saved,
+/// half-written and set aside. Gone for the next start once this returns.
+pub fn forget_history(dir: &Path, pane: PaneId) -> io::Result<()> {
+    let gone = |path: PathBuf| match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    gone(dir.join(history_name(pane)))?;
+    gone(dir.join(format!(".{}.tmp", history_name(pane))))?;
+    let set_aside = format!("-{pane}.jsonl");
+    match fs::read_dir(dir.join(QUARANTINE)) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.contains("-history-") && name.ends_with(&set_aside) {
+                    gone(entry.path())?;
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// A small bookkeeping file (`owner`, `restoring`): a regular file, read no
@@ -285,24 +329,19 @@ impl Store {
 
     /// Move the workspace aside as `quarantine/<nanos>-<n>-<reason>.json`.
     pub fn quarantine(&self, reason: &str) -> io::Result<PathBuf> {
-        self.set_aside(WORKSPACE, reason, "json")
+        self.set_aside(WORKSPACE, &safe_label(reason), "json")
     }
 
-    /// Move `name` aside as `quarantine/<nanos>-<n>-<reason>.<ext>`.
-    fn set_aside(&self, name: &str, reason: &str, ext: &str) -> io::Result<PathBuf> {
+    /// Move `name` aside as `quarantine/<nanos>-<n>-<label>.<ext>`.
+    fn set_aside(&self, name: &str, label: &str, ext: &str) -> io::Result<PathBuf> {
         let q = self.dir.join(QUARANTINE);
         own_dir(&q)?;
         // Fixed-width nanoseconds: names sort in the order they were made.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let reason: String = reason
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .take(40)
-            .collect();
         for n in 0..1000u32 {
-            let to = q.join(format!("{nanos:020}-{n:03}-{reason}.{ext}"));
+            let to = q.join(format!("{nanos:020}-{n:03}-{label}.{ext}"));
             // `link` refuses an existing name, so two quarantines at one
             // instant never overwrite each other's evidence.
             match fs::hard_link(self.dir.join(name), &to) {
@@ -365,19 +404,6 @@ impl Store {
         self.dir_handle.sync_all()
     }
 
-    /// Unlink `pane`'s scrollback. Gone for the next start as soon as this
-    /// returns; durable across a power cut after [`Store::sync_dir`].
-    pub fn unlink_history(&self, pane: PaneId) -> io::Result<()> {
-        #[cfg(test)]
-        if self.fail_removes.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(io::Error::from_raw_os_error(libc::EACCES));
-        }
-        match fs::remove_file(self.dir.join(history_name(pane))) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
-    }
-
     /// Every saved scrollback: its pane and its size in bytes.
     pub fn history_files(&self) -> io::Result<Vec<(PaneId, u64)>> {
         let mut out = Vec::new();
@@ -396,9 +422,11 @@ impl Store {
         Ok(out)
     }
 
-    /// Move `pane`'s scrollback aside as `quarantine/history-<nanos>-<n>-<reason>.jsonl`.
+    /// Move `pane`'s scrollback aside as
+    /// `quarantine/<nanos>-<n>-history-<reason>-<pane>.jsonl`.
     pub fn quarantine_history(&self, pane: PaneId, reason: &str) -> io::Result<PathBuf> {
-        self.set_aside(&history_name(pane), &format!("history-{reason}"), "jsonl")
+        let label = format!("history-{}-{pane}", safe_label(reason));
+        self.set_aside(&history_name(pane), &label, "jsonl")
     }
 
     /// Delete scrollbacks a killed daemon left half-written.
@@ -534,6 +562,22 @@ mod tests {
     }
 
     /// Quarantine keeps every refused file, even two in the same second.
+    /// Refused scrollbacks, however many, never push a refused workspace out.
+    #[test]
+    fn set_aside_scrollbacks_never_evict_a_workspace() {
+        let (_t, r) = root();
+        let s = Store::open(&r, "k").unwrap();
+        s.write_workspace(b"workspace").unwrap();
+        let workspace = s.quarantine("invalid").unwrap();
+        for _ in 0..QUARANTINE_KEEP + 1 {
+            let pane = PaneId::new();
+            let staged = s.stage_history(pane, b"rows").unwrap();
+            s.commit_history(&staged, pane).unwrap();
+            s.quarantine_history(pane, "invalid").unwrap();
+        }
+        assert!(workspace.exists(), "the workspace's evidence was evicted");
+    }
+
     #[test]
     fn quarantine_never_overwrites_evidence() {
         let (_t, r) = root();

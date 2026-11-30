@@ -359,10 +359,10 @@ async fn run_pane_pty_task(
                                     // matching §4.2's "nets to no bump".
                                     let alt_before = vt.is_alternate_screen();
                                     let marks_before = vt.boundary_marks();
-                                    let clears_before = vt.history_key().clears();
+                                    let clears_before = vt.primary_grid().scrollback_clears();
                                     let responses = vt.process_with_responses(data);
-                                    let clears = vt.history_key().clears();
-                                    cleared = (clears != clears_before).then_some(clears);
+                                    let clears = vt.primary_grid().scrollback_clears();
+                                    cleared = Some((clears_before, clears));
                                     resume_reports = vt.take_resume_reports();
                                     if vt.boundary_marks() != marks_before {
                                         boundaries_moved.send_modify(|n| *n += 1);
@@ -387,10 +387,10 @@ async fn run_pane_pty_task(
                                 };
                             // Before the lock goes, so no one sees the cleared
                             // screen while its old copy is still on disk.
-                            if let Some(clears) = cleared
-                                && let Some(files) = state.persist.history_files()
-                            {
-                                files.forget_cleared(pane_id, clears);
+                            if let Some((before, after)) = cleared {
+                                crate::pane_history::note_clears(
+                                    &state, pane_id, incarnation, before, after,
+                                );
                             }
                             if let (Some(status), Some(channel)) = (status, state.status.get(&pane_id)) {
                                 channel.publish(status);

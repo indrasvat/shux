@@ -309,6 +309,15 @@ impl Cell {
     /// rejected. Callers driving a join MUST stop joining on `false` — treating
     /// a rejected scalar as consumed silently swallows pane output.
     pub fn append_grapheme_scalar(&mut self, ch: char) -> bool {
+        let joined = self.join_scalar(ch);
+        if joined {
+            // The program changed it: no longer restored or shux's notice.
+            self.meta.0 &= !(CellMeta::RESTORED | CellMeta::NOTICE);
+        }
+        joined
+    }
+
+    fn join_scalar(&mut self, ch: char) -> bool {
         match self.extended.as_ref().and_then(|e| e.grapheme.as_deref()) {
             Some(existing) => {
                 if existing.chars().count() >= MAX_GRAPHEME_SCALARS {

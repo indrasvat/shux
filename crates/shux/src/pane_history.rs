@@ -9,13 +9,14 @@
 //! under way from putting either back.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use shux_core::model::PaneId;
 use shux_vt::{HistoryKey, PaneHistory};
 
-use crate::workspace_store::Store;
+use crate::workspace_store::{self, Store};
 
 /// Every pane's saved scrollback together stays under this.
 pub(crate) const CAP: u64 = 32 << 20;
@@ -24,9 +25,10 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Fence {
-    /// The clear count each pane's file must be newer than.
-    cleared: HashMap<PaneId, u64>,
-    /// Closed panes: never written again.
+    /// The last clear of each pane: its terminal's incarnation and clear
+    /// count. A save of an older terminal, or of fewer clears, is overtaken.
+    cleared: HashMap<PaneId, (u64, u64)>,
+    /// Closed panes not yet gone from the graph: never written again.
     gone: HashSet<PaneId>,
     /// What each file on disk holds, in bytes.
     sizes: HashMap<PaneId, u64>,
@@ -36,6 +38,9 @@ struct Fence {
 pub(crate) struct Files {
     /// Weak: the state lock goes with the writer, at the final save.
     store: std::sync::Weak<Store>,
+    /// The store's directory: forgetting needs no lock, and must work even
+    /// while panes end after the final save.
+    dir: PathBuf,
     fence: Mutex<Fence>,
     /// [`CAP`], lowered by tests.
     cap: std::sync::atomic::AtomicU64,
@@ -43,6 +48,14 @@ pub(crate) struct Files {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One snapshot of a pane to save, and what it was taken from.
+struct Taken {
+    pane: PaneId,
+    incarnation: u64,
+    history: PaneHistory,
+    key: HistoryKey,
 }
 
 impl Files {
@@ -53,6 +66,7 @@ impl Files {
             .unwrap_or_default();
         Self {
             store: Arc::downgrade(store),
+            dir: store.dir().to_path_buf(),
             fence: Mutex::new(Fence {
                 sizes,
                 ..Default::default()
@@ -76,23 +90,19 @@ impl Files {
             .ok_or_else(|| std::io::Error::other("the workspace is no longer saved"))
     }
 
-    /// `pane`'s program cleared its scrollback: the saved copy goes now,
-    /// before the cleared screen is shown. Called under the I/O lock; one
-    /// unlink, no sync.
-    pub(crate) fn forget_cleared(&self, pane: PaneId, clears: u64) {
+    /// `pane`'s program cleared its scrollback: every saved copy goes now,
+    /// before the cleared screen is shown. Called under the I/O lock.
+    pub(crate) fn forget_cleared(&self, pane: PaneId, incarnation: u64, clears: u64) {
         let mut fence = lock(&self.fence);
-        fence.cleared.insert(pane, clears);
+        fence.cleared.insert(pane, (incarnation, clears));
         fence.sizes.remove(&pane);
-        if let Err(e) = self.store().and_then(|s| s.unlink_history(pane)) {
+        if let Err(e) = workspace_store::forget_history(&self.dir, pane) {
             tracing::error!(%pane, "scrollback: could not delete it after a clear: {e}");
         }
     }
 
-    /// Closed panes: their files go before the close is acknowledged.
+    /// Closed panes: every saved copy goes before the close is acknowledged.
     pub(crate) fn forget_closed(&self, panes: &[PaneId]) {
-        if panes.is_empty() {
-            return;
-        }
         let mut fence = lock(&self.fence);
         for pane in panes {
             fence.gone.insert(*pane);
@@ -100,56 +110,48 @@ impl Files {
             fence.sizes.remove(pane);
             // Left behind, the next start deletes it: its pane is not in the
             // workspace that close saved.
-            if let Err(e) = self.store().and_then(|s| s.unlink_history(*pane)) {
+            if let Err(e) = workspace_store::forget_history(&self.dir, *pane) {
                 tracing::warn!(%pane, "scrollback: could not delete a closed pane's: {e}");
             }
         }
         drop(fence);
-        if let Err(e) = self.store().and_then(|s| s.sync_dir()) {
+        // Off the io lock: durable across a power cut too.
+        if let Err(e) = std::fs::File::open(&self.dir).and_then(|d| d.sync_all()) {
             tracing::warn!("scrollback: {e}");
         }
     }
 
     /// Delete every saved scrollback, as `[restore] scrollback = false` asks.
-    pub(crate) fn purge(&self) -> std::io::Result<()> {
-        let mut fence = lock(&self.fence);
-        fence.sizes.clear();
+    /// Runs within a saver pass, so no save is under way.
+    fn purge(&self) -> std::io::Result<()> {
+        lock(&self.fence).sizes.clear();
         self.store()?.discard_history()
     }
 
-    /// Set aside a file that could not be restored; `reason` names why.
-    pub(crate) fn quarantine(&self, pane: PaneId, reason: &str) {
+    /// Set aside a file that could not be restored.
+    pub(crate) fn quarantine(&self, pane: PaneId, why: &shux_vt::HistoryError) {
         lock(&self.fence).sizes.remove(&pane);
-        match self
-            .store()
-            .and_then(|s| s.quarantine_history(pane, reason))
-        {
-            Ok(to) => tracing::warn!(%pane, "scrollback: {reason}; set aside as {}", to.display()),
-            Err(e) => {
-                tracing::error!(%pane, "scrollback: {reason}, and could not set it aside: {e}")
-            }
+        if let Ok(store) = self.store() {
+            set_aside(&store, pane, why.reason(), why);
         }
     }
 
     /// Write one pane's scrollback, within `budget` bytes. `Ok(false)`: a
     /// clear or a close overtook it, and nothing was written.
-    fn save(
-        &self,
-        pane: PaneId,
-        history: &PaneHistory,
-        key: HistoryKey,
-        budget: u64,
-    ) -> std::io::Result<bool> {
+    fn save(&self, t: &Taken, budget: u64) -> std::io::Result<bool> {
         let overtaken = |fence: &Fence| {
-            fence.gone.contains(&pane)
-                || fence.cleared.get(&pane).is_some_and(|c| *c > key.clears())
+            fence.gone.contains(&t.pane)
+                || fence
+                    .cleared
+                    .get(&t.pane)
+                    .is_some_and(|c| *c > (t.incarnation, t.key.clears()))
         };
         if overtaken(&lock(&self.fence)) {
             return Ok(false);
         }
-        let bytes = history.encode(&pane.to_string(), budget as usize);
+        let bytes = t.history.encode(&t.pane.to_string(), budget as usize);
         let store = self.store()?;
-        let staged = store.stage_history(pane, &bytes)?;
+        let staged = store.stage_history(t.pane, &bytes)?;
         #[cfg(test)]
         test_hooks::stall();
         let mut fence = lock(&self.fence);
@@ -157,8 +159,8 @@ impl Files {
             let _ = std::fs::remove_file(&staged);
             return Ok(false);
         }
-        store.commit_history(&staged, pane)?;
-        fence.sizes.insert(pane, bytes.len() as u64);
+        store.commit_history(&staged, t.pane)?;
+        fence.sizes.insert(t.pane, bytes.len() as u64);
         drop(fence);
         store.sync_dir()?;
         Ok(true)
@@ -189,22 +191,55 @@ impl Files {
     }
 }
 
-/// The saver's memory of what it last wrote, per pane.
+/// After a batch of `pane`'s output: a clear in it (the clear count moved)
+/// forgets the saved copy, under the same I/O lock that shows the batch.
+pub(crate) fn note_clears(
+    state: &crate::pane_io::PaneIoState,
+    pane: PaneId,
+    incarnation: u64,
+    before: u64,
+    after: u64,
+) {
+    if after != before
+        && let Some(files) = state.persist.history_files()
+    {
+        files.forget_cleared(pane, incarnation, after);
+    }
+}
+
+/// Set `pane`'s file aside as `reason`, saying in the log why (`detail`).
+fn set_aside(store: &Store, pane: PaneId, reason: &str, detail: &dyn std::fmt::Display) {
+    match store.quarantine_history(pane, reason) {
+        Ok(to) => tracing::warn!(%pane, "scrollback: {detail}; set aside as {}", to.display()),
+        Err(e) => tracing::error!(%pane, "scrollback: {detail}; could not set it aside: {e}"),
+    }
+}
+
+/// The saver's memory of what it last wrote, per pane, and the config that
+/// says whether to save at all.
 #[derive(Default)]
 pub(crate) struct Saver {
-    saved: HashMap<PaneId, HistoryKey>,
+    saved: HashMap<PaneId, (u64, HistoryKey)>,
     purged: bool,
+    config: Option<shux_core::config::ConfigHandle>,
 }
 
 impl Saver {
-    /// Whether the last pass found saving turned off.
-    pub(crate) fn is_off(&self) -> bool {
-        self.purged
+    pub(crate) fn set_config(&mut self, config: shux_core::config::ConfigHandle) {
+        self.config = Some(config);
+    }
+
+    /// `[restore] scrollback` as configured now.
+    pub(crate) fn wanted(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_none_or(|c| c.current().restore.scrollback)
     }
 }
 
 /// One pass: save every eligible pane whose scrollback changed since its last
-/// save. Never holds the I/O lock across encoding or file I/O.
+/// save, or delete everything when `scrollback` is off. Never holds the I/O
+/// lock across encoding or file I/O.
 pub(crate) async fn save_changed(
     saver: &tokio::sync::Mutex<Saver>,
     io_state: &Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
@@ -229,29 +264,40 @@ pub(crate) async fn save_changed(
         return;
     }
     saver.purged = false;
-    let eligible = persist.saved_panes(&graph.snapshot());
+    let snapshot = graph.snapshot();
+    // A close still in flight keeps its pane in the graph: its mark stays.
+    lock(&files.fence)
+        .gone
+        .retain(|p| snapshot.panes.contains_key(p));
+    let eligible = persist.saved_panes(&snapshot);
     saver.saved.retain(|p, _| eligible.contains(p));
     for pane in files.over_share(eligible.len()) {
         saver.saved.remove(&pane);
     }
-    let changed: Vec<(PaneId, PaneHistory, HistoryKey)> = {
+    let changed: Vec<Taken> = {
         let state = io_state.lock().await;
         eligible
             .iter()
             .filter_map(|pane| {
                 let vt = state.vts.get(pane)?;
+                let incarnation = *state.incarnations.get(pane)?;
                 let key = vt.history_key();
-                (saver.saved.get(pane) != Some(&key))
-                    .then(|| (*pane, PaneHistory::from_vt(vt), key))
+                (saver.saved.get(pane) != Some(&(incarnation, key))).then(|| Taken {
+                    pane: *pane,
+                    incarnation,
+                    history: PaneHistory::from_vt(vt),
+                    key,
+                })
             })
             .collect()
     };
-    for (pane, history, key) in changed {
-        let budget = files.budget(pane, eligible.len());
+    for t in changed {
+        let budget = files.budget(t.pane, eligible.len());
         let f = Arc::clone(&files);
-        match tokio::task::spawn_blocking(move || f.save(pane, &history, key, budget)).await {
+        let (pane, mark) = (t.pane, (t.incarnation, t.key));
+        match tokio::task::spawn_blocking(move || f.save(&t, budget)).await {
             Ok(Ok(_)) => {
-                saver.saved.insert(pane, key);
+                saver.saved.insert(pane, mark);
             }
             Ok(Err(e)) => tracing::warn!(%pane, "scrollback: could not save: {e}"),
             Err(e) => tracing::warn!(%pane, "scrollback: {e}"),
@@ -267,6 +313,7 @@ pub(crate) async fn run_saver(
     config: shux_core::config::ConfigHandle,
     cancel: tokio_util::sync::CancellationToken,
 ) {
+    saver.lock().await.set_config(config);
     let mut tick = tokio::time::interval(SAVE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -274,15 +321,15 @@ pub(crate) async fn run_saver(
             () = cancel.cancelled() => return,
             _ = tick.tick() => {}
         }
-        let scrollback = config.current().restore.scrollback;
-        save_changed(&saver, &io_state, &graph, scrollback).await;
+        let wanted = saver.lock().await.wanted();
+        save_changed(&saver, &io_state, &graph, wanted).await;
     }
 }
 
 /// Decode a restored pane's saved scrollback. `Err` is the reason it was set
 /// aside, fit to show in the pane.
 pub(crate) async fn decode(
-    files: Option<Arc<Files>>,
+    files: Arc<Files>,
     pane: PaneId,
     saved: Result<Vec<u8>, String>,
 ) -> Result<Arc<PaneHistory>, String> {
@@ -292,9 +339,7 @@ pub(crate) async fn decode(
             .await
             .map_err(|e| e.to_string())?;
     decoded.map(Arc::new).map_err(|e| {
-        if let Some(files) = &files {
-            files.quarantine(pane, e.reason());
-        }
+        files.quarantine(pane, &e);
         e.reason().to_owned()
     })
 }
@@ -317,24 +362,23 @@ pub(crate) fn load(
     };
     let mut out = HashMap::new();
     let mut total = 0u64;
-    let set_aside = |pane: PaneId, reason: &str| {
-        match store.quarantine_history(pane, reason) {
-            Ok(to) => tracing::warn!(%pane, "scrollback: {reason}; set aside as {}", to.display()),
-            Err(e) => {
-                tracing::error!(%pane, "scrollback: {reason}, and could not set it aside: {e}")
-            }
-        }
+    let refuse = |pane: PaneId, reason: &str, detail: &dyn std::fmt::Display| {
+        set_aside(store, pane, reason, detail);
         Err(reason.to_owned())
     };
     for (pane, size) in files {
         if !panes.contains(&pane) {
-            if let Err(e) = store.unlink_history(pane) {
+            if let Err(e) = workspace_store::forget_history(store.dir(), pane) {
                 tracing::warn!(%pane, "scrollback: could not delete an orphan: {e}");
             }
             continue;
         }
         let read = if total + size > CAP {
-            set_aside(pane, "over-cap")
+            refuse(
+                pane,
+                "over-cap",
+                &format_args!("{size} bytes, over the cap"),
+            )
         } else {
             match store.read_history(pane, CAP - total) {
                 Ok(Some(bytes)) => {
@@ -343,9 +387,9 @@ pub(crate) fn load(
                 }
                 Ok(None) => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    set_aside(pane, "over-cap")
+                    refuse(pane, "over-cap", &e)
                 }
-                Err(_) => set_aside(pane, "unreadable"),
+                Err(e) => refuse(pane, "unreadable", &e),
             }
         };
         out.insert(pane, read);

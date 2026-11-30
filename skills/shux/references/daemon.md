@@ -23,9 +23,12 @@ commands don't.
 - **Its scrollback comes back above that shell**, cell for cell: colours, styles, wide
   characters, links and soft wraps, which rewrap at a new width. One dim `shux: restored
   after a daemon restart` line separates it from the new prompt. It is the primary
-  screen only: a pane that was in vim comes back with the shell lines from behind vim.
-  The rows are laid back as cells, never replayed, so no old title, status report or
-  command mark comes with them.
+  screen only: a pane that was in vim comes back with the shell lines from behind vim,
+  in the shell's colours, not vim's. The rows are laid back as cells, never replayed, so
+  no old title, status report or command mark comes with them. A shell with shux's
+  integration (`shux shell-integration`) is saved without its idle prompt, so restarts
+  don't stack prompts; without it, each restart leaves the old prompt line above the
+  restore line.
 - **`pane wait-for` never matches restored rows** or the restore line; `pane capture`,
   snapshots and copy mode show them. A shell that redraws over the lines above its first
   prompt can hide the restore line: ble.sh does, in any terminal.
@@ -65,12 +68,16 @@ before turning it off if you don't want that.
 - Each pane's is `history-<pane>.jsonl` (0600) beside `workspace.json`, saved at most
   every 2 s while it changes, and once more at `daemon stop`. All panes together stay
   under 32 MiB; a pane over its share loses its oldest rows first.
-- A clear (`clear`, ED 3, `reset`) deletes the saved copy before the cleared screen can
-  be seen, so a `kill -9` right after it brings none of it back.
-- Closing a pane deletes its file before the close returns.
-- `[restore] scrollback = false` deletes every saved scrollback at the next save, or at
-  the next start; so does `workspace = false`. `daemon stop --discard` deletes them too,
-  set-aside copies included.
+- Clearing the scrollback (ED 3, `printf '\e[3J'`, or `reset`) deletes every saved copy
+  before the cleared screen can be seen, so a `kill -9` right after it brings none of it
+  back. `clear` clears the scrollback only where its terminfo entry has `E3`; for the
+  `tmux-256color` shux panes use, macOS's has none, so there `clear` leaves the
+  scrollback, on screen and on disk.
+- Closing a pane deletes every saved copy of it, set-aside ones too, before the close
+  returns.
+- `[restore] scrollback = false` deletes every saved scrollback, set-aside copies
+  included, within 2 s, at `daemon stop`, or at the next start; `workspace = false`
+  deletes them at the next start. `daemon stop --discard` deletes them too.
 
 Restore needs a local filesystem (working locks, atomic rename, directory fsync); NFS is
 not supported.
