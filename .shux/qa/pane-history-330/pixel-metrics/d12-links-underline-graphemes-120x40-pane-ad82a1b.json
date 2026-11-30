@@ -1,0 +1,1 @@
+{"actual": "../d3z/a2.png", "changed_pixels": 0, "diff": null, "expected": "../d3z/b2.png", "masks": ["36,703,45,722"], "max_mean_channel_delta": 0.0, "max_pixel_diff_ratio": 0.0, "mean_rgba_channel_delta": 0.0, "pixel_diff_ratio": 0.0, "size": [1080, 722], "status": "pass", "total_pixels": 779760}

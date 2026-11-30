@@ -2,7 +2,7 @@
   "scope": "pane-history-330",
   "tier": "full",
   "base": "ab7377e9d5a25e95cddb143e3577c38a7a1b8567",
-  "commit_under_audit": "df6e37a0e27ef18691a8a8dca62c1b185ba1df5b",
+  "commit_under_audit": "ad82a1b94ce176693adc881286ef134e9dea5fbf",
   "solid_qa_report": "SOLID-QA.md",
   "dootsabha_design": "council-design.md",
   "dootsabha_implementation": "council-implementation.md",
@@ -10,6 +10,10 @@
   "screenshots": [],
   "screenshots_note": "No PNG is committed: no tracked baseline exists for restored-scrollback scenes. The cell-for-cell colour test in crates/shux/tests/pane_history_e2e.rs is the oracle; before/after frames go in the PR comment.",
   "pixel_metrics": [
+    "pixel-metrics/d12-links-underline-graphemes-120x40-pane-ad82a1b.json",
+    "pixel-metrics/d12-restore-200x80-pane-ad82a1b.json",
+    "pixel-metrics/d12-restored-vs-live-resize-61x50-pane-ad82a1b.json",
+    "pixel-metrics/d3-links-underline-graphemes-120x40-pane.json",
     "pixel-metrics/a1-restore-120x40-pane.json",
     "pixel-metrics/a2-restore-200x80-pane.json",
     "pixel-metrics/a2-restored-vs-live-resize-61x50-pane.json",
@@ -51,5 +55,9 @@
     "neutrality/live-ab-vivecaka-pane.json",
     "neutrality/live-ab-vivecaka-window.json"
   ],
-  "pixel_metrics_note": "The gate own restore metrics (pixel-metrics/): a pane before vs after a daemon restart at 120x40 and 200x80, a restored pane vs a live control after resize to 61x50, SIGKILL restarts with and without vim on the alternate screen; all 0/0. Then the neutrality A/B of base vs head, all 0/0."
+  "pixel_metrics_note": "The gate own restore metrics (pixel-metrics/): a pane before vs after a daemon restart at 120x40 and 200x80, a restored pane vs a live control after resize to 61x50, SIGKILL restarts with and without vim on the alternate screen; all 0/0. Then the neutrality A/B of base vs head, all 0/0.",
+  "delta_reaudits": [
+    "df6e37a..a98f1b9: FAIL (idle-prompt guard), superseded",
+    "a98f1b9..ad82a1b: PASS"
+  ]
 }
