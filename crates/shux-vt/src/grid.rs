@@ -1747,16 +1747,17 @@ impl Grid {
         self.raw.iter()
     }
 
-    /// Lay `lines` (each `cols` wide) into this blank grid as content, each
-    /// cell marked restored, with one blank line after them and blank lines
+    /// Lay `lines` into this blank grid as content, sharing their cells,
+    /// with one blank line after them and blank lines
     /// below to fill the screen. Returns the visible row of that first blank
     /// line, where the cursor goes. The last line never soft-wraps into it.
     pub(crate) fn seed(&mut self, lines: Vec<Row>) -> usize {
         let mut raw: VecDeque<Row> = lines
             .into_iter()
             .map(|mut row| {
-                row.resize(self.cols, Cell::default());
-                row.cells_mut().iter_mut().for_each(Cell::mark_restored);
+                if row.len() != self.cols {
+                    row.resize(self.cols, Cell::default());
+                }
                 row
             })
             .collect();

@@ -1318,9 +1318,12 @@ pub(crate) async fn save_before_teardown(
                     tracing::warn!("workspace: the last cwd sample did not finish in time");
                 }
                 let saver = io_state.lock().await.history_saver.clone();
-                // As configured now: turned off since the last pass, it deletes.
-                let on = saver.lock().await.wanted();
-                let last = crate::pane_history::save_changed(&saver, io_state, graph, on);
+                // Under the deadline too: a pass stuck on the disk holds the saver.
+                let last = async {
+                    // As configured now: turned off since the last pass, it deletes.
+                    let on = saver.lock().await.wanted();
+                    crate::pane_history::save_changed(&saver, io_state, graph, on).await;
+                };
                 if tokio::time::timeout(Duration::from_secs(3), last)
                     .await
                     .is_err()
@@ -2169,6 +2172,70 @@ mod tests {
             saved.contains("NEW-TERMINAL"),
             "the new terminal was never saved"
         );
+    }
+
+    /// A pane saved short of its rows while another filled the cap gets them
+    /// back once that one closes, without printing anything new.
+    #[tokio::test]
+    async fn a_pane_cut_to_its_share_grows_back_when_room_frees() {
+        let r = rig(&["big", "quiet"], NEVER, ANY_SIZE).await;
+        let files = r.persist.history_files().unwrap();
+        files.set_cap(120_000);
+        let full = || {
+            let mut vt = shux_vt::VirtualTerminal::new(10, 40);
+            for i in 0..3_000 {
+                vt.process(format!("row-{i:05}\r\n").as_bytes());
+            }
+            vt
+        };
+        let pane_of = |name: &str| {
+            let s = session(&r, name);
+            let w = r.graph.snapshot().sessions[&s].windows[0];
+            r.graph.snapshot().windows[&w].active_pane
+        };
+        let (big, quiet) = (pane_of("big"), pane_of("quiet"));
+        let io = io_with(&r, vec![(big, full())]);
+        save(&r, &io, true).await;
+        {
+            let mut state = io.lock().await;
+            state.incarnations.insert(quiet, 1);
+            state.vts.insert(quiet, full());
+        }
+        save(&r, &io, true).await;
+        let rows = |p| {
+            let bytes = std::fs::read(history_file(&r, p)).unwrap();
+            shux_vt::PaneHistory::decode(&bytes, &p.to_string())
+                .unwrap()
+                .lines()
+                .len()
+        };
+        let before = rows(quiet);
+        r.graph
+            .destroy_session(session(&r, "big"), None)
+            .await
+            .unwrap();
+        save(&r, &io, true).await;
+        assert!(
+            rows(quiet) > before,
+            "still {before} rows, though the cap has room now"
+        );
+    }
+
+    /// A save stuck on a disk does not keep the daemon from stopping: the
+    /// final save gives up on its own deadline, whoever holds the saver.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stuck_save_does_not_hold_up_the_stop() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        let pane = panes(&r)[0];
+        let io = io_with(&r, vec![(pane, vt_with("row\r\n"))]);
+        let (stall, task) = stalled_save(&r, &io).await;
+        let stop = {
+            let (io, graph) = (io.clone(), r.graph.clone());
+            tokio::spawn(async move { save_before_teardown(&io, &graph).await })
+        };
+        shux_testkit::wait_until_async("the stop to finish", || async { stop.is_finished() }).await;
+        stall.release();
+        task.await.unwrap();
     }
 
     /// A close is forgotten before it commits: a pass that starts in between

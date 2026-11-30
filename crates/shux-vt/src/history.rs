@@ -89,7 +89,7 @@ pub struct HistoryKey {
     pub(crate) size: (usize, usize),
     pub(crate) clears: u64,
     pub(crate) defaults: TerminalDefaultColors,
-    pub(crate) idle_prompt: Option<u64>,
+    pub(crate) idle_prompt: Option<(u64, usize)>,
 }
 
 impl HistoryKey {
@@ -117,11 +117,23 @@ impl PaneHistory {
     /// draws its own) and blank lines at the bottom.
     pub fn from_vt(vt: &VirtualTerminal) -> Self {
         let grid = vt.primary_grid();
-        let end = vt
-            .idle_prompt_row()
-            .and_then(|abs| usize::try_from(abs.checked_sub(grid.evicted())?).ok())
-            .unwrap_or(usize::MAX);
+        // Where an idle prompt starts: lines from there on are left out, and
+        // the start of its own line kept up to that column.
+        let (end, col) = vt
+            .idle_prompt_at()
+            .and_then(|(abs, col)| {
+                Some((usize::try_from(abs.checked_sub(grid.evicted())?).ok()?, col))
+            })
+            .unwrap_or((usize::MAX, 0));
         let mut lines: Vec<Row> = grid.lines().take(end).filter_map(without_notice).collect();
+        if col > 0
+            && let Some(row) = grid.lines().nth(end).and_then(without_notice)
+        {
+            let mut cells = row.cells.to_vec();
+            let from = col.min(cells.len());
+            cells[from..].fill(Cell::EMPTY);
+            lines.push(Row::from_cells(cells));
+        }
         while lines
             .last()
             .is_some_and(|row| !row.wrapped && row.cells.iter().all(|c| *c == Cell::EMPTY))
@@ -151,6 +163,11 @@ impl PaneHistory {
     /// The file for `pane`, at most `budget` bytes: the oldest lines are left
     /// out until it fits, down to none.
     pub fn encode(&self, pane: &str, budget: usize) -> Vec<u8> {
+        self.encode_within(pane, budget).0
+    }
+
+    /// [`Self::encode`], and whether any line had to be left out.
+    pub fn encode_within(&self, pane: &str, budget: usize) -> (Vec<u8>, bool) {
         let no_masks = MaskSet::default();
         let encode_line = |row: &Row| {
             let gaps = if row.wrapped {
@@ -207,7 +224,7 @@ impl PaneHistory {
         for line in kept.iter().rev() {
             out.extend_from_slice(line);
         }
-        out
+        (out, kept.len() < self.lines.len())
     }
 
     /// Read a file [`PaneHistory::encode`] wrote for `pane`. Fails closed on
@@ -337,7 +354,7 @@ pub fn fuzz_one(bytes: &[u8]) {
     }
 }
 
-/// One saved line as a row `cols` wide. Runs must be in order, apart and
+/// One saved line as a row `cols` wide, every cell marked restored. Runs must be in order, apart and
 /// inside the row; geometry comes from the encoding alone (a `""` after a
 /// glyph makes it wide), so a width table that changed since cannot refuse it.
 fn decode_line(line: &Line, cols: usize) -> Result<Row, String> {
@@ -394,6 +411,8 @@ fn decode_line(line: &Line, cols: usize) -> Result<Row, String> {
         }
         *cell = Cell::wide_gap(cell.clone());
     }
+    // Marked here, once: a seeded grid shares these cells and copies none.
+    cells.iter_mut().for_each(Cell::mark_restored);
     let mut row = Row::from_cells(cells);
     row.wrapped = line.wrapped;
     Ok(row)
@@ -553,6 +572,22 @@ mod tests {
             "the old prompt line stays above the notice"
         );
         assert_eq!(vt.capture_text_fresh(None).trim(), "$ fresh");
+    }
+
+    /// Laid into a terminal of the size it was saved at, a history shares
+    /// its rows with the grid: a restore holds one copy of them, not two.
+    #[test]
+    fn seeding_at_the_saved_size_copies_no_row() {
+        let history = round_trip(&probe(10, 30));
+        let mut vt = VirtualTerminal::new(10, 30);
+        vt.seed_history(&history);
+        let grid: Vec<&Row> = vt.primary_grid().lines().collect();
+        for (n, saved) in history.lines().iter().enumerate() {
+            assert!(
+                std::sync::Arc::ptr_eq(&saved.cells, &grid[n].cells),
+                "line {n} was copied"
+            );
+        }
     }
 
     #[test]
@@ -758,6 +793,26 @@ mod tests {
         );
     }
 
+    /// A notice shux draws while a program runs takes a line of its own: the
+    /// program's output on the cursor's line stays the program's, and the
+    /// notice is no part of what the running command wrote.
+    #[test]
+    fn a_late_notice_leaves_the_programs_output_its_own() {
+        let mut vt = VirtualTerminal::new(6, 40);
+        vt.process(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07TOKEN");
+        vt.print_notice("NOTE\r\n");
+        let fresh = vt.capture_text_fresh(None);
+        assert!(
+            fresh.contains("TOKEN") && !fresh.contains("NOTE"),
+            "{fresh:?}"
+        );
+        let out = vt.running_command_output(0).expect("a running command");
+        assert_eq!(
+            out.bytes, b"TOKEN",
+            "the notice reached the command's output"
+        );
+    }
+
     #[test]
     fn a_mark_the_program_joins_to_a_restored_glyph_is_fresh() {
         let mut vt = VirtualTerminal::new(6, 20);
@@ -799,6 +854,15 @@ mod tests {
             logical(PaneHistory::from_vt(&vt).lines()),
             ["$ cmd", "out", "$ typed"],
             "a prompt with input on it is kept"
+        );
+        let mut unterminated = VirtualTerminal::new(6, 30);
+        unterminated.process(
+            format!("{prompt}cmd\r\n\x1b]133;C\x07KEEP-ME\x1b]133;D;0\x07{prompt}").as_bytes(),
+        );
+        assert_eq!(
+            logical(PaneHistory::from_vt(&unterminated).lines()),
+            ["$ cmd", "KEEP-ME"],
+            "output on the prompt's row before it is kept"
         );
         let mut narrowed = VirtualTerminal::new(6, 30);
         narrowed.process(session.as_bytes());

@@ -136,9 +136,10 @@ impl Files {
         }
     }
 
-    /// Write one pane's scrollback, within `budget` bytes. `Ok(false)`: a
-    /// clear or a close overtook it, and nothing was written.
-    fn save(&self, t: &Taken, budget: u64) -> std::io::Result<bool> {
+    /// Write one pane's scrollback, within `budget` bytes, and say whether
+    /// lines had to be left out. `Ok(None)`: a clear or a close overtook it,
+    /// and nothing was written.
+    fn save(&self, t: &Taken, budget: u64) -> std::io::Result<Option<bool>> {
         let overtaken = |fence: &Fence| {
             fence.gone.contains(&t.pane)
                 || fence
@@ -147,9 +148,11 @@ impl Files {
                     .is_some_and(|c| *c > (t.incarnation, t.key.clears()))
         };
         if overtaken(&lock(&self.fence)) {
-            return Ok(false);
+            return Ok(None);
         }
-        let bytes = t.history.encode(&t.pane.to_string(), budget as usize);
+        let (bytes, trimmed) = t
+            .history
+            .encode_within(&t.pane.to_string(), budget as usize);
         let store = self.store()?;
         let staged = store.stage_history(t.pane, &bytes)?;
         #[cfg(test)]
@@ -157,13 +160,13 @@ impl Files {
         let mut fence = lock(&self.fence);
         if overtaken(&fence) {
             let _ = std::fs::remove_file(&staged);
-            return Ok(false);
+            return Ok(None);
         }
         store.commit_history(&staged, t.pane)?;
         fence.sizes.insert(t.pane, bytes.len() as u64);
         drop(fence);
         store.sync_dir()?;
-        Ok(true)
+        Ok(Some(trimmed))
     }
 
     /// Bytes `pane` may use now: an equal share of the cap, and never more
@@ -220,6 +223,9 @@ fn set_aside(store: &Store, pane: PaneId, reason: &str, detail: &dyn std::fmt::D
 #[derive(Default)]
 pub(crate) struct Saver {
     saved: HashMap<PaneId, (u64, HistoryKey)>,
+    /// Panes saved short of their rows, and the budget they had then: saved
+    /// again once theirs grows.
+    short: HashMap<PaneId, u64>,
     purged: bool,
     config: Option<shux_core::config::ConfigHandle>,
 }
@@ -271,7 +277,17 @@ pub(crate) async fn save_changed(
         .retain(|p| snapshot.panes.contains_key(p));
     let eligible = persist.saved_panes(&snapshot);
     saver.saved.retain(|p, _| eligible.contains(p));
+    saver.short.retain(|p, _| eligible.contains(p));
     for pane in files.over_share(eligible.len()) {
+        saver.saved.remove(&pane);
+    }
+    let grown: Vec<PaneId> = saver
+        .short
+        .iter()
+        .filter(|(p, had)| files.budget(**p, eligible.len()) > **had)
+        .map(|(p, _)| *p)
+        .collect();
+    for pane in grown {
         saver.saved.remove(&pane);
     }
     let changed: Vec<Taken> = {
@@ -296,8 +312,13 @@ pub(crate) async fn save_changed(
         let f = Arc::clone(&files);
         let (pane, mark) = (t.pane, (t.incarnation, t.key));
         match tokio::task::spawn_blocking(move || f.save(&t, budget)).await {
-            Ok(Ok(_)) => {
+            Ok(Ok(trimmed)) => {
                 saver.saved.insert(pane, mark);
+                if trimmed == Some(true) {
+                    saver.short.insert(pane, budget);
+                } else {
+                    saver.short.remove(&pane);
+                }
             }
             Ok(Err(e)) => tracing::warn!(%pane, "scrollback: could not save: {e}"),
             Err(e) => tracing::warn!(%pane, "scrollback: {e}"),

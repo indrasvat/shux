@@ -189,6 +189,8 @@ pub(crate) struct OscStatusScanner {
     state: ScanState,
     /// The OSC body as vte would retain it: ignored C0 bytes are not stored.
     body: Vec<u8>,
+    /// The same body as received, for OSC 7577; empty once poisoned.
+    raw: Vec<u8>,
     /// Wire length of the current sequence, from `ESC ]` on.
     raw_len: usize,
     /// Past [`MAX_SEQUENCE_BYTES`]: tracked to its end, never cut.
@@ -277,6 +279,7 @@ impl OscStatusScanner {
     fn reset(&mut self, state: ScanState) {
         self.state = state;
         self.body.clear();
+        self.raw.clear();
         self.raw_len = 0;
         self.poisoned = false;
     }
@@ -285,13 +288,11 @@ impl OscStatusScanner {
     /// storing them (`advance_osc_string`); they still count on the wire.
     fn take_body(&mut self, span: &[u8]) {
         self.raw_len = self.raw_len.saturating_add(span.len());
-        let kept = span
-            .iter()
-            .copied()
-            .filter(|&b| !matches!(b, 0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f));
+        let kept = span.iter().copied().filter(|&b| !vte_drops(b));
         if self.poisoned || self.raw_len > MAX_SEQUENCE_BYTES {
             // Filled up to the prefix whatever the reads: the same bytes
             // classify the same way however they were cut.
+            self.raw = Vec::new();
             self.body.truncate(POISONED_PREFIX);
             let room = POISONED_PREFIX - self.body.len();
             self.body.extend(kept.take(room));
@@ -299,6 +300,7 @@ impl OscStatusScanner {
             return;
         }
         self.body.extend(kept);
+        self.raw.extend_from_slice(span);
     }
 
     fn finish(&mut self, end: usize, bel: bool, cuts: &mut Vec<StatusCut>) {
@@ -313,6 +315,17 @@ impl OscStatusScanner {
                 }),
                 _ => None,
             }
+        } else if self.body.starts_with(RESUME_PREFIX) {
+            // Framed as vte frames it; the report itself is the bytes as
+            // received, which its mac covers (#322).
+            let at = self
+                .raw
+                .iter()
+                .position(|&b| b == b';')
+                .map_or(self.raw.len(), |i| i + 1);
+            Some(CutAction::Resume {
+                raw: self.raw[at..].to_vec(),
+            })
         } else {
             classify(&self.body, bel)
         };
@@ -327,10 +340,14 @@ impl OscStatusScanner {
     }
 }
 
+const RESUME_PREFIX: &[u8] = b"7577;";
+
+/// C0 bytes vte drops inside an OSC string without storing them.
+fn vte_drops(b: u8) -> bool {
+    matches!(b, 0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f)
+}
+
 fn classify(body: &[u8], bel: bool) -> Option<CutAction> {
-    if let Some(raw) = body.strip_prefix(b"7577;") {
-        return Some(CutAction::Resume { raw: raw.to_vec() });
-    }
     if let Some(payload) = body
         .strip_prefix(wire::OSC_NUMBER)
         .and_then(|r| r.strip_prefix(b";"))
@@ -387,8 +404,26 @@ pub mod fuzzing {
         chunks
             .iter()
             .flat_map(|c| s.scan(c))
-            .map(|c| format!("{:?}", c.action))
+            .map(|c| format!("{:?}", as_vte_keeps(c.action)))
             .collect()
+    }
+
+    /// What vte keeps of a cut: a resume report without the C0 bytes vte
+    /// drops inside an OSC. The scanner keeps them, for the report's mac.
+    pub(crate) fn as_vte_keeps(action: CutAction) -> CutAction {
+        match action {
+            CutAction::Resume { raw } => CutAction::Resume {
+                raw: raw.into_iter().filter(|&b| !vte_drops(b)).collect(),
+            },
+            other => other,
+        }
+    }
+
+    fn vte_classify(body: &[u8], bel: bool) -> Option<CutAction> {
+        match body.strip_prefix(RESUME_PREFIX) {
+            Some(raw) => Some(CutAction::Resume { raw: raw.to_vec() }),
+            None => classify(body, bel),
+        }
     }
 
     /// The same, decided by vte itself fed one byte at a time.
@@ -455,13 +490,13 @@ pub mod fuzzing {
             if let Some(body) = r.pending.take()
                 && r.st
                 && !r.other
-                && let Some(a) = classify(&body, false)
+                && let Some(a) = vte_classify(&body, false)
             {
                 r.finished.push(a);
             }
             if let Some((body, bell)) = r.dispatched.take() {
                 if bell {
-                    if let Some(a) = classify(&body, true) {
+                    if let Some(a) = vte_classify(&body, true) {
                         r.finished.push(a);
                     }
                 } else if b == 0x1b {
@@ -491,6 +526,18 @@ mod tests {
             payload: p.to_vec(),
             bel,
         }
+    }
+
+    /// A resume report's mac covers the bytes as received (#322): a C0 byte
+    /// vte would drop stays in the report, so a tampered one fails to verify.
+    #[test]
+    fn a_resume_report_keeps_the_bytes_as_received() {
+        assert_eq!(
+            cuts(&[b"\x1b]7577;pid=1\x01:mac=x\x07"]),
+            [CutAction::Resume {
+                raw: b"pid=1\x01:mac=x".to_vec()
+            }]
+        );
     }
 
     #[test]
@@ -659,12 +706,11 @@ mod tests {
             chunks
                 .iter()
                 .flat_map(|c| s.scan(c))
-                .map(|c| c.action)
+                .map(|c| crate::program_status::fuzzing::as_vte_keeps(c.action))
                 .collect()
         }
 
-        /// A resume report is cut as vte stores it: the C0 bytes it drops
-        /// inside an OSC are dropped from the report too.
+        /// A resume report is framed exactly as vte frames it.
         #[test]
         fn a_resume_report_is_cut_as_vte_frames_it() {
             for bytes in [

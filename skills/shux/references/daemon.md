@@ -31,7 +31,9 @@ commands don't.
   restore line.
 - **`pane wait-for` never matches restored rows** or the restore line; `pane capture`,
   snapshots and copy mode show them. A shell that redraws over the lines above its first
-  prompt can hide the restore line: ble.sh does, in any terminal.
+  prompt can hide the restore line: ble.sh does, in any terminal. One that clears the
+  screen as it starts erases the restored rows that were on screen; the rest stay in
+  scrollback.
 - **A pane whose saved scrollback can't be trusted** (cut short, damaged, from a newer
   build, an impossible size) comes back as a plain shell that says `scrollback not
   restored: <reason>`; the file goes to `quarantine/` and the other panes are unaffected.
