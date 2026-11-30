@@ -189,8 +189,6 @@ pub(crate) struct OscStatusScanner {
     state: ScanState,
     /// The OSC body as vte would retain it: ignored C0 bytes are not stored.
     body: Vec<u8>,
-    /// The same body as received, for OSC 7577; empty once poisoned.
-    raw: Vec<u8>,
     /// Wire length of the current sequence, from `ESC ]` on.
     raw_len: usize,
     /// Past [`MAX_SEQUENCE_BYTES`]: tracked to its end, never cut.
@@ -279,7 +277,6 @@ impl OscStatusScanner {
     fn reset(&mut self, state: ScanState) {
         self.state = state;
         self.body.clear();
-        self.raw.clear();
         self.raw_len = 0;
         self.poisoned = false;
     }
@@ -295,7 +292,6 @@ impl OscStatusScanner {
         if self.poisoned || self.raw_len > MAX_SEQUENCE_BYTES {
             // Filled up to the prefix whatever the reads: the same bytes
             // classify the same way however they were cut.
-            self.raw = Vec::new();
             self.body.truncate(POISONED_PREFIX);
             let room = POISONED_PREFIX - self.body.len();
             self.body.extend(kept.take(room));
@@ -303,7 +299,6 @@ impl OscStatusScanner {
             return;
         }
         self.body.extend(kept);
-        self.raw.extend_from_slice(span);
     }
 
     fn finish(&mut self, end: usize, bel: bool, cuts: &mut Vec<StatusCut>) {
@@ -318,8 +313,6 @@ impl OscStatusScanner {
                 }),
                 _ => None,
             }
-        } else if let Some(raw) = self.raw.strip_prefix(b"7577;") {
-            Some(CutAction::Resume { raw: raw.to_vec() })
         } else {
             classify(&self.body, bel)
         };
@@ -335,6 +328,9 @@ impl OscStatusScanner {
 }
 
 fn classify(body: &[u8], bel: bool) -> Option<CutAction> {
+    if let Some(raw) = body.strip_prefix(b"7577;") {
+        return Some(CutAction::Resume { raw: raw.to_vec() });
+    }
     if let Some(payload) = body
         .strip_prefix(wire::OSC_NUMBER)
         .and_then(|r| r.strip_prefix(b";"))
@@ -667,10 +663,24 @@ mod tests {
                 .collect()
         }
 
+        /// A resume report is cut as vte stores it: the C0 bytes it drops
+        /// inside an OSC are dropped from the report too.
+        #[test]
+        fn a_resume_report_is_cut_as_vte_frames_it() {
+            for bytes in [
+                &b"\x05\x007;50]s:\x05\x00\x1b]7577;0\xffA\x072\x1b\x1bt\xfe+a"[..],
+                b"\x1b]7577;{\x01\"id\":1}\x1b\\",
+                b"\x1b]75\x0277;x\x07",
+            ] {
+                assert_eq!(scanned(&[bytes]), reference(bytes), "{bytes:?}");
+            }
+        }
+
         /// Fragments that steer both parsers through every state.
         fn fragment() -> impl Strategy<Value = Vec<u8>> {
             prop::sample::select(vec![
                 &b"\x1b]7501;"[..],
+                b"\x1b]7577;",
                 b"\x1b]133;A",
                 b"\x1b]133;B",
                 b"\x1b]0;t",
