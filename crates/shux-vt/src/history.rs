@@ -772,6 +772,24 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_run_decodes_to_one_shared_link_not_a_copy_per_cell() {
+        let url = format!("https://example.com/{}", "p".repeat(3000));
+        let mut vt = VirtualTerminal::new(4, 40);
+        vt.process(format!("\x1b]8;;{url}\x1b\\{}\x1b]8;;\x1b\\\r\n", "x".repeat(40)).as_bytes());
+        let back = round_trip(&vt);
+        let ext: Vec<_> = back.lines()[0]
+            .cells
+            .iter()
+            .map(|c| c.extended.clone().expect("linked"))
+            .collect();
+        assert_eq!(ext[0].hyperlink.as_deref(), Some(url.as_str()));
+        assert!(
+            ext.iter().all(|e| std::sync::Arc::ptr_eq(e, &ext[0])),
+            "each cell holds its own copy of the link"
+        );
+    }
+
+    #[test]
     fn a_notice_row_partly_overwritten_is_still_never_saved() {
         let mut vt = VirtualTerminal::new(6, 30);
         vt.process(b"old\r\n");
@@ -877,6 +895,13 @@ mod tests {
             logical(PaneHistory::from_vt(&linked).lines()),
             ["$ cmd", "0123456789  cdefghijK"],
             "a prompt drawn over the start of a wrapped row leaves the wrap"
+        );
+        let mut background = VirtualTerminal::new(6, 30);
+        background.process(format!("{session}BG-1\r\nBG-2\r\n").as_bytes());
+        assert_eq!(
+            logical(PaneHistory::from_vt(&background).lines()),
+            ["$ cmd", "out", "$ BG-1", "BG-2"],
+            "a background job's output at an idle prompt is kept"
         );
         let mut narrowed = VirtualTerminal::new(6, 30);
         narrowed.process(session.as_bytes());

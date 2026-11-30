@@ -1642,7 +1642,9 @@ impl VirtualTerminal {
             && !self.input_present()
             && !self.line_pending()
             && !self.prompt_reflowed
-            && !self.modes.alternate_screen;
+            && !self.modes.alternate_screen
+            // A line ended after the prompt: output landed there, keep it.
+            && (self.cursor.col > 0 || self.cursor.auto_wrap_pending);
         let end = (
             self.cursor_row_abs(),
             self.cursor.col + usize::from(self.cursor.auto_wrap_pending),
