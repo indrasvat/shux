@@ -130,7 +130,7 @@ impl PaneHistory {
                     let to = to.min(cells.len());
                     cells[from.min(to)..to].fill(Cell::EMPTY);
                     let mut kept = Row::from_cells(cells);
-                    kept.wrapped = row.wrapped && abs != er && to < kept.len();
+                    kept.wrapped = row.wrapped && to < kept.len();
                     kept
                 }
                 _ => row.clone(),
@@ -865,6 +865,18 @@ mod tests {
             logical(PaneHistory::from_vt(&exact).lines()),
             ["$ cmd", "0123456789"],
             "output that filled the row is kept whole"
+        );
+        let mut linked = VirtualTerminal::new(6, 10);
+        linked.process(
+            format!(
+                "{prompt}cmd\r\n\x1b]133;C\x070123456789abcdefghijK\x1b]133;D;0\x1b[A\r{prompt}"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            logical(PaneHistory::from_vt(&linked).lines()),
+            ["$ cmd", "0123456789  cdefghijK"],
+            "a prompt drawn over the start of a wrapped row leaves the wrap"
         );
         let mut narrowed = VirtualTerminal::new(6, 30);
         narrowed.process(session.as_bytes());
