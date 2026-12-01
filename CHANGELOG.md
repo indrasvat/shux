@@ -1,3 +1,10 @@
+# [0.71.0](https://github.com/indrasvat/shux/compare/v0.70.0...v0.71.0) (2026-12-01)
+
+
+### Features
+
+* **restore:** each pane's coloured scrollback comes back after a daemon restart ([#340](https://github.com/indrasvat/shux/issues/340)) ([2f3b676](https://github.com/indrasvat/shux/commit/2f3b6767522011824379f1a8e32decd2bcb3c88a)), closes [#330](https://github.com/indrasvat/shux/issues/330) [#322](https://github.com/indrasvat/shux/issues/322) [#322](https://github.com/indrasvat/shux/issues/322) [#322](https://github.com/indrasvat/shux/issues/322)
+
 # [0.70.0](https://github.com/indrasvat/shux/compare/v0.69.0...v0.70.0) (2026-11-29)
 
 
