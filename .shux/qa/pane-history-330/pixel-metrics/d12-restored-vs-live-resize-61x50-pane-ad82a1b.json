@@ -1,0 +1,1 @@
+{"actual": "../d10/r-band.png", "changed_pixels": 0, "diff": "../d10/diff-resize.png", "expected": "../d10/c-band.png", "masks": [], "max_mean_channel_delta": 0.0, "max_pixel_diff_ratio": 0.0, "mean_rgba_channel_delta": 0.0, "pixel_diff_ratio": 0.0, "size": [549, 874], "status": "pass", "total_pixels": 479826}

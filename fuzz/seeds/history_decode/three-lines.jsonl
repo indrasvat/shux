@@ -1,0 +1,4 @@
+{"schema":1,"kind":"shux.pane-history","pane":"00000000-0000-4000-8000-000000000000","size":{"rows":5,"cols":20},"defaults":{"bg":[16,32,48]},"lines":3}
+{"runs":[[0,"hello",{"fg":{"rgb":[255,100,0]},"bold":true}],[6,"link",{"hyperlink":"https://example.com","underline_style":"curly","underline_color":{"idx":2}}]]}
+{"runs":[[0,"xxxxxxxxxxxxxxxxxx",{"bg":{"idx":4}}],[18,[" "],{"bg":{"idx":4}}]],"wrapped":true,"gaps":1}
+{"runs":[[0,["漢","","👍🏽",""]]]}

@@ -1,0 +1,1 @@
+{"actual": "../a3/na.png", "changed_pixels": 0, "diff": "../a3/ndiff.png", "expected": "../a3/nb.png", "masks": [], "max_mean_channel_delta": 0.0, "max_pixel_diff_ratio": 0.0, "mean_rgba_channel_delta": 0.0, "pixel_diff_ratio": 0.0, "size": [720, 418], "status": "pass", "total_pixels": 300960}

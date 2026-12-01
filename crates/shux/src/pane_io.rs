@@ -222,6 +222,10 @@ pub struct PaneIoState {
     pub(crate) pane_lifetime: tokio_util::sync::CancellationToken,
     /// A line drawn into a pane's next VT (never sent to its program).
     pub(crate) pending_notices: HashMap<shux_core::model::PaneId, String>,
+    /// Saved scrollback laid into a restored pane's next VT, above its notice.
+    pub(crate) pending_histories: crate::pane_history::Pending,
+    /// What the scrollback saver last wrote; shared with the final save.
+    pub(crate) history_saver: std::sync::Arc<tokio::sync::Mutex<crate::pane_history::Saver>>,
     /// Restored panes whose shell the restore has yet to start: no one else
     /// starts one there (an attach would, in the wrong directory).
     pub(crate) awaiting_restore: std::collections::HashSet<shux_core::model::PaneId>,
@@ -315,6 +319,8 @@ impl PaneIoState {
             persist: crate::workspace::Persist::disabled("not a daemon"),
             pane_lifetime: tokio_util::sync::CancellationToken::new(),
             pending_notices: HashMap::new(),
+            pending_histories: HashMap::new(),
+            history_saver: Default::default(),
             awaiting_restore: Default::default(),
             restore_ready: tokio::sync::watch::channel(true).1,
             resume: HashMap::new(),

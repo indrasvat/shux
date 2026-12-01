@@ -234,7 +234,8 @@ shux daemon stop                    # then the daemon, only if you started it
 **The workspace survives the daemon.** After `daemon stop`, SIGTERM, `kill -9`, a crash
 or a reboot, the next command that needs a daemon starts one that brings back every
 saved session not killed (scratch sessions are never saved): same names, ids and
-layout, a fresh shell in each pane's last directory. `daemon stop` ends the programs;
+layout, a fresh shell in each pane's last directory, below that pane's old scrollback
+in colour and one `shux: restored after a daemon restart` line. `daemon stop` ends the programs;
 after `kill -9` or a crash they can run on until that next daemon stops the shells it
 can prove are its own. So stopping the daemon is not cleanup on its own: kill your
 sessions. `daemon stop` and `daemon stop --discard` (which also forgets the saved
@@ -476,7 +477,10 @@ it reads off a screen.
   printed to stdout; JSON mode still includes `png_base64` even though the PNG file was
   written.
 - `pane wait-for` exits 0 matched, 1 timeout, 2 bad arguments or no such pane, like the
-  other waits. Use `--regex` for a regex needle.
+  other waits. Use `--regex` for a regex needle. After a daemon restart it reads the
+  restored scrollback and shux's restore lines as blank, though `capture` and snapshots
+  show them: only what the new shell draws matches, and `--absent` holds while the
+  needle is only in restored rows.
 - `-w` digits are a window's **number**, never a name; anything else is a name, then an
   id or a 4+ character id prefix. An unnamed window is called after what it runs (`nvim`,
   then `nvim-2`), and `--name 3` is refused.

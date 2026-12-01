@@ -163,11 +163,18 @@ pub struct RestoreConfig {
     /// saves, and leaves what was saved for `daemon stop --discard`.
     #[serde(default = "default_true")]
     pub workspace: bool,
+    /// Save each pane's scrollback with the workspace and lay it back, in
+    /// colour, above the restored shell. Off deletes what was saved.
+    #[serde(default = "default_true")]
+    pub scrollback: bool,
 }
 
 impl Default for RestoreConfig {
     fn default() -> Self {
-        Self { workspace: true }
+        Self {
+            workspace: true,
+            scrollback: true,
+        }
     }
 }
 

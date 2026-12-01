@@ -70,6 +70,10 @@ struct Shared {
     /// Panes whose shell has started, or that were restored.
     admitted: Mutex<std::collections::HashSet<PaneId>>,
     extras_changed: tokio::sync::Notify,
+    /// Each pane's saved scrollback (#330); `None` while nothing is saved.
+    history: Option<Arc<crate::pane_history::Files>>,
+    /// Restored panes' saved scrollback, read at boot, taken by their restore.
+    restored_histories: Mutex<HashMap<PaneId, Result<Vec<u8>, String>>>,
 }
 
 /// A handle on a daemon's workspace persistence. Cheap to clone; a disabled
@@ -149,7 +153,40 @@ impl Persist {
             extras: Mutex::default(),
             admitted: Mutex::default(),
             extras_changed: tokio::sync::Notify::new(),
+            history: None,
+            restored_histories: Mutex::default(),
         }))
+    }
+
+    pub(crate) fn history_files(&self) -> Option<Arc<crate::pane_history::Files>> {
+        self.0.history.clone()
+    }
+
+    /// `pane`'s saved scrollback from before the restart, once.
+    pub(crate) fn take_history(&self, pane: PaneId) -> Option<Result<Vec<u8>, String>> {
+        lock(&self.0.restored_histories).remove(&pane)
+    }
+
+    /// Panes whose scrollback is saved: those the workspace itself saves
+    /// (started, outside scratch sessions).
+    pub(crate) fn saved_panes(
+        &self,
+        snapshot: &SessionGraphSnapshot,
+    ) -> std::collections::HashSet<PaneId> {
+        let admitted = lock(&self.0.admitted);
+        snapshot
+            .panes
+            .values()
+            .filter(|p| admitted.contains(&p.id))
+            .filter(|p| {
+                snapshot
+                    .windows
+                    .get(&p.window_id)
+                    .and_then(|w| snapshot.sessions.get(&w.session_id))
+                    .is_some_and(|s| !s.scratch)
+            })
+            .map(|p| p.id)
+            .collect()
     }
 
     pub fn status(&self) -> PersistStatus {
@@ -458,6 +495,19 @@ impl Writer {
                             Ok(()) => Ok(()),
                             Err(e) => self.forget(&e).await,
                         };
+                        if out.is_ok()
+                            && let Some(files) = self.shared.history.clone()
+                        {
+                            let closed: Vec<PaneId> = self
+                                .state
+                                .load()
+                                .panes
+                                .keys()
+                                .filter(|p| !after.panes.contains_key(p))
+                                .copied()
+                                .collect();
+                            let _ = tokio::task::spawn_blocking(move || files.forget_closed(&closed)).await;
+                        }
                         if out.is_ok() && after.version >= self.floor {
                             self.floor = after.version;
                             self.closed = Some(after);
@@ -549,6 +599,8 @@ pub struct Boot {
     pub restored: Option<Restored>,
     owned: Result<(Store, PersistStatus), String>,
     socket: String,
+    /// Restored panes' saved scrollback (#330).
+    histories: HashMap<PaneId, Result<Vec<u8>, String>>,
 }
 
 /// Why a daemon must not start.
@@ -568,15 +620,48 @@ const HANDOFF: Duration = Duration::from_secs(10);
 /// Take this daemon's state directory and read its workspace. Never fails for
 /// a storage problem: those boot empty, with persistence disabled and the
 /// reason in `daemon status`. Fails only when a live daemon owns the state.
-pub async fn boot(socket_key: &Path, enabled: bool) -> Result<Boot, BootError> {
+pub async fn boot(
+    socket_key: &Path,
+    daemon: bool,
+    config: &shux_core::config::RestoreConfig,
+) -> Result<Boot, BootError> {
     let off = |reason: &str| Ok(Boot::disabled(socket_key, reason.to_string()));
-    if !enabled {
-        return off("turned off ([restore] workspace = false)");
+    if !daemon {
+        return off("not a daemon");
     }
     let Some(root) = crate::workspace_store::state_root() else {
         return off("no state directory: neither XDG_STATE_HOME nor HOME is set");
     };
-    boot_at(&root, socket_key).await
+    if !config.workspace {
+        discard_history_unowned(&root, socket_key);
+        return off("turned off ([restore] workspace = false)");
+    }
+    let mut boot = boot_at(&root, socket_key).await?;
+    boot.load_histories(config.scrollback);
+    Ok(boot)
+}
+
+/// With the workspace off, saved scrollback still goes: it can hold secrets,
+/// and nothing would ever restore or replace it.
+fn discard_history_unowned(root: &Path, socket_key: &Path) {
+    let key = crate::workspace_store::key_for(socket_key);
+    if !root.join("servers").join(&key).is_dir() {
+        return;
+    }
+    match Store::open(root, &key) {
+        Ok(store) => {
+            if let Err(e) = store.discard_history() {
+                tracing::warn!("scrollback: could not delete what was saved: {e}");
+            }
+        }
+        Err(OpenError::Held { holder }) => {
+            tracing::warn!(
+                ?holder,
+                "scrollback: another daemon holds the state; nothing deleted"
+            );
+        }
+        Err(OpenError::Unusable(e)) => tracing::warn!("scrollback: {e}"),
+    }
 }
 
 async fn boot_at(root: &Path, socket_key: &Path) -> Result<Boot, BootError> {
@@ -638,6 +723,7 @@ async fn boot_at(root: &Path, socket_key: &Path) -> Result<Boot, BootError> {
         restored,
         owned: Ok((store, status)),
         socket,
+        histories: HashMap::new(),
     })
 }
 
@@ -748,7 +834,26 @@ impl Boot {
             restored: None,
             owned: Err(reason),
             socket: socket_key.to_string_lossy().into_owned(),
+            histories: HashMap::new(),
         }
+    }
+
+    /// Read the restored panes' saved scrollback, or with `scrollback` off,
+    /// delete all of it.
+    fn load_histories(&mut self, scrollback: bool) {
+        let Ok((store, _)) = &self.owned else { return };
+        if !scrollback {
+            if let Err(e) = store.discard_history() {
+                tracing::warn!("scrollback: could not delete what was saved: {e}");
+            }
+            return;
+        }
+        let panes = self
+            .restored
+            .as_ref()
+            .map(|r| r.snapshot.panes.keys().copied().collect())
+            .unwrap_or_default();
+        self.histories = crate::pane_history::load(store, &panes);
     }
 
     /// Start saving. `graph` must be the graph the daemon serves, before its
@@ -778,15 +883,18 @@ impl Boot {
             Err(reason) => return Persist::disabled(reason),
         };
         let (tx, rx) = mpsc::unbounded_channel();
+        let store = Arc::new(store);
         let shared = Arc::new(Shared {
             tx: Some(tx),
             status: Mutex::new(status),
             admitted: Mutex::new(extras.keys().copied().collect()),
             extras: Mutex::new(extras),
             extras_changed: tokio::sync::Notify::new(),
+            history: Some(Arc::new(crate::pane_history::Files::new(&store))),
+            restored_histories: Mutex::new(self.histories),
         });
         let writer = Writer {
-            store: Arc::new(store),
+            store,
             socket: self.socket,
             shared: Arc::clone(&shared),
             state,
@@ -869,8 +977,7 @@ pub(crate) async fn run_cwd_sampler(
     }
 }
 
-const NOTICE: &str =
-    "\x1b[2mshux: restored after a daemon restart (scrollback was not kept)\x1b[0m\r\n";
+const NOTICE: &str = "\x1b[2mshux: restored after a daemon restart\x1b[0m\r\n";
 const RESTORE_CONCURRENCY: usize = 8;
 
 /// Start a shell in every restored pane: first reap whatever shells a killed
@@ -960,18 +1067,35 @@ async fn restore_one(
     pane: PaneId,
     candidates: Vec<PathBuf>,
     resume: Option<(String, Result<crate::resume_restore::Plan, String>)>,
+    history: Option<Result<Arc<shux_vt::PaneHistory>, String>>,
     io: &Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
     graph: &shux_core::graph::GraphHandle,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     let gone = || !graph.snapshot().panes.contains_key(&pane);
     let mut why = "no directory it can start in exists".to_string();
+    // Started at the size its rows were saved at, so none are squeezed
+    // through a narrower default and lost to the scrollback cap.
+    let size = match &history {
+        Some(Ok(h)) => shux_pty::handle::PtySize {
+            rows: h.size().0 as u16,
+            cols: h.size().1 as u16,
+        },
+        _ => shux_pty::handle::PtySize::default(),
+    };
+    let notice_head = match &history {
+        Some(Err(reason)) => {
+            format!("{NOTICE}\x1b[33mshux: scrollback not restored: {reason}\x1b[0m\r\n")
+        }
+        _ => NOTICE.to_owned(),
+    };
+    let history = history.and_then(Result::ok);
     // Why a program was not resumed: drawn above the shell's first prompt,
     // and kept for `pane status`, which a shell clearing its screen cannot
     // erase.
     let refused = |program: &str, why: &str| {
         (
-            format!("{NOTICE}\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n"),
+            format!("{notice_head}\x1b[33mshux: {program} was not resumed: {why}\x1b[0m\r\n"),
             Some(crate::resume_restore::Outcome::refused(
                 program.to_owned(),
                 why.to_owned(),
@@ -979,9 +1103,9 @@ async fn restore_one(
         )
     };
     let (mut notice, mut plan, mut outcome) = match resume {
-        None => (NOTICE.to_string(), None, None),
+        None => (notice_head.clone(), None, None),
         Some((program, Ok(plan))) => (
-            format!("{NOTICE}\x1b[2mshux: resuming {program}\x1b[0m\r\n"),
+            format!("{notice_head}\x1b[2mshux: resuming {program}\x1b[0m\r\n"),
             Some(plan),
             None,
         ),
@@ -1018,6 +1142,9 @@ async fn restore_one(
         {
             let mut state = io.lock().await;
             state.pending_notices.insert(pane, notice.clone());
+            if let Some(h) = &history {
+                state.pending_histories.insert(pane, Arc::clone(h));
+            }
             if plan.as_ref().is_some_and(|p| !p.first_process) {
                 // Before the shell exists, so no automation reaches it first.
                 state.handoffs.insert(pane);
@@ -1027,7 +1154,7 @@ async fn restore_one(
             pane,
             cwd.clone(),
             first.clone().unwrap_or_default(),
-            shux_pty::handle::PtySize::default(),
+            size,
             Vec::new(),
             false,
             io.clone(),
@@ -1098,9 +1225,12 @@ async fn restore_one(
         return;
     }
     let mut vt = shux_vt::VirtualTerminal::new(24, 80);
-    vt.process(
-        format!("\x1b[31mshux: could not restart this pane's shell: {why}\x1b[0m\r\n").as_bytes(),
-    );
+    if let Some(h) = &history {
+        vt.seed_history(h);
+    }
+    vt.print_notice(&format!(
+        "{notice_head}\x1b[31mshux: could not restart this pane's shell: {why}\x1b[0m\r\n"
+    ));
     io.lock().await.vts.insert(pane, vt);
     let _ = graph.set_pane_exit_status(pane, 127).await;
 }
@@ -1148,10 +1278,17 @@ pub(crate) async fn restore_panes(
                     Some(record) => Some(decide_resume(&persist, pane, record).await),
                     None => None,
                 };
-                restore_one(pane, candidates, resume, &io, &graph, &cancel).await;
+                let history = match (persist.take_history(pane), persist.history_files()) {
+                    (Some(saved), Some(files)) => {
+                        Some(crate::pane_history::decode(files, pane, saved).await)
+                    }
+                    _ => None,
+                };
+                restore_one(pane, candidates, resume, history, &io, &graph, &cancel).await;
             }
             let mut state = io.lock().await;
             state.pending_notices.remove(&pane);
+            state.pending_histories.remove(&pane);
             state.awaiting_restore.remove(&pane);
         });
     }
@@ -1179,6 +1316,19 @@ pub(crate) async fn save_before_teardown(
                     .is_err()
                 {
                     tracing::warn!("workspace: the last cwd sample did not finish in time");
+                }
+                let saver = io_state.lock().await.history_saver.clone();
+                // Under the deadline too: a pass stuck on the disk holds the saver.
+                let last = async {
+                    // As configured now: turned off since the last pass, it deletes.
+                    let on = saver.lock().await.wanted();
+                    crate::pane_history::save_changed(&saver, io_state, graph, on).await;
+                };
+                if tokio::time::timeout(Duration::from_secs(3), last)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("scrollback: the last save did not finish in time");
                 }
                 persist.seal(sealed, Duration::from_secs(3)).await;
             }
@@ -1456,6 +1606,7 @@ mod tests {
         restore_one(
             gone,
             vec![dir.path().to_path_buf()],
+            None,
             None,
             &h.io,
             &h.graph,
@@ -1739,5 +1890,397 @@ mod tests {
             alive,
             "signalled a group its leader no longer proves is ours"
         );
+    }
+
+    // ── Scrollback (#330) ──────────────────────────────────────────────────
+
+    type Io = Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>;
+
+    fn vt_with(text: &str) -> shux_vt::VirtualTerminal {
+        let mut vt = shux_vt::VirtualTerminal::new(10, 40);
+        vt.process(text.as_bytes());
+        vt
+    }
+
+    fn io_with(r: &Rig, vts: Vec<(PaneId, shux_vt::VirtualTerminal)>) -> Io {
+        let mut state = crate::pane_io::PaneIoState::new();
+        state.persist = r.persist.clone();
+        for (pane, vt) in vts {
+            state.incarnations.insert(pane, 1);
+            state.vts.insert(pane, vt);
+        }
+        Arc::new(tokio::sync::Mutex::new(state))
+    }
+
+    /// What the PTY reader does with a batch of `pane`'s output.
+    async fn output(io: &Io, pane: PaneId, bytes: &[u8]) {
+        let mut state = io.lock().await;
+        let vt = state.vts.get_mut(&pane).unwrap();
+        let before = vt.primary_grid().scrollback_clears();
+        vt.process(bytes);
+        let after = vt.primary_grid().scrollback_clears();
+        let incarnation = state.incarnations[&pane];
+        crate::pane_history::note_clears(&state, pane, incarnation, before, after);
+    }
+
+    fn panes(r: &Rig) -> Vec<PaneId> {
+        r.graph.snapshot().panes.keys().copied().collect()
+    }
+
+    fn history_file(r: &Rig, pane: PaneId) -> PathBuf {
+        r.file.with_file_name(format!("history-{pane}.jsonl"))
+    }
+
+    fn history_files(r: &Rig) -> Vec<(PathBuf, u64)> {
+        std::fs::read_dir(r.file.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("history-"))
+            .map(|e| (e.path(), e.metadata().unwrap().len()))
+            .collect()
+    }
+
+    async fn save(r: &Rig, io: &Io, on: bool) {
+        let saver = io.lock().await.history_saver.clone();
+        crate::pane_history::save_changed(&saver, io, &r.graph, on).await;
+    }
+
+    /// Start a save and hold it between staging its file and putting it in
+    /// place; the returned stall releases it.
+    async fn stalled_save(
+        r: &Rig,
+        io: &Io,
+    ) -> (
+        Arc<crate::pane_history::test_hooks::Stall>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let stall = crate::pane_history::test_hooks::arm();
+        let (graph, io2) = (r.graph.clone(), io.clone());
+        let task = tokio::spawn(async move {
+            let saver = io2.lock().await.history_saver.clone();
+            crate::pane_history::save_changed(&saver, &io2, &graph, true).await;
+        });
+        let s = stall.clone();
+        tokio::task::spawn_blocking(move || s.wait_reached())
+            .await
+            .unwrap();
+        (stall, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scrollback_save_never_holds_the_pane_lock() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        let pane = panes(&r)[0];
+        let io = io_with(&r, vec![(pane, vt_with("before\r\n"))]);
+        let (stall, task) = stalled_save(&r, &io).await;
+        let free = io.try_lock().is_ok();
+        stall.release();
+        task.await.unwrap();
+        assert!(free, "the pane lock was held while a save wrote its file");
+        assert!(history_file(&r, pane).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clear_overtakes_a_save_already_under_way() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        let pane = panes(&r)[0];
+        let io = io_with(&r, vec![(pane, vt_with("SECRET-ROW\r\n"))]);
+        let (stall, task) = stalled_save(&r, &io).await;
+        output(&io, pane, b"\x1b[H\x1b[2J\x1b[3J").await;
+        // The staged copy of the save under way goes too.
+        for entry in std::fs::read_dir(r.file.parent().unwrap()).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(!text.contains("SECRET-ROW"), "{} kept it", path.display());
+        }
+        stall.release();
+        task.await.unwrap();
+        let left = std::fs::read_to_string(history_file(&r, pane)).unwrap_or_default();
+        assert!(
+            !left.contains("SECRET-ROW"),
+            "a cleared row reached disk: {left}"
+        );
+        save(&r, &io, true).await;
+        let after = std::fs::read_to_string(history_file(&r, pane)).unwrap();
+        assert!(!after.contains("SECRET-ROW"), "{after}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_overtakes_a_save_already_under_way() {
+        let r = rig(&["keep", "doomed"], NEVER, ANY_SIZE).await;
+        let doomed_session = session(&r, "doomed");
+        let doomed = r.graph.snapshot().sessions[&doomed_session].windows[0];
+        let doomed = r.graph.snapshot().windows[&doomed].active_pane;
+        let vts = panes(&r)
+            .into_iter()
+            .map(|p| (p, vt_with("row\r\n")))
+            .collect();
+        let io = io_with(&r, vts);
+        save(&r, &io, true).await;
+        assert!(history_file(&r, doomed).exists());
+        io.lock()
+            .await
+            .vts
+            .get_mut(&doomed)
+            .unwrap()
+            .process(b"more\r\n");
+        let (stall, task) = stalled_save(&r, &io).await;
+        r.graph.destroy_session(doomed_session, None).await.unwrap();
+        assert!(
+            !history_file(&r, doomed).exists(),
+            "a closed pane's file outlived its close"
+        );
+        stall.release();
+        task.await.unwrap();
+        assert!(
+            !history_file(&r, doomed).exists(),
+            "a save under way put a closed pane's file back"
+        );
+        assert_eq!(history_files(&r).len(), 1, "the other pane's file went too");
+    }
+
+    #[tokio::test]
+    async fn twenty_full_scrollbacks_stay_under_the_cap_newest_rows_kept() {
+        let names: Vec<String> = (0..20).map(|i| format!("s{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let r = rig(&names, NEVER, ANY_SIZE).await;
+        let cap = 400_000;
+        r.persist.history_files().unwrap().set_cap(cap);
+        let vts = panes(&r)
+            .into_iter()
+            .map(|p| {
+                let mut vt = shux_vt::VirtualTerminal::new(10, 24);
+                for i in 0..5_010 {
+                    vt.process(format!("\x1b[3{}mrow-{i:05}\x1b[0m\r\n", i % 8).as_bytes());
+                }
+                (p, vt)
+            })
+            .collect();
+        let io = io_with(&r, vts);
+        save(&r, &io, true).await;
+        let files = history_files(&r);
+        assert_eq!(files.len(), 20, "a pane lost its whole scrollback");
+        let total: u64 = files.iter().map(|(_, n)| n).sum();
+        assert!(total <= cap, "{total} bytes on disk, cap {cap}");
+        for p in panes(&r) {
+            let bytes = std::fs::read(history_file(&r, p)).unwrap();
+            let h = shux_vt::PaneHistory::decode(&bytes, &p.to_string()).unwrap();
+            let last = h.lines().last().unwrap();
+            let text: String = (0..last.len()).map(|c| last[c].ch).collect();
+            assert!(
+                text.starts_with("row-05009"),
+                "the newest row was dropped: {text}"
+            );
+            assert!(h.lines().len() < 5_000, "the cap dropped nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn turning_scrollback_off_deletes_every_saved_copy() {
+        let r = rig(&["a", "b"], NEVER, ANY_SIZE).await;
+        let vts = panes(&r)
+            .into_iter()
+            .map(|p| (p, vt_with("row\r\n")))
+            .collect();
+        let io = io_with(&r, vts);
+        save(&r, &io, true).await;
+        assert_eq!(history_files(&r).len(), 2);
+        save(&r, &io, false).await;
+        assert!(history_files(&r).is_empty(), "{:?}", history_files(&r));
+    }
+
+    #[tokio::test]
+    async fn a_scratch_pane_is_never_saved() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        r.graph
+            .create_scratch_session("__scratch-x".into(), "/".into(), vec!["sh".into()])
+            .await
+            .unwrap();
+        let all = panes(&r);
+        for p in &all {
+            r.persist.note_process(*p, std::process::id());
+        }
+        let io = io_with(
+            &r,
+            all.iter().map(|p| (*p, vt_with("SCRATCH\r\n"))).collect(),
+        );
+        save(&r, &io, true).await;
+        assert_eq!(
+            history_files(&r).len(),
+            1,
+            "a scratch pane's scrollback was saved"
+        );
+    }
+
+    /// A program cleared as `daemon stop` ended it: the final save is done
+    /// and the store let go, and the clear still deletes the saved copy.
+    #[tokio::test]
+    async fn a_clear_while_panes_end_after_the_final_save_still_forgets() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        let pane = panes(&r)[0];
+        let io = io_with(&r, vec![(pane, vt_with("SECRET-ROW\r\n"))]);
+        save(&r, &io, true).await;
+        r.persist
+            .seal(r.graph.snapshot(), Duration::from_secs(5))
+            .await;
+        output(&io, pane, b"\x1b[H\x1b[2J\x1b[3J").await;
+        assert!(
+            !history_file(&r, pane).exists(),
+            "the cleared rows stayed on disk"
+        );
+    }
+
+    /// `scrollback = false`, then a stop before the next pass: the final
+    /// save deletes rather than saves.
+    #[tokio::test]
+    async fn turned_off_then_stopped_leaves_nothing() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        let pane = panes(&r)[0];
+        let io = io_with(&r, vec![(pane, vt_with("SAVED-ROW\r\n"))]);
+        save(&r, &io, true).await;
+        assert!(history_file(&r, pane).exists());
+        let config = shux_core::config::ConfigHandle::load_or_default(Path::new("/nonexistent"));
+        let mut off = shux_core::config::Config::default();
+        off.restore.scrollback = false;
+        config.replace(off);
+        io.lock()
+            .await
+            .history_saver
+            .lock()
+            .await
+            .set_config(config);
+        save_before_teardown(&io, &r.graph).await;
+        assert!(history_files(&r).is_empty(), "{:?}", history_files(&r));
+    }
+
+    /// A pane that respawns after a clear gets a new terminal, which counts
+    /// its clears from zero: its saves are not refused for the old one's.
+    #[tokio::test]
+    async fn a_respawned_pane_is_saved_after_a_clear_in_its_old_terminal() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        let pane = panes(&r)[0];
+        let io = io_with(&r, vec![(pane, vt_with("old\r\n"))]);
+        output(&io, pane, b"\x1b[3J").await;
+        {
+            let mut state = io.lock().await;
+            state.incarnations.insert(pane, 2);
+            state.vts.insert(pane, vt_with("NEW-TERMINAL\r\n"));
+        }
+        save(&r, &io, true).await;
+        let saved = std::fs::read_to_string(history_file(&r, pane)).unwrap_or_default();
+        assert!(
+            saved.contains("NEW-TERMINAL"),
+            "the new terminal was never saved"
+        );
+    }
+
+    /// A pane saved short of its rows while another filled the cap gets them
+    /// back once that one closes, without printing anything new.
+    #[tokio::test]
+    async fn a_pane_cut_to_its_share_grows_back_when_room_frees() {
+        let r = rig(&["big", "quiet"], NEVER, ANY_SIZE).await;
+        let files = r.persist.history_files().unwrap();
+        files.set_cap(120_000);
+        let full = || {
+            let mut vt = shux_vt::VirtualTerminal::new(10, 40);
+            for i in 0..3_000 {
+                vt.process(format!("row-{i:05}\r\n").as_bytes());
+            }
+            vt
+        };
+        let pane_of = |name: &str| {
+            let s = session(&r, name);
+            let w = r.graph.snapshot().sessions[&s].windows[0];
+            r.graph.snapshot().windows[&w].active_pane
+        };
+        let (big, quiet) = (pane_of("big"), pane_of("quiet"));
+        let io = io_with(&r, vec![(big, full())]);
+        save(&r, &io, true).await;
+        {
+            let mut state = io.lock().await;
+            state.incarnations.insert(quiet, 1);
+            state.vts.insert(quiet, full());
+        }
+        save(&r, &io, true).await;
+        let rows = |p| {
+            let bytes = std::fs::read(history_file(&r, p)).unwrap();
+            shux_vt::PaneHistory::decode(&bytes, &p.to_string())
+                .unwrap()
+                .lines()
+                .len()
+        };
+        let before = rows(quiet);
+        r.graph
+            .destroy_session(session(&r, "big"), None)
+            .await
+            .unwrap();
+        save(&r, &io, true).await;
+        assert!(
+            rows(quiet) > before,
+            "still {before} rows, though the cap has room now"
+        );
+    }
+
+    /// A save stuck on a disk does not keep the daemon from stopping: the
+    /// final save gives up on its own deadline, whoever holds the saver.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stuck_save_does_not_hold_up_the_stop() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        let pane = panes(&r)[0];
+        let io = io_with(&r, vec![(pane, vt_with("row\r\n"))]);
+        let (stall, task) = stalled_save(&r, &io).await;
+        let stop = {
+            let (io, graph) = (io.clone(), r.graph.clone());
+            tokio::spawn(async move { save_before_teardown(&io, &graph).await })
+        };
+        let finished = shux_testkit::poll_until_async(Duration::from_secs(30), || async {
+            stop.is_finished()
+        })
+        .await;
+        // Released whatever happened, so a failure reports instead of hanging.
+        stall.release();
+        task.await.unwrap();
+        assert!(finished, "the stop waited on a save stuck on the disk");
+        stop.await.expect("the stop panicked");
+    }
+
+    /// A close is forgotten before it commits: a pass that starts in between
+    /// still sees the pane in the graph, and must not save it back.
+    #[tokio::test]
+    async fn a_close_in_flight_is_not_saved_back_by_the_next_pass() {
+        let r = rig(&["s"], NEVER, ANY_SIZE).await;
+        let pane = panes(&r)[0];
+        let io = io_with(&r, vec![(pane, vt_with("row\r\n"))]);
+        r.persist.history_files().unwrap().forget_closed(&[pane]);
+        save(&r, &io, true).await;
+        assert!(
+            !history_file(&r, pane).exists(),
+            "a closing pane was saved back"
+        );
+    }
+
+    /// A closed pane's copy that a restore set aside goes with the close.
+    #[tokio::test]
+    async fn a_close_deletes_the_set_aside_copy_too() {
+        let r = rig(&["keep", "doomed"], NEVER, ANY_SIZE).await;
+        let vts = panes(&r)
+            .into_iter()
+            .map(|p| (p, vt_with("SET-ASIDE-ROW\r\n")))
+            .collect();
+        let io = io_with(&r, vts);
+        save(&r, &io, true).await;
+        let doomed_session = session(&r, "doomed");
+        let doomed = r.graph.snapshot().sessions[&doomed_session].windows[0];
+        let doomed = r.graph.snapshot().windows[&doomed].active_pane;
+        let files = r.persist.history_files().unwrap();
+        files.quarantine(
+            doomed,
+            &shux_vt::PaneHistory::decode(b"x\n", "y").unwrap_err(),
+        );
+        let quarantine = r.file.with_file_name("quarantine");
+        let held = || std::fs::read_dir(&quarantine).map_or(0, |d| d.count());
+        assert_eq!(held(), 1);
+        r.graph.destroy_session(doomed_session, None).await.unwrap();
+        assert_eq!(held(), 0, "a closed pane's rows stayed in quarantine");
     }
 }

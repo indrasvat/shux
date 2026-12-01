@@ -391,8 +391,16 @@ pub mod fuzzing {
         chunks
             .iter()
             .flat_map(|c| s.scan(c))
-            .map(|c| format!("{:?}", c.action))
+            .filter_map(|c| vte_sees(c.action))
+            .map(|a| format!("{a:?}"))
             .collect()
+    }
+
+    /// The cuts vte can judge. An OSC 7577 report is #322's own wire format:
+    /// matched and kept as the raw bytes, which its mac covers, where vte only
+    /// keeps them filtered. Its tests are in `tests/program_resume.rs`.
+    pub(crate) fn vte_sees(action: CutAction) -> Option<CutAction> {
+        (!matches!(action, CutAction::Resume { .. })).then_some(action)
     }
 
     /// The same, decided by vte itself fed one byte at a time.
@@ -663,14 +671,27 @@ mod tests {
             chunks
                 .iter()
                 .flat_map(|c| s.scan(c))
-                .map(|c| c.action)
+                .filter_map(|c| crate::program_status::fuzzing::vte_sees(c.action))
                 .collect()
+        }
+
+        /// Around a resume report, every cut vte can judge matches it.
+        #[test]
+        fn a_resume_report_is_cut_as_vte_frames_it() {
+            for bytes in [
+                &b"\x05\x007;50]s:\x05\x00\x1b]7577;0\xffA\x072\x1b\x1bt\xfe+a"[..],
+                b"\x1b]7577;{\x01\"id\":1}\x1b\\",
+                b"\x1b]75\x0277;x\x07",
+            ] {
+                assert_eq!(scanned(&[bytes]), reference(bytes), "{bytes:?}");
+            }
         }
 
         /// Fragments that steer both parsers through every state.
         fn fragment() -> impl Strategy<Value = Vec<u8>> {
             prop::sample::select(vec![
                 &b"\x1b]7501;"[..],
+                b"\x1b]7577;",
                 b"\x1b]133;A",
                 b"\x1b]133;B",
                 b"\x1b]0;t",

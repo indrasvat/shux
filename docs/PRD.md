@@ -467,7 +467,7 @@ These are the features that make shux a usable daily-driver multiplexer AND a ca
 | Feature | Implementation |
 |---------|----------------|
 | **Floating panes** | First-party plugin. Overlay layer on layout engine. Scratch terminals, popups, inline help. |
-| **Session persistence** | Core (issue #329). The daemon saves its workspace continuously under `$XDG_STATE_HOME/shux` and restores it on its next start — after a crash, `kill -9`, a reboot, `daemon stop` or `daemon upgrade --force`: sessions, windows, the exact split layout, titles, focus, and a fresh shell in each pane's last directory. Programs are not re-run (program resume is #322), scrollback is not kept (#330). `daemon stop --discard` forgets it; `[restore] workspace = false` turns it off. |
+| **Session persistence** | Core (issue #329). The daemon saves its workspace continuously under `$XDG_STATE_HOME/shux` and restores it on its next start — after a crash, `kill -9`, a reboot, `daemon stop` or `daemon upgrade --force`: sessions, windows, the exact split layout, titles, focus, and a fresh shell in each pane's last directory, below that pane's scrollback in colour (#330). Coding agents resume in their pane (#322); other programs are not re-run. `daemon stop --discard` forgets it; `[restore] workspace = false` turns it off, and `[restore] scrollback = false` the scrollback alone. |
 | **MCP server** | First-party plugin. Exposes shux operations as MCP tools for Claude Code, Codex, Gemini CLI. |
 | **Session replay** | First-party plugin. Records events + PTY output. Replay UX to rewind any pane to any point (inspired by cy). |
 | **Python SDK** | Generated from API schema. High-level helpers for ensure/watch/capture. |
@@ -1738,7 +1738,7 @@ At client attach time, build a `ClientCaps` struct:
 | Priority | Feature | Implementation |
 |----------|---------|----------------|
 | P1 | Floating panes | First-party plugin (overlay layer) |
-| P1 | Session persistence | Core: workspace restore (#329); program resume (#322) and scrollback (#330) follow |
+| P1 | Session persistence | Core: workspace restore (#329), program resume (#322) and scrollback (#330) |
 | P1 | MCP server | First-party plugin (expose shux as MCP tools for Claude Code et al) |
 | P1 | Session replay | First-party plugin (event recording + rewind UX) |
 | P1 | Python + Node SDKs | Generated from API schema |

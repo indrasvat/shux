@@ -10,3 +10,4 @@ cc c8c5e460dc5e08111a8aa33423dcce5773777a77a3cf37e922d6ce79f11574e3 # shrinks to
 cc d1e151aac2f27165626790c51509b476f39023da9db5eb3a0ad96d6dd9b02f2e # shrinks to frags = [[27, 91], [93, 55, 53, 48, 49, 59], [27, 92]], cut = Index(0)
 cc dfe1b9a7e89d6315eee3f95d14aa7e42d92c15e942bd6fdd52f856cd35fbe282 # shrinks to frags = [[27, 93, 55, 53, 48, 49, 59], [24], [27, 92]], cut = Index(0)
 cc 975c7c7db140279e2868aaf49b8eea00429c6201783437ca1cf0399e0290898d # shrinks to frags = [[27, 93, 55, 53, 48, 49, 59], [0], [27, 92]], cut = Index(0)
+cc 4602a5069118087f8ed3f4c7ea7b07aea250349fa7428be0d0bbc8761be6dac8 # shrinks to frags = [[27, 93, 55, 53, 55, 55, 59], [27, 92]], cut = Index(0)

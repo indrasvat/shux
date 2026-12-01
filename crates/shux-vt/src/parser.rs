@@ -266,6 +266,9 @@ pub struct VtHandler<'a> {
     pub(crate) program_status: &'a mut Option<crate::program_status::VtProgramStatus>,
     /// Each screen's transmitted kitty images; RIS empties both.
     pub(crate) image_stores: &'a mut [crate::graphics::image::ImageStore; 2],
+    /// The default colours when the alternate screen was entered: the
+    /// shell's, which a full-screen program's OSC 10/11 do not change.
+    pub(crate) primary_defaults: &'a mut TerminalDefaultColors,
 }
 
 impl<'a> VtHandler<'a> {
@@ -303,6 +306,9 @@ impl<'a> VtHandler<'a> {
     /// default colours.
     fn set_alternate_screen(&mut self, on: bool) {
         self.freeze_alt_flag();
+        if on && !self.modes.alternate_screen {
+            *self.primary_defaults = *self.default_colors;
+        }
         self.modes.alternate_screen = on;
     }
 
@@ -2674,6 +2680,7 @@ mod tests {
                 reuse_retired_grids: true,
                 program_status: &mut None,
                 image_stores: &mut image_stores,
+                primary_defaults: &mut Default::default(),
             };
             f(&mut handler, &mut self.parser)
         }

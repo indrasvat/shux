@@ -116,6 +116,10 @@ pub struct CellMeta(u8);
 impl CellMeta {
     /// The blank a wrap left where a wide glyph did not fit.
     const WIDE_GAP: u8 = 0b0000_0001;
+    /// Laid back from a saved history (#330).
+    const RESTORED: u8 = 0b0000_0010;
+    /// Drawn by shux as a notice.
+    const NOTICE: u8 = 0b0000_0100;
 }
 
 /// Extended attributes that are rare enough to be heap-allocated.
@@ -218,6 +222,26 @@ impl Cell {
         self.meta.0 & CellMeta::WIDE_GAP != 0
     }
 
+    /// Whether this cell was laid back from a saved history rather than drawn
+    /// by the pane's program. Any write replaces the cell, and the mark with it.
+    pub fn is_restored(&self) -> bool {
+        self.meta.0 & CellMeta::RESTORED != 0
+    }
+
+    pub(crate) fn mark_restored(&mut self) {
+        self.meta.0 |= CellMeta::RESTORED;
+    }
+
+    /// Whether shux drew this cell as a notice (the "restored" line), not
+    /// the pane's program. Never saved; any write replaces it.
+    pub fn is_notice(&self) -> bool {
+        self.meta.0 & CellMeta::NOTICE != 0
+    }
+
+    pub(crate) fn mark_notice(&mut self) {
+        self.meta.0 |= CellMeta::NOTICE;
+    }
+
     /// Whether this cell is a wide character (width 2).
     pub fn is_wide(&self) -> bool {
         self.width == 2
@@ -285,6 +309,15 @@ impl Cell {
     /// rejected. Callers driving a join MUST stop joining on `false` — treating
     /// a rejected scalar as consumed silently swallows pane output.
     pub fn append_grapheme_scalar(&mut self, ch: char) -> bool {
+        let joined = self.join_scalar(ch);
+        if joined {
+            // The program changed it: no longer restored or shux's notice.
+            self.meta.0 &= !(CellMeta::RESTORED | CellMeta::NOTICE);
+        }
+        joined
+    }
+
+    fn join_scalar(&mut self, ch: char) -> bool {
         match self.extended.as_ref().and_then(|e| e.grapheme.as_deref()) {
             Some(existing) => {
                 if existing.chars().count() >= MAX_GRAPHEME_SCALARS {

@@ -93,10 +93,14 @@ status_bar = true
 # Bring the workspace back when the daemon restarts (a crash, kill -9, a
 # reboot, `daemon stop`, `daemon upgrade --force`): sessions, windows, the
 # split layout, titles and focus, with a fresh shell in each pane's last
-# directory. Scrollback is not kept; programs, see [resume]. Read at daemon
-# start. false: nothing is saved or restored; what was saved stays until
-# `shux daemon stop --discard`.
+# directory; programs, see [resume]. Read at daemon start. false: nothing is
+# saved or restored; what was saved stays until `shux daemon stop --discard`,
+# except scrollback, which is deleted.
 workspace = true
+# Each pane's scrollback, in colour, above its restored shell. It can hold
+# secrets a program printed: files are 0600, clearing the scrollback (ED 3,
+# `reset`) deletes the saved copy at once, and false deletes every saved copy.
+scrollback = true
 
 [resume]
 # Bring coding agents back in their pane, in the same conversation, when the

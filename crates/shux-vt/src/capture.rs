@@ -26,7 +26,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Cell, CellFlags, CellStyle, Color, ExtendedAttrs, UnderlineStyle};
 use crate::cursor::{Cursor, CursorShape};
-use crate::grid::Grid;
+use crate::grid::{Grid, Row};
 use crate::{TerminalDefaultColors, VirtualTerminal};
 
 /// Frozen schema version. Bump only with a `GATE-TEST-CHANGE:` trailer.
@@ -879,7 +879,11 @@ fn build_row_runs(grid: &Grid, r: usize, cols: usize, masks: &MaskSet) -> Vec<Ru
     // and would capture scrollback instead of the visible frame this function
     // documents — silently freezing the wrong rows for any scrolled pane (task-079
     // adversarial finding; `scrollback_len() == 0` ⇒ identical to the old code).
-    let row = grid.row(grid.scrollback_len() + r);
+    row_runs(grid.row(grid.scrollback_len() + r), r, cols, masks)
+}
+
+/// The runs of one row (`None`: a blank one); `r` is its visible index, for masks.
+pub(crate) fn row_runs(row: Option<&Row>, r: usize, cols: usize, masks: &MaskSet) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut cur: Option<RunBuilder> = None;
     let mut mask_start: Option<u16> = None;
@@ -1005,7 +1009,7 @@ fn build_row_runs(grid: &Grid, r: usize, cols: usize, masks: &MaskSet) -> Vec<Ru
 
 // ── Decode: run → cells ─────────────────────────────────────────────────────
 
-fn decode_run_into(run: &Run, line: &mut [Cell], cols: usize) {
+pub(crate) fn decode_run_into(run: &Run, line: &mut [Cell], cols: usize) {
     match run {
         Run::Mask { col, cells } => {
             // A masked cell decodes to a stable structural placeholder so
@@ -1027,6 +1031,8 @@ fn decode_run_into(run: &Run, line: &mut [Cell], cols: usize) {
                 bg: color_from_opt(style.bg),
                 flags,
             };
+            // One link per run, shared by its cells as the live grid shares it.
+            let shared = style.to_extended(None).map(std::sync::Arc::new);
             let mut c = *col as usize;
             match content {
                 RunContent::Simple(s) => {
@@ -1034,7 +1040,7 @@ fn decode_run_into(run: &Run, line: &mut [Cell], cols: usize) {
                         if c >= cols {
                             break;
                         }
-                        line[c] = make_cell(ch, None, 1, &cell_style, style);
+                        line[c] = make_cell(ch, None, 1, &cell_style, style, &shared);
                         c += 1;
                     }
                 }
@@ -1060,7 +1066,7 @@ fn decode_run_into(run: &Run, line: &mut [Cell], cols: usize) {
                         } else {
                             None
                         };
-                        line[c] = make_cell(base, grapheme, width, &cell_style, style);
+                        line[c] = make_cell(base, grapheme, width, &cell_style, style, &shared);
                         if wide {
                             if c + 1 < cols {
                                 line[c + 1] = Cell::wide_continuation();
@@ -1084,12 +1090,17 @@ fn make_cell(
     width: u8,
     cell_style: &CellStyle,
     style: &CapStyle,
+    shared: &Option<std::sync::Arc<ExtendedAttrs>>,
 ) -> Cell {
+    let extended = match grapheme {
+        None => shared.clone(),
+        g => style.to_extended(g).map(std::sync::Arc::new),
+    };
     Cell {
         ch,
         width,
         style: *cell_style,
-        extended: style.to_extended(grapheme).map(std::sync::Arc::new),
+        extended,
         meta: Default::default(),
     }
 }
