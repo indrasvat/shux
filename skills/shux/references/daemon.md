@@ -111,7 +111,10 @@ shux --format json pane status "$P" | jq .result.resume   # what this pane would
 - **Once per report.** A resume is recorded as used before it runs: if it fails, or the
   daemon dies with it, the next restart gives that pane a shell.
 - **bash and zsh only** for an agent started from a shell; others get a shell and the
-  reason `shell_unsupported`.
+  reason `shell_unsupported`. The restored shell must report its prompt with OSC 133
+  or enable bracketed paste at the prompt before shux hands it the resume line. For a
+  shell with bracketed paste disabled, add `eval "$(shux shell-integration bash)"`
+  or the `zsh` equivalent to its startup file. Bash's integration needs 4.4 or newer.
 - **Codex**: start it with `--no-daemon`. By default it runs hooks in one background
   process shared by every pane, and the hook then can't tell which pane it is in (it
   fails loudly rather than guess). Codex also asks you to trust a new hook once.

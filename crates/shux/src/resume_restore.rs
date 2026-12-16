@@ -201,6 +201,26 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+fn leader_is_shell(state: &crate::pane_io::PaneIoState, pane: PaneId) -> Result<bool, String> {
+    let leader = state
+        .pty_pids
+        .get(&pane)
+        .copied()
+        .ok_or("the pane went away")?;
+    match crate::procinfo::program(leader).as_deref() {
+        Some("bash" | "zsh") => Ok(true),
+        Some(name) => Err(format!("the pane's program is now {name}, not a shell")),
+        None => Ok(false),
+    }
+}
+
+fn ready_for_handoff(state: &crate::pane_io::PaneIoState, pane: PaneId) -> Result<bool, String> {
+    Ok(leader_is_shell(state, pane)?
+        && state.front(pane, true).is_some_and(|front| {
+            front.program.is_some_and(|p| p.leader) && crate::run_framing::ready_for_a_line(&front)
+        }))
+}
+
 /// Types the line that runs `plan` into `pane`'s shell at its first ready
 /// prompt, holding back automation (`send-keys`, `pane run`) until the
 /// helper has taken it. The command travels in a 0600 file the helper reads
@@ -362,22 +382,7 @@ async fn type_line(
             {
                 let state = io.lock().await;
                 wake.borrow_and_update();
-                // A startup file may exec another program in the shell's place:
-                // the line is only ever typed into bash or zsh.
-                let leader = state
-                    .pty_pids
-                    .get(&pane)
-                    .copied()
-                    .ok_or("the pane went away")?;
-                if let Some(name) = crate::procinfo::program(leader)
-                    .filter(|n| !matches!(n.as_str(), "bash" | "zsh"))
-                {
-                    return Err(format!("the pane's program is now {name}, not a shell"));
-                }
-                let ready = state
-                    .front(pane, true)
-                    .is_some_and(|front| crate::run_framing::ready_for_a_line(&front));
-                if ready {
+                if ready_for_handoff(&state, pane)? {
                     break state
                         .writers
                         .get(&pane)
@@ -386,7 +391,7 @@ async fn type_line(
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("the shell's prompt did not come within a minute".into());
+                return Err("no ready shell prompt within a minute (enable bracketed paste or shux shell integration)".into());
             }
             let next = (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL)
                 .min(deadline);
@@ -404,10 +409,10 @@ async fn type_line(
         // Checked again under the lock the line is queued under: keys a
         // person typed while room was awaited win, and the wait goes on.
         let mut state = io.lock().await;
-        if !state
-            .front(pane, true)
-            .is_some_and(|front| crate::run_framing::ready_for_a_line(&front))
-        {
+        if !state.is_current_writer(pane, &permit) {
+            return Err("the pane was replaced while waiting to hand off".into());
+        }
+        if !ready_for_handoff(&state, pane)? {
             drop(permit);
             continue;
         }
@@ -421,6 +426,7 @@ async fn type_line(
         if cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
             return Err("the shell did not run the handoff".into());
         }
+        leader_is_shell(&*io.lock().await, pane)?;
         let next =
             (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL).min(deadline);
         // A boundary in the pane or the repoll, whichever comes first.

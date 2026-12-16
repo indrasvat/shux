@@ -32,6 +32,7 @@ pub(crate) struct Front {
     /// The prompt's mark says no line editor reads it, so line mode is how
     /// it is read, not a sign that something else runs.
     pub(crate) no_line_editor: bool,
+    pub(crate) bracketed_paste: bool,
     /// `None` when the terminal could not be asked.
     pub(crate) program: Option<shux_pty::Foreground>,
     pub(crate) full_screen: bool,
@@ -140,10 +141,8 @@ fn refusal(front: &Front) -> Option<Refusal> {
     }
 }
 
-/// The pane's own shell reads a fresh line now, with or without its marks:
-/// nothing else would read it, and the shell's line editor holds the terminal
-/// in raw mode (readline, zle and ble.sh all do at a prompt; a startup file
-/// asking a question reads in line mode, and is waited out).
+/// A prompt mark or the line editor's bracketed-paste mode identifies the
+/// prompt. Startup files can also put the terminal in raw mode.
 pub(crate) fn ready_for_a_line(front: &Front) -> bool {
     if refusal(front).is_some() {
         return false;
@@ -153,7 +152,7 @@ pub(crate) fn ready_for_a_line(front: &Front) -> bool {
     };
     match front.shell {
         ShellState::AtPrompt => front.no_line_editor || !program.canonical,
-        ShellState::Unknown => program.leader && !program.canonical,
+        ShellState::Unknown => program.leader && !program.canonical && front.bracketed_paste,
         ShellState::Running | ShellState::Between => false,
     }
 }
@@ -275,6 +274,7 @@ mod tests {
             input_present: false,
             foreground_is_shell: true,
             no_line_editor: false,
+            bracketed_paste: false,
             program: Some(shux_pty::Foreground {
                 leader: true,
                 hidden_input: false,
@@ -293,6 +293,19 @@ mod tests {
             canonical: hidden_input,
             group: 9,
         })
+    }
+
+    #[test]
+    fn raw_mode_during_shell_startup_is_not_a_prompt() {
+        assert!(!ready_for_a_line(&front(Unknown)));
+    }
+
+    #[test]
+    fn a_reported_prompt_or_an_active_line_editor_can_take_the_handoff() {
+        assert!(ready_for_a_line(&front(AtPrompt)));
+        let mut unmarked = front(Unknown);
+        unmarked.bracketed_paste = true;
+        assert!(ready_for_a_line(&unmarked));
     }
 
     /// The decision table: each framing asked for, in each state the shell
