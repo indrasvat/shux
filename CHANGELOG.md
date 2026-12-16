@@ -1,3 +1,10 @@
+# [0.73.0](https://github.com/indrasvat/shux/compare/v0.72.0...v0.73.0) (2026-12-16)
+
+
+### Features
+
+* **attention:** one screen for every pane that needs you, on every daemon ([#347](https://github.com/indrasvat/shux/issues/347)) ([842ca93](https://github.com/indrasvat/shux/commit/842ca932f1b3633a1a196313a028ccfe204078ce))
+
 # [0.72.0](https://github.com/indrasvat/shux/compare/v0.71.0...v0.72.0) (2026-12-16)
 
 
