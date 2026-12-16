@@ -98,9 +98,9 @@ mid_id=$("$SHUX" rpc call window.list --params "{\"session_id\":\"$sid_w\"}" \
 
 titles=$("$SHUX" rpc call window.list --params "{\"session_id\":\"$sid_w\"}" \
          | jq -r '[.result[].title] | sort | join(",")')
-echo "$titles" | grep -q 'second' \
+grep -q 'second' <<<"$titles" \
     && fail "killed window 'second' still in list (got: $titles)"
-echo "$titles" | grep -q 'third' || fail "window 'third' missing (got: $titles)"
+grep -q 'third' <<<"$titles" || fail "window 'third' missing (got: $titles)"
 ok "create × 3 → list = 3 → kill middle → list = 2"
 
 # ──────────────────────────────────────────────────────────────
@@ -152,7 +152,7 @@ pane_io=$("$SHUX" rpc call session.list \
 
 cap=$("$SHUX" rpc call pane.capture --params "{\"pane_id\":\"$pane_io\",\"lines\":5}" \
       | jq -r .result.text)
-echo "$cap" | grep -q 'GOT:hello-from-test' \
+grep -q 'GOT:hello-from-test' <<<"$cap" \
     || fail "pane.capture missing echoed text (got: $cap)"
 ok "send_keys bytes round-trip through PTY → wait-for → capture"
 
@@ -192,7 +192,7 @@ done
 
 types=$(echo "$events" | jq -r '[.result.events[].type] | join(",")')
 for needle in session.created window.created pane.created; do
-    echo "$types" | grep -q "$needle" \
+    grep -q "$needle" <<<"$types" \
         || fail "$needle event missing (types: $types)"
 done
 ok "event seqs strictly increasing; session/window/pane.created all present"

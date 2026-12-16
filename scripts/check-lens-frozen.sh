@@ -71,7 +71,7 @@ lane_filter() {
 has_trailer() {
 	local key="$1"
 	git interpret-trailers --parse 2>/dev/null |
-		grep -qE "^${key}: [^[:space:]].*"
+		grep -E "^${key}: [^[:space:]].*" >/dev/null
 }
 
 fail_frozen() {

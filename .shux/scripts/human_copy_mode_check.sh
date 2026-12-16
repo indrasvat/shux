@@ -69,7 +69,7 @@ grep -q 'copy-line-500' "$TXT"
 grep -q 'NO_COLOR=unset' "$TXT"
 
 shux_cmd pane snapshot -s "$SESSION" -o "$PNG" >/dev/null
-head -c 8 "$PNG" | od -A n -t x1 | tr -d ' \n' | grep -q '89504e470d0a1a0a'
+head -c 8 "$PNG" | od -A n -t x1 | tr -d ' \n' | grep '89504e470d0a1a0a' >/dev/null
 
 echo "==> dogfood: attach, enter copy mode, select text, and idle-check repaint volume"
 rm -f "$ATTACH_LOG" "$CLEAN_ATTACH_LOG" "$IDLE_BYTES"

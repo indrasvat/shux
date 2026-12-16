@@ -180,7 +180,7 @@ failures_of() {
   printf '%s\n' "$1" | sed -n 's/^    \([a-z0-9_:]*\)$/\1/p' | sort -u | tr '\n' ' '
 }
 
-has_run() { printf '%s\n' "$1" | grep -q '^test result:'; }
+has_run() { grep -q '^test result:' <<<"$1"; }
 
 declare -A BASELINE
 echo "Baseline (unmutated):"
@@ -235,7 +235,7 @@ PY
   log="$(run_suite "${file}")"
 
   if ! has_run "${log}"; then
-    if printf '%s\n' "${log}" | grep -q '^error'; then
+    if grep -q '^error' <<<"${log}"; then
       printf '%-52s %s\n' "${name}" "DID NOT COMPILE"
       survivors+=("${name} (did not compile)")
       continue
@@ -255,7 +255,7 @@ PY
   if [ -z "${killers}" ]; then
     printf '%-52s %s\n' "${name}" "SURVIVED"
     survivors+=("${name}")
-  elif ! printf '%s\n' " ${killers} " | grep -qF " ${anchor} "; then
+  elif ! grep -qF " ${anchor} " <<<" ${killers} "; then
     printf '%-52s %s\n' "${name}" "ANCHOR MISSED (want ${anchor}, got ${killers})"
     survivors+=("${name} (anchor ${anchor} did not fire; failures: ${killers})")
   else

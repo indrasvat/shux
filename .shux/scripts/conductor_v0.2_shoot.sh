@@ -32,7 +32,7 @@ FAKE_AGENT_DIR="/tmp/conductor-v0.2-shoot"
 cleanup() {
     shux_harness_kill_plugin "$RUNTIME_DIR" "$SHUX" "$PLUGIN_NAME"
     shux_harness_cleanup_runtime "$RUNTIME_DIR" "$SHUX" "${SESSION:-}" "${SESSION_C:-}" "${SESSION_X:-}" "${SESSION_O:-}"
-    rm -f "$FAKE_AGENT_DIR"/* "/tmp/conductor-v0.2-wrap.sh" 2>/dev/null || true
+    rm -f "${FAKE_AGENT_DIR:?}"/*"/tmp/conductor-v0.2-wrap.sh" 2>/dev/null || true
     rmdir "$FAKE_AGENT_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM HUP

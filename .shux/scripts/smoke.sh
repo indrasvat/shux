@@ -34,7 +34,7 @@ echo "==> [1/7] shux init"
 
 echo
 echo "==> [2/7] daemon auto-start via system.version"
-"$SHUX" rpc call system.version | grep -q '"name"' || { echo "system.version failed"; exit 1; }
+"$SHUX" rpc call system.version | grep '"name"' >/dev/null || { echo "system.version failed"; exit 1; }
 
 echo
 echo "==> [3/7] state apply 1-pane spec — target for wait-for"
@@ -83,7 +83,7 @@ echo "==> [6/7] window snapshot (composed PNG, includes status bar)"
 
 # Verify the PNG is at least a valid signature; the cargo tests cover
 # pixel-level structure.
-head -c 8 .shux/out/snap.png | od -A n -t x1 | tr -d ' \n' | grep -q '89504e470d0a1a0a' \
+head -c 8 .shux/out/snap.png | od -A n -t x1 | tr -d ' \n' | grep '89504e470d0a1a0a' >/dev/null \
     || { echo "snapshot is not a valid PNG"; exit 1; }
 
 echo

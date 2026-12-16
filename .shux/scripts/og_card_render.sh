@@ -20,14 +20,14 @@ URL="http://localhost:${PORT}/og-card.html"
 OUT="pages/og-card.png"
 
 cleanup_server=0
-if ! curl -s -o /dev/null -w "%{http_code}" "$URL" 2>/dev/null | grep -q '^200$'; then
+if ! curl -s -o /dev/null -w "%{http_code}" "$URL" 2>/dev/null | grep '^200$' >/dev/null; then
     echo "starting local server on :$PORT"
     ( cd pages && python3 -m http.server "$PORT" --bind 127.0.0.1 \
         >/tmp/og-card-render.log 2>&1 ) &
     cleanup_server=$!
     # Wait until the server starts answering.
     for _ in {1..40}; do
-        if curl -s -o /dev/null -w "%{http_code}" "$URL" 2>/dev/null | grep -q '^200$'; then
+        if curl -s -o /dev/null -w "%{http_code}" "$URL" 2>/dev/null | grep '^200$' >/dev/null; then
             break
         fi
         sleep 0.1

@@ -93,7 +93,7 @@ mkdir -p "${shim_dir}"
 
 hide_tool() {
     local tool="$1"
-    rm -f "${shim_dir}"/*
+    rm -f "${shim_dir:?}"/*
     printf '#!/bin/sh\nexit 127\n' >"${shim_dir}/${tool}"
     chmod 0755 "${shim_dir}/${tool}"
 }
@@ -106,7 +106,7 @@ for tool in kitty import xdotool Xvfb; do
     expect 3 "a broken ${tool} is loud" "missing: ${tool}" \
         env PATH="${shim_dir}:${PATH}" bash "${rig}" --scenario plain
 done
-rm -f "${shim_dir}"/*
+rm -f "${shim_dir:?}"/*
 
 expect 3 "a missing shux binary is loud" "missing: ${work}/definitely-not-a-binary" \
     env SHUX_BIN="${work}/definitely-not-a-binary" bash "${rig}" --scenario plain

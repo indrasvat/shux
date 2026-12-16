@@ -42,8 +42,8 @@ nested="${pids[1]}"
 
 # `exec -a` takes effect once the subshell has exec'd; wait on the argv itself.
 deadline=$((SECONDS + 10))
-until ps -p "${ours}" -o args= | grep -q " __daemon" &&
-  ps -p "${nested}" -o args= | grep -q " __daemon"; do
+until ps -p "${ours}" -o args= | grep " __daemon" >/dev/null &&
+  ps -p "${nested}" -o args= | grep " __daemon" >/dev/null; do
   if [ "${SECONDS}" -ge "${deadline}" ]; then
     echo "proc_scope selftest: the stand-ins never took their daemon argv" >&2
     exit 1

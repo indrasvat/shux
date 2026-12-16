@@ -210,7 +210,7 @@ say ""
 # everything that needs it alive — and the check that it actually died follows.
 check "session kill by printed id"       ok  sx session kill "${short_sess}"
 if [ "${expect_defect}" != "1" ]; then
-  if sx session list --format plain | grep -q "^${session}	"; then
+  if sx session list --format plain | grep "^${session}	" >/dev/null; then
     say "  FAIL  session kill by short id left the session alive"
     fail=$((fail + 1))
   else
