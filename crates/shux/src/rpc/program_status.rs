@@ -461,6 +461,7 @@ mod tests {
             msg: None,
             reported_generation: 0,
             reported_in,
+            entered: 0,
         };
         let floor5 = WaitParams {
             after: Some(5),

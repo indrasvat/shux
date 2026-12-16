@@ -155,6 +155,7 @@ proptest! {
                     .map(|v| shux_program_status::RecordView {
                         reported_generation: 0,
                         reported_in: Default::default(),
+                        entered: 0,
                         ..v
                     })
                     .collect();

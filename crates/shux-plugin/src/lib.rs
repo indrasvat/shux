@@ -1594,11 +1594,13 @@ async fn next_event(
 /// revoke takes effect at once.
 fn plugin_may_receive(data: &shux_core::event::EventData, perm_root: &std::path::Path) -> bool {
     use shux_core::event::EventData;
-    let EventData::PaneStatusChanged { pane_id, .. } = data else {
-        return true;
+    let (method, pane_id) = match data {
+        EventData::PaneStatusChanged { pane_id, .. } => ("pane.status", pane_id),
+        EventData::PaneCommandEnded { pane_id, .. } => ("pane.wait_command", pane_id),
+        _ => return true,
     };
     Grants::load(&perm_root.join("grants.toml"))
-        .map(|g| g.allows("pane.status", Some(&pane_id.to_string())))
+        .map(|g| g.allows(method, Some(&pane_id.to_string())))
         .unwrap_or(false)
 }
 
@@ -2045,6 +2047,34 @@ mod tests {
             &created,
             tempfile::tempdir().unwrap().path()
         ));
+    }
+
+    /// A command's text is pane content: it reaches a plugin only under the
+    /// `pane.wait_command` grant that returns it over RPC, for that pane.
+    #[test]
+    fn a_commands_text_needs_the_wait_command_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let pane = PaneId::new();
+        let ended = shux_core::event::EventData::PaneCommandEnded {
+            pane_id: pane,
+            window_id: shux_core::model::WindowId::new(),
+            session_id: shux_core::model::SessionId::new(),
+            exit_code: Some(1),
+            command: Some("curl -H 'token: s3cret' example.test".into()),
+            ended_by: "end".into(),
+        };
+        let path = dir.path().join("grants.toml");
+        let mut grants = Grants::default();
+        grants.add_subscribe("pane.command_ended");
+        grants.add("pane.wait_command", Some(&PaneId::new().to_string()));
+        grants.save(&path).unwrap();
+        assert!(
+            !plugin_may_receive(&ended, dir.path()),
+            "a subscription and another pane's grant"
+        );
+        grants.add("pane.wait_command", Some(&pane.to_string()));
+        grants.save(&path).unwrap();
+        assert!(plugin_may_receive(&ended, dir.path()));
     }
 
     /// An install dropped while its watcher is arming, as when the RPC

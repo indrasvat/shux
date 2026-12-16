@@ -172,6 +172,10 @@ pub struct RecordView {
     /// record has already left still counts.
     #[serde(skip)]
     pub reported_in: [u64; State::ALL.len()],
+    /// The stamp of the report that created the record or moved it into its
+    /// current state: one stretch in a state, however often it is repeated.
+    #[serde(skip)]
+    pub entered: u64,
 }
 
 impl RecordView {

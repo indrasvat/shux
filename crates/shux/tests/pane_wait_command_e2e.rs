@@ -167,6 +167,33 @@ fn commands_report_their_own_ends(shell: &str) {
     let first = result(&out);
     assert_eq!(first["outcome"], "completed", "{shell}: {first}");
     assert_eq!(first["exit_code"], 1, "{shell}: {first}");
+    assert_eq!(first["command"], "false", "{shell}: {first}");
+    // On the bus before any waiter hears of it.
+    let history = env.ok(&[
+        "--format",
+        "json",
+        "events",
+        "history",
+        "-f",
+        "pane.command_ended",
+    ]);
+    let ended: Vec<_> = history
+        .lines()
+        .map(|l| {
+            let e: serde_json::Value = serde_json::from_str(l).expect("json");
+            let d = &e["data"]["data"];
+            (
+                d["pane_id"].clone(),
+                d["exit_code"].clone(),
+                d["command"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ended,
+        [(pane.clone().into(), 1.into(), "false".into())],
+        "{shell}: {history}"
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -200,13 +227,83 @@ fn commands_report_their_own_ends(shell: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn shux");
-    type_line(&env, "sh -c 'exit 3'");
+    type_line(&env, "sh -c 'exit 3'  # 100%");
     let r = result(&waiter.wait_with_output().expect("waiter"));
     assert_eq!(
         (r["outcome"].as_str(), r["exit_code"].as_i64()),
         (Some("completed"), Some(3)),
         "{shell}: {r}"
     );
+    assert_eq!(r["command"], "sh -c 'exit 3'  # 100%", "{shell}: {r}");
+
+    // A line the history leaves out is not named by the one before it.
+    type_line(
+        &env,
+        "HISTCONTROL=ignorespace; setopt histignorespace 2>/dev/null",
+    );
+    let after = r["started"].as_u64().expect("started");
+    let r = result(
+        &wait(&env, &pane, after, "20s")
+            .output()
+            .expect("spawn shux"),
+    );
+    type_line(&env, " true");
+    let after = r["started"].as_u64().expect("started");
+    let r = result(
+        &wait(&env, &pane, after, "20s")
+            .output()
+            .expect("spawn shux"),
+    );
+    assert!(
+        r["command"].is_null() || r["command"] == " true",
+        "{shell}: a hidden line was named as another: {r}"
+    );
+
+    // With history off, no command is named by the last line it kept.
+    type_line(&env, "set +o history 2>/dev/null");
+    let after = r["started"].as_u64().expect("started");
+    let r = result(
+        &wait(&env, &pane, after, "20s")
+            .output()
+            .expect("spawn shux"),
+    );
+    type_line(&env, "false");
+    let after = r["started"].as_u64().expect("started");
+    let r = result(
+        &wait(&env, &pane, after, "20s")
+            .output()
+            .expect("spawn shux"),
+    );
+    assert_eq!(r["exit_code"], 1, "{shell}: {r}");
+    assert!(
+        r["command"].is_null() || r["command"] == "false",
+        "{shell}: with history off, a command was named as another: {r}"
+    );
+}
+
+/// Under ble.sh the start hook runs in the user's shell: it must leave
+/// `REPLY` as it was and not trace its encoding loop under `set -x`.
+#[test]
+fn the_ble_start_hook_leaves_the_shell_as_it_was() {
+    let bin = env!("CARGO_BIN_EXE_shux");
+    let bash = modern_bash().expect("no bash 4.4+ installed");
+    let out = detached(&bash)
+        .args(["--noprofile", "--norc", "-i", "-c"])
+        .arg(format!(
+            "BLE_VERSION=x; blehook() {{ :; }}; eval \"$('{bin}' shell-integration bash)\"; \
+             REPLY=keep; set -x; __shux_osc133_start 'make test --jobs=8 && echo done'; set +x; \
+             printf '|%s' \"$REPLY\""
+        ))
+        .output()
+        .expect("bash");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let traced = String::from_utf8_lossy(&out.stderr).lines().count();
+    assert!(
+        stdout.ends_with("|keep"),
+        "REPLY was overwritten: {stdout:?}"
+    );
+    assert!(stdout.contains("cmdline_url=make%20test"), "{stdout:?}");
+    assert!(traced < 10, "{traced} trace lines for one command");
 }
 
 #[test]
@@ -259,7 +356,7 @@ fn the_script_installs_once_and_old_bash_is_told_why_not() {
         .expect("bash");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "__shux_osc133_precmd && :; echo mine|\\e]133;C;shux=$((__shux_osc133_ran[0] = $$))\\a",
+        "__shux_osc133_precmd && :; echo mine|\\e]133;C;shux=$((__shux_osc133_ran[0] = $$));cmdline_url=$(__shux_osc133_line \\!)\\a",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

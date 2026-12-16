@@ -184,6 +184,9 @@ pub struct PaneIoState {
     /// Wakes every attach render loop: bumped after each PTY read, resize,
     /// teardown and visible client action.
     pub render_pulse: RenderPulse,
+    /// Woken when a pane's status records or commands move, so the attention
+    /// board looks again even when no bus event says so.
+    pub attention_wake: std::sync::Arc<tokio::sync::Notify>,
     /// PR 2c — data-plane publisher. The per-pane PTY task forwards
     /// sampled PTY chunks here via `publish_pane_output`. `None` in
     /// test harnesses that don't wire an event bus. Cheap to clone
@@ -308,6 +311,7 @@ impl PaneIoState {
             invalidations: HashMap::new(),
             cmd_engine: shux_pty::CommandEngine::new(),
             render_pulse: RenderPulse::default(),
+            attention_wake: Default::default(),
             event_bus: None,
             recordings: Recordings::new(tokio_util::sync::CancellationToken::new()),
             pty_pids: HashMap::new(),

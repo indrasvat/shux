@@ -272,6 +272,34 @@ impl StagedOutput {
     }
 }
 
+fn publish_commands_ended(
+    bus: &shux_core::bus::EventBus,
+    graph: &shux_core::graph::GraphHandle,
+    pane_id: shux_core::model::PaneId,
+    ended: Vec<(shux_vt::CommandRecord, Option<String>)>,
+) {
+    if ended.is_empty() {
+        return;
+    }
+    let snap = graph.snapshot();
+    let Some(window_id) = snap.panes.get(&pane_id).map(|p| p.window_id) else {
+        return;
+    };
+    let Some(session_id) = snap.windows.get(&window_id).map(|w| w.session_id) else {
+        return;
+    };
+    for (c, command) in ended {
+        bus.publish(shux_core::event::EventData::PaneCommandEnded {
+            pane_id,
+            window_id,
+            session_id,
+            exit_code: c.exit_code,
+            command,
+            ended_by: c.ended_by.as_str().to_owned(),
+        });
+    }
+}
+
 /// Per-pane async task that owns the PtyHandle and handles both reads and writes.
 ///
 /// Reads from the PTY and feeds VT + CommandEngine. Receives writes from the
@@ -299,6 +327,8 @@ async fn run_pane_pty_task(
     // PROMPT_COMMAND re-emits OSC 2 on every prompt; without this
     // local diff we'd flood the graph + event bus.
     let mut last_osc_title: Option<String> = None;
+    // The status generation attention last heard about.
+    let mut status_told = 0;
 
     let mut staged = StagedOutput::new();
     let mut task_exit = PtyTaskExit::Natural;
@@ -345,6 +375,8 @@ async fn run_pane_pty_task(
                                 break;
                             }
                             let boundaries_moved = state.boundaries_moved.clone();
+                            let mut commands_ended = Vec::new();
+                            let mut marks_moved = false;
                             let mut resume_reports = Vec::new();
                             let mut cleared = None;
                             let (vt_title, terminal_responses, rev_state, alt_switched, status) =
@@ -364,8 +396,9 @@ async fn run_pane_pty_task(
                                     let clears = vt.primary_grid().scrollback_clears();
                                     cleared = Some((clears_before, clears));
                                     resume_reports = vt.take_resume_reports();
-                                    if vt.boundary_marks() != marks_before {
-                                        boundaries_moved.send_modify(|n| *n += 1);
+                                    marks_moved = vt.boundary_marks() != marks_before;
+                                    if marks_moved {
+                                        commands_ended = vt.take_command_ends();
                                     }
                                     if let Some(probe) = &probe {
                                         probe.mark_handled();
@@ -392,11 +425,26 @@ async fn run_pane_pty_task(
                                     &state, pane_id, incarnation, before, after,
                                 );
                             }
+                            if let Some(status) = &status
+                                && status.generation != status_told
+                            {
+                                // A record's words can change with no change
+                                // the graph's summary shows.
+                                status_told = status.generation;
+                                state.attention_wake.notify_one();
+                            }
                             if let (Some(status), Some(channel)) = (status, state.status.get(&pane_id)) {
                                 channel.publish(status);
                             }
                             if !resume_reports.is_empty() {
                                 crate::program_resume::on_reports(&mut state, pane_id, resume_reports);
+                            }
+                            // On the bus before a waiter, woken below, can answer.
+                            if let Some(bus) = &state.event_bus {
+                                publish_commands_ended(bus, &graph, pane_id, commands_ended);
+                            }
+                            if marks_moved {
+                                boundaries_moved.send_modify(|n| *n += 1);
                             }
                             // LENS-R-003: publish in the same critical section as
                             // the grid mutation, once per Class-A batch.
@@ -1366,6 +1414,8 @@ async fn spawn_pane_pty_unshared(
             }
         }
         let replaced = state.vts.insert(pane_id, vt).is_some();
+        // `pane.respawned` fired before this terminal replaced the old one.
+        state.attention_wake.notify_one();
         state.status_sealed.remove(&pane_id);
         state.revisions.insert(pane_id, rev_tx);
         state.pty_pids.insert(pane_id, pid);
@@ -1523,6 +1573,27 @@ fn spawn_failure_hint_for(detail: &str, shell: &shux_core::config::ShellConfig) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One read can end more commands than the terminal keeps for waiters:
+    /// every end is still announced, in order.
+    #[test]
+    fn a_read_ending_more_commands_than_kept_announces_every_one() {
+        let mut vt = shux_vt::VirtualTerminal::new(24, 80);
+        let mut bytes = Vec::new();
+        for n in 0..40 {
+            bytes.extend(format!("\x1b]133;C;cmdline_url=c{n}\x07\x1b]133;D;{n}\x07").bytes());
+        }
+        vt.process(&bytes);
+        let ended: Vec<_> = vt
+            .take_command_ends()
+            .into_iter()
+            .map(|(c, text)| (c.exit_code, text))
+            .collect();
+        let want: Vec<_> = (0..40).map(|n| (Some(n), Some(format!("c{n}")))).collect();
+        assert_eq!(ended, want);
+        assert!(vt.take_command_ends().is_empty(), "announced twice");
+    }
+
     // ── `[shell]` → pane spawn plan (issue #132) ──────────────────────
     //
     // The end-to-end proof lives in `tests/shell_config_e2e.rs`, which reads

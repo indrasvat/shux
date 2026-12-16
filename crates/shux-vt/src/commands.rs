@@ -20,6 +20,8 @@ use crate::program_status::next_generation;
 /// Ended commands kept for [`CommandBoundaries::first_after`]; a floor older
 /// than the oldest one reads as [`CommandLookup::Overrun`].
 pub const KEEP_ENDED: usize = 32;
+/// Ends held for their announcement; more than one read can carry.
+const UNANNOUNCED_KEPT: usize = 4096;
 /// Output bytes kept per command; past it the rest is dropped and reported.
 pub const OUTPUT_LIMIT: usize = 1 << 20;
 /// Output bytes kept across ended commands; the oldest go first past it.
@@ -210,7 +212,10 @@ pub(crate) struct CommandBoundaries {
     edited_before_prompt: bool,
     /// What the screen showed for each command's line, by start stamp,
     /// kept as long as its record.
-    lines: VecDeque<(u64, Vec<String>)>,
+    /// With the text its start named, if any.
+    lines: VecDeque<(u64, Vec<String>, Option<String>)>,
+    /// Ends not yet taken by `take_unannounced`, newest last.
+    unannounced: VecDeque<(CommandRecord, Option<String>)>,
     /// Inputs the shell drew a new prompt after without starting a command,
     /// by the stamp of that prompt.
     rejected: VecDeque<(u64, Vec<String>)>,
@@ -227,11 +232,17 @@ impl CommandBoundaries {
     /// did not write. `cols`: the terminal's width, which pins the line
     /// editor's end-of-line mark.
     /// `line`: what the screen showed from the prompt to this start.
-    pub(crate) fn on_start(&mut self, seq_len: usize, cols: usize, line: Vec<String>) {
+    pub(crate) fn on_start(
+        &mut self,
+        seq_len: usize,
+        cols: usize,
+        line: Vec<String>,
+        text: Option<String>,
+    ) {
         self.close(None, EndedBy::NextCommand, seq_len, cols);
         let started = next_generation();
         self.open = Some(started);
-        self.lines.push_back((started, line));
+        self.lines.push_back((started, line, text));
         self.state = ShellState::Running;
         self.line = Line::None;
         self.edited = false;
@@ -290,9 +301,9 @@ impl CommandBoundaries {
         let commands = self
             .lines
             .iter()
-            .filter(|(started, _)| *started > floor)
+            .filter(|(started, _, _)| *started > floor)
             .enumerate()
-            .map(|(n, (started, line))| (*started, Submitted::Command { n, line }));
+            .map(|(n, (started, line, _))| (*started, Submitted::Command { n, line }));
         let rejected = self
             .rejected
             .iter()
@@ -372,12 +383,18 @@ impl CommandBoundaries {
             .saturating_sub(eol_mark_len(tail, cols, self.editor));
         self.open_output.bytes.truncate(payload);
         self.open_output.truncated = payload > OUTPUT_LIMIT;
-        self.ended.push_back(CommandRecord {
+        let record = CommandRecord {
             started,
             ended: next_generation(),
             exit_code,
             ended_by,
-        });
+        };
+        self.ended.push_back(record);
+        if self.unannounced.len() == UNANNOUNCED_KEPT {
+            self.unannounced.pop_front();
+        }
+        let text = self.text(started).map(str::to_owned);
+        self.unannounced.push_back((record, text));
         let output = std::mem::take(&mut self.open_output);
         self.kept_bytes += output.bytes.len();
         self.outputs.push_back((started, output));
@@ -389,7 +406,7 @@ impl CommandBoundaries {
         while self
             .lines
             .front()
-            .is_some_and(|(s, _)| *s <= self.dropped_through)
+            .is_some_and(|(s, _, _)| *s <= self.dropped_through)
         {
             self.lines.pop_front();
         }
@@ -412,6 +429,25 @@ impl CommandBoundaries {
             .iter()
             .find(|(s, _)| *s == started)
             .map(|(_, c)| c.view())
+    }
+
+    /// The text the start of the command at `started` named, while kept.
+    pub(crate) fn text(&self, started: u64) -> Option<&str> {
+        self.lines
+            .iter()
+            .find(|(s, _, _)| *s == started)
+            .and_then(|(_, _, t)| t.as_deref())
+    }
+
+    /// Every command that ended since the last call, oldest first, with its
+    /// text: none is lost to `KEEP_ENDED`.
+    pub(crate) fn take_unannounced(&mut self) -> Vec<(CommandRecord, Option<String>)> {
+        self.unannounced.drain(..).collect()
+    }
+
+    /// The newest command that ended, while kept.
+    pub(crate) fn last_ended(&self) -> Option<CommandRecord> {
+        self.ended.back().copied()
     }
 
     /// The running command's output so far, if it started above `floor`.
@@ -570,7 +606,7 @@ mod tests {
         let mut b = CommandBoundaries::default();
         assert!(!b.seen());
         let floor = crate::program_status::as_of();
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
         assert!(b.seen() && b.running());
         assert_eq!(b.first_after(floor), CommandLookup::Pending);
         b.on_end(Some(7), 0, 80);
@@ -585,11 +621,11 @@ mod tests {
     #[test]
     fn a_command_already_running_at_the_floor_is_not_the_next_one() {
         let mut b = CommandBoundaries::default();
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
         let floor = crate::program_status::as_of();
         b.on_end(Some(0), 0, 80);
         assert_eq!(b.first_after(floor), CommandLookup::Pending);
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
         b.on_end(Some(3), 0, 80);
         assert_eq!(found(&b, floor).exit_code, Some(3));
     }
@@ -600,7 +636,7 @@ mod tests {
         let mut b = CommandBoundaries::default();
         let floor = crate::program_status::as_of();
         for code in [1, 2] {
-            b.on_start(0, 80, Vec::new());
+            b.on_start(0, 80, Vec::new(), None);
             b.on_end(Some(code), 0, 80);
         }
         let first = found(&b, floor);
@@ -617,12 +653,12 @@ mod tests {
     fn a_prompt_or_a_new_start_ends_a_command_that_never_reported() {
         let mut b = CommandBoundaries::default();
         let floor = crate::program_status::as_of();
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
         b.on_prompt(0, 80, None);
         let c = found(&b, floor);
         assert_eq!((c.exit_code, c.ended_by), (None, EndedBy::Prompt));
-        b.on_start(0, 80, Vec::new());
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
+        b.on_start(0, 80, Vec::new(), None);
         let c = found(&b, c.started);
         assert_eq!((c.exit_code, c.ended_by), (None, EndedBy::NextCommand));
         b.on_prompt(0, 80, None);
@@ -635,7 +671,7 @@ mod tests {
         let mut b = CommandBoundaries::default();
         let floor = crate::program_status::as_of();
         for _ in 0..KEEP_ENDED + 1 {
-            b.on_start(0, 80, Vec::new());
+            b.on_start(0, 80, Vec::new(), None);
             b.on_end(Some(0), 0, 80);
         }
         assert_eq!(b.first_after(floor), CommandLookup::Overrun);

@@ -63,6 +63,10 @@ orphan_candidate_pids >"${orphan_baseline}" 2>/dev/null || true
 # The runtime dir this test's intentional leak will live in — owned here so the
 # post-condition is attributable to exactly one daemon.
 selftest_runtime="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak-guard-selftest.XXXXXX")"
+# Its daemons run unwrapped, so they get a private state dir here: their saved
+# workspaces and daemon-registry entries never land in the real one.
+selftest_state="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak-guard-state.XXXXXX")"
+export XDG_STATE_HOME="${selftest_state}"
 # ONE exit path. The asserts below `exit 1` from inside the trap, which abandons the rest
 # of a `;`-joined trap command — so the cleanup that used to trail them was skipped on
 # exactly the failure paths the trap exists for, and every run leaked its temp dirs even
@@ -89,7 +93,7 @@ on_exit() {
   (assert_leaked_daemon_reaped "${selftest_runtime}") || rc=1
   (assert_no_new_orphan_automation_processes "${orphan_baseline}") || rc=1
   rm -f "${orphan_baseline}"
-  rm -rf "${selftest_runtime}"
+  rm -rf "${selftest_runtime}" "${selftest_state}"
   [ -z "${baseline_runtime:-}" ] || rm -rf "${baseline_runtime}"
   [ -z "${foreign_root:-}" ] || rm -rf "${foreign_root}"
   [ "${rc}" -eq 0 ] || exit 1

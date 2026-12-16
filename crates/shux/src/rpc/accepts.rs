@@ -14,6 +14,9 @@ macro_rules! pane_target {
 }
 
 pub(crate) const ACCEPTS: &[(&str, shux_rpc::Accepts)] = &[
+    ("attention.dismiss", &["key"]),
+    ("attention.list", &[]),
+    ("attention.restore", &["key"]),
     ("client.detach", &["id"]),
     ("client.list", &[]),
     ("daemon.workspace", &[]),

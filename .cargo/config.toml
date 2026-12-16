@@ -24,3 +24,9 @@
 
 [alias]
 xt = "nextest run"
+
+# Daemons a test starts register here, never in the user's own registry
+# (`shux daemon list`, the attention screen). A test that reads the registry
+# sets its own.
+[env]
+SHUX_REGISTRY_DIR = { value = "target/test-daemon-registry", relative = true }

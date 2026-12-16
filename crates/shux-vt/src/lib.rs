@@ -613,9 +613,9 @@ impl VirtualTerminal {
     ) {
         use program_status::CutAction;
         match action {
-            CutAction::CommandStart => {
+            CutAction::CommandStart { cmdline } => {
                 let line = self.input_rows();
-                self.commands.on_start(len, self.grid.cols(), line);
+                self.commands.on_start(len, self.grid.cols(), line, cmdline);
                 self.prompt_row = None;
             }
             CutAction::CommandEnd { exit_code } => {
@@ -719,9 +719,26 @@ impl VirtualTerminal {
         self.commands.first_after(floor)
     }
 
+    /// The newest command that ended, while kept.
+    pub fn last_command(&self) -> Option<CommandRecord> {
+        self.commands.last_ended()
+    }
+
+    /// Every command that ended since the last call, oldest first, with the
+    /// text its start named.
+    pub fn take_command_ends(&mut self) -> Vec<(CommandRecord, Option<String>)> {
+        self.commands.take_unannounced()
+    }
+
     /// What the ended command that started at `started` wrote, while kept.
     pub fn command_output(&self, started: u64) -> Option<CommandOutput<'_>> {
         self.commands.output(started)
+    }
+
+    /// The text the shell named for the command that started at `started`
+    /// (`133;C;cmdline_url=`), while its record is kept.
+    pub fn command_text(&self, started: u64) -> Option<&str> {
+        self.commands.text(started)
     }
 
     /// What the running command has written so far, if it started above

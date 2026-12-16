@@ -1,5 +1,5 @@
 # shux shell integration for zsh: tells shux where each command starts
-# (OSC 133;C), how it ended (133;D;<exit>) and where the prompt starts
+# (OSC 133;C, with the command's text), how it ended (133;D;<exit>) and where the prompt starts
 # (133;A), so `shux pane wait-command` needs no marker of yours.
 #
 # Add to ~/.zshrc, after any prompt framework:
@@ -10,9 +10,20 @@ __shux_osc133_install() {
   # exports it), the flag would make its first prompt end its parent's.
   typeset -g __shux_osc133_ran=
   (( ${+functions[__shux_osc133_precmd]} )) && return 0
+  # The command line, percent-encoded byte by byte, at most 1 KiB of it
+  # (kitty's `cmdline_url`).
   __shux_osc133_preexec() {
     typeset -g __shux_osc133_ran=1
-    print -n '\e]133;C\a'
+    emulate -L zsh
+    setopt no_multibyte no_xtrace
+    local LC_ALL=C s=${1[1,1024]} url= c h
+    for c in ${(s::)s}; do
+      case $c in
+        [a-zA-Z0-9._~/-]) url+=$c ;;
+        *) printf -v h '%%%02X' "'$c" && url+=$h ;;
+      esac
+    done
+    print -rn -- $'\e]133;C;cmdline_url='"$url"$'\a'
   }
   __shux_osc133_precmd() {
     local ec=$?

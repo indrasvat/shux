@@ -22,6 +22,7 @@ pub struct Env {
     bin: PathBuf,
     root: tempfile::TempDir,
     sessions: Vec<String>,
+    registry: PathBuf,
 }
 
 impl Env {
@@ -34,6 +35,7 @@ impl Env {
             cols,
             rows,
             bin: PathBuf::from(env!("CARGO_BIN_EXE_shux")),
+            registry: root.path().join("registry"),
             root,
             sessions: Vec::new(),
         }
@@ -45,6 +47,7 @@ impl Env {
             // Its own: a daemon saves its workspace here, for this fixture only.
             .env("XDG_STATE_HOME", self.root.path().join("state"))
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("SHUX_REGISTRY_DIR", &self.registry)
             .env_remove("SHUX_SOCKET")
             .env("NO_COLOR", "1")
             .env("SHELL", "/bin/sh")
@@ -151,6 +154,12 @@ impl Env {
     /// A path under the fixture's root (`runtime`, `state`, `config`, `work`).
     pub fn path(&self, rel: &str) -> PathBuf {
         self.root.path().join(rel)
+    }
+
+    /// Register this fixture's daemon in `other`'s daemon registry, as two
+    /// daemons of one user on one machine do.
+    pub fn share_registry(&mut self, other: &Env) {
+        self.registry = other.registry.clone();
     }
 
     /// Track `session` so the fixture kills it at the end.

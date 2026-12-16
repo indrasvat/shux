@@ -490,6 +490,16 @@ pub enum DaemonCommand {
     /// workspace is saved.
     Status,
 
+    /// List every daemon of yours on this machine, whatever its runtime dir: its
+    /// label, pid, version, socket and how many panes need you, fail or are done.
+    ///
+    /// Read from the private registry each daemon keeps an entry in
+    /// (`$XDG_STATE_HOME/shux/daemons`, or `~/.local/state/shux/daemons`;
+    /// `SHUX_REGISTRY_DIR` overrides it). An entry whose daemon has gone is removed;
+    /// one that fails a check is shown as `refused` with the reason. Never starts a
+    /// daemon.
+    List,
+
     /// Replace the running daemon with this build, keeping its sessions unless told not to.
     ///
     /// A daemon of another build keeps serving every command this CLI sends it, and

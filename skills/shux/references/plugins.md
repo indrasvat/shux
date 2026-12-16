@@ -482,7 +482,7 @@ the short version:
     `system.version`, `system.health`. Always allowed.
   - `ContentRead` — `pane.capture`, `pane.snapshot`, `pane.output.watch`,
     `pane.command_status`, `pane.wait_for`, `session.snapshot`,
-    `window.snapshot`, `events.history`, `events.watch` (when not
+    `window.snapshot`, `events.history`, `attention.list`, `events.watch` (when not
     self-scoped). Default-deny; auto-allowed for entities the plugin
     created; explicit grant otherwise.
   - `PluginsForbidden` — raw transcript recorders such as
@@ -491,14 +491,20 @@ the short version:
   - `OwnedMutation` — `pane.send_keys`, `pane.kill`, `pane.split`,
     `pane.resize`, `pane.set_title`, `window.create`, `session.create`,
     every other mutation. Same ownership-or-grant rule.
-  - `Grantable` — `state.apply` only. No ownership shortcut; needs
-    `shux plugin grant <name> state.apply` (blanket) to call at all.
+  - `Grantable` — `state.apply`, `attention.dismiss`, `attention.restore`.
+    No ownership shortcut; needs `shux plugin grant <name> <method>`
+    (blanket) to call at all.
   - `PluginsForbidden` — `plugin.install`, `plugin.kill`, `plugin.reload`,
     `plugin.grant`, `plugin.revoke`, `plugin.grants`, `plugin.audit`.
     Flat-deny to plugins (only the user / CLI may call). No grant path.
 - **`events.watch` is param-aware**: a filter starting with
   `plugin.<self>.` is treated as `Public` (a plugin can always watch its
   own events). Broader filters are `ContentRead`.
+- **A subscription is not a content grant.** `pane.status_changed`
+  reaches a plugin only under a `pane.status` grant for that pane, and
+  `pane.command_ended` (it carries the command's text) only under a
+  `pane.wait_command` grant for that pane. Checked per event, so a revoke
+  takes effect at once.
 - **Manifest `subscribes:` is locked after first install.** Hot reload
   fails handshake if the new manifest adds a filter that the user
   hasn't allowed via `shux plugin grant <name> <filter> --subscribe`.

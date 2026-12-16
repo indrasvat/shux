@@ -5,6 +5,7 @@
 - [The workspace survives the daemon](#the-workspace-survives-the-daemon)
 - [Coding agents come back in their pane](#coding-agents-come-back-in-their-pane)
 - [Stopping cleanly](#stopping-cleanly)
+- [Every daemon of yours](#every-daemon-of-yours)
 - [After an upgrade: keep working](#after-an-upgrade-keep-working)
 
 ## The workspace survives the daemon
@@ -133,6 +134,24 @@ started it. Use them only on a daemon you started yourself, in your own
 `XDG_RUNTIME_DIR`, with no `SHUX_SOCKET` set (it overrides the runtime dir), and with
 the same `XDG_STATE_HOME` the daemon ran under (that is where `--discard` looks).
 `--discard` works with no daemon running, and kills a daemon that ignores SIGTERM.
+
+## Every daemon of yours
+
+Each daemon, whatever its `XDG_RUNTIME_DIR`, writes one small entry to a per-user
+registry when it starts and removes it when it stops: its label (the runtime dir's
+last part without a `shux` prefix, so `/tmp/shuxapi` is `api`; `default` without one;
+`:<name>` added for a socket not called `shux.sock`), pid, version, socket, and how many of its panes need you,
+failed or finished. `shux daemon list` reads it; `--format json` gives
+`{"daemons": [{"state": "live" | "gone" | "refused", …}]}`. It never starts a daemon.
+
+- **Where:** `$XDG_STATE_HOME/shux/daemons`, else `~/.local/state/shux/daemons`;
+  `SHUX_REGISTRY_DIR` (absolute) overrides it, which keeps a test's throwaway daemons
+  out of your real list.
+- **Live or gone:** a daemon holds a lock on its entry while it runs, so an entry
+  whose daemon was killed with `-9` shows `gone` once and is removed.
+- **Refused:** the directory must be yours and closed to others (mode `0700`), and an
+  entry must be a regular file you own, naming a socket you own. Anything else is
+  listed as `refused` with the reason and never connected to.
 
 ## After an upgrade: keep working
 

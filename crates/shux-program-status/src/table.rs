@@ -23,6 +23,9 @@ struct Entry {
     stamp: u64,
     /// ...and for the last one in each state.
     stamp_in: [u64; State::ALL.len()],
+    /// The stamp of the report that created the record or moved it into
+    /// its current state.
+    entered: u64,
 }
 
 impl StatusTable {
@@ -106,6 +109,9 @@ impl StatusTable {
             e.reported = seq;
             e.stamp = stamp;
             e.stamp_in[record.state as usize] = stamp;
+            if e.record.state != record.state {
+                e.entered = stamp;
+            }
             if e.record != record {
                 e.record = record;
                 e.updated = seq;
@@ -132,6 +138,7 @@ impl StatusTable {
             updated: seq,
             stamp,
             stamp_in,
+            entered: stamp,
         });
         self.revision += 1;
     }
@@ -176,6 +183,7 @@ impl StatusTable {
             msg: e.record.msg.clone(),
             reported_generation: e.stamp,
             reported_in: e.stamp_in,
+            entered: e.entered,
         }
     }
 }

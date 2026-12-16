@@ -1649,6 +1649,139 @@ pub fn print_workspace_status(ws: &serde_json::Value) {
     }
 }
 
+/// `daemon list --format json`: `{"daemons": [...]}`, each
+/// daemon with `state` `live`, `gone` or `refused` (with `why`).
+pub fn daemon_list_json(scanned: &[crate::registry::Scanned]) -> serde_json::Value {
+    use crate::registry::Scanned;
+    let daemons: Vec<_> = scanned
+        .iter()
+        .map(|s| match s {
+            Scanned::Live(e) | Scanned::Gone(e) => {
+                let mut v = serde_json::to_value(e).unwrap_or_default();
+                let state = if matches!(s, Scanned::Live(_)) {
+                    "live"
+                } else {
+                    "gone"
+                };
+                v["state"] = state.into();
+                v
+            }
+            Scanned::Refused { name, why } => {
+                serde_json::json!({"entry": name, "state": "refused", "why": why})
+            }
+        })
+        .collect();
+    serde_json::json!({ "daemons": daemons })
+}
+
+/// `daemon list`: one line per daemon, live ones first.
+pub fn print_daemon_list(registry: &std::path::Path, scanned: &[crate::registry::Scanned]) {
+    print!("{}", daemon_list_text(registry, scanned));
+}
+
+/// `daemon list --format plain`: state, label, pid, version, need, fail,
+/// done, and the socket (or why it was refused), tab-separated.
+pub fn print_daemon_list_plain(scanned: &[crate::registry::Scanned]) {
+    print!("{}", daemon_list_plain(scanned));
+}
+
+fn daemon_list_plain(scanned: &[crate::registry::Scanned]) -> String {
+    use crate::registry::Scanned;
+    let path = |p: &std::path::Path| safe_label(&p.to_string_lossy());
+    scanned
+        .iter()
+        .map(|s| match s {
+            Scanned::Live(e) | Scanned::Gone(e) => format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                if matches!(s, Scanned::Live(_)) {
+                    "live"
+                } else {
+                    "gone"
+                },
+                safe_label(&e.label),
+                e.pid,
+                safe_label(&e.version),
+                e.counts.need,
+                e.counts.fail,
+                e.counts.done,
+                path(&e.socket),
+            ),
+            Scanned::Refused { name, why } => {
+                format!("refused\t{}\t\t\t\t\t\t{why}\n", safe_label(name))
+            }
+        })
+        .collect()
+}
+
+fn daemon_list_text(registry: &std::path::Path, scanned: &[crate::registry::Scanned]) -> String {
+    use crate::registry::Scanned;
+    use std::fmt::Write as _;
+    let path = |p: &std::path::Path| safe_label(&p.to_string_lossy());
+    let mut out = String::new();
+    let live: Vec<_> = scanned
+        .iter()
+        .filter_map(|s| match s {
+            Scanned::Live(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    if live.is_empty() {
+        let _ = writeln!(out, "{}", muted("no daemons running"));
+    }
+    let width = live
+        .iter()
+        .map(|e| display_width(&safe_label(&e.label)))
+        .max()
+        .unwrap_or(0);
+    let count = |glyph: &str, n: u32, text: &str, paint: fn(String) -> String| {
+        let text = format!("{glyph} {n} {text}");
+        if n > 0 {
+            paint(text)
+        } else {
+            muted(text).to_string()
+        }
+    };
+    for e in &live {
+        let c = e.counts;
+        let _ = writeln!(
+            out,
+            "{} {}  {}  {}  {}  {}  {}",
+            success("●"),
+            accent(pad_right(&safe_label(&e.label), width)),
+            success("live"),
+            count("◆", c.need, "need you", |t| warning(t).to_string()),
+            count("✕", c.fail, "failed", |t| error(t).to_string()),
+            count("✓", c.done, "done", |t| success(t).to_string()),
+            muted(format!(
+                "pid {} · v{} · {}",
+                e.pid,
+                safe_label(&e.version),
+                path(&e.socket)
+            )),
+        );
+    }
+    for s in scanned {
+        let _ = match s {
+            Scanned::Gone(e) => writeln!(
+                out,
+                "{} {}  {}",
+                muted("○"),
+                muted(safe_label(&e.label)),
+                muted(format!("gone · pid {} · entry removed", e.pid))
+            ),
+            Scanned::Refused { name, why } => writeln!(
+                out,
+                "{} {}  {}",
+                warning("!"),
+                warning(format!("refused {}", safe_label(name))),
+                muted(format!("{why} · in {}", path(registry)))
+            ),
+            Scanned::Live(_) => Ok(()),
+        };
+    }
+    out
+}
+
 /// Print where each pane of a window sits (`window.layout`'s answer).
 pub fn print_window_layout(title: &str, layout: &serde_json::Value) -> Printed {
     let mut out = io::stdout().lock();
@@ -3704,5 +3837,56 @@ mod tests {
         assert_eq!(total, row_len);
         assert_eq!(display_width(&row), total);
         assert!(total <= 30, "budget ignored: {total}");
+    }
+
+    /// What a daemon's runtime directory or a hostile entry names reaches the
+    /// terminal escaped, in every format.
+    #[test]
+    fn daemon_list_never_prints_what_an_entry_says_raw() {
+        use crate::registry::{Counts, Entry, Scanned};
+        let evil = "/tmp/shx\u{1b}]0;PWN\u{7}\u{202e}";
+        let e = Entry {
+            instance: "i".into(),
+            pid: 7,
+            version: "0.1\u{1b}[2J".into(),
+            socket: format!("{evil}/shux.sock").into(),
+            runtime_dir: evil.into(),
+            label: "shx\u{1b}]0;PWN\u{7}".into(),
+            started_at: 1,
+            counts: Counts {
+                need: 1,
+                fail: 0,
+                done: 2,
+            },
+        };
+        let scanned = [
+            Scanned::Live(e),
+            Scanned::Refused {
+                name: "x\u{1b}.json".into(),
+                why: "unreadable".into(),
+            },
+        ];
+        let text = daemon_list_text(std::path::Path::new(evil), &scanned);
+        for raw in ["\u{1b}]", "\u{1b}[2J", "\u{7}", "\u{202e}", "\u{1b}."] {
+            assert!(!text.contains(raw), "{raw:?} in {text:?}");
+        }
+        let plain = daemon_list_plain(&scanned);
+        let hostile = |c: char| c != '\n' && c != '\t' && is_hostile_out(c);
+        assert!(!plain.chars().any(hostile), "{plain:?}");
+        let rows: Vec<Vec<&str>> = plain.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(
+            rows[0][..7],
+            [
+                "live",
+                "shx\\u{1b}]0;PWN\\u{7}",
+                "7",
+                "0.1\\u{1b}[2J",
+                "1",
+                "0",
+                "2"
+            ]
+        );
+        assert!(rows.iter().all(|r| r.len() == 8), "{rows:?}");
+        assert_eq!(rows[1][0], "refused");
     }
 }

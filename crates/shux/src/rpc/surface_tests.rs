@@ -22,6 +22,9 @@ use crate::pane_io::PaneIoState;
 /// of its branches are resolved and printed — a closure that collapsed to one
 /// tier would otherwise read as unchanged.
 const EXPECTED_SURFACE: &[&str] = &[
+    "attention.dismiss => Grantable",
+    "attention.list => ContentRead",
+    "attention.restore => Grantable",
     "client.detach => Grantable",
     "client.list => Public",
     "daemon.retire_if_idle => PluginsForbidden",
