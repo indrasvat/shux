@@ -1469,16 +1469,16 @@ fn an_absolute_form_request_for_another_authority_is_not_served() {
     });
 }
 
-/// What a server's frames carried: the furthest stream position a binary
-/// frame reaches (its offset prefix plus its length, a final frame cut
-/// short included), and its text frames.
-fn parse_frames(raw: &[u8]) -> (u64, Vec<String>) {
-    let (mut at, mut reach, mut texts) = (0usize, 0u64, Vec::new());
-    let mut reaches = |body: &[u8], len: u64| {
-        if let Some(offset) = body.get(..8) {
-            reach = reach.max(u64::from_be_bytes(offset.try_into().unwrap()) + len - 8);
-        }
+/// How far a server's binary frames reach in the stream (offset prefix
+/// plus length): the furthest whole frame, and a final frame cut short.
+fn frames_reach(raw: &[u8]) -> (u64, Option<u64>) {
+    let reach = |body: &[u8], len: u64| {
+        let offset = body
+            .get(..8)
+            .map_or(0, |o| u64::from_be_bytes(o.try_into().unwrap()));
+        offset + len - 8
     };
+    let (mut at, mut whole) = (0usize, 0u64);
     while let Some(&[b0, b1]) = raw.get(at..at + 2) {
         let (mut len, mut head) = (u64::from(b1 & 0x7f), 2usize);
         if len == 126 {
@@ -1495,20 +1495,40 @@ fn parse_frames(raw: &[u8]) -> (u64, Vec<String>) {
             head = 10;
         }
         let end = at + head + usize::try_from(len).unwrap();
+        let binary = b0 & 0x0f == 0x2;
         let Some(body) = raw.get(at + head..end) else {
-            if b0 & 0x0f == 0x2 {
-                reaches(raw.get(at + head..).unwrap_or_default(), len);
-            }
-            break;
+            let short = raw.get(at + head..).filter(|b| binary && b.len() >= 8);
+            return (whole, short.map(|b| reach(b, len)));
         };
-        match b0 & 0x0f {
-            0x2 => reaches(body, len),
-            0x1 => texts.push(String::from_utf8_lossy(body).to_string()),
-            _ => {}
+        if binary {
+            whole = whole.max(reach(body, len));
         }
         at = end;
     }
-    (reach, texts)
+    (whole, None)
+}
+
+/// A viewer cut off at `at`, after `cut` bytes had gone out, got `raw`:
+/// whole frames only up to what was written by the cutoff, and nothing
+/// begun after it.
+fn assert_cut_off_at(raw: &[u8], at: shux::share::Cutoff, cut: u64) {
+    let (whole, short) = frames_reach(raw);
+    assert!(
+        at.written >= cut,
+        "the cutoff saw {at:?}, short of the {cut} bytes sent"
+    );
+    assert!(
+        whole <= at.written,
+        "a whole frame reaching stream position {whole} got through; writes finished by the cutoff end at {}",
+        at.written
+    );
+    if let Some(short) = short {
+        assert!(
+            short <= at.begun,
+            "a frame reaching stream position {short} got through; writes begun by the cutoff end at {}",
+            at.begun
+        );
+    }
 }
 
 /// A viewer whose origin write is blocked partway through a chunk on a
@@ -1578,14 +1598,11 @@ fn a_revoked_viewer_gets_no_terminal_bytes_past_the_cutoff() {
         });
         rig.gw.revoke(&id).await.expect("revoke");
         let raw = reader.await.expect("reader");
-        let (reach, _) = parse_frames(&raw);
-        let bound = rig.gw.bytes_begun_at_cutoff(session);
-        let bound = bound.expect("no cutoff was taken on the revoke");
-        assert!(bound >= cut, "the cutoff saw {bound} bytes begun, fewer than the {cut} sent");
-        assert!(
-            reach <= bound,
-            "a frame reaching stream position {reach} got through; writes begun before the cutoff end at {bound}"
-        );
+        let at = rig
+            .gw
+            .cutoff(session)
+            .expect("no cutoff was taken on the revoke");
+        assert_cut_off_at(&raw, at, cut);
         rig.stop().await;
     });
 }
@@ -1606,16 +1623,13 @@ fn deleting_the_session_cuts_off_a_viewer_whose_write_is_blocked() {
             closed.is_ok(),
             "the socket stayed open after its session was deleted"
         );
-        // The blocked write may finish before the cutoff is taken; no write
-        // begun after it may.
-        let (reach, _) = parse_frames(&raw);
-        let bound = rig.gw.bytes_begun_at_cutoff(session);
-        let bound = bound.expect("no cutoff was taken on the deletion");
-        assert!(bound >= cut, "the cutoff saw {bound} bytes begun, fewer than the {cut} sent");
-        assert!(
-            reach <= bound,
-            "a frame reaching stream position {reach} got through; writes begun before the cutoff end at {bound}"
-        );
+        // The blocked write may finish before the cutoff is taken; a write
+        // it interrupts may not finish after it.
+        let at = rig
+            .gw
+            .cutoff(session)
+            .expect("no cutoff was taken on the deletion");
+        assert_cut_off_at(&raw, at, cut);
         assert_eq!(
             upgrade(rig.addr, &id, &cookie, ORIGIN).await.err(),
             Some(403),

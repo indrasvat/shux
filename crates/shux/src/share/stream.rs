@@ -223,7 +223,7 @@ async fn while_live(gw: &Gateway, admitted: &Admitted, work: impl Future<Output 
     if let Exit::Ended(why) = exit
         && why != EndReason::Lagging
     {
-        gw.note_cutoff(admitted.session, admitted.live.begun());
+        gw.note_cutoff(admitted.session, admitted.live.position());
     }
     exit
 }
@@ -418,6 +418,7 @@ async fn serve(
                 return exit;
             }
             writing.store(false, Ordering::Relaxed);
+            admitted.live.wrote(bytes);
             gw.inner.sent.fetch_add(bytes, Ordering::Relaxed);
         }
         let ack_due = (credit.in_flight() > 0).then(|| last_progress + wire::ACK_DEADLINE);
