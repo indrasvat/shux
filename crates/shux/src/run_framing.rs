@@ -141,8 +141,8 @@ fn refusal(front: &Front) -> Option<Refusal> {
     }
 }
 
-/// A prompt mark or the line editor's bracketed-paste mode identifies the
-/// prompt. Startup files can also put the terminal in raw mode.
+/// A prompt mark identifies the prompt. For unmarked shells, bracketed paste
+/// distinguishes an active line editor from a startup file just using raw mode.
 pub(crate) fn ready_for_a_line(front: &Front) -> bool {
     if refusal(front).is_some() {
         return false;

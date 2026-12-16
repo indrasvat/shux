@@ -391,7 +391,7 @@ async fn type_line(
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("no ready shell prompt within a minute (enable bracketed paste or shux shell integration)".into());
+                return Err("no ready shell prompt within a minute (use zsh or bash 4.4+ with bracketed paste or shell integration)".into());
             }
             let next = (tokio::time::Instant::now() + crate::rpc::program_status::WAIT_REPOLL)
                 .min(deadline);
