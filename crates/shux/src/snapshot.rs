@@ -97,13 +97,8 @@ pub(crate) async fn build_snapshot_status_bar(
     // would only show the built-in OOTB segments and silently drop
     // every user-configured segment.
     statusbar_runner::populate_bar(&mut bar, live_cfg, segments).await;
-    statusbar_build::append_waiting(
-        &mut bar,
-        crate::pane_chrome::waiting_count(snap, *session_id, &live_cfg.program_status),
-        &theme,
-        nerd_fonts,
-        cols,
-    );
+    let waiting = crate::pane_chrome::waiting_count(snap, *session_id, &live_cfg.program_status);
+    statusbar_build::append_waiting(&mut bar, waiting, waiting, &theme, nerd_fonts, cols);
     statusbar_build::append_watchers(&mut bar, attached, &theme, cols, false);
     statusbar_build::append_viewing(&mut bar, size_label, &theme, cols);
     statusbar_build::append_upgrade(

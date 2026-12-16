@@ -263,27 +263,28 @@ pub fn build(snap: &SessionGraphSnapshot, theme: &Theme, ctx: &StatusBarCtx<'_>)
 }
 
 /// "◆ N waiting" at the head of the right zone, for `waiting` panes blocked
-/// on the user. Appended after every other segment, script ones included, so
-/// it is the first thing dropped when the bar is full rather than painting
-/// over another segment.
+/// on the user in this session, of `everywhere` across their daemons.
+/// Appended after every other segment, script ones included, so it is the
+/// first thing dropped when the bar is full rather than painting over another
+/// segment.
 pub fn append_waiting(
     bar: &mut StatusBar,
     waiting: usize,
+    everywhere: usize,
     theme: &Theme,
     nerd_fonts: bool,
     cols: u16,
 ) {
-    if waiting == 0 {
-        return;
-    }
+    let text = match (waiting, everywhere) {
+        (0, 0) => return,
+        (0, all) => format!("{all} waiting elsewhere "),
+        (here, all) if all > here => format!("{all} waiting ({here} here) "),
+        (here, _) => format!("{here} waiting "),
+    };
     let (unicode, nerd) = crate::pane_chrome::glyphs(shux_program_status::State::Blocked);
     let glyph = if nerd_fonts { nerd } else { unicode };
     let Rgb { r, g, b } = theme.status_attention;
-    let segment = StatusSegment::styled(
-        format!("{glyph} {waiting} waiting "),
-        Color::Rgb { r, g, b },
-        true,
-    );
+    let segment = StatusSegment::styled(format!("{glyph} {text}"), Color::Rgb { r, g, b }, true);
     let width = StatusBar::segments_width;
     let (lw, cw, rw) = (width(&bar.left), width(&bar.center), width(&bar.right));
     // StatusBar::render_row keeps a one-column gap either side of the centre.
@@ -704,16 +705,30 @@ mod tests {
     #[test]
     fn waiting_leads_the_right_zone_when_it_fits() {
         let mut b = bar("left", "", "right");
-        append_waiting(&mut b, 2, &Theme::DEFAULT, false, 40);
+        append_waiting(&mut b, 2, 2, &Theme::DEFAULT, false, 40);
         assert_eq!(b.right[0].text, "◆ 2 waiting ");
         assert_eq!(b.right[1].text, "right");
+    }
+
+    #[test]
+    fn panes_waiting_in_other_sessions_are_counted_and_said_apart() {
+        for (here, everywhere, text) in [
+            (1, 3, "◆ 3 waiting (1 here) "),
+            (0, 2, "◆ 2 waiting elsewhere "),
+            (2, 2, "◆ 2 waiting "),
+            (2, 1, "◆ 2 waiting "),
+        ] {
+            let mut b = bar("left", "", "");
+            append_waiting(&mut b, here, everywhere, &Theme::DEFAULT, false, 80);
+            assert_eq!(b.right[0].text, text, "{here} here of {everywhere}");
+        }
     }
 
     #[test]
     fn waiting_never_paints_over_a_segment_with_combining_marks() {
         let accented = format!("e{}", "\u{301}".repeat(10));
         let mut b = bar(&accented, "", "");
-        append_waiting(&mut b, 1, &Theme::DEFAULT, false, 20);
+        append_waiting(&mut b, 1, 1, &Theme::DEFAULT, false, 20);
         let row = b.render_row(20);
         assert_eq!(row[0].display_text(), accented, "the segment's cell");
         let text: String = row.iter().map(|c| c.ch).collect();
@@ -727,11 +742,11 @@ mod tests {
         let full = bar("left", "centre", "right");
         for (cols, fits) in [(29, true), (28, false)] {
             let mut b = full.clone();
-            append_waiting(&mut b, 1, &Theme::DEFAULT, false, cols);
+            append_waiting(&mut b, 1, 1, &Theme::DEFAULT, false, cols);
             assert_eq!(b.right.len() == 2, fits, "{cols} columns");
         }
         let mut none = full.clone();
-        append_waiting(&mut none, 0, &Theme::DEFAULT, false, 200);
+        append_waiting(&mut none, 0, 0, &Theme::DEFAULT, false, 200);
         assert_eq!(none.right.len(), 1, "nothing waiting, no segment");
     }
 

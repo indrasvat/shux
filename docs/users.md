@@ -39,6 +39,7 @@ The prefix key is `Ctrl+Space` (configurable via `[keys].prefix` in
 | `Ctrl+Space c` | new window |
 | `Ctrl+Space n`/`p` | next / previous window |
 | `Ctrl+Space ←/→/↑/↓` | resize focused pane |
+| `Ctrl+Space a` | the attention screen: every pane on every daemon that needs you, failed or finished; `Enter` goes there |
 | `Ctrl+Space r` | force redraw |
 | `Ctrl+Space d` | detach |
 | `Ctrl+Space Ctrl+Space` | send literal prefix to inner shell |
@@ -60,6 +61,21 @@ your input to the running program.
 For scrollback, search, or keyboard-only selection, use copy mode:
 `Ctrl+Space [` enters copy mode, `/` and `?` search, `v` starts selection,
 `y` yanks, and `q` / `Esc` exits.
+
+## What needs you: the attention screen
+
+`Ctrl+Space a` in an attach, or `shux attention` in any terminal, shows one list of
+every pane, across all your shux daemons, that needs you: an agent waiting on a
+permission or a question, a command or program that failed, an agent that finished.
+The selected row's question or failing output is on the right, with the pane's own
+screen under it.
+
+`↑`/`↓` or `j`/`k` move, `Enter` goes to the pane (attaching to it there when it is
+in another session or daemon), `d` dismisses a row and `u` brings it back, `/`
+filters, `q` closes. Nothing to set up: agents and shells that report their state
+(OSC 7501, or the shell integration's command ends) appear on their own. The status
+bar's `◆ N waiting` counts the panes waiting on you in this session, and the rest
+when there are some elsewhere: `◆ 3 waiting (1 here)`.
 
 ## Running commands directly
 

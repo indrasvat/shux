@@ -1,0 +1,852 @@
+//! The screen as cells: list on the left, the selected pane on the right,
+//! keys at the bottom. Widths are measured on plain text, never styled.
+
+use std::fmt::Write as _;
+
+use shux_core::theme::{Rgb, Theme};
+use shux_vt::{CapColor, FrameEnvelope, Run, RunContent};
+use unicode_width::UnicodeWidthChar;
+
+use super::screen::{Entry, Reach, Screen};
+use super::words::{self, Group};
+
+/// Below this many columns the preview opens on its own, full width.
+pub const PREVIEW_MIN_COLS: u16 = 100;
+const MIN: (u16, u16) = (40, 10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paint {
+    Rgb(Rgb),
+    Idx(u8),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Option<Paint>,
+    pub bg: Option<Paint>,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+impl Style {
+    fn fg(c: Rgb) -> Self {
+        Self {
+            fg: Some(Paint::Rgb(c)),
+            ..Self::default()
+        }
+    }
+    fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cell {
+    /// Empty for the second half of a wide character.
+    text: String,
+    style: Style,
+}
+
+/// A frame of cells.
+#[derive(Debug, Clone)]
+pub struct Canvas {
+    pub w: u16,
+    pub h: u16,
+    cells: Vec<Cell>,
+}
+
+impl Canvas {
+    pub fn new(w: u16, h: u16) -> Self {
+        let blank = Cell {
+            text: " ".into(),
+            style: Style::default(),
+        };
+        Self {
+            w,
+            h,
+            cells: vec![blank; usize::from(w) * usize::from(h)],
+        }
+    }
+
+    fn at(&mut self, x: u16, y: u16) -> Option<&mut Cell> {
+        (x < self.w && y < self.h)
+            .then(|| &mut self.cells[usize::from(y) * usize::from(self.w) + usize::from(x)])
+    }
+
+    /// Paints `bg` across `x0..x1` of row `y`.
+    fn band(&mut self, y: u16, x0: u16, x1: u16, bg: Option<Paint>) {
+        for x in x0..x1.min(self.w) {
+            if let Some(c) = self.at(x, y) {
+                c.style.bg = bg;
+            }
+        }
+    }
+
+    /// Writes `text` from `x` up to (not including) column `end`; returns
+    /// the column after it. A wide character that does not fit is left out.
+    /// Keeps a cell's background when `style` has none.
+    pub fn put(&mut self, x: u16, y: u16, text: &str, style: Style, end: u16) -> u16 {
+        let end = end.min(self.w);
+        let mut x = x;
+        for ch in text.chars() {
+            let w = ch.width().unwrap_or(0) as u16;
+            if w == 0 {
+                if x > 0
+                    && let Some(prev) = self.at(x - 1, y)
+                    && !ch.is_control()
+                {
+                    prev.text.push(ch);
+                }
+                continue;
+            }
+            if x + w > end {
+                break;
+            }
+            for i in 0..w {
+                if let Some(c) = self.at(x + i, y) {
+                    let bg = style.bg.or(c.style.bg);
+                    c.text = if i == 0 {
+                        ch.to_string()
+                    } else {
+                        String::new()
+                    };
+                    c.style = Style { bg, ..style };
+                }
+            }
+            x += w;
+        }
+        x
+    }
+
+    pub fn row_text(&self, y: u16) -> String {
+        (0..self.w)
+            .filter_map(|x| {
+                let c = &self.cells[usize::from(y) * usize::from(self.w) + usize::from(x)];
+                (!c.text.is_empty()).then_some(c.text.as_str())
+            })
+            .collect()
+    }
+
+    /// The whole frame, drawn in one synchronized update. Without colour
+    /// only bold and the drawn characters remain.
+    pub fn to_ansi(&self, colour: bool) -> Vec<u8> {
+        let mut out = String::from("\x1b[?2026h\x1b[?25l");
+        for y in 0..self.h {
+            let _ = write!(out, "\x1b[{};1H\x1b[0m", y + 1);
+            let mut current = Style::default();
+            for x in 0..self.w {
+                let c = &self.cells[usize::from(y) * usize::from(self.w) + usize::from(x)];
+                if c.text.is_empty() {
+                    continue;
+                }
+                let style = if colour {
+                    c.style
+                } else {
+                    Style {
+                        bold: c.style.bold,
+                        ..Style::default()
+                    }
+                };
+                if style != current {
+                    out.push_str(&sgr(&style));
+                    current = style;
+                }
+                out.push_str(&c.text);
+            }
+            out.push_str("\x1b[0m");
+        }
+        out.push_str("\x1b[?2026l");
+        out.into_bytes()
+    }
+}
+
+fn sgr(s: &Style) -> String {
+    let mut out = String::from("\x1b[0");
+    for (on, code) in [
+        (s.bold, "1"),
+        (s.dim, "2"),
+        (s.italic, "3"),
+        (s.underline, "4"),
+        (s.inverse, "7"),
+    ] {
+        if on {
+            out.push(';');
+            out.push_str(code);
+        }
+    }
+    for (paint, base) in [(s.fg, 38), (s.bg, 48)] {
+        match paint {
+            Some(Paint::Rgb(Rgb { r, g, b })) => {
+                let _ = write!(out, ";{base};2;{r};{g};{b}");
+            }
+            Some(Paint::Idx(i)) => {
+                let _ = write!(out, ";{base};5;{i}");
+            }
+            None => {}
+        }
+    }
+    out.push('m');
+    out
+}
+
+/// The selected pane's screen, as the preview has it.
+#[derive(Debug, Clone, Default)]
+pub enum Preview {
+    #[default]
+    None,
+    Loading,
+    Ready(Box<FrameEnvelope>),
+    Failed(String),
+}
+
+/// What a frame needs beyond the screen's state.
+pub struct View<'a> {
+    pub theme: &'a Theme,
+    pub preview: &'a Preview,
+    pub now_ms: u64,
+}
+
+/// Which list entry each screen row shows, for clicks.
+pub type Hits = Vec<(u16, usize)>;
+
+fn glyph(g: Group) -> &'static str {
+    match g {
+        Group::Need => "◆",
+        Group::Fail => "✕",
+        Group::Done => "✓",
+    }
+}
+
+fn group_colour(t: &Theme, g: Group) -> Rgb {
+    match g {
+        Group::Need => t.status_attention,
+        Group::Fail => t.status_error,
+        Group::Done => t.status_ok,
+    }
+}
+
+fn heading(g: Group) -> &'static str {
+    match g {
+        Group::Need => "NEEDS YOU",
+        Group::Fail => "FAILED",
+        Group::Done => "DONE",
+    }
+}
+
+fn plain_width(s: &str) -> u16 {
+    s.chars().map(|c| c.width().unwrap_or(0) as u16).sum()
+}
+
+/// `s` cut to `w` columns, with `…` when cut.
+fn clip(s: &str, w: u16) -> String {
+    if plain_width(s) <= w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0) as u16;
+        if used + cw + 1 > w {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    if w > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// Words wrapped to `w` columns, at most `max` lines; the last says `…` when cut.
+fn wrap(s: &str, w: u16, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in s.split(' ') {
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if plain_width(&candidate) <= w {
+            line = candidate;
+        } else {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            line = word.to_string();
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.len() > max {
+        lines.truncate(max);
+        if let Some(last) = lines.last_mut() {
+            *last = clip(&format!("{last} …"), w);
+        }
+    }
+    lines.into_iter().map(|l| clip(&l, w)).collect()
+}
+
+enum Line {
+    Heading(Group, usize),
+    First(usize),
+    Second(usize),
+    Blank,
+}
+
+/// Draws the screen; also the first list line to show next time, so the selection stays in view.
+pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, usize) {
+    let t = view.theme;
+    let mut cv = Canvas::new(w, h);
+    let mut hits = Hits::new();
+    if w < MIN.0 || h < MIN.1 {
+        let msg = clip(
+            &format!("Make the terminal larger ({}×{})", MIN.0, MIN.1),
+            w,
+        );
+        let x = w.saturating_sub(plain_width(&msg)) / 2;
+        cv.put(x, h / 2, &msg, Style::fg(t.status_fg), w);
+        return (cv, hits, screen.scroll);
+    }
+    let muted = Style::fg(t.status_muted);
+    header(&mut cv, screen, t);
+    let narrow = w < PREVIEW_MIN_COLS;
+    let entries = screen.entries();
+    let selected = screen.selected_index(&entries);
+    let (top, bottom) = (2u16, h - 1);
+
+    if entries.is_empty() {
+        let (big, small, colour) = if !screen.settled() {
+            let n = screen.daemons.len();
+            (
+                format!("Checking {n} daemon{}…", if n == 1 { "" } else { "s" }),
+                String::new(),
+                t.status_muted,
+            )
+        } else if !screen.filter.is_empty() {
+            (
+                format!("No rows match \"{}\"", words::clean(&screen.filter)),
+                String::new(),
+                t.status_muted,
+            )
+        } else {
+            let n = screen.daemons.len();
+            let small = if n == 0 {
+                "No shux daemon is running.".to_string()
+            } else {
+                format!(
+                    "Nothing is waiting on you across {n} daemon{}.",
+                    if n == 1 { "" } else { "s" }
+                )
+            };
+            ("All clear".into(), small, t.status_ok)
+        };
+        let mid = top + (bottom - top) / 2;
+        let big = clip(&big, w - 2);
+        cv.put(
+            (w - plain_width(&big)) / 2,
+            mid.saturating_sub(1),
+            &big,
+            Style::fg(colour).bold(),
+            w,
+        );
+        let small = clip(&small, w - 2);
+        cv.put((w - plain_width(&small)) / 2, mid + 1, &small, muted, w);
+        footer(&mut cv, screen, t, narrow, false);
+        return (cv, hits, screen.scroll);
+    }
+
+    let list_w = if narrow {
+        w
+    } else {
+        (u32::from(w) * 46 / 100).clamp(56, 92) as u16
+    };
+    if narrow && screen.preview_open {
+        if let Some(i) = selected {
+            preview(&mut cv, &entries[i], view, 1, w - 1, top, bottom);
+        }
+        footer(&mut cv, screen, t, narrow, true);
+        return (cv, hits, screen.scroll);
+    }
+
+    // The list.
+    let mut lines = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if i == 0 || entries[i - 1].row.group != e.row.group {
+            let n = entries
+                .iter()
+                .filter(|x| x.row.group == e.row.group)
+                .count();
+            lines.push(Line::Heading(e.row.group, n));
+        }
+        lines.push(Line::First(i));
+        lines.push(Line::Second(i));
+        lines.push(Line::Blank);
+    }
+    let height = usize::from(bottom - top);
+    let sel_line = selected
+        .and_then(|s| {
+            lines
+                .iter()
+                .position(|l| matches!(l, Line::First(i) if *i == s))
+        })
+        .unwrap_or(0);
+    let max_off = lines.len().saturating_sub(height);
+    let mut off = screen.scroll.min(max_off);
+    for _ in 0..2 {
+        let above = usize::from(off > 0);
+        let below = usize::from(off + height < lines.len());
+        if sel_line < off + above {
+            // Keep the group's heading in view with its first row.
+            let heading =
+                usize::from(sel_line > 0 && matches!(lines[sel_line - 1], Line::Heading(..)));
+            off = sel_line.saturating_sub(heading + usize::from(sel_line > heading));
+        } else if sel_line + 2 > off + height - below {
+            off = (sel_line + 2 + 1).saturating_sub(height);
+        }
+        off = off.min(max_off);
+    }
+
+    let rows_in = |range: std::ops::Range<usize>| {
+        lines[range]
+            .iter()
+            .filter(|l| matches!(l, Line::First(_)))
+            .count()
+    };
+    let loc_w: u16 = if narrow {
+        14
+    } else {
+        entries
+            .iter()
+            .map(|e| plain_width(&words::location(&e.daemon.label, e.row)))
+            .max()
+            .unwrap_or(0)
+            .min(24)
+    };
+    let age_w = 4u16;
+    for (n, line) in lines.iter().enumerate().skip(off).take(height) {
+        let y = top + (n - off) as u16;
+        if n == off && off > 0 {
+            cv.put(
+                4,
+                y,
+                &format!("↑ {} more", rows_in(0..off + 1)),
+                muted,
+                list_w,
+            );
+            continue;
+        }
+        if n + 1 == off + height && off + height < lines.len() {
+            cv.put(
+                4,
+                y,
+                &format!("↓ {} more", rows_in(n..lines.len())),
+                muted,
+                list_w,
+            );
+            continue;
+        }
+        match *line {
+            Line::Heading(g, count) => {
+                let x = cv.put(
+                    2,
+                    y,
+                    heading(g),
+                    Style::fg(group_colour(t, g)).bold(),
+                    list_w,
+                );
+                cv.put(
+                    x + 1,
+                    y,
+                    &count.to_string(),
+                    Style::fg(group_colour(t, g)),
+                    list_w,
+                );
+            }
+            Line::Blank => {}
+            Line::First(i) | Line::Second(i) => {
+                let e = &entries[i];
+                let first = matches!(line, Line::First(_));
+                let is_sel = selected == Some(i);
+                if is_sel {
+                    cv.band(y, 1, list_w - 1, Some(Paint::Rgb(t.status_bg)));
+                    cv.put(1, y, "▌", Style::fg(t.status_accent), list_w);
+                }
+                hits.push((y, i));
+                row_line(&mut cv, e, first, is_sel, y, list_w, loc_w, age_w, view);
+            }
+        }
+    }
+    if !narrow {
+        for y in top..bottom {
+            cv.put(list_w, y, "│", Style::fg(t.border_unfocused), w);
+        }
+        if let Some(i) = selected {
+            preview(&mut cv, &entries[i], view, list_w + 2, w - 1, top, bottom);
+        }
+    }
+    footer(&mut cv, screen, t, narrow, false);
+    (cv, hits, off)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one row's columns")]
+fn row_line(
+    cv: &mut Canvas,
+    e: &Entry<'_>,
+    first: bool,
+    selected: bool,
+    y: u16,
+    list_w: u16,
+    loc_w: u16,
+    age_w: u16,
+    view: &View<'_>,
+) {
+    let t = view.theme;
+    let (one, two) = words::lines(e.row);
+    let right = list_w - 1;
+    if first {
+        let colour = group_colour(t, e.row.group);
+        cv.put(2, y, glyph(e.row.group), Style::fg(colour), right);
+        let age_x = right - age_w;
+        let loc_x = age_x - 1 - loc_w;
+        let text_end = loc_x - 2;
+        let mut style = Style::fg(t.status_fg);
+        style.bold = true;
+        cv.put(4, y, &clip(&one, text_end - 4), style, text_end);
+        let label = words::clean(&e.daemon.label);
+        let loc = clip(&words::location(&e.daemon.label, e.row), loc_w);
+        let start = loc_x + loc_w - plain_width(&loc);
+        // The daemon's label in its own colour, the rest muted.
+        let split = loc.find(" › ").filter(|_| loc.starts_with(&label));
+        match split {
+            Some(at) => {
+                let x = cv.put(start, y, &loc[..at], Style::fg(t.status_branch), age_x);
+                cv.put(x, y, &loc[at..], Style::fg(t.status_muted), age_x);
+            }
+            None => {
+                cv.put(start, y, &loc, Style::fg(t.status_muted), age_x);
+            }
+        }
+        let age = words::age(e.row.since, view.now_ms);
+        cv.put(
+            right - plain_width(&age),
+            y,
+            &age,
+            Style::fg(t.status_muted),
+            right,
+        );
+    } else if matches!(e.daemon.reach, Reach::Silent { .. }) {
+        let why = format!(
+            "{} is not answering · last known",
+            words::clean(&e.daemon.label)
+        );
+        cv.put(
+            4,
+            y,
+            &clip(&why, right - 4),
+            Style::fg(t.status_error),
+            right,
+        );
+    } else {
+        let mut style = Style::fg(t.status_muted);
+        if selected {
+            style.fg = Some(Paint::Rgb(t.status_fg));
+        }
+        cv.put(4, y, &clip(&two, right - 4), style, right);
+    }
+}
+
+fn header(cv: &mut Canvas, screen: &Screen, t: &Theme) {
+    let w = cv.w;
+    let bg = Some(Paint::Rgb(t.status_bg));
+    cv.band(0, 0, w, bg);
+    let mut x = cv.put(1, 0, "◆", Style::fg(t.status_attention), w);
+    x = cv.put(x + 1, 0, "attention", Style::fg(t.status_fg).bold(), w);
+    let c = screen.counts();
+    for (n, label, colour) in [
+        (c.need, "need you", t.status_attention),
+        (c.fail, "failed", t.status_error),
+        (c.done, "done", t.status_ok),
+    ] {
+        let style = if n == 0 {
+            Style::fg(t.status_muted)
+        } else {
+            Style::fg(colour)
+        };
+        x = cv.put(x + 3, 0, &format!("{n} {label}"), style, w);
+    }
+    let n = screen.daemons.len();
+    let answered = screen
+        .daemons
+        .iter()
+        .filter(|d| d.reach != Reach::Checking)
+        .count();
+    let state = if screen.settled() {
+        format!("{n} daemon{} · live", if n == 1 { "" } else { "s" })
+    } else {
+        format!("checking {answered} of {n} daemons")
+    };
+    let sw = plain_width(&state);
+    if x + 4 + sw < w {
+        cv.put(w - 1 - sw, 0, &state, Style::fg(t.status_muted), w);
+    }
+}
+
+fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, narrow: bool, preview_open: bool) {
+    let (w, y) = (cv.w, cv.h - 1);
+    cv.band(y, 0, w, Some(Paint::Rgb(t.status_bg)));
+    let key = Style::fg(t.status_accent).bold();
+    let label = Style::fg(t.status_muted);
+    if screen.editing_filter {
+        let x = cv.put(1, y, "filter: ", label, w);
+        let x = cv.put(x, y, &screen.filter, Style::fg(t.status_fg), w);
+        let x = cv.put(x, y, "▏", Style::fg(t.status_accent), w);
+        let x = cv.put(x + 3, y, "↵", key, w);
+        let x = cv.put(x + 1, y, "keep", label, w);
+        let x = cv.put(x + 3, y, "esc", key, w);
+        cv.put(x + 1, y, "clear", label, w);
+        return;
+    }
+    let hints: Vec<(&str, &str)> = if preview_open {
+        vec![("←", "back"), ("↵", "go"), ("d", "dismiss"), ("q", "close")]
+    } else {
+        let mut h = vec![("↑↓ j k", "move"), ("↵", "go")];
+        if narrow {
+            h.push(("→", "preview"));
+        }
+        h.extend([
+            ("d", "dismiss"),
+            ("u", "undo"),
+            ("/", "filter"),
+            ("q", "close"),
+        ]);
+        h
+    };
+    let tail = tail(screen, t);
+    let tail_w = tail.as_ref().map_or(0, |(s, _)| plain_width(s) + 2);
+    // Drop hints from the middle until they fit; `q close` always stays.
+    let mut shown = hints.clone();
+    let width = |h: &[(&str, &str)]| -> u16 {
+        h.iter()
+            .map(|(k, l)| plain_width(k) + 1 + plain_width(l) + 3)
+            .sum::<u16>()
+            + 1
+    };
+    while shown.len() > 1 && width(&shown) + tail_w > w {
+        shown.remove(shown.len() - 2);
+    }
+    let mut x = 1;
+    for (k, l) in &shown {
+        x = cv.put(x, y, k, key, w);
+        x = cv.put(x + 1, y, l, label, w) + 3;
+    }
+    if let Some((text, colour)) = tail {
+        let text = clip(&text, w.saturating_sub(x + 1));
+        let tw = plain_width(&text);
+        if tw > 0 {
+            cv.put(w - 1 - tw, y, &text, Style::fg(colour), w);
+        }
+    }
+}
+
+/// The footer's right end: a passing message, else what is wrong, else the filter.
+fn tail(screen: &Screen, t: &Theme) -> Option<(String, Rgb)> {
+    if let Some(f) = &screen.flash {
+        return Some((words::clean(f), t.status_attention));
+    }
+    let silent: Vec<String> = screen
+        .daemons
+        .iter()
+        .filter(|d| matches!(d.reach, Reach::Silent { .. } | Reach::Refused(_)))
+        .map(|d| words::clean(&d.label))
+        .collect();
+    if !silent.is_empty() {
+        return Some((
+            format!("{} not answering", silent.join(", ")),
+            t.status_error,
+        ));
+    }
+    (!screen.filter.is_empty()).then(|| {
+        (
+            format!("filter: {}", words::clean(&screen.filter)),
+            t.status_muted,
+        )
+    })
+}
+
+fn cap_paint(c: Option<CapColor>) -> Option<Paint> {
+    c.map(|c| match c {
+        CapColor::Idx(i) => Paint::Idx(i),
+        CapColor::Rgb([r, g, b]) => Paint::Rgb(Rgb::new(r, g, b)),
+    })
+}
+
+fn preview(
+    cv: &mut Canvas,
+    e: &Entry<'_>,
+    view: &View<'_>,
+    x0: u16,
+    x1: u16,
+    top: u16,
+    bottom: u16,
+) {
+    let t = view.theme;
+    let w = x1.saturating_sub(x0);
+    let row = e.row;
+    let colour = group_colour(t, row.group);
+    let muted = Style::fg(t.status_muted);
+    let mut y = top;
+    let place = format!(
+        "{} › session {} · window {}",
+        words::clean(&e.daemon.label),
+        words::clean(&row.session),
+        words::clean(&row.window)
+    );
+    let tag = format!(
+        "{} {}",
+        glyph(row.group),
+        row.kind
+            .as_deref()
+            .map(words::clean)
+            .unwrap_or_else(|| match row.group {
+                Group::Need => "waiting".into(),
+                Group::Fail => "failed".into(),
+                Group::Done => "done".into(),
+            })
+    );
+    let tag_w = plain_width(&tag);
+    cv.put(x0, y, &clip(&place, w.saturating_sub(tag_w + 2)), muted, x1);
+    cv.put(x1 - tag_w, y, &tag, Style::fg(colour), x1);
+    y += 1;
+    cv.put(
+        x0,
+        y,
+        &"─".repeat(usize::from(w)),
+        Style::fg(t.border_unfocused),
+        x1,
+    );
+    y += 1;
+    let (one, two) = words::lines(row);
+    let (title, body) = match row.group {
+        Group::Need => (
+            "WAITING ON",
+            row.text.as_deref().map(words::clean).unwrap_or(one),
+        ),
+        Group::Fail => (
+            "WHAT FAILED",
+            row.command
+                .as_deref()
+                .map(words::clean)
+                .filter(|c| !c.is_empty())
+                .unwrap_or(one),
+        ),
+        Group::Done => (
+            "FINISHED",
+            row.text.as_deref().map(words::clean).unwrap_or(one),
+        ),
+    };
+    cv.put(x0, y, title, Style::fg(colour).bold(), x1);
+    y += 1;
+    for line in wrap(&body, w, 3) {
+        cv.put(
+            x0,
+            y,
+            &line,
+            Style::fg(if row.group == Group::Need {
+                colour
+            } else {
+                t.status_fg
+            }),
+            x1,
+        );
+        y += 1;
+    }
+    cv.put(x0, y, &clip(&two, w), muted, x1);
+    y += 2;
+    let button_y = bottom - 1;
+    if y + 2 <= button_y {
+        cv.put(x0, y, "ON SCREEN NOW", muted.bold(), x1);
+        y += 1;
+        let room = usize::from(button_y.saturating_sub(y + 1));
+        match view.preview {
+            Preview::Ready(frame) => screen_rows(cv, frame, x0, x1, y, room),
+            Preview::Loading | Preview::None => {
+                cv.put(x0, y, "Reading the pane's screen…", muted, x1);
+            }
+            Preview::Failed(why) => {
+                cv.put(
+                    x0,
+                    y,
+                    &clip(&words::clean(why), w),
+                    Style::fg(t.status_error),
+                    x1,
+                );
+            }
+        }
+    }
+    let x = cv.put(x0, button_y, "↵", Style::fg(t.status_accent).bold(), x1);
+    let x = cv.put(
+        x + 1,
+        button_y,
+        "go to this pane",
+        Style::fg(t.status_fg),
+        x1,
+    );
+    let x = cv.put(x + 4, button_y, "d", Style::fg(t.status_accent).bold(), x1);
+    cv.put(x + 1, button_y, "dismiss", muted, x1);
+}
+
+/// The pane's last non-blank rows that fit, in their own colours, clipped.
+fn screen_rows(cv: &mut Canvas, frame: &FrameEnvelope, x0: u16, x1: u16, y: u16, room: usize) {
+    let text_of = |r: &shux_vt::RowRepr| -> bool {
+        r.runs.iter().any(|run| match run {
+            Run::Cells {
+                content: RunContent::Simple(s),
+                ..
+            } => !s.trim().is_empty(),
+            Run::Cells {
+                content: RunContent::Complex(v),
+                ..
+            } => v.iter().any(|s| !s.trim().is_empty()),
+            Run::Mask { .. } => true,
+        })
+    };
+    let Some(last) = frame.rows.iter().rposition(text_of) else {
+        return;
+    };
+    let first = (last + 1).saturating_sub(room);
+    for (n, r) in frame.rows[first..=last].iter().enumerate() {
+        let row_y = y + n as u16;
+        for run in &r.runs {
+            let Run::Cells {
+                col,
+                content,
+                style,
+            } = run
+            else {
+                continue;
+            };
+            let s = Style {
+                fg: cap_paint(style.fg),
+                bg: cap_paint(style.bg),
+                bold: style.bold,
+                dim: style.dim,
+                italic: style.italic,
+                underline: style.underline,
+                inverse: style.inverse,
+            };
+            let text: String = match content {
+                RunContent::Simple(s) => s.clone(),
+                RunContent::Complex(v) => v.concat(),
+            };
+            let text: String = text.chars().filter(|c| !c.is_control()).collect();
+            cv.put(x0 + col, row_y, &text, s, x1);
+        }
+    }
+}

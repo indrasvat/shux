@@ -1,0 +1,291 @@
+//! The attention screen: every pane, in every daemon of this user, that
+//! needs a person. Opened by `Prefix a` in an attach and by `shux attention`.
+
+pub mod draw;
+pub mod feed;
+pub mod host;
+pub mod screen;
+pub mod standalone;
+pub mod words;
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyEventKind, MouseButton, MouseEventKind};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use draw::{Hits, Preview, View};
+use feed::{Ask, Feed, Update};
+use screen::{Daemon, Effect, Screen};
+use words::Row;
+
+pub type Keys = mpsc::Receiver<(Event, Option<u64>)>;
+
+/// How a screen ended.
+#[derive(Debug)]
+pub enum Exit {
+    Closed,
+    /// Enter on a row: the host decides how to get there.
+    Go {
+        daemon: Box<Daemon>,
+        row: Box<Row>,
+    },
+}
+
+/// A second click this soon after the first, on the same row, goes there.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const PREVIEW_EVERY: Duration = Duration::from_secs(1);
+
+pub struct Ui {
+    screen: Screen,
+    feed: Feed,
+    updates: mpsc::UnboundedReceiver<Update>,
+    preview: Preview,
+    req: u64,
+    preview_for: Option<(String, String)>,
+    hits: Hits,
+    last_click: Option<(usize, Instant)>,
+    config: shux_core::config::ConfigHandle,
+    colour: bool,
+}
+
+/// The current time in Unix milliseconds.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// `NO_COLOR` set to anything but empty turns colour off.
+pub fn colour_wanted() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+}
+
+impl Ui {
+    /// `found` is the registry as first read; reading the daemons starts now.
+    pub fn open(found: Vec<Daemon>, config: shux_core::config::ConfigHandle) -> Self {
+        let (tx, updates) = mpsc::unbounded_channel();
+        let mut feed = Feed::start(tx);
+        let screen = Screen::new(found);
+        feed.follow(&screen.daemons);
+        Self {
+            screen,
+            feed,
+            updates,
+            preview: Preview::None,
+            req: 0,
+            preview_for: None,
+            hits: Vec::new(),
+            last_click: None,
+            config,
+            colour: colour_wanted(),
+        }
+    }
+
+    pub fn flash(&mut self, msg: impl Into<String>) {
+        self.screen.flash = Some(msg.into());
+    }
+
+    /// Draws the screen as it is now.
+    pub async fn draw<W: AsyncWrite + Unpin>(&mut self, out: &mut W) {
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let theme = shux_core::theme::Theme::resolve(&self.config.current().theme);
+        let view = View {
+            theme: &theme,
+            preview: &self.preview,
+            now_ms: now_ms(),
+        };
+        let (canvas, hits, scroll) = draw::draw(&self.screen, &view, w, h);
+        self.hits = hits;
+        self.screen.scroll = scroll;
+        let _ = out.write_all(&canvas.to_ansi(self.colour)).await;
+        let _ = out.flush().await;
+    }
+
+    /// Runs until the screen closes or a row is chosen.
+    pub async fn run<W: AsyncWrite + Unpin>(&mut self, keys: &mut Keys, out: &mut W) -> Exit {
+        let reload = self.config.change_notify();
+        let mut reloaded = Box::pin(reload.notified());
+        let mut refresh = tokio::time::interval(PREVIEW_EVERY);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            self.follow_selection();
+            self.draw(out).await;
+            tokio::select! {
+                ev = keys.recv() => {
+                    let Some((event, _)) = ev else { return Exit::Closed };
+                    if let Some(exit) = self.event(event) {
+                        return exit;
+                    }
+                }
+                up = self.updates.recv() => {
+                    if let Some(up) = up {
+                        self.update(up);
+                    }
+                    // Whatever else has arrived is drawn in the same frame.
+                    while let Ok(up) = self.updates.try_recv() {
+                        self.update(up);
+                    }
+                }
+                _ = refresh.tick() => {
+                    if let Some((instance, pane)) = self.preview_target() {
+                        self.req += 1;
+                        self.feed.ask(&instance, Ask::Glance { req: self.req, pane });
+                    }
+                }
+                () = &mut reloaded => reloaded = Box::pin(reload.notified()),
+            }
+        }
+    }
+
+    fn page(&self) -> usize {
+        let (_, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        usize::from(h.saturating_sub(4)) / 3
+    }
+
+    fn narrow(&self) -> bool {
+        crossterm::terminal::size().map_or(true, |(w, _)| w < draw::PREVIEW_MIN_COLS)
+    }
+
+    fn event(&mut self, event: Event) -> Option<Exit> {
+        let effect = match event {
+            Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                let (page, narrow) = (self.page(), self.narrow());
+                self.screen.key(k, page, narrow)
+            }
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::ScrollUp => self.screen.key(arrow(true), 1, false),
+                MouseEventKind::ScrollDown => self.screen.key(arrow(false), 1, false),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let hit = self.hits.iter().find(|(y, _)| *y == m.row).map(|(_, i)| *i);
+                    match hit {
+                        Some(i) => {
+                            let again = self
+                                .last_click
+                                .is_some_and(|(j, at)| j == i && at.elapsed() < DOUBLE_CLICK);
+                            self.last_click = Some((i, Instant::now()));
+                            self.screen.click(i, again)
+                        }
+                        None => Effect::None,
+                    }
+                }
+                _ => Effect::None,
+            },
+            _ => Effect::None,
+        };
+        match effect {
+            Effect::None => None,
+            Effect::Close => Some(Exit::Closed),
+            Effect::Go { instance, row } => {
+                let daemon = self
+                    .screen
+                    .daemons
+                    .iter()
+                    .find(|d| d.instance == instance)?
+                    .clone();
+                Some(Exit::Go {
+                    daemon: Box::new(daemon),
+                    row,
+                })
+            }
+            Effect::Dismiss { instance, key } => {
+                self.feed.ask(&instance, Ask::Dismiss { key });
+                None
+            }
+            Effect::Restore { instance, key } => {
+                self.feed.ask(&instance, Ask::Restore { key });
+                None
+            }
+        }
+    }
+
+    fn update(&mut self, up: Update) {
+        match up {
+            Update::Registry(found) => {
+                self.screen.registry(found);
+                self.feed.follow(&self.screen.daemons);
+            }
+            Update::RegistryFailed(why) => self.flash(why),
+            Update::Listing {
+                instance,
+                rows,
+                counts,
+            } => self.screen.listing(&instance, rows, counts),
+            Update::Silent { instance } => self.screen.silent(&instance),
+            Update::Refused { instance, why } => self.screen.refused(&instance, why),
+            Update::Preview { req, result } if req == self.req => {
+                self.preview = match result {
+                    Ok(frame) => Preview::Ready(frame),
+                    Err(why) => Preview::Failed(why),
+                };
+            }
+            Update::Preview { .. } => {}
+            Update::Flash(msg) => self.flash(msg),
+        }
+    }
+
+    /// The selected row's daemon and pane, while its preview is on screen.
+    fn preview_target(&self) -> Option<(String, String)> {
+        let shown = !self.narrow() || self.screen.preview_open;
+        let e = self.screen.selected().filter(|_| shown)?;
+        Some((e.daemon.instance.clone(), e.row.pane_id.clone()))
+    }
+
+    /// A new selection drops the old preview at once and asks for its own.
+    fn follow_selection(&mut self) {
+        let now = self
+            .screen
+            .selected()
+            .map(|e| (e.daemon.instance.clone(), e.row.key.clone()));
+        if now == self.preview_for {
+            return;
+        }
+        self.preview_for = now;
+        self.req += 1;
+        self.preview = Preview::None;
+        if let Some((instance, pane)) = self.preview_target() {
+            self.preview = Preview::Loading;
+            self.feed.ask(
+                &instance,
+                Ask::Glance {
+                    req: self.req,
+                    pane,
+                },
+            );
+        }
+    }
+}
+
+fn arrow(up: bool) -> crossterm::event::KeyEvent {
+    let code = if up {
+        crossterm::event::KeyCode::Up
+    } else {
+        crossterm::event::KeyCode::Down
+    };
+    crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+}
+
+/// Focuses `row`'s pane in its daemon, after checking that daemon is the
+/// one the registry named.
+pub async fn focus(daemon: &Daemon, row: &Row) -> Result<(), String> {
+    let mut s = feed::connect(&daemon.socket)
+        .await
+        .map_err(|why| format!("{} is not answering: {why}", words::clean(&daemon.label)))?;
+    let within = Duration::from_secs(2);
+    let who = feed::call(&mut s, "attention.list", serde_json::json!({}), within).await?;
+    if who["instance"].as_str() != Some(daemon.instance.as_str()) {
+        return Err(format!(
+            "{} has restarted since; try again",
+            words::clean(&daemon.label)
+        ));
+    }
+    let params = serde_json::json!({ "id": row.window_id });
+    feed::call(&mut s, "window.focus", params, within)
+        .await
+        .map_err(|why| feed::gone_or(&why))?;
+    let params = serde_json::json!({ "pane_id": row.pane_id });
+    feed::call(&mut s, "pane.focus", params, within)
+        .await
+        .map_err(|why| feed::gone_or(&why))?;
+    Ok(())
+}

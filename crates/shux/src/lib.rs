@@ -23,6 +23,7 @@
 
 pub mod attach;
 pub mod attention;
+pub mod attention_screen;
 pub mod cli;
 pub mod client;
 pub mod client_log;

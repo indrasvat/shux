@@ -6,6 +6,7 @@
 - [Coding agents come back in their pane](#coding-agents-come-back-in-their-pane)
 - [Stopping cleanly](#stopping-cleanly)
 - [Every daemon of yours](#every-daemon-of-yours)
+- [Everything that needs you: `shux attention`](#everything-that-needs-you-shux-attention)
 - [After an upgrade: keep working](#after-an-upgrade-keep-working)
 
 ## The workspace survives the daemon
@@ -159,6 +160,35 @@ failed or finished. `shux daemon list` reads it; `--format json` gives
 - **Refused:** the directory must be yours and closed to others (mode `0700`), and an
   entry must be a regular file you own, naming a socket you own. Anything else is
   listed as `refused` with the reason and never connected to.
+
+## Everything that needs you: `shux attention`
+
+One queue of every pane, on every daemon in the registry, that needs a person: an
+agent blocked on you (OSC 7501 `blocked`), a command or program that failed, an agent
+that finished. Needs first, oldest at the top; then failures and finishes, newest
+first. Each row says in plain words what happened and what to do.
+
+- **Open it:** `Prefix a` in a writable attach, or `shux attention` in any terminal.
+  It never starts a daemon, and a daemon that does not answer within a second never
+  holds it up: its rows stay, marked `not answering · last known`.
+- **Keys:** `↑`/`↓` or `j`/`k` move, `Tab` jumps a group, `Enter` goes to the pane,
+  `d` dismisses a row and `u` undoes it, `/` filters, `q` or `Esc` closes. The footer
+  always lists them. Below 100 columns the preview opens with `→`.
+- **Going to a pane:** in an attach, `Enter` focuses the pane, and when the pane is in
+  another session or another daemon the same terminal is attached there. From
+  `shux attention` outside shux the terminal attaches; inside a shux pane it focuses a
+  pane of its own daemon and prints the attach command for another's.
+- **Dismiss** hides one episode in the owning daemon (`attention.dismiss`, undone by
+  `attention.restore`); the pane's next episode shows again.
+- **Status bar:** `◆ N waiting` counts panes blocked on you in this session; a
+  writable attach adds the rest of your daemons: `◆ 3 waiting (1 here)`, or
+  `◆ 2 waiting elsewhere`.
+- **For scripts and agents:** `shux --format json attention` prints
+  `{"daemons": [{label, instance, socket, state, counts}], "rows": [...]}`, each row
+  with `group` (`need` / `fail` / `done`), `kind`, `session`, `window`, `pane_id`,
+  `daemon`, `location`, `title` and `detail` (the screen's two lines), and `text`,
+  `command` or `exit_code` where they apply. `--format plain` prints
+  `group  location  title  detail`, tab-separated. Without a terminal it prints JSON.
 
 ## After an upgrade: keep working
 

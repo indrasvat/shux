@@ -69,7 +69,12 @@ fn pid_file_for_spelling(socket: &Path) -> Result<PathBuf, DaemonError> {
 
 /// Empty for the default socket, `-<hash>` otherwise.
 fn suffix_for_spelling(socket: &Path) -> String {
-    if socket_path().is_ok_and(|default| socket_key(&default) == socket) {
+    suffix_in(runtime_dir().ok().as_deref(), socket)
+}
+
+/// Empty for the default socket of runtime directory `dir`, `-<hash>` otherwise.
+fn suffix_in(dir: Option<&Path>, socket: &Path) -> String {
+    if dir.is_some_and(|dir| socket_key(&dir.join("shux.sock")) == socket) {
         return String::new();
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -247,8 +252,28 @@ pub fn socket_path() -> Result<PathBuf, DaemonError> {
 /// JSON-RPC socket so the attach loop doesn't have to multiplex protocols on a
 /// single connection.
 pub fn attach_socket_path_for(socket: &Path) -> Result<PathBuf, DaemonError> {
-    let suffix = suffix_for_spelling(&socket_key(socket));
-    Ok(runtime_dir()?.join(format!("attach{suffix}.sock")))
+    Ok(attach_socket_path_in(&runtime_dir()?, socket))
+}
+
+/// The attach socket of the daemon serving `socket` from runtime directory
+/// `dir`, whatever this process's own runtime directory is.
+pub fn attach_socket_path_in(dir: &Path, socket: &Path) -> PathBuf {
+    dir.join(format!(
+        "attach{}.sock",
+        suffix_in(Some(dir), &socket_key(socket))
+    ))
+}
+
+/// The variable under which `runtime_dir()` is `dir`: `XDG_RUNTIME_DIR` for
+/// `<x>/shux`, else `TMPDIR`, which counts only with `XDG_RUNTIME_DIR` unset.
+pub fn runtime_dir_env(dir: &Path) -> Option<(&'static str, &Path)> {
+    let parent = dir.parent()?;
+    let var = if dir.file_name() == Some("shux".as_ref()) {
+        "XDG_RUNTIME_DIR"
+    } else {
+        "TMPDIR"
+    };
+    Some((var, parent))
 }
 
 /// Ensure the runtime directory exists with mode 0700.

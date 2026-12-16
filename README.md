@@ -73,10 +73,17 @@ shux session create work --title work  # also pin the initial pane title
 shux pane split -s work           # split the active pane
 shux pane snapshot -s work        # PNG of the current frame
 shux pane record -s work -p <pane-id> --to pane.raw  # byte-exact PTY capture
+shux attention                    # every pane on every daemon that needs you (Prefix a in an attach)
+shux daemon list                  # every shux daemon of yours, with what needs you in each
 shux share -s work                # a private read-only browser link (needs cloudflared)
 shux share stop                   # end every link when you are done
 shux config init                  # scaffold ~/.config/shux/config.toml
 ```
+
+`shux attention` (or `Prefix a` inside an attach) is one list of every agent
+waiting on you, every command that failed and every agent that finished, across
+all your shux daemons. `Enter` takes you to the pane, even in another daemon;
+see [`docs/users.md`](docs/users.md#what-needs-you-the-attention-screen).
 
 `shux share` gives one person a live, read-only view of a session in their
 browser: one use and one hour by default, no account and no SSH. Send the

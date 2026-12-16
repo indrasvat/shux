@@ -102,9 +102,12 @@ pub(crate) async fn run_attach(
             crossterm::event::KeyModifiers::CONTROL,
         ),
         keybindings: cfg_snapshot.keybindings.clone(),
-        live_config: Some(live_config),
+        live_config: Some(live_config.clone()),
         plain,
         read_only,
+        attention: Some(std::sync::Arc::new(crate::attention_screen::host::Host {
+            config: live_config,
+        })),
     };
     match shux_ui::attach::run_attach(&attach_path, cfg).await {
         Ok(reason) => {
@@ -161,6 +164,7 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         args.command,
         Some(
             Command::Version
+                | Command::Attention
                 | Command::Daemon { .. }
                 | Command::Config { .. }
                 | Command::Resume { .. }
@@ -1147,6 +1151,8 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         }
 
         Some(Command::Version) => cli::handle_version(&socket_path, args.format).await,
+
+        Some(Command::Attention) => crate::attention_screen::standalone::run(args.format).await,
 
         Some(Command::Resume { command }) => match command {
             cli::ResumeCommand::Install { agent } => {

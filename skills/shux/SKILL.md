@@ -402,6 +402,8 @@ Need plain text of the screen?     → pane.capture    (shux pane capture)
 Need to block until text appears?  → pane.wait_for   (shux pane wait-for --text|--regex)
 Need to know when an agent in a
 pane is blocked on you or done?    → pane.wait_status (shux pane wait-status -p <PANE> --state blocked,done)
+Need every pane, on every daemon,
+that needs you, failed or is done? → shux --format json attention; Prefix a in an attach
 Need one command's output and exit
 code from a shell that exists?     → pane.run_command (shux pane run -s S -p P -c '<cmd>')
 Need to wait for one command typed

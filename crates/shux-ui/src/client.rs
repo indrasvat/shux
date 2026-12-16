@@ -82,6 +82,8 @@ pub struct ClientConfig {
     pub plain: bool,
     /// Watch only (`session attach --read-only`).
     pub read_only: bool,
+    /// What `Prefix a` opens; unbound without one, and in a read-only attach.
+    pub attention: Option<std::sync::Arc<dyn crate::attention::AttentionHost>>,
 }
 
 impl Default for ClientConfig {
@@ -95,6 +97,7 @@ impl Default for ClientConfig {
             live_config: None,
             plain: false,
             read_only: false,
+            attention: None,
         }
     }
 }

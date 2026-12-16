@@ -478,6 +478,56 @@ fn follow(
     }
 }
 
+static NEED_EVERYWHERE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static NEED_READER: std::sync::Once = std::sync::Once::new();
+
+/// Panes needing a person across this user's daemons, as the registry last
+/// said. The first call starts a thread that rereads it every 2 s, so a
+/// caller never touches the filesystem.
+pub fn need_everywhere() -> u32 {
+    NEED_READER.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("shux-need-reader".into())
+            .spawn(read_need_forever);
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "daemon registry: no reader; the status bar counts this daemon only");
+        }
+    });
+    NEED_EVERYWHERE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn read_need_forever() {
+    let mut failing = false;
+    loop {
+        let read = default_dir()
+            .and_then(|dir| Registry::open(&dir))
+            .and_then(|registry| registry.scan());
+        match read {
+            Ok(found) => {
+                failing = false;
+                let need = found
+                    .iter()
+                    .filter_map(|s| match s {
+                        Scanned::Live(entry) => Some(entry.counts.need),
+                        _ => None,
+                    })
+                    .sum();
+                NEED_EVERYWHERE.store(need, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) if !failing => {
+                failing = true;
+                tracing::warn!(error = %e, "daemon registry unreadable; the status bar counts this daemon only");
+            }
+            Err(_) => {}
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a poll period, not a wait for a condition"
+        )]
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
 /// Record this daemon's counts in its entry, when they changed.
 pub fn set_counts(counts: Counts) {
     let _ = NOTES.0.send(Note::Counts(counts));
