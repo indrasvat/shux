@@ -1,3 +1,15 @@
+# [0.72.0](https://github.com/indrasvat/shux/compare/v0.71.0...v0.72.0) (2026-12-16)
+
+
+### Bug Fixes
+
+* **resume:** wait for the shell prompt before handoff ([#346](https://github.com/indrasvat/shux/issues/346)) ([1cb1800](https://github.com/indrasvat/shux/commit/1cb1800a4bc62f309e6dc417b8ae8a97c65869b2)), closes [#344](https://github.com/indrasvat/shux/issues/344)
+
+
+### Features
+
+* **attention:** daemons know which panes need you, and list each other ([#342](https://github.com/indrasvat/shux/issues/342)) ([6a5188d](https://github.com/indrasvat/shux/commit/6a5188df4b16be950e2b2e3576607ff95cf1d16f)), closes [#341](https://github.com/indrasvat/shux/issues/341) [#341](https://github.com/indrasvat/shux/issues/341)
+
 # [0.71.0](https://github.com/indrasvat/shux/compare/v0.70.0...v0.71.0) (2026-12-01)
 
 
