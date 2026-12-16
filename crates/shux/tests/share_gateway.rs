@@ -1468,8 +1468,9 @@ fn an_absolute_form_request_for_another_authority_is_not_served() {
     });
 }
 
-/// What a server's frames carried: the binary payload of every complete
-/// frame (offset prefix excluded), and its text frames.
+/// What a server's frames carried: the binary payload of every frame, a
+/// final one cut short included (offset prefix excluded), and its text
+/// frames.
 fn parse_frames(raw: &[u8]) -> (u64, Vec<String>) {
     let (mut at, mut payload, mut texts) = (0usize, 0u64, Vec::new());
     while let Some(&[b0, b1]) = raw.get(at..at + 2) {
@@ -1489,6 +1490,10 @@ fn parse_frames(raw: &[u8]) -> (u64, Vec<String>) {
         }
         let end = at + head + usize::try_from(len).unwrap();
         let Some(body) = raw.get(at + head..end) else {
+            if b0 & 0x0f == 0x2 {
+                let got = raw.len().saturating_sub(at + head).saturating_sub(8);
+                payload += u64::try_from(got).unwrap();
+            }
             break;
         };
         match b0 & 0x0f {
@@ -1565,9 +1570,11 @@ fn a_revoked_viewer_gets_no_terminal_bytes_past_the_cutoff() {
         rig.gw.revoke(&id).await.expect("revoke");
         let raw = reader.await.expect("reader");
         let (payload, _) = parse_frames(&raw);
+        let bound = rig.gw.bytes_begun_at_cutoff();
+        assert!(bound >= cut, "no cutoff was taken on the revoke");
         assert!(
-            payload <= cut,
-            "{payload} terminal bytes reached the viewer; the origin had sent {cut} before the cutoff"
+            payload <= bound,
+            "{payload} terminal bytes reached the viewer; writes begun before the cutoff held {bound}"
         );
         rig.stop().await;
     });

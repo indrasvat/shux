@@ -276,6 +276,8 @@ pub struct Live {
     slot_to: Arc<std::sync::Mutex<Option<SlotTo>>>,
     /// Its attach is open and drawing: it counts as watching.
     drawing: Arc<std::sync::atomic::AtomicBool>,
+    /// Terminal bytes whose write it has begun.
+    begun: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Live {
@@ -287,7 +289,15 @@ impl Live {
             done: CancellationToken::new(),
             slot_to: Arc::default(),
             drawing: Arc::default(),
+            begun: Arc::default(),
         }
+    }
+    pub fn begin(&self, bytes: u64) {
+        self.begun
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn begun(&self) -> u64 {
+        self.begun.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Ends the stream for its replacement, which takes its slot through
     /// `to` if it is still waiting by then; if not, the slot is freed.

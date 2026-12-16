@@ -249,7 +249,6 @@ pub(crate) struct Inner {
     /// The daemon's own shutdown.
     shutdown: CancellationToken,
     sent: AtomicU64,
-    begun: AtomicU64,
     begun_at_cutoff: AtomicU64,
     clock: fn() -> Now,
     /// Wakes streams to recheck expiry when the clock moves other than by
@@ -343,7 +342,6 @@ impl Gateway {
                 changed: tokio::sync::Notify::new(),
                 shutdown,
                 sent: AtomicU64::new(0),
-                begun: AtomicU64::new(0),
                 begun_at_cutoff: AtomicU64::new(0),
                 clock,
                 clock_moved: tokio::sync::Notify::new(),
@@ -836,8 +834,9 @@ impl Gateway {
         self.inner.sent.load(Ordering::Relaxed)
     }
 
-    /// Terminal bytes whose write had begun when the gateway last cut a
-    /// stream off: none past it reaches that stream's viewer.
+    /// The terminal bytes whose write the last stream cut off had begun
+    /// when it was cut: none past it reaches that viewer. A stream that
+    /// ended by falling behind was not cut off and leaves it alone.
     pub fn bytes_begun_at_cutoff(&self) -> u64 {
         self.inner.begun_at_cutoff.load(Ordering::SeqCst)
     }
