@@ -83,6 +83,8 @@ tempfile.workspace = true
 base64 = "0.22"
 tokio = { workspace = true, features = ["test-util"] }
 proptest = "1"
+# A strict YAML parser: the skills CLI skips a SKILL.md whose frontmatter fails one.
+yaml-rust2 = "0.13"
 # A WebSocket client for the share gateway's tests; axum's own transport.
 tokio-tungstenite = "0.29"
 

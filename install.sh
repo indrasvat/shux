@@ -11,6 +11,7 @@ REPO="indrasvat/shux"
 BINARY="shux"
 DEFAULT_DIR="${HOME}/.local/bin"
 SKILL_PACKAGE="indrasvat/shux"
+SKILL_NAME="shux"
 
 # --- Colors (Catppuccin-leaning palette: cyan accent on warm subtext) ---------
 #
@@ -411,17 +412,21 @@ install_skill() {
         return
     fi
 
+    skill_cmd="npx skills add ${SKILL_PACKAGE} --skill ${SKILL_NAME} --global --yes"
     if ! command -v npx >/dev/null 2>&1; then
         warn "npx not found — skipping agent skill"
-        info "Install later with: ${BOLD}npx skills add ${SKILL_PACKAGE} --global --yes${RESET}"
+        info "Install later with: ${BOLD}${skill_cmd}${RESET}"
         return
     fi
 
-    info "Running: npx skills add ${SKILL_PACKAGE} --global --yes"
-    if npx --yes skills add "${SKILL_PACKAGE}" --global --yes >/dev/null 2>&1; then
+    info "Running: ${skill_cmd}"
+    # By name: the skills CLI exits 0 having skipped a SKILL.md it cannot parse.
+    skill_log="${tmpdir}/skill.log"
+    if npx --yes skills add "${SKILL_PACKAGE}" --skill "${SKILL_NAME}" --global --yes >"${skill_log}" 2>&1; then
         success "Agent skill installed (use 'shux' from any AI agent)"
     else
-        warn "npx skills add failed — install later with the same command"
+        sed 's/^/    /' "${skill_log}" >&2
+        error_exit "${BINARY} ${VERSION} is installed in ${INSTALL_DIR}, but its agent skill is not: '${skill_cmd}' failed (output above)"
     fi
 }
 
@@ -522,4 +527,5 @@ main() {
     printf '\n'
 }
 
-main "$@"
+# The self-test sources the functions without running an install.
+[ "${SHUX_INSTALL_SOURCE_ONLY:-}" = 1 ] || main "$@"
