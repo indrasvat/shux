@@ -500,6 +500,11 @@ the short version:
 - **`events.watch` is param-aware**: a filter starting with
   `plugin.<self>.` is treated as `Public` (a plugin can always watch its
   own events). Broader filters are `ContentRead`.
+- **A subscription is not a content grant.** `pane.status_changed`
+  reaches a plugin only under a `pane.status` grant for that pane, and
+  `pane.command_ended` (it carries the command's text) only under a
+  `pane.wait_command` grant for that pane. Checked per event, so a revoke
+  takes effect at once.
 - **Manifest `subscribes:` is locked after first install.** Hot reload
   fails handshake if the new manifest adds a filter that the user
   hasn't allowed via `shux plugin grant <name> <filter> --subscribe`.
