@@ -60,11 +60,19 @@ pub struct Screen {
     pub editing_filter: bool,
     /// The preview, full width, below 100 columns.
     pub preview_open: bool,
-    undo: Vec<(String, String, String)>,
+    undo: Vec<Dismissed>,
     /// A short message in the footer, until the next key.
     pub flash: Option<String>,
     /// First list line shown; kept by the drawing.
     pub scroll: usize,
+}
+
+/// A dismissal `u` can take back.
+#[derive(Debug)]
+struct Dismissed {
+    instance: String,
+    label: String,
+    row: Row,
 }
 
 /// A row on the list, with its daemon.
@@ -336,22 +344,26 @@ impl Screen {
             }
             KeyCode::Char('d') => {
                 if let Some(e) = self.selected() {
-                    let (instance, key, label) = (
-                        e.daemon.instance.clone(),
-                        e.row.key.clone(),
-                        e.daemon.label.clone(),
-                    );
+                    let gone = Dismissed {
+                        instance: e.daemon.instance.clone(),
+                        label: e.daemon.label.clone(),
+                        row: e.row.clone(),
+                    };
+                    let (instance, key) = (gone.instance.clone(), gone.row.key.clone());
                     self.hide(&instance, &key);
-                    self.undo.push((instance.clone(), key.clone(), label));
+                    self.undo.push(gone);
                     return Effect::Dismiss { instance, key };
                 }
             }
             KeyCode::Char('u') => match self.undo.pop() {
-                Some((instance, key, _)) if self.daemons.iter().any(|d| d.instance == instance) => {
-                    return Effect::Restore { instance, key };
+                Some(u) if self.daemons.iter().any(|d| d.instance == u.instance) => {
+                    return Effect::Restore {
+                        instance: u.instance,
+                        key: u.row.key,
+                    };
                 }
-                Some((_, _, label)) => {
-                    let label = super::words::clean(&label);
+                Some(u) => {
+                    let label = super::words::clean(&u.label);
                     self.flash = Some(format!(
                         "{label} has restarted since; its dismissals are gone"
                     ));
@@ -369,6 +381,21 @@ impl Screen {
             _ => {}
         }
         Effect::None
+    }
+
+    /// The daemon did not take the dismissal of `key`: its row comes back
+    /// and there is nothing to undo for it.
+    pub fn not_dismissed(&mut self, key: &str, why: String) {
+        if let Some(i) = self.undo.iter().rposition(|u| u.row.key == key) {
+            let u = self.undo.remove(i);
+            if let Some(d) = self.daemons.iter_mut().find(|d| d.instance == u.instance)
+                && !d.rows.iter().any(|r| r.key == key)
+            {
+                d.rows.push(u.row);
+            }
+            self.reselect();
+        }
+        self.flash = Some(why);
     }
 
     /// Takes a dismissed row off the list before its daemon says so.
@@ -638,6 +665,21 @@ mod tests {
             s.key(press(KeyCode::Enter), 5, false),
             Effect::Go { .. }
         ));
+    }
+
+    #[test]
+    fn a_dismissal_the_daemon_refused_brings_the_row_back_with_nothing_to_undo() {
+        let mut s = two_daemons();
+        s.key(press(KeyCode::Char('d')), 5, false);
+        assert!(!keys(&s).contains(&"n-old".to_string()));
+        s.not_dismissed("n-old", "Not dismissed: hub is not answering".into());
+        assert!(keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
+        assert_eq!(
+            s.flash.as_deref(),
+            Some("Not dismissed: hub is not answering")
+        );
+        assert_eq!(s.key(press(KeyCode::Char('u')), 5, false), Effect::None);
+        assert_eq!(s.flash.as_deref(), Some("Nothing to undo"));
     }
 
     #[test]

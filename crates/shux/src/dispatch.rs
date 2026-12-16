@@ -143,7 +143,7 @@ pub(crate) async fn run_attach(
 /// shell then sees the real cause: `bash` aborts a script whose child died of
 /// SIGINT, but not one whose child exited 130. The client has already restored
 /// the default action.
-fn die_by_signal(signo: i32) -> ! {
+pub(crate) fn die_by_signal(signo: i32) -> ! {
     use nix::sys::signal::{Signal, raise};
     if let Ok(sig) = Signal::try_from(signo) {
         let _ = raise(sig);

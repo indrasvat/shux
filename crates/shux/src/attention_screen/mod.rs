@@ -41,7 +41,11 @@ pub struct Ui {
     feed: Feed,
     updates: mpsc::UnboundedReceiver<Update>,
     preview: Preview,
+    /// The last preview asked for; the first asked for this selection; the
+    /// last shown. A refresh answered late still shows, an older one never.
     req: u64,
+    since: u64,
+    shown: u64,
     preview_for: Option<(String, String)>,
     hits: Hits,
     last_click: Option<(usize, Instant)>,
@@ -67,6 +71,8 @@ impl Ui {
             updates,
             preview: Preview::None,
             req: 0,
+            since: 0,
+            shown: 0,
             preview_for: None,
             hits: Vec::new(),
             last_click: None,
@@ -211,7 +217,8 @@ impl Ui {
             } => self.screen.listing(&instance, rows, counts),
             Update::Silent { instance } => self.screen.silent(&instance),
             Update::Refused { instance, why } => self.screen.refused(&instance, why),
-            Update::Preview { req, result } if req == self.req => {
+            Update::Preview { req, result } if req >= self.since && req > self.shown => {
+                self.shown = req;
                 self.preview = match result {
                     Ok(frame) => Preview::Ready(frame),
                     Err(why) => Preview::Failed(why),
@@ -219,7 +226,14 @@ impl Ui {
             }
             Update::Preview { .. } => {}
             Update::Flash(msg) => self.flash(msg),
+            Update::NotDismissed { key, why } => self.screen.not_dismissed(&key, why),
         }
+    }
+
+    /// Closes the screen's reading; dismissals and undos already made are
+    /// still sent.
+    pub async fn finish(self) {
+        self.feed.finish().await;
     }
 
     /// The selected row's daemon and pane, while its preview is on screen.
@@ -240,6 +254,7 @@ impl Ui {
         }
         self.preview_for = now;
         self.req += 1;
+        self.since = self.req;
         self.preview = Preview::None;
         if let Some((instance, pane)) = self.preview_target() {
             self.preview = Preview::Loading;
@@ -284,15 +299,16 @@ pub async fn focus(daemon: &Daemon, row: &Row) -> Result<(), String> {
         }
         Err(feed::Lost::Silent(why)) => return Err(format!("{label} is not answering: {why}")),
     }
+    // The pane first: a pane that has gone must leave the window as it was.
     let within = Duration::from_secs(2);
-    let params = serde_json::json!({ "id": row.window_id });
-    feed::call(&mut s, "window.focus", params, within)
-        .await
-        .map_err(|why| feed::gone_or(&why))?;
-    let params = serde_json::json!({ "pane_id": row.pane_id });
-    feed::call(&mut s, "pane.focus", params, within)
-        .await
-        .map_err(|why| feed::gone_or(&why))?;
+    for (method, params) in [
+        ("pane.focus", serde_json::json!({ "pane_id": row.pane_id })),
+        ("window.focus", serde_json::json!({ "id": row.window_id })),
+    ] {
+        feed::call(&mut s, method, params, within)
+            .await
+            .map_err(|why| feed::gone_or(&why))?;
+    }
     Ok(())
 }
 
@@ -311,5 +327,30 @@ mod tests {
         }
         assert!(admits(&key(KeyCode::Char('q')), (12, 4)));
         assert!(admits(&key(KeyCode::Esc), (12, 4)));
+    }
+
+    #[tokio::test]
+    async fn a_preview_answered_after_the_next_refresh_still_shows() {
+        let config = shux_core::config::ConfigHandle::load_or_default(std::path::Path::new(
+            "/nonexistent/shux.toml",
+        ));
+        let mut ui = Ui::open(Vec::new(), config);
+        // Asked for this selection (1), then refreshed (2) before 1 answered.
+        (ui.req, ui.since) = (2, 1);
+        let late = Update::Preview {
+            req: 1,
+            result: Err("first".into()),
+        };
+        ui.update(late);
+        assert!(matches!(&ui.preview, Preview::Failed(w) if w == "first"));
+        ui.update(Update::Preview {
+            req: 2,
+            result: Err("second".into()),
+        });
+        ui.update(Update::Preview {
+            req: 1,
+            result: Err("stale".into()),
+        });
+        assert!(matches!(&ui.preview, Preview::Failed(w) if w == "second"));
     }
 }

@@ -66,12 +66,27 @@ pub async fn run(format: OutputFormat) -> anyhow::Result<()> {
     let _stop_reload = stop_reload.drop_guard();
 
     let mut ui = Ui::open(found, live);
+    // Installed before the terminal changes, so a kill always restores it.
+    let mut signals = shux_ui::terminal::ShutdownSignals::install()?;
+    shux_ui::terminal::install_panic_hook();
     let mut guard = shux_ui::terminal::TerminalGuard::enter()?;
     let (tx, mut keys) = tokio::sync::mpsc::channel::<(Event, Option<u64>)>(64);
     std::thread::spawn(move || read_keys(tx));
     let mut out = tokio::io::stdout();
     let after = loop {
-        match ui.run(&mut keys, &mut out).await {
+        let exit = tokio::select! {
+            exit = ui.run(&mut keys, &mut out) => Ok(exit),
+            signo = signals.recv() => Err(signo),
+        };
+        let exit = match exit {
+            Ok(exit) => exit,
+            Err(signo) => {
+                guard.leave_bounded(Duration::from_millis(500));
+                drop(signals);
+                crate::dispatch::die_by_signal(signo);
+            }
+        };
+        match exit {
             Exit::Closed => break None,
             Exit::Go { daemon, row } => {
                 ui.flash(format!(
@@ -86,8 +101,10 @@ pub async fn run(format: OutputFormat) -> anyhow::Result<()> {
             }
         }
     };
+    ui.finish().await;
     drop(keys);
     guard.leave()?;
+    drop(signals);
     match after {
         None => Ok(()),
         Some(After::Say(what)) => {
@@ -132,20 +149,24 @@ fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>)>) {
     }
 }
 
-fn same_socket(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
+/// Whether `daemon` serves pane `id`: pane ids are unique across daemons,
+/// so this names the daemon this pane is in, whatever its socket is called.
+async fn holds_pane(daemon: &Daemon, id: &str) -> bool {
+    let Ok(mut s) = feed::connect(&daemon.socket).await else {
+        return false;
+    };
+    let params = serde_json::json!({ "pane_id": id });
+    feed::call(&mut s, "pane.status", params, Duration::from_secs(2))
+        .await
+        .is_ok()
 }
 
 /// Inside a shux pane no client can be moved: its own daemon focuses the
 /// pane, another daemon's is named. Outside shux this terminal attaches.
 async fn go(daemon: &Daemon, row: &Row) -> Result<After, String> {
     let place = words::location(&daemon.label, row);
-    if std::env::var_os("SHUX").is_some() {
-        let own = crate::daemon::socket_path().map_err(|e| e.to_string())?;
-        if !same_socket(&own, &daemon.socket) {
+    if let Some(me) = std::env::var_os("SHUX_PANE_ID") {
+        if !holds_pane(daemon, &me.to_string_lossy()).await {
             let (args, env) = reach(&daemon.socket, &daemon.runtime_dir);
             let mut line = match env {
                 Some(("TMPDIR", v)) => {
@@ -160,7 +181,7 @@ async fn go(daemon: &Daemon, row: &Row) -> Result<After, String> {
                 line.push_str(&word(&a));
             }
             line.push_str(" session attach ");
-            line.push_str(&word(words::clean(&row.session).as_ref()));
+            line.push_str(&word(row.session_id.as_ref()));
             return Ok(After::Say(format!(
                 "{place} is in another daemon. Open it with Prefix a, or outside shux run:\n  {line}"
             )));
@@ -175,7 +196,7 @@ async fn go(daemon: &Daemon, row: &Row) -> Result<After, String> {
     Ok(After::Attach {
         socket: daemon.socket.clone(),
         runtime_dir: daemon.runtime_dir.clone(),
-        session: row.session.clone(),
+        session: row.session_id.clone(),
     })
 }
 

@@ -29,9 +29,9 @@ impl AttentionHost for Host {
             if let Some(why) = unread {
                 ui.flash(format!("cannot read the daemon registry: {why}"));
             }
-            loop {
+            let outcome = loop {
                 let (daemon, row) = match ui.run(keys, &mut out).await {
-                    Exit::Closed => return Outcome::Close,
+                    Exit::Closed => break Outcome::Close,
                     Exit::Go { daemon, row } => (daemon, row),
                 };
                 ui.flash(format!(
@@ -46,13 +46,20 @@ impl AttentionHost for Host {
                 let attach =
                     crate::daemon::attach_socket_path_in(&daemon.runtime_dir, &daemon.socket);
                 if attach == here.attach_socket && row.session_id == here.session_id {
-                    return Outcome::Close;
+                    break Outcome::Close;
                 }
-                match connect.to(&attach, &row.session).await {
-                    Ok(next) => return Outcome::Switch(Box::new(next)),
+                // By id: a name may have changed, and an unknown id is never
+                // created.
+                match connect.to(&attach, &row.session_id).await {
+                    Ok(next) => break Outcome::Switch(Box::new(next)),
                     Err(why) => ui.flash(format!("Stayed here: {why}")),
                 }
-            }
+            };
+            ui.finish().await;
+            // Keys pressed while it was going were meant for this screen,
+            // never for the pane it lands in.
+            while keys.try_recv().is_ok() {}
+            outcome
         })
     }
 }

@@ -334,15 +334,39 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
             )
         } else {
             let n = screen.daemons.len();
-            let small = if n == 0 {
-                "No shux daemon is running.".to_string()
-            } else {
-                format!(
-                    "Nothing is waiting on you across {n} daemon{}.",
-                    if n == 1 { "" } else { "s" }
+            let live = screen
+                .daemons
+                .iter()
+                .filter(|d| d.reach == Reach::Live)
+                .count();
+            let silent = screen
+                .daemons
+                .iter()
+                .filter(|d| d.reach == Reach::Silent)
+                .count();
+            let s = |k: usize| if k == 1 { "" } else { "s" };
+            if silent > 0 {
+                (
+                    "Nothing listed".into(),
+                    format!(
+                        "{silent} of {n} daemon{} not answering: what waits there is unknown.",
+                        s(n)
+                    ),
+                    t.status_attention,
                 )
-            };
-            ("All clear".into(), small, t.status_ok)
+            } else if n == 0 {
+                (
+                    "All clear".into(),
+                    "No shux daemon is running.".into(),
+                    t.status_ok,
+                )
+            } else {
+                (
+                    "All clear".into(),
+                    format!("Nothing is waiting on you across {live} daemon{}.", s(live)),
+                    t.status_ok,
+                )
+            }
         };
         let mid = top + (bottom - top) / 2;
         let big = clip(&big, w - 2);
@@ -867,5 +891,29 @@ mod tests {
         vt.process(&cv.to_ansi(false));
         let at = vt.grid().visible_row(0).get(usize::from(end)).map(|c| c.ch);
         assert_eq!(at, Some('|'), "{:?}", vt.capture_text(None));
+    }
+
+    #[test]
+    fn a_daemon_that_never_answered_is_not_all_clear() {
+        let silent = super::super::screen::Daemon {
+            instance: "i1".into(),
+            label: "api".into(),
+            socket: "/tmp/api.sock".into(),
+            runtime_dir: "/tmp".into(),
+            counts: Default::default(),
+            reach: Reach::Silent,
+            rows: Vec::new(),
+        };
+        let view = View {
+            theme: &Theme::DEFAULT,
+            preview: &Preview::None,
+            now_ms: 0,
+        };
+        let (cv, _, _) = draw(&Screen::new(vec![silent]), &view, 120, 34);
+        let mut vt = shux_vt::VirtualTerminal::new(34, 120);
+        vt.process(&cv.to_ansi(false));
+        let text = vt.capture_text(None);
+        assert!(!text.contains("All clear"), "{text}");
+        assert!(text.contains("1 of 1 daemon not answering"), "{text}");
     }
 }

@@ -439,6 +439,78 @@ fn going_to_a_pane_that_has_gone_says_so() {
     assert_eq!(went, Err("That pane has gone away".to_string()));
 }
 
+/// Enter on a pane that closed while its window lives on leaves the window
+/// the person was in.
+#[test]
+fn going_to_a_closed_pane_keeps_the_window_you_were_in() {
+    use shux::attention_screen::{focus, screen, words};
+    let mut a = Env::new(80, 24);
+    a.pane_running("ask", ASKING);
+    a.ok(&["pane", "split", "-s", "ask", "-w", "1"]);
+    a.ok(&["window", "create", "-s", "ask", "-n", "other"]);
+    let listed = shux_testkit::wait_for("the row", || {
+        let v = rpc(&a, "attention.list", "{}");
+        (v["rows"].as_array().map_or(0, Vec::len) == 1).then_some(v)
+    });
+    let row: words::Row = serde_json::from_value(listed["rows"][0].clone()).expect("row");
+    let daemon = screen::Daemon {
+        instance: listed["instance"].as_str().expect("instance").to_owned(),
+        label: "a".into(),
+        socket: a.path("runtime/shux/shux.sock"),
+        runtime_dir: a.path("runtime/shux"),
+        counts: Default::default(),
+        reach: screen::Reach::Live,
+        rows: Vec::new(),
+    };
+    a.ok(&["pane", "kill", "-s", "ask", "-p", &row.pane_id]);
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let went = rt.block_on(focus(&daemon, &row));
+    assert_eq!(went, Err("That pane has gone away".to_string()));
+    let windows: serde_json::Value =
+        serde_json::from_str(&a.ok(&["--format", "json", "window", "list", "-s", "ask"]))
+            .expect("window list");
+    let active: Vec<_> = windows
+        .as_array()
+        .expect("windows")
+        .iter()
+        .filter(|w| w["is_active"] == true)
+        .map(|w| w["title"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(active, ["other"]);
+}
+
+/// `shux attention` running in a pane of `env`'s daemon; its pid is written
+/// to `screen.pid` before it starts.
+fn screen_in(env: &mut Env) -> String {
+    let script = format!(
+        "unset SHUX SHUX_SOCKET SHUX_PANE_ID\necho $$ > '{}'\nexec '{}' attention",
+        env.path("screen.pid").display(),
+        env!("CARGO_BIN_EXE_shux"),
+    );
+    let pane = env.pane_running("screen", &script);
+    env.wait_for("screen", &pane, "need you");
+    pane
+}
+
+/// Killed, the standalone screen still gives the terminal back.
+#[test]
+fn a_killed_screen_gives_the_terminal_back() {
+    let mut a = Env::new(100, 30);
+    a.pane_running("ask", ASKING);
+    let pane = screen_in(&mut a);
+    let pid: i32 = std::fs::read_to_string(a.path("screen.pid"))
+        .expect("pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    // SAFETY: kill(2) on a pid this test started.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    a.ok(&["pane", "wait-exit", &pane, "--timeout", "30s"]);
+    let glance = rpc(&a, "pane.glance", &format!(r#"{{"pane_id":"{pane}"}}"#));
+    assert_eq!(glance["alt_screen"], false, "{glance}");
+}
+
 /// The screen redraws in a theme edited while it is open.
 #[test]
 fn the_screen_follows_a_theme_edit_while_open() {

@@ -496,30 +496,34 @@ pub fn need_everywhere() -> u32 {
     NEED_EVERYWHERE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The live daemons' need, summed; 0 (this daemon only) when unreadable.
+fn need_in<E>(read: &Result<Vec<Scanned>, E>) -> u32 {
+    read.as_ref().map_or(0, |found| {
+        found
+            .iter()
+            .filter_map(|s| match s {
+                Scanned::Live(entry) => Some(entry.counts.need),
+                _ => None,
+            })
+            .sum()
+    })
+}
+
 fn read_need_forever() {
     let mut failing = false;
     loop {
         let read = default_dir()
             .and_then(|dir| Registry::open(&dir))
             .and_then(|registry| registry.scan());
-        match read {
-            Ok(found) => {
-                failing = false;
-                let need = found
-                    .iter()
-                    .filter_map(|s| match s {
-                        Scanned::Live(entry) => Some(entry.counts.need),
-                        _ => None,
-                    })
-                    .sum();
-                NEED_EVERYWHERE.store(need, std::sync::atomic::Ordering::Relaxed);
-            }
+        match &read {
+            Ok(_) => failing = false,
             Err(e) if !failing => {
                 failing = true;
                 tracing::warn!(error = %e, "daemon registry unreadable; the status bar counts this daemon only");
             }
             Err(_) => {}
         }
+        NEED_EVERYWHERE.store(need_in(&read), std::sync::atomic::Ordering::Relaxed);
         #[expect(
             clippy::disallowed_methods,
             reason = "a poll period, not a wait for a condition"
@@ -591,6 +595,18 @@ mod tests {
                 done: 0,
             },
         }
+    }
+
+    #[test]
+    fn an_unreadable_registry_leaves_no_count_from_before() {
+        let s = Path::new("/tmp/a.sock");
+        let found = Ok::<_, String>(vec![
+            Scanned::Live(entry("a", s)),
+            Scanned::Gone(entry("b", s)),
+            Scanned::Live(entry("c", s)),
+        ]);
+        assert_eq!(need_in(&found), 4);
+        assert_eq!(need_in(&Err::<Vec<Scanned>, _>("unreadable")), 0);
     }
 
     // flock belongs to an open file: the scan's own open of a lock this

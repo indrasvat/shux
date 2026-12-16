@@ -179,7 +179,8 @@ first. Each row says in plain words what happened and what to do.
   `shux attention` outside shux the terminal attaches; inside a shux pane it focuses a
   pane of its own daemon and prints the attach command for another's.
 - **Dismiss** hides one episode in the owning daemon (`attention.dismiss`, undone by
-  `attention.restore`); the pane's next episode shows again.
+  `attention.restore`); the pane's next episode shows again. A dismissal the daemon
+  refuses puts the row back. Closing waits up to 3 s for dismissals still in flight.
 - **Status bar:** `◆ N waiting` counts panes blocked on you in this session; a
   writable attach adds the rest of your daemons: `◆ 3 waiting (1 here)`, or
   `◆ 2 waiting elsewhere`.

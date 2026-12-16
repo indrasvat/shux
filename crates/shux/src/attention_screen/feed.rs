@@ -45,6 +45,11 @@ pub enum Update {
         result: Result<Box<FrameEnvelope>, String>,
     },
     Flash(String),
+    /// The daemon did not take a dismissal: the row comes back.
+    NotDismissed {
+        key: String,
+        why: String,
+    },
 }
 
 #[derive(Debug)]
@@ -122,9 +127,14 @@ pub async fn call(
 /// The tasks that keep the screen's daemons current.
 pub struct Feed {
     tx: mpsc::UnboundedSender<Update>,
-    asks: HashMap<String, mpsc::UnboundedSender<Ask>>,
+    /// Per daemon: where its asks go, and what stops its watch.
+    daemons: HashMap<String, (mpsc::UnboundedSender<Ask>, CancellationToken)>,
+    answering: Vec<tokio::task::JoinHandle<()>>,
     cancel: CancellationToken,
 }
+
+/// How long closing the screen waits for dismissals and undos already made.
+const FINISH: Duration = Duration::from_secs(3);
 
 impl Feed {
     pub fn start(tx: mpsc::UnboundedSender<Update>) -> Self {
@@ -132,36 +142,56 @@ impl Feed {
         tokio::spawn(registry_loop(tx.clone(), cancel.clone()));
         Self {
             tx,
-            asks: HashMap::new(),
+            daemons: HashMap::new(),
+            answering: Vec::new(),
             cancel,
         }
     }
 
     /// Starts reading each daemon not yet read; stops reading those gone.
     pub fn follow(&mut self, daemons: &[Daemon]) {
-        self.asks
-            .retain(|instance, _| daemons.iter().any(|d| &d.instance == instance));
+        self.daemons.retain(|instance, (_, watching)| {
+            let kept = daemons.iter().any(|d| &d.instance == instance);
+            if !kept {
+                watching.cancel();
+            }
+            kept
+        });
+        self.answering.retain(|h| !h.is_finished());
         for d in daemons {
-            if matches!(d.reach, Reach::Refused(_)) || self.asks.contains_key(&d.instance) {
+            if matches!(d.reach, Reach::Refused(_)) || self.daemons.contains_key(&d.instance) {
                 continue;
             }
             let (ask_tx, ask_rx) = mpsc::unbounded_channel();
-            self.asks.insert(d.instance.clone(), ask_tx);
-            let gone = self.cancel.child_token();
+            let watching = self.cancel.child_token();
+            self.daemons
+                .insert(d.instance.clone(), (ask_tx, watching.clone()));
             tokio::spawn(watch(
                 d.instance.clone(),
                 d.socket.clone(),
                 self.tx.clone(),
-                gone.clone(),
+                watching,
             ));
-            tokio::spawn(answer(d.socket.clone(), ask_rx, self.tx.clone(), gone));
+            self.answering.push(tokio::spawn(answer(
+                d.socket.clone(),
+                ask_rx,
+                self.tx.clone(),
+            )));
         }
     }
 
     pub fn ask(&self, instance: &str, ask: Ask) {
-        if let Some(tx) = self.asks.get(instance) {
+        if let Some((tx, _)) = self.daemons.get(instance) {
             let _ = tx.send(ask);
         }
+    }
+
+    /// Stops reading, and waits (within `FINISH`) for the asks already made.
+    pub async fn finish(mut self) {
+        self.cancel.cancel();
+        self.daemons.clear();
+        let answering = std::mem::take(&mut self.answering);
+        let _ = tokio::time::timeout(FINISH, futures::future::join_all(answering)).await;
     }
 }
 
@@ -323,21 +353,18 @@ async fn list(
 
 /// Dismissals, restores and previews for one daemon, one at a time, on a
 /// connection of their own.
+/// Ends once its asks stop: what was queued is still sent.
 async fn answer(
     socket: PathBuf,
     mut asks: mpsc::UnboundedReceiver<Ask>,
     tx: mpsc::UnboundedSender<Update>,
-    cancel: CancellationToken,
 ) {
     let mut stream: Option<UnixStream> = None;
-    loop {
-        let ask = tokio::select! {
-            () = cancel.cancelled() => return,
-            ask = asks.recv() => match ask {
-                Some(a) => a,
-                None => return,
-            },
-        };
+    while let Some(ask) = asks.recv().await {
+        // Closed: nobody is left to see a preview.
+        if matches!(ask, Ask::Glance { .. }) && asks.is_closed() {
+            continue;
+        }
         // Only the newest preview matters: older ones queued behind it go.
         let ask = match ask {
             Ask::Glance { .. } => {
@@ -404,10 +431,13 @@ async fn serve(
                 })
                 .map_err(|why| gone_or(&why)),
         },
-        Ask::Dismiss { .. } => match result {
+        Ask::Dismiss { key } => match result {
             Ok(v) if v["dismissed"] == true => return,
             Ok(_) => Update::Flash("That one had already ended".into()),
-            Err(why) => Update::Flash(format!("Not dismissed: {}", gone_or(&why))),
+            Err(why) => Update::NotDismissed {
+                key: key.clone(),
+                why: format!("Not dismissed: {}", gone_or(&why)),
+            },
         },
         Ask::Restore { .. } => match result {
             Ok(v) if v["restored"] == true => return,
