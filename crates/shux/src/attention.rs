@@ -81,8 +81,11 @@ pub(crate) struct Condition {
     pub pane: PaneId,
     pub incarnation: u64,
     pub group: Group,
+    /// Within its group, a pane shows only its lowest-ranked condition; the
+    /// others keep their episodes meanwhile.
+    pub rank: u8,
     /// What makes it the same episode while present: a failed command's
-    /// start stamp, or a constant for a state that lasts.
+    /// start stamp, a record's last report in any other state.
     pub fingerprint: u64,
     /// A writable client is looking at the pane.
     pub focused: bool,
@@ -101,37 +104,45 @@ struct Episode {
 
 #[derive(Debug, Default)]
 pub(crate) struct Board {
-    episodes: HashMap<(PaneId, Group), Episode>,
+    episodes: HashMap<(PaneId, Group, u8), Episode>,
     dismissed: HashSet<String>,
-    /// Every current episode's key, shown or not.
-    current: HashSet<String>,
-    rows: Vec<Row>,
+    /// The rows the conditions call for, before dismissals.
+    shown: Vec<Row>,
+    /// The rows as last reported changed.
+    published: Vec<Row>,
     next_episode: u64,
 }
 
 impl Board {
     /// Take the conditions as they stand at `now`; true when the rows changed.
     pub(crate) fn apply(&mut self, conditions: Vec<Condition>, now: u64) -> bool {
+        let mut top: HashMap<(PaneId, Group), u8> = HashMap::new();
+        for c in &conditions {
+            let rank = top.entry((c.pane, c.group)).or_insert(c.rank);
+            *rank = (*rank).min(c.rank);
+        }
         let mut present = HashSet::new();
-        let mut rows = Vec::new();
         let mut current = HashSet::new();
+        let mut rows = Vec::new();
         for c in conditions {
-            present.insert((c.pane, c.group));
-            let ep = self.episodes.entry((c.pane, c.group)).or_insert(Episode {
-                id: 0,
+            let slot = (c.pane, c.group, c.rank);
+            present.insert(slot);
+            let fresh = Episode {
+                id: self.next_episode + 1,
                 since: now,
                 fingerprint: c.fingerprint,
                 incarnation: c.incarnation,
                 seen: false,
-            });
-            if ep.id == 0 || ep.fingerprint != c.fingerprint || ep.incarnation != c.incarnation {
+            };
+            let ep = self.episodes.entry(slot).or_insert(fresh);
+            if ep.id == fresh.id
+                || ep.fingerprint != c.fingerprint
+                || ep.incarnation != c.incarnation
+            {
                 self.next_episode += 1;
                 *ep = Episode {
                     id: self.next_episode,
-                    since: now,
-                    fingerprint: c.fingerprint,
-                    incarnation: c.incarnation,
-                    seen: false,
+                    ..fresh
                 };
             }
             // A finish seen once stays seen for the episode.
@@ -144,7 +155,10 @@ impl Board {
                 ep.id
             );
             current.insert(key.clone());
-            if ep.seen || self.dismissed.contains(&key) {
+            let troubled = |g| top.contains_key(&(c.pane, g));
+            let behind = top[&(c.pane, c.group)] < c.rank
+                || (c.group == Group::Done && (troubled(Group::Need) || troubled(Group::Fail)));
+            if ep.seen || behind {
                 continue;
             }
             rows.push(Row {
@@ -157,7 +171,6 @@ impl Board {
         }
         self.episodes.retain(|k, _| present.contains(k));
         self.dismissed.retain(|k| current.contains(k));
-        self.current = current;
         rows.sort_by(|a, b| {
             let queue = match a.group {
                 // The longest waiting first.
@@ -171,18 +184,26 @@ impl Board {
                 .then(a.place.window_index.cmp(&b.place.window_index))
                 .then(a.place.pane_index.cmp(&b.place.pane_index))
         });
-        let changed = rows != self.rows;
-        self.rows = rows;
+        self.shown = rows;
+        let rows = self.rows();
+        let changed = rows != self.published;
+        self.published = rows;
         changed
     }
 
-    pub(crate) fn rows(&self) -> &[Row] {
-        &self.rows
+    fn listed(&self) -> impl Iterator<Item = &Row> {
+        self.shown
+            .iter()
+            .filter(|r| !self.dismissed.contains(&r.key))
+    }
+
+    pub(crate) fn rows(&self) -> Vec<Row> {
+        self.listed().cloned().collect()
     }
 
     pub(crate) fn counts(&self) -> Counts {
         let mut c = Counts::default();
-        for r in &self.rows {
+        for r in self.listed() {
             match r.group {
                 Group::Need => c.need += 1,
                 Group::Fail => c.fail += 1,
@@ -192,9 +213,9 @@ impl Board {
         c
     }
 
-    /// Hide the episode `key` names; false when no current episode has it.
+    /// Hide the row `key` names; false when no row has it now.
     pub(crate) fn dismiss(&mut self, key: &str) -> bool {
-        self.current.contains(key) && self.dismissed.insert(key.to_owned())
+        self.shown.iter().any(|r| r.key == key) && self.dismissed.insert(key.to_owned())
     }
 
     /// Lift a dismissal; an episode that has ended has none to lift.
@@ -256,7 +277,15 @@ pub(crate) fn conditions(
                     && session.active_window == *wid
                     && window.active_pane == *pid;
                 let incarnation = io.incarnations.get(pid).copied().unwrap_or(0);
-                pane_conditions(*pid, pane, io, incarnation, focused, place, &mut out);
+                pane_conditions(
+                    *pid,
+                    pane,
+                    io.vts.get(pid),
+                    incarnation,
+                    focused,
+                    place,
+                    &mut out,
+                );
             }
         }
     }
@@ -266,24 +295,24 @@ pub(crate) fn conditions(
 fn pane_conditions(
     pid: PaneId,
     pane: &shux_core::model::Pane,
-    io: &PaneIoState,
+    vt: Option<&shux_vt::VirtualTerminal>,
     incarnation: u64,
     focused: bool,
     place: Place,
     out: &mut Vec<Condition>,
 ) {
-    let vt = io.vts.get(&pid);
     let records = vt
         .and_then(|vt| vt.program_status_records())
         .map(|r| r.records)
         .unwrap_or_default();
     let first = |state: State| records.iter().find(|r| r.state == state);
     let words = |r: &shux_program_status::RecordView| r.msg.clone().or_else(|| r.title.clone());
-    let mut push = |group, fingerprint, detail| {
+    let mut push = |group, rank, fingerprint, detail| {
         out.push(Condition {
             pane: pid,
             incarnation,
             group,
+            rank,
             fingerprint,
             focused,
             detail,
@@ -292,83 +321,68 @@ fn pane_conditions(
     };
     let exited = pane.exit_status.is_some();
     if let Some(r) = first(State::Blocked).filter(|_| !exited) {
-        push(
-            Group::Need,
-            0,
-            Detail {
-                kind: r.kind.map(|k| k.as_str().to_owned()),
-                app: r.app.clone(),
-                text: words(r),
-                ..Detail::default()
-            },
-        );
+        let detail = Detail {
+            kind: r.kind.map(|k| k.as_str().to_owned()),
+            app: r.app.clone(),
+            text: words(r),
+            ..Detail::default()
+        };
+        push(Group::Need, 0, episode_of(r, State::Blocked), detail);
     }
-    let program_failed = exited && (pane.exit_status != Some(0) || pane.exit_signal.is_some());
-    let fail = if program_failed {
-        Some((
-            2 << 60,
-            Detail {
-                kind: Some("program".into()),
-                app: first(State::Error).and_then(|r| r.app.clone()),
-                command: Some(pane.command.join(" ")),
-                exit_code: pane.exit_status,
-                signal: pane.exit_signal,
-                ..Detail::default()
-            },
-        ))
-    } else if let Some(r) = first(State::Error).filter(|_| !exited) {
-        Some((
-            1 << 60,
-            Detail {
-                kind: Some("agent".into()),
-                app: r.app.clone(),
-                text: words(r),
-                ..Detail::default()
-            },
-        ))
-    } else {
-        vt.filter(|_| !exited)
-            .and_then(last_command)
-            .filter(|(c, _)| failed(c.exit_code))
-            .map(|(c, command)| {
-                (
-                    c.started,
-                    Detail {
-                        kind: Some("command".into()),
-                        command,
-                        exit_code: c.exit_code,
-                        ..Detail::default()
-                    },
-                )
-            })
-    };
-    let failing = fail.is_some();
-    if let Some((fingerprint, detail)) = fail {
-        push(Group::Fail, fingerprint, detail);
+    if exited && (pane.exit_status != Some(0) || pane.exit_signal.is_some()) {
+        let detail = Detail {
+            kind: Some("program".into()),
+            app: first(State::Error).and_then(|r| r.app.clone()),
+            command: Some(pane.command.join(" ")),
+            exit_code: pane.exit_status.filter(|_| pane.exit_signal.is_none()),
+            signal: pane.exit_signal,
+            ..Detail::default()
+        };
+        push(Group::Fail, 0, 0, detail);
     }
-    let needs = first(State::Blocked).is_some() && !exited;
-    if let Some(r) = first(State::Done).filter(|_| !needs && !failing) {
-        push(
-            Group::Done,
-            0,
-            Detail {
-                app: r.app.clone(),
-                text: words(r),
-                ..Detail::default()
-            },
-        );
+    if let Some(r) = first(State::Error).filter(|_| !exited) {
+        let detail = Detail {
+            kind: Some("agent".into()),
+            app: r.app.clone(),
+            text: words(r),
+            ..Detail::default()
+        };
+        push(Group::Fail, 1, episode_of(r, State::Error), detail);
+    }
+    if let Some(c) = vt.filter(|_| !exited).and_then(|vt| vt.last_command())
+        && failed(c.exit_code)
+    {
+        let detail = Detail {
+            kind: Some("command".into()),
+            command: vt
+                .and_then(|vt| vt.command_text(c.started))
+                .map(str::to_owned),
+            exit_code: c.exit_code,
+            ..Detail::default()
+        };
+        push(Group::Fail, 2, c.started, detail);
+    }
+    if let Some(r) = first(State::Done) {
+        let detail = Detail {
+            app: r.app.clone(),
+            text: words(r),
+            ..Detail::default()
+        };
+        push(Group::Done, 0, episode_of(r, State::Done), detail);
     }
 }
 
-/// The last command that ended in the terminal, with its text.
-fn last_command(vt: &shux_vt::VirtualTerminal) -> Option<(shux_vt::CommandRecord, Option<String>)> {
-    let mut floor = 0;
-    let mut last = None;
-    while let shux_vt::CommandLookup::Found(c) = vt.command_after(floor) {
-        floor = c.started;
-        last = Some(c);
-    }
-    last.map(|c| (c, vt.command_text(c.started).map(str::to_owned)))
+/// A record in `state` stays one episode until it reports another state.
+fn episode_of(r: &shux_program_status::RecordView, state: State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let left = State::ALL
+        .iter()
+        .filter(|s| **s != state)
+        .map(|s| r.last_reported(*s))
+        .max();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&r.id, left).hash(&mut h);
+    h.finish()
 }
 
 /// The daemon's attention board, shared by its task and its RPCs.
@@ -385,7 +399,7 @@ impl Attention {
 
     pub(crate) fn snapshot(&self) -> (Vec<Row>, Counts) {
         let b = self.board();
-        (b.rows().to_vec(), b.counts())
+        (b.rows(), b.counts())
     }
 
     pub(crate) fn dismiss(&self, key: &str) -> bool {
@@ -401,7 +415,7 @@ impl Attention {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -451,13 +465,15 @@ pub fn spawn(
                     fail: counts.fail,
                     done: counts.done,
                 });
-                tokio::task::spawn_blocking(move || crate::registry::set_counts(counts));
+                crate::registry::set_counts(counts);
             }
             tokio::select! {
                 () = cancel.cancelled() => break,
                 () = task.wake.notified() => {}
                 ev = sub.recv() => if ev.is_none() { break },
             }
+            // One look covers every event already waiting.
+            while sub.try_recv().is_some() {}
         }
     });
     attention
@@ -472,6 +488,7 @@ mod tests {
             pane,
             incarnation: 1,
             group,
+            rank: 0,
             fingerprint,
             focused,
             detail: Detail::default(),
@@ -491,6 +508,93 @@ mod tests {
 
     fn keys(b: &Board) -> Vec<String> {
         b.rows().iter().map(|r| r.key.clone()).collect()
+    }
+
+    fn terminal() -> shux_vt::VirtualTerminal {
+        let mut vt = shux_vt::VirtualTerminal::new(24, 80);
+        vt.set_program_status_enabled(true);
+        vt
+    }
+
+    /// What a pane whose terminal is `vt` reports now.
+    fn reported(vt: &shux_vt::VirtualTerminal) -> Vec<Condition> {
+        let pane = shux_core::model::Pane::new(shux_core::model::WindowId::new(), "/");
+        let mut out = Vec::new();
+        let place = cond(pane.id, Group::Need, 0, false).place;
+        pane_conditions(pane.id, &pane, Some(vt), 1, false, place, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_failed_command_is_found_however_many_came_before() {
+        let mut vt = terminal();
+        for _ in 0..=shux_vt::COMMANDS_KEPT {
+            vt.process(b"\x1b]133;C\x07\x1b]133;D;0\x07");
+        }
+        vt.process(b"\x1b]133;C;cmdline_url=make%20test\x07\x1b]133;D;2\x07");
+        let fails: Vec<_> = reported(&vt)
+            .into_iter()
+            .filter(|c| c.group == Group::Fail)
+            .map(|c| (c.detail.command, c.detail.exit_code))
+            .collect();
+        assert_eq!(fails, [(Some("make test".to_owned()), Some(2))]);
+    }
+
+    #[test]
+    fn a_question_asked_again_between_two_looks_is_a_new_episode() {
+        let mut vt = terminal();
+        vt.process(b"\x1b]7501;state=blocked:kind=question\x1b\\");
+        let p = PaneId::new();
+        let need = |vt: &shux_vt::VirtualTerminal| {
+            let mut c = reported(vt).remove(0);
+            c.pane = p;
+            vec![c]
+        };
+        let mut b = Board::default();
+        b.apply(need(&vt), 1);
+        assert!(b.dismiss(&keys(&b)[0]));
+        // Answered and asked again, all before the board looks again.
+        vt.process(b"\x1b]7501;state=working\x1b\\\x1b]7501;state=blocked:kind=question\x1b\\");
+        b.apply(need(&vt), 2);
+        assert_eq!(b.rows().len(), 1, "the new question stayed dismissed");
+    }
+
+    #[test]
+    fn a_dismissal_shows_at_once_and_so_does_its_undo() {
+        let p = PaneId::new();
+        let mut b = Board::default();
+        b.apply(vec![cond(p, Group::Need, 0, false)], 1);
+        let key = keys(&b).remove(0);
+        assert!(b.dismiss(&key));
+        assert!(b.rows().is_empty());
+        assert_eq!(b.counts(), Counts::default());
+        assert!(b.restore(&key));
+        assert_eq!(keys(&b), [key]);
+    }
+
+    #[test]
+    fn a_row_hidden_behind_another_keeps_its_episode() {
+        let mut vt = terminal();
+        let p = PaneId::new();
+        let now = |vt: &shux_vt::VirtualTerminal| {
+            let mut cs = reported(vt);
+            cs.iter_mut().for_each(|c| c.pane = p);
+            cs
+        };
+        let mut b = Board::default();
+        vt.process(b"\x1b]7501;state=done:id=d\x1b\\");
+        b.apply(now(&vt), 1);
+        assert!(b.dismiss(&keys(&b)[0]));
+        // Another record blocks and is answered: the finish never changed.
+        vt.process(b"\x1b]7501;state=blocked:id=a\x1b\\");
+        b.apply(now(&vt), 2);
+        assert_eq!(
+            b.rows().iter().map(|r| r.group).collect::<Vec<_>>(),
+            [Group::Need]
+        );
+        vt.process(b"\x1b]7501;state=working:id=a\x1b\\");
+        b.apply(now(&vt), 3);
+        assert!(b.rows().is_empty(), "the dismissed finish came back");
     }
 
     #[test]

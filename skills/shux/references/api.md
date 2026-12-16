@@ -312,10 +312,11 @@ pane.wait_command { "pane_id": "uuid", "after": 41, "timeout_ms": 30000, "output
   `"next_command"`.
 - **`command`** is the line the shell started, as display text: the shipped
   integration sends it on the start mark (`133;C;cmdline_url=`, kitty's
-  percent-encoded form), and it is decoded, control characters removed, at
-  most 1 KiB. Null when the shell sent none, or, under plain bash, when its
-  history did not keep the line (`HISTCONTROL=ignorespace`): it is never the
-  line before. Program-authored, like any output: display it, never run it.
+  percent-encoded form), and it is decoded, control and text-reordering
+  characters removed, line breaks made spaces, cut at 1 KiB. Null when the
+  shell sent none, or, under plain bash, when its history did not keep the
+  line (`HISTCONTROL=ignorespace`/`ignoredups`, `set +o history`): it is never
+  the line before. Program-authored, like any output: display it, never run it.
 - **Every end is also an event:** `pane.command_ended { pane_id, window_id,
   session_id, exit_code, command, ended_by }`, on the bus before any waiter
   is answered.
@@ -845,16 +846,19 @@ attention.restore { "key": "…" } → { "restored": true | false }
 | `group` | When | Gone when |
 |---|---|---|
 | `need` | a record of the pane is `blocked`; `text` is its words | none is |
-| `fail`, `kind: "command"` | the last command that ended exited with a code other than 0 and 130 | a later one ends 0 or 130 |
+| `fail`, `kind: "command"` | the last command that ended exited with a code other than 0 and 130 | a later one ends 0, 130 or with no readable code |
 | `fail`, `kind: "agent"` | a record is in `error` | it leaves `error`, or the program exits |
-| `fail`, `kind: "program"` | the pane's program exited non-zero or by a signal | the pane is killed |
-| `done` | a record is `done` and no writable client is looking at the pane | a writable client looks at it once |
+| `fail`, `kind: "program"` | the pane's program exited non-zero or by a signal (`exit_code` null, `signal` set) | the pane is killed |
+| `done` | a record is `done`, no writable client is looking at the pane, and the pane has no `need` or `fail` row | a writable client looks at it once |
 
 - **Episodes.** A row lasts from when its pane entered that condition until
   it left it; `since` is that start, and rows queue by it (`need` longest
   waiting first, `fail` and `done` newest first). The key names the episode:
   `dismiss` hides that one only, the pane's next episode shows again, and both
-  calls answer `false` for a key whose episode has ended.
+  calls answer `false` for a key whose episode has ended. They take effect
+  before they reply. A pane shows one `fail` row (program, then agent, then
+  command); one hidden behind another keeps its episode, dismissal included.
+  A record that reports another state and returns starts a new episode.
 - **`seq`** is read before the rows: resume `events.watch` from it with the
   `attention.changed` filter, and on a `gap`, `lagged` or a new `instance`,
   call `attention.list` again.

@@ -122,6 +122,7 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
         // subsequent invocation did it again, each new daemon overwriting the
         // pidfile so `daemon stop` could only ever reap the last one.
         let cancel = tokens.root.clone();
+        crate::registry::name(&sock_path);
         let teardown = run_rpc_server(
             sock_path.clone(),
             rebind_gate,
@@ -135,10 +136,7 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
             let socket = sock_path.clone();
             tokio::task::spawn_blocking(move || crate::kept_build::keep(&socket));
         }
-        {
-            let (socket, dir) = (sock_path.clone(), runtime_dir.clone());
-            tokio::task::spawn_blocking(move || crate::registry::join(&socket, &dir));
-        }
+        crate::registry::join(&sock_path, &runtime_dir);
 
         // Run the daemon state loop (blocks until shutdown)
         shux_core::daemon::run_daemon_state_loop(cmd_rx, tokens.clone(), config_reload_notify)
@@ -512,6 +510,7 @@ pub(crate) async fn handle_daemon_command(
             let scanned = registry.scan()?;
             match format {
                 cli::OutputFormat::Json => println!("{}", style::daemon_list_json(&scanned)),
+                cli::OutputFormat::Plain => style::print_daemon_list_plain(&scanned),
                 _ => style::print_daemon_list(registry.path(), &scanned),
             }
             Ok(())

@@ -181,16 +181,13 @@ fn attention_rows_follow_what_panes_report() {
     let key = need["key"].as_str().unwrap().to_owned();
     let dismiss = |k: &str| rpc(&env, "attention.dismiss", &format!(r#"{{"key":"{k}"}}"#));
     let restore = |k: &str| rpc(&env, "attention.restore", &format!(r#"{{"key":"{k}"}}"#));
+    // A reply means it is done: the next list already shows it.
     assert_eq!(dismiss(&key)["dismissed"], true);
-    shux_testkit::wait_until("the dismissed row hidden", || {
-        row_of(&rows(&env), "need").is_none()
-    });
+    assert!(row_of(&rows(&env), "need").is_none());
     assert_eq!(rpc(&env, "attention.list", "{}")["counts"]["need"], 0);
     assert_eq!(dismiss("no:such:key:1")["dismissed"], false);
     assert_eq!(restore(&key)["restored"], true);
-    shux_testkit::wait_until("the restored row back", || {
-        row_of(&rows(&env), "need").is_some()
-    });
+    assert!(row_of(&rows(&env), "need").is_some());
 
     env.ok(&["session", "kill", "dead"]);
     shux_testkit::wait_until("a killed pane's row gone", || {

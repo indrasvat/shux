@@ -28,7 +28,8 @@ __shux_osc133_install() {
   # The command line percent-encoded into REPLY, at most 1 KiB of it
   # (kitty's `cmdline_url`).
   __shux_osc133_url() {
-    local LC_ALL=C s c h i
+    local - LC_ALL=C s c h i
+    set +x
     s=${1:0:1024}
     REPLY=''
     for ((i = 0; i < ${#s}; i++)); do
@@ -42,6 +43,7 @@ __shux_osc133_install() {
   if [[ -n ${BLE_VERSION-} ]]; then
     # ble.sh draws its own marks after a command; report the end before them.
     __shux_osc133_start() {
+      local REPLY
       __shux_osc133_url "$1"
       printf '\e]133;C;cmdline_url=%s\a' "$REPLY"
     }
@@ -64,9 +66,10 @@ __shux_osc133_install() {
   # this shell started the command, and rides harmlessly as a C parameter.
   # The line PS0 runs for, read back from history. `$1` is its number as
   # PS0's `\!` gives it: the prompt's HISTCMD only when history kept the line,
-  # so a line it left out is never named by the one before.
+  # so a line it left out is never named by the one before. With history
+  # off the two still match, on the last line it kept.
   __shux_osc133_line() {
-    [[ $1 == "${__shux_osc133_next-}" ]] || return 0
+    [[ -o history && $1 == "${__shux_osc133_next-}" ]] || return 0
     local h
     h=$(HISTTIMEFORMAT='' builtin history 1)
     [[ $h =~ ^\ *[0-9]+\*?\ \ (.*)$ ]] || return 0

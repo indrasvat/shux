@@ -719,6 +719,17 @@ impl VirtualTerminal {
         self.commands.first_after(floor)
     }
 
+    /// The newest command that ended, while kept.
+    pub fn last_command(&self) -> Option<CommandRecord> {
+        self.commands.last_ended()
+    }
+
+    /// A floor `command_after` answers from: every command that started
+    /// above it is still kept.
+    pub fn commands_kept_from(&self) -> u64 {
+        self.commands.kept_from()
+    }
+
     /// What the ended command that started at `started` wrote, while kept.
     pub fn command_output(&self, started: u64) -> Option<CommandOutput<'_>> {
         self.commands.output(started)

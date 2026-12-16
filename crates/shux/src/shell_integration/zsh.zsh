@@ -15,7 +15,7 @@ __shux_osc133_install() {
   __shux_osc133_preexec() {
     typeset -g __shux_osc133_ran=1
     emulate -L zsh
-    setopt no_multibyte
+    setopt no_multibyte no_xtrace
     local LC_ALL=C s=${1[1,1024]} url= c h
     for c in ${(s::)s}; do
       case $c in

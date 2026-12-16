@@ -276,7 +276,7 @@ impl StagedOutput {
 type CommandEnded = (Option<i32>, Option<String>, &'static str);
 
 /// Commands that ended since the one that started at `floor`, which moves
-/// past them. More than the terminal keeps in one read: the rest are let go.
+/// past them. More than the terminal keeps in one read: the oldest are let go.
 fn ended_since(vt: &shux_vt::VirtualTerminal, floor: &mut u64) -> Vec<CommandEnded> {
     let mut ended = Vec::new();
     loop {
@@ -286,7 +286,7 @@ fn ended_since(vt: &shux_vt::VirtualTerminal, floor: &mut u64) -> Vec<CommandEnd
                 let text = vt.command_text(c.started).map(str::to_owned);
                 ended.push((c.exit_code, text, c.ended_by.as_str()));
             }
-            shux_vt::CommandLookup::Overrun => *floor = shux_vt::program_status_as_of(),
+            shux_vt::CommandLookup::Overrun => *floor = vt.commands_kept_from(),
             shux_vt::CommandLookup::Pending => return ended,
         }
     }
@@ -1583,6 +1583,26 @@ fn spawn_failure_hint_for(detail: &str, shell: &shux_core::config::ShellConfig) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One read can end more commands than the terminal keeps: every one it
+    /// still keeps is reported, the newest last.
+    #[test]
+    fn a_read_ending_more_commands_than_kept_reports_the_kept_ones() {
+        let mut vt = shux_vt::VirtualTerminal::new(24, 80);
+        let mut floor = shux_vt::program_status_as_of();
+        let mut bytes = Vec::new();
+        for n in 0..40 {
+            bytes.extend(format!("\x1b]133;C;cmdline_url=c{n}\x07\x1b]133;D;{n}\x07").bytes());
+        }
+        vt.process(&bytes);
+        let ended = ended_since(&vt, &mut floor);
+        assert_eq!(ended.len(), shux_vt::COMMANDS_KEPT, "{ended:?}");
+        assert_eq!(
+            ended.last().map(|e| (e.0, e.1.as_deref())),
+            Some((Some(39), Some("c39")))
+        );
+    }
+
     // ── `[shell]` → pane spawn plan (issue #132) ──────────────────────
     //
     // The end-to-end proof lives in `tests/shell_config_e2e.rs`, which reads

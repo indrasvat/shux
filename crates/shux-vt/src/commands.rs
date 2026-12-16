@@ -210,9 +210,8 @@ pub(crate) struct CommandBoundaries {
     edited_before_prompt: bool,
     /// What the screen showed for each command's line, by start stamp,
     /// kept as long as its record.
-    lines: VecDeque<(u64, Vec<String>)>,
-    /// Each command's text, by start stamp, when its start named it.
-    texts: VecDeque<(u64, String)>,
+    /// With the text its start named, if any.
+    lines: VecDeque<(u64, Vec<String>, Option<String>)>,
     /// Inputs the shell drew a new prompt after without starting a command,
     /// by the stamp of that prompt.
     rejected: VecDeque<(u64, Vec<String>)>,
@@ -239,10 +238,7 @@ impl CommandBoundaries {
         self.close(None, EndedBy::NextCommand, seq_len, cols);
         let started = next_generation();
         self.open = Some(started);
-        self.lines.push_back((started, line));
-        if let Some(text) = text {
-            self.texts.push_back((started, text));
-        }
+        self.lines.push_back((started, line, text));
         self.state = ShellState::Running;
         self.line = Line::None;
         self.edited = false;
@@ -301,9 +297,9 @@ impl CommandBoundaries {
         let commands = self
             .lines
             .iter()
-            .filter(|(started, _)| *started > floor)
+            .filter(|(started, _, _)| *started > floor)
             .enumerate()
-            .map(|(n, (started, line))| (*started, Submitted::Command { n, line }));
+            .map(|(n, (started, line, _))| (*started, Submitted::Command { n, line }));
         let rejected = self
             .rejected
             .iter()
@@ -400,16 +396,9 @@ impl CommandBoundaries {
         while self
             .lines
             .front()
-            .is_some_and(|(s, _)| *s <= self.dropped_through)
+            .is_some_and(|(s, _, _)| *s <= self.dropped_through)
         {
             self.lines.pop_front();
-        }
-        while self
-            .texts
-            .front()
-            .is_some_and(|(s, _)| *s <= self.dropped_through)
-        {
-            self.texts.pop_front();
         }
         while self.kept_bytes > OUTPUT_BUDGET
             || self
@@ -434,10 +423,20 @@ impl CommandBoundaries {
 
     /// The text the start of the command at `started` named, while kept.
     pub(crate) fn text(&self, started: u64) -> Option<&str> {
-        self.texts
+        self.lines
             .iter()
-            .find(|(s, _)| *s == started)
-            .map(|(_, t)| t.as_str())
+            .find(|(s, _, _)| *s == started)
+            .and_then(|(_, _, t)| t.as_deref())
+    }
+
+    /// The newest command that ended, while kept.
+    pub(crate) fn last_ended(&self) -> Option<CommandRecord> {
+        self.ended.back().copied()
+    }
+
+    /// Every command that started above this stamp is still kept.
+    pub(crate) fn kept_from(&self) -> u64 {
+        self.dropped_through
     }
 
     /// The running command's output so far, if it started above `floor`.

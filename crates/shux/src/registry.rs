@@ -62,13 +62,21 @@ pub enum Scanned {
     Refused { name: String, why: String },
 }
 
-/// `$SHUX_REGISTRY_DIR` when absolute, else `$XDG_STATE_HOME/shux/daemons`,
-/// else `~/.local/state/shux/daemons`: one place per user, whatever runtime
-/// directory or `TMPDIR` a daemon has.
+/// `$SHUX_REGISTRY_DIR` (absolute, or an error), else
+/// `$XDG_STATE_HOME/shux/daemons`, else `~/.local/state/shux/daemons`: one
+/// place per user, whatever runtime directory or `TMPDIR` a daemon has.
 pub fn default_dir() -> io::Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("SHUX_REGISTRY_DIR").map(PathBuf::from)
-        && dir.is_absolute()
-    {
+    if let Some(dir) = std::env::var_os("SHUX_REGISTRY_DIR").filter(|d| !d.is_empty()) {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "SHUX_REGISTRY_DIR={} is not an absolute path",
+                    dir.display()
+                ),
+            ));
+        }
         return Ok(dir);
     }
     crate::workspace_store::state_root()
@@ -110,8 +118,8 @@ pub struct Registration {
 
 impl Registry {
     /// Open (creating it if need be) the registry at `path`. Its parent must
-    /// be ours or root's and writable by no one else; `path` itself a real
-    /// directory of ours with mode 0700.
+    /// be ours or root's and writable by no one else unless sticky (`/tmp`);
+    /// `path` itself a real directory of ours with mode 0700.
     pub fn open(path: &Path) -> io::Result<Self> {
         let refuse = |why: String| {
             io::Error::new(
@@ -128,11 +136,13 @@ impl Registry {
         std::fs::create_dir_all(parent_path)?;
         let parent = File::open(parent_path)?;
         let p = fstat(parent.as_fd()).map_err(errno)?;
-        if (p.st_uid != me() && p.st_uid != 0) || p.st_mode as u32 & 0o022 != 0 {
+        let mode = p.st_mode as u32;
+        let shared = mode & 0o022 != 0 && mode & 0o1000 == 0;
+        if (p.st_uid != me() && p.st_uid != 0) || shared {
             return Err(refuse(format!(
                 "its parent is owned by uid {} with mode {:o}; want ours, not writable by others",
                 p.st_uid,
-                p.st_mode as u32 & 0o777
+                mode & 0o7777
             )));
         }
         match mkdirat(parent.as_fd(), name, Mode::S_IRWXU) {
@@ -152,6 +162,11 @@ impl Registry {
                 "mode {:o} lets others in; want 700",
                 d.st_mode as u32 & 0o777
             )));
+        }
+        if d.st_mode as u32 & 0o300 != 0o300 {
+            return Err(refuse(
+                "is not writable, so no daemon can register in it".into(),
+            ));
         }
         Ok(Self {
             dir,
@@ -234,10 +249,10 @@ impl Registry {
         let mut out = Vec::new();
         for name in &names {
             if let Some(instance) = name.strip_suffix(".json") {
-                out.push(self.scan_one(name, instance));
+                out.extend(self.scan_one(name, instance));
             } else if let Some(instance) =
                 name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp"))
-                && self.gone(instance)
+                && matches!(self.lock(instance), Lock::Free)
             {
                 self.unlink(name);
             }
@@ -245,22 +260,36 @@ impl Registry {
         Ok(out)
     }
 
-    /// No daemon holds `instance`'s lock. Taking it is the proof, and it is
-    /// held while the dead daemon's files are removed.
-    fn gone(&self, instance: &str) -> bool {
-        match self.open_in(&format!("{instance}.lock"), OFlag::O_RDONLY, Mode::empty()) {
-            Err(e) => e.raw_os_error() == Some(Errno::ENOENT as i32),
-            Ok(lock) => Flock::lock(lock, FlockArg::LockExclusiveNonblock).is_ok(),
+    /// Whether a daemon holds `instance`'s lock. The probe is shared, so two
+    /// scans never take each other's probe for a daemon.
+    fn lock(&self, instance: &str) -> Lock {
+        let flags = OFlag::O_RDONLY | OFlag::O_NONBLOCK;
+        let file = match self.open_in(&format!("{instance}.lock"), flags, Mode::empty()) {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(Errno::ENOENT as i32) => return Lock::Free,
+            Err(_) => return Lock::Unusable("its lock cannot be opened"),
+        };
+        match fstat(file.as_fd()) {
+            Ok(st) if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG => {}
+            _ => return Lock::Unusable("its lock is not a regular file"),
+        }
+        match Flock::lock(file, FlockArg::LockSharedNonblock) {
+            Ok(_) => Lock::Free,
+            Err(_) => Lock::Held,
         }
     }
 
-    fn scan_one(&self, name: &str, instance: &str) -> Scanned {
-        let refused = |why: &str| Scanned::Refused {
-            name: name.to_owned(),
-            why: why.to_owned(),
+    /// `None` when the entry went away while being read.
+    fn scan_one(&self, name: &str, instance: &str) -> Option<Scanned> {
+        let refused = |why: &str| {
+            Some(Scanned::Refused {
+                name: name.to_owned(),
+                why: why.to_owned(),
+            })
         };
         let file = match self.open_in(name, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty()) {
             Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(Errno::ENOENT as i32) => return None,
             Err(e) if e.raw_os_error() == Some(Errno::ELOOP as i32) => {
                 return refused("not a regular file");
             }
@@ -287,109 +316,147 @@ impl Registry {
         if entry.instance != instance {
             return refused("names another instance");
         }
-        if self.gone(instance) {
-            self.unlink(name);
-            self.unlink(&format!("{instance}.lock"));
-            return Scanned::Gone(entry);
+        match self.lock(instance) {
+            Lock::Held => {}
+            Lock::Unusable(why) => return refused(why),
+            Lock::Free => {
+                self.unlink(name);
+                self.unlink(&format!("{instance}.lock"));
+                return Some(Scanned::Gone(entry));
+            }
         }
         if !entry.socket.is_absolute() {
             return refused("its socket is not an absolute path");
         }
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
         match std::fs::symlink_metadata(&entry.socket) {
-            Ok(m) if is_our_socket(&m) => Scanned::Live(entry),
+            Ok(m) if m.file_type().is_socket() && m.uid() == me() => Some(Scanned::Live(entry)),
             _ => refused("its socket is not a socket of ours"),
         }
     }
 }
 
-/// This daemon's own entry, while it serves.
-struct Board {
-    registry: Registry,
-    entry: std::sync::Mutex<Entry>,
-    registration: std::sync::Mutex<Option<Registration>>,
+enum Lock {
+    Held,
+    Free,
+    Unusable(&'static str),
 }
 
-static BOARD: std::sync::OnceLock<Board> = std::sync::OnceLock::new();
+/// What the daemon tells its entry's one writer, in order.
+enum Note {
+    Counts(Counts),
+    Leave(std::sync::mpsc::Sender<()>),
+}
 
-/// Register this daemon, serving `socket`. A registry that cannot be used is
-/// logged and left: the daemon serves without being discoverable.
+type Notes = (
+    std::sync::mpsc::Sender<Note>,
+    std::sync::Mutex<Option<std::sync::mpsc::Receiver<Note>>>,
+);
+
+/// Open before the daemon joins, so counts from before then wait for it.
+static NOTES: LazyLock<Notes> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (tx, std::sync::Mutex::new(Some(rx)))
+});
+
+static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name this daemon after `socket`, before anything asks for its label.
+pub fn name(socket: &Path) {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let _ = LABEL.set(label_for(xdg.as_deref(), socket));
+}
+
+/// This daemon's label, the same in its entry and its replies.
+pub fn own_label() -> String {
+    LABEL.get().cloned().unwrap_or_else(|| "default".into())
+}
+
+/// Register this daemon, serving `socket`, from a thread that then owns its
+/// entry. A registry that cannot be used is logged and left: the daemon
+/// serves without being discoverable.
 pub fn join(socket: &Path, runtime_dir: &Path) {
-    let joined = default_dir()
+    join_in(default_dir(), socket, runtime_dir)
+}
+
+fn join_in(dir: io::Result<PathBuf>, socket: &Path, runtime_dir: &Path) {
+    let taken = NOTES.1.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(notes) = taken else { return };
+    name(socket);
+    let (socket, runtime_dir) = (socket.to_owned(), runtime_dir.to_owned());
+    let spawned = std::thread::Builder::new()
+        .name("shux-registry".into())
+        .spawn(move || keep_entry(dir, &socket, &runtime_dir, &notes));
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "daemon registry: no writer; this daemon is not discoverable");
+    }
+}
+
+fn keep_entry(
+    dir: io::Result<PathBuf>,
+    socket: &Path,
+    runtime_dir: &Path,
+    notes: &std::sync::mpsc::Receiver<Note>,
+) {
+    let joined = dir
         .and_then(|dir| Registry::open(&dir))
         .and_then(|registry| {
-            let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
             let entry = Entry {
                 instance: instance().to_owned(),
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 socket: std::path::absolute(socket)?,
                 runtime_dir: runtime_dir.to_owned(),
-                label: label_for(xdg.as_deref(), socket),
-                started_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64),
+                label: own_label(),
+                started_at: crate::attention::now_ms(),
                 counts: Counts::default(),
             };
             let registration = registry.register(&entry)?;
-            let _ = BOARD.set(Board {
-                registry,
-                entry: std::sync::Mutex::new(entry),
-                registration: std::sync::Mutex::new(Some(registration)),
-            });
-            Ok(())
+            Ok((registry, entry, registration))
         });
-    if let Err(e) = joined {
-        tracing::error!(error = %e, "daemon registry unavailable; this daemon is not discoverable");
-    }
-}
-
-/// This daemon's label in the registry, or the one it would have.
-pub fn own_label() -> String {
-    match BOARD.get() {
-        Some(board) => board
-            .entry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .label
-            .clone(),
-        None => label_for(
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .as_deref(),
-            Path::new("shux.sock"),
-        ),
+    let mut own = joined
+        .inspect_err(|e| {
+            tracing::error!(error = %e, "daemon registry unavailable; this daemon is not discoverable");
+        })
+        .ok();
+    for note in notes {
+        match note {
+            Note::Counts(counts) => {
+                if let Some((registry, entry, _)) = own.as_mut()
+                    && entry.counts != counts
+                {
+                    entry.counts = counts;
+                    if let Err(e) = registry.write(entry) {
+                        tracing::warn!(error = %e, "daemon registry: counts not written");
+                    }
+                }
+            }
+            Note::Leave(done) => {
+                if let Some((registry, _, registration)) = own.take() {
+                    registry.unregister(registration);
+                }
+                let _ = done.send(());
+                return;
+            }
+        }
     }
 }
 
 /// Record this daemon's counts in its entry, when they changed.
 pub fn set_counts(counts: Counts) {
-    let Some(board) = BOARD.get() else { return };
-    let mut entry = board.entry.lock().unwrap_or_else(|e| e.into_inner());
-    if entry.counts == counts {
-        return;
-    }
-    entry.counts = counts;
-    if let Err(e) = board.registry.write(&entry) {
-        tracing::warn!(error = %e, "daemon registry: counts not written");
-    }
+    let _ = NOTES.0.send(Note::Counts(counts));
 }
 
-/// Remove this daemon's entry and lock, at a clean stop.
+/// Remove this daemon's entry and lock, at a clean stop, after every count
+/// sent before it. Waits at most a second for a stuck filesystem.
 pub fn leave() {
-    let Some(board) = BOARD.get() else { return };
-    let taken = board
-        .registration
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(registration) = taken {
-        board.registry.unregister(registration);
+    if NOTES.1.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return; // never joined
     }
-}
-
-fn is_our_socket(m: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    m.file_type().is_socket() && m.uid() == me()
+    let (done, wait) = std::sync::mpsc::channel();
+    if NOTES.0.send(Note::Leave(done)).is_ok() {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
+    }
 }
 
 /// A daemon's short name: its runtime directory's name without a leading
@@ -558,5 +625,105 @@ mod tests {
         assert_eq!(label_for(Some(Path::new("/tmp/shux")), sock), "shux");
         assert_eq!(label_for(None, sock), "default");
         assert_eq!(label_for(None, Path::new("/x/ci.sock")), "default:ci");
+    }
+
+    fn dead(reg: &Registry, root: &Path, name: &str) -> (Entry, std::os::unix::net::UnixListener) {
+        let sock = root.join(format!("{name}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let e = entry(name, &sock);
+        drop(reg.register(&e).unwrap());
+        (e, listener)
+    }
+
+    #[test]
+    fn a_lock_that_is_a_fifo_is_refused_not_waited_on() {
+        let (root, reg) = registry();
+        let (_e, _l) = dead(&reg, root.path(), "f");
+        let lock = reg.path().join("f.lock");
+        std::fs::remove_file(&lock).unwrap();
+        nix::unistd::mkfifo(&lock, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = reg.path().to_owned();
+        std::thread::spawn(move || tx.send(Registry::open(&path).unwrap().scan().unwrap()));
+        let scanned =
+            shux_testkit::wait_for("the scan, not blocked on a FIFO", || rx.try_recv().ok());
+        assert!(
+            matches!(scanned.as_slice(), [Scanned::Refused { name, .. }] if name == "f.json"),
+            "{scanned:?}"
+        );
+        assert!(lock.exists());
+    }
+
+    #[test]
+    fn another_scanners_probe_does_not_make_a_gone_daemon_live() {
+        let (root, reg) = registry();
+        let (e, _l) = dead(&reg, root.path(), "g");
+        // What a concurrent scan's probe holds.
+        let probe = File::open(reg.path().join("g.lock")).unwrap();
+        let _held = Flock::lock(probe, FlockArg::LockSharedNonblock).unwrap();
+        assert_eq!(reg.scan().unwrap(), [Scanned::Gone(e)]);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_opened_is_refused_not_taken_for_live() {
+        let (root, reg) = registry();
+        let (_e, _l) = dead(&reg, root.path(), "h");
+        let lock = reg.path().join("h.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), &lock).unwrap();
+        let scanned = reg.scan().unwrap();
+        assert!(
+            matches!(scanned.as_slice(), [Scanned::Refused { why, .. }] if why.contains("lock")),
+            "{scanned:?}"
+        );
+    }
+
+    #[test]
+    fn a_sticky_shared_parent_is_fine_and_an_unwritable_registry_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        Registry::open(&tmp.join("daemons")).expect("a /tmp-like parent");
+
+        let locked = root.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = Registry::open(&locked).unwrap_err().to_string();
+        assert!(err.contains("not writable"), "{err}");
+    }
+
+    #[test]
+    fn a_relative_registry_dir_is_an_error_not_a_fallback() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("SHUX_REGISTRY_DIR", "relative/reg") };
+        let err = default_dir().unwrap_err().to_string();
+        assert!(err.contains("SHUX_REGISTRY_DIR"), "{err}");
+    }
+
+    // The daemon's own entry: counts from before it joined are kept, a stop
+    // right after joining removes it, and nothing written after the stop
+    // brings it back.
+    #[test]
+    fn the_daemon_entry_follows_counts_in_order_and_ends_at_leave() {
+        let (root, reg) = registry();
+        let sock = root.path().join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let early = Counts {
+            need: 2,
+            fail: 0,
+            done: 1,
+        };
+        set_counts(early);
+        join_in(Ok(reg.path().to_owned()), &sock, root.path());
+        shux_testkit::wait_until(
+            "the counts sent before joining",
+            || matches!(reg.scan().unwrap().as_slice(), [Scanned::Live(e)] if e.counts == early),
+        );
+
+        leave();
+        assert_eq!(reg.scan().unwrap(), []);
+        set_counts(Counts::default());
+        assert_eq!(reg.scan().unwrap(), [], "a write after the stop revived it");
     }
 }

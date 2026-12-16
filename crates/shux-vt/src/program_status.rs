@@ -401,7 +401,15 @@ fn cmdline_text(encoded: &[u8]) -> String {
     let mut text = String::new();
     for c in String::from_utf8_lossy(&raw).chars() {
         let c = match c {
-            '\t' | '\n' | '\r' => ' ',
+            '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => ' ',
+            // Controls, and the marks that reorder what is drawn after them.
+            '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{061c}' => {
+                continue;
+            }
             c if c.is_control() => continue,
             c => c,
         };
@@ -677,6 +685,8 @@ mod tests {
                 // Not encoded: bash with promptvars off sends PS0 unexpanded.
                 b"\x1b]133;C;cmdline_url=$(__shux_osc133_line 5)\x07",
                 b"\x1b]133;C;cmdline_url=\x07",
+                // A right-to-left override, a line separator, an LRM.
+                b"\x1b]133;C;cmdline_url=rm%20%E2%80%AEtxt.sh%E2%80%A8x%E2%80%8Ey\x07",
             ]),
             [
                 start(Some("make test | tail")),
@@ -686,6 +696,7 @@ mod tests {
                 start(Some("%ZZ\u{fffd}")),
                 start(None),
                 start(None),
+                start(Some("rm txt.sh xy")),
             ]
         );
     }
