@@ -1300,6 +1300,48 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
   </div>
 </section>
 
+<!-- ─── Attention: everything that needs you ───────────── -->
+<section class="section" id="attention">
+  <div class="wrap">
+    <p class="eyebrow">attention, one keystroke</p>
+    <h2 class="measure">Every agent, every daemon.<br>One list of what needs you.</h2>
+    <p class="lede" style="margin-top:var(--s-3)">
+      <b>Prefix a</b> opens every pane, on every shux daemon you run, that is
+      waiting on you, failed or finished: the agent's own question, the
+      command that broke and its exit code, the pane's screen beside it.
+      <b>Enter</b> takes you there, even when it lives in another daemon.
+    </p>
+
+    <div class="share-grid">
+      <div class="share-cmd">
+        <pre><code><span style="color:var(--code-comment)"># the same list, for a script or an agent</span>
+<span class="link">$ shux --format plain attention</span>
+need  api › agent   Approve Bash: make release 2&gt;&amp;1                     Claude Code in agent · approve or deny
+need  hub › agent   Should greeting() say "hello" or "hi"?              Codex in agent · answer it
+fail  api › server  bash exited 1                                       server · read why it stopped, then restart it
+fail  api › tests   make test failed                                    exit 2 · tests · read the output, fix, re-run
+done  hub › review  Refactor finished: 4 files changed, 212 tests pass  Claude Code in review · review the result</code></pre>
+        <ul class="share-facts">
+          <li><span class="glyph">◆</span><span><b>Nothing to set up.</b> Agents that report over OSC 7501 and shells with shux's integration show up on their own.</span></li>
+          <li><span class="glyph">↵</span><span><b>One action per row,</b> in plain words: approve, answer, read the output. <code>d</code> dismisses, <code>u</code> undoes.</span></li>
+          <li><span class="glyph">◌</span><span><b>A slow daemon never blocks it.</b> Its rows stay, marked <i>not answering</i>, while the rest stay live.</span></li>
+        </ul>
+      </div>
+
+      <figure class="share-shot">
+        <div class="term">
+          <div class="term-bar">
+            <div class="pills"><span></span><span></span><span></span></div>
+            <div class="title"><b>Prefix a</b></div>
+          </div>
+          <img src="/screenshots/attention-screen.png" alt="The shux attention screen: on the left, panes from two daemons grouped as Needs you, Failed and Done, each with what happened and what to do; on the right, the selected agent's question and the pane's screen" width="1080" height="646" loading="lazy" decoding="async">
+        </div>
+        <figcaption><span class="dot"></span> a real capture: two daemons, five panes, one queue.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
 <!-- ─── Restart: sessions and agents survive the daemon ─ -->
 <section class="section invert" id="restart">
   <div class="wrap">
