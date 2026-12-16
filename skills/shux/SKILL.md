@@ -279,7 +279,7 @@ For a **person** to watch a session live in a browser (a reviewer, a demo), neve
 agent-to-agent work. Needs `cloudflared` (`brew install cloudflared`).
 
 ```sh
-shux share -s demo                  # one link: 1 guest, 1 hour (the defaults)
+test -n "${SHUX_PANE_ID:-}" && shux share -s demo   # in a pane: 1 guest, 1 hour
 shux share list                     # links, expiry, uses left, viewers
 shux share stop                     # end every link, close the tunnel
 ```
@@ -291,7 +291,7 @@ Rules, every time:
   panes show, so a secret printed in a shared pane is a secret shared. They
   do not see the status bar, other sessions, or anything else on the machine.
 - **Keep links short-lived and few.** `--for` is at most 24h; `--uses 0` (no
-  use limit, at most 32 guests at once) requires `--for`. Ask for the least
+  use limit; 32 guests hold a seat, 4 watch at once) requires `--for`. Ask for the least
   that works.
 - **Never post a link anywhere public**: no issue, PR, commit, channel, log,
   transcript or chat with more than the intended person. Hand it to the user
