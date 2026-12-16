@@ -927,13 +927,51 @@ fn daemon_stop_leaves_the_successors_files_alone() {
     // freeze the stop, and only let it look again once the successor exists.
     let old_pid = Pid::from_raw(old as i32);
     kill(old_pid, Signal::SIGSTOP).expect("freeze the old daemon");
+    // A SIGTERM that arrives before any thread has begun the group stop is
+    // taken first (lower signals first) and leaves nothing pending. Once every
+    // thread is stopped it stays pending.
+    let threads = || {
+        let status = std::fs::read_to_string(format!("/proc/{old}/status")).ok()?;
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:"))?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    };
+    shux_testkit::wait_until("every thread of the old daemon to stop", || {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{old}/task")) else {
+            return false;
+        };
+        let stopped: Option<Vec<bool>> = tasks
+            .map(|task| {
+                let stat = std::fs::read_to_string(task.ok()?.path().join("stat")).ok()?;
+                let (_, rest) = stat.rsplit_once(')')?;
+                Some(rest.trim_start().starts_with('T'))
+            })
+            .collect();
+        // A scan can skip a thread that another's exit moved: count it too.
+        stopped.is_some_and(|s| Some(s.len()) == threads() && s.iter().all(|&t| t))
+    });
+    struct KillOnDrop(Option<std::process::Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
     let stop = h
         .shux()
         .args(["daemon", "stop"])
+        .env_remove("SHUX_PEER_PATIENCE_MS")
         .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn daemon stop");
     let stop_pid = Pid::from_raw(stop.id() as i32);
+    let mut stop = KillOnDrop(Some(stop));
     shux_testkit::wait_until("daemon stop to send its SIGTERM", || {
         std::fs::read_to_string(format!("/proc/{old}/status")).is_ok_and(|st| {
             st.lines()
@@ -961,7 +999,13 @@ fn daemon_stop_leaves_the_successors_files_alone() {
     reaper.0.push(successor as i32);
     let socket_id = socket_identity(&socket).expect("successor socket");
     kill(stop_pid, Signal::SIGCONT).expect("let daemon stop look again");
-    stop.wait_with_output().expect("wait for daemon stop");
+    let stopped = stop.0.take().expect("daemon stop").wait_with_output();
+    let stopped = stopped.expect("wait for daemon stop");
+    assert!(
+        stopped.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
     assert_pid_gone(old, "the stopped daemon");
 
     assert_eq!(settle_daemon_count(&socket, 1, &mut reaper), 1);
