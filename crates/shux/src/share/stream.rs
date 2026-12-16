@@ -208,11 +208,16 @@ fn fit((cols, rows): (u16, u16), layout: Option<&wire::Size>) -> (u16, u16) {
 /// first: the stream's end, its link's expiry by either clock, or its
 /// session's deletion.
 async fn while_live(gw: &Gateway, admitted: &Admitted, work: impl Future<Output = Exit>) -> Exit {
+    let cut = |why| {
+        let begun = gw.inner.begun.load(Ordering::SeqCst);
+        gw.inner.begun_at_cutoff.store(begun, Ordering::SeqCst);
+        Exit::Ended(why)
+    };
     let exit = tokio::select! {
         biased;
-        () = admitted.live.stop().cancelled() => Exit::Ended(EndReason::Stopped),
-        () = expired(gw, admitted) => Exit::Ended(EndReason::Expired),
-        () = session_gone(gw, admitted.session) => Exit::Ended(EndReason::SessionEnded),
+        () = admitted.live.stop().cancelled() => cut(EndReason::Stopped),
+        () = expired(gw, admitted) => cut(EndReason::Expired),
+        () = session_gone(gw, admitted.session) => cut(EndReason::SessionEnded),
         exit = work => exit,
     };
     match admitted.live.reason() {
@@ -406,6 +411,7 @@ async fn serve(
                 Queued::Text(t) => (Message::Text(t.into()), 0),
             };
             writing.store(bytes > 0, Ordering::Relaxed);
+            gw.inner.begun.fetch_add(bytes, Ordering::SeqCst);
             if let Err(exit) = socket_write(ws.send(message)).await {
                 return exit;
             }

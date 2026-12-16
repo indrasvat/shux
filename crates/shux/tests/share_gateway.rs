@@ -1589,10 +1589,14 @@ fn deleting_the_session_cuts_off_a_viewer_whose_write_is_blocked() {
             closed.is_ok(),
             "the socket stayed open after its session was deleted"
         );
+        // The blocked write may finish before the cutoff is taken; no write
+        // begun after it may.
         let (payload, _) = parse_frames(&raw);
+        let bound = rig.gw.bytes_begun_at_cutoff();
+        assert!(bound >= cut, "no cutoff was taken on the deletion");
         assert!(
-            payload <= cut,
-            "{payload} terminal bytes reached the viewer; the origin had sent {cut} before the cutoff"
+            payload <= bound,
+            "{payload} terminal bytes reached the viewer; writes begun before the cutoff held {bound}"
         );
         assert_eq!(
             upgrade(rig.addr, &id, &cookie, ORIGIN).await.err(),

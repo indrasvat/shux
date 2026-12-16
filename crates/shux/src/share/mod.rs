@@ -249,6 +249,8 @@ pub(crate) struct Inner {
     /// The daemon's own shutdown.
     shutdown: CancellationToken,
     sent: AtomicU64,
+    begun: AtomicU64,
+    begun_at_cutoff: AtomicU64,
     clock: fn() -> Now,
     /// Wakes streams to recheck expiry when the clock moves other than by
     /// time passing; the 10 s check catches a wall clock that jumps.
@@ -341,6 +343,8 @@ impl Gateway {
                 changed: tokio::sync::Notify::new(),
                 shutdown,
                 sent: AtomicU64::new(0),
+                begun: AtomicU64::new(0),
+                begun_at_cutoff: AtomicU64::new(0),
                 clock,
                 clock_moved: tokio::sync::Notify::new(),
             }),
@@ -830,6 +834,12 @@ impl Gateway {
     /// Terminal bytes written to viewers' sockets, over the gateway's life.
     pub fn bytes_sent(&self) -> u64 {
         self.inner.sent.load(Ordering::Relaxed)
+    }
+
+    /// Terminal bytes whose write had begun when the gateway last cut a
+    /// stream off: none past it reaches that stream's viewer.
+    pub fn bytes_begun_at_cutoff(&self) -> u64 {
+        self.inner.begun_at_cutoff.load(Ordering::SeqCst)
     }
 
     /// The marker a tunnel being probed answers with at `host`.
