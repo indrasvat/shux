@@ -11,7 +11,7 @@ set -euo pipefail
 bin=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 repo=$(cd "$(dirname "$0")/.." && pwd)
 fixtures=$repo/.shux/fixtures/lens-gate/attention
-root=/tmp/shux-attn-gate
+root=${ATTN_GATE_ROOT:-/tmp/shux-attn-gate}
 
 step() { printf '\033[1;36m▶ %s\033[0m\n' "$*"; }
 fail() { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
@@ -22,7 +22,8 @@ stop_all() {
   for d in api hub gate; do
     [ -d "$root/shux$d" ] || continue
     pid=$(cat "$root/shux$d/shux/shux.pid" 2>/dev/null || true)
-    on "$d" daemon stop >/dev/null 2>&1 || true
+    # The caller's binary: one found under $root may not be ours.
+    XDG_RUNTIME_DIR=$root/shux$d "$bin" daemon stop >/dev/null 2>&1 || true
     # `daemon stop` returns once asked; give the process a bounded time to go.
     for _ in $(seq 50); do
       { [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; } && break
@@ -36,10 +37,15 @@ stop_all() {
 }
 
 [ -x "$bin" ] || fail "no shux binary at $1"
-if [ -d "$root" ]; then
+# A fixed path in a shared /tmp: someone else may have made it first.
+if [ -L "$root" ]; then fail "$root is a symlink; remove it"; fi
+if [ -e "$root" ]; then
+  owner=$(stat -f %u "$root" 2>/dev/null || stat -c %u "$root")
+  [ "$owner" = "$(id -u)" ] || fail "$root belongs to uid $owner, not you; remove it"
   stop_all
   rm -r -- "$root"
 fi
+mkdir -m 700 "$root"
 trap 'stop_all' EXIT
 
 step "fixture under $root"
