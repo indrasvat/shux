@@ -97,7 +97,7 @@ pub(crate) struct Condition {
     /// What makes it the same episode while present: a failed command's
     /// start stamp, the report that moved a record into its state.
     pub fingerprint: u64,
-    /// A writable client is looking at the pane, or looked since the last look.
+    /// A writable client is looking at the pane.
     pub focused: bool,
     pub detail: Detail,
     pub place: Place,
@@ -255,40 +255,11 @@ fn failed(code: Option<i32>) -> bool {
     matches!(code, Some(c) if c != 0 && c != 130)
 }
 
-/// Panes a client moved onto since the last look, and windows it switched to:
-/// a finish there was on screen even if focus has moved on since.
-#[derive(Debug, Default)]
-pub(crate) struct Glimpsed {
-    panes: HashSet<PaneId>,
-    windows: HashSet<shux_core::model::WindowId>,
-}
-
-impl Glimpsed {
-    fn note(&mut self, data: &shux_core::event::EventData) {
-        use shux_core::event::EventData;
-        match data {
-            EventData::PaneFocused { pane_id, .. } => {
-                self.panes.insert(*pane_id);
-            }
-            EventData::WindowActivated { window_id, .. } => {
-                self.windows.insert(*window_id);
-            }
-            _ => {}
-        }
-    }
-
-    /// Pane `pid` of window `wid`, whose active pane is `active`, was on screen.
-    fn covers(&self, wid: &shux_core::model::WindowId, active: &PaneId, pid: &PaneId) -> bool {
-        self.panes.contains(pid) || (self.windows.contains(wid) && active == pid)
-    }
-}
-
 /// Every pane's conditions now. One io hold, so a pane's records, commands
 /// and incarnation describe the same instant.
 pub(crate) fn conditions(
     snap: &shux_core::graph::SessionGraphSnapshot,
     io: &PaneIoState,
-    glimpsed: &Glimpsed,
 ) -> Vec<Condition> {
     let guests = io.clients.guests();
     let watched: HashSet<SessionId> = io
@@ -328,9 +299,9 @@ pub(crate) fn conditions(
                     panes_in_window: panes.len(),
                     program: pane.command.first().cloned(),
                 };
-                let on_top = session.active_window == *wid && window.active_pane == *pid;
                 let focused = watched.contains(sid)
-                    && (on_top || glimpsed.covers(wid, &window.active_pane, pid));
+                    && session.active_window == *wid
+                    && window.active_pane == *pid;
                 let incarnation = io.incarnations.get(pid).copied().unwrap_or(0);
                 pane_conditions(
                     *pid,
@@ -520,28 +491,19 @@ pub fn spawn(
     let mut sub = bus.subscribe_filtered(TRIGGERS.iter().map(|s| (*s).to_owned()).collect());
     tokio::spawn(async move {
         let wake: Arc<Notify> = io.lock().await.attention_wake.clone();
-        let mut glimpsed = Glimpsed::default();
         loop {
             let conditions = {
                 let state = io.lock().await;
-                conditions(&graph.snapshot(), &state, &std::mem::take(&mut glimpsed))
+                conditions(&graph.snapshot(), &state)
             };
             task.change(|b| b.apply(conditions, now_ms()));
-            let first = tokio::select! {
+            tokio::select! {
                 () = cancel.cancelled() => break,
-                () = wake.notified() => None,
-                ev = sub.recv() => match ev {
-                    Some(ev) => Some(ev),
-                    None => break,
-                },
-            };
-            // One look covers the events already waiting.
-            let waiting = std::iter::from_fn(|| sub.try_recv()).take(LOOK_BATCH);
-            for ev in first.into_iter().chain(waiting) {
-                if let shux_core::bus::SubscriptionEvent::Event(ev) = ev {
-                    glimpsed.note(&ev.data);
-                }
+                () = wake.notified() => {}
+                ev = sub.recv() => if ev.is_none() { break },
             }
+            // One look covers the events already waiting.
+            for _ in std::iter::from_fn(|| sub.try_recv()).take(LOOK_BATCH) {}
         }
     });
     attention
@@ -678,33 +640,6 @@ mod tests {
         assert_eq!(need(&mut sub), Some(1));
         assert!(a.dismiss(&key) && a.restore(&key));
         assert_eq!((need(&mut sub), need(&mut sub)), (Some(0), Some(1)));
-    }
-
-    #[test]
-    fn a_pane_or_window_glimpsed_since_the_last_look_counts_as_seen() {
-        use shux_core::event::EventData;
-        use shux_core::model::WindowId;
-        let (p, q, r) = (PaneId::new(), PaneId::new(), PaneId::new());
-        let (w, v) = (WindowId::new(), WindowId::new());
-        let mut g = Glimpsed::default();
-        g.note(&EventData::PaneFocused {
-            pane_id: p,
-            window_id: w,
-            session_id: SessionId::new(),
-            previous_pane_id: None,
-        });
-        g.note(&EventData::WindowActivated {
-            window_id: v,
-            session_id: SessionId::new(),
-            previous_window_id: None,
-        });
-        assert!(g.covers(&w, &r, &p), "a pane focused and left");
-        assert!(
-            g.covers(&v, &q, &q),
-            "the active pane of a window switched to"
-        );
-        assert!(!g.covers(&v, &q, &r), "a hidden pane of that window");
-        assert!(!g.covers(&w, &r, &r), "an unglimpsed pane");
     }
 
     #[test]

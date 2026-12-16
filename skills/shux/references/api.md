@@ -861,8 +861,6 @@ attention.restore { "key": "…" } → { "restored": true | false }
   (for `fail`: program, then agent records, then command); the others keep
   their episodes meanwhile, dismissal included. A record that reports another
   state and returns, or is cleared and reported again, starts a new episode.
-  A `done` a writable client looked at even briefly, between two looks, counts
-  as seen.
 - **`seq`** is read before the rows: resume `events.watch` from it with the
   `attention.changed` filter, and on a `gap`, `lagged` or a new `instance`,
   call `attention.list` again.
