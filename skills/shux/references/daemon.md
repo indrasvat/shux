@@ -188,7 +188,8 @@ first. Each row says in plain words what happened and what to do.
   with `group` (`need` / `fail` / `done`), `kind`, `session`, `window`, `pane_id`,
   `daemon`, `location`, `title` and `detail` (the screen's two lines), and `text`,
   `command` or `exit_code` where they apply. `--format plain` prints
-  `group  location  title  detail`, tab-separated. Without a terminal it prints JSON.
+  `group  location  title  detail`, tab-separated, and names on stderr each daemon it
+  could not read (its rows are missing). Without a terminal it prints JSON.
 
 ## After an upgrade: keep working
 

@@ -271,6 +271,18 @@ fn shux_attention_lists_every_daemon_in_one_queue() {
         !reader.path("runtime/shux/shux.pid").exists(),
         "shux attention started a daemon"
     );
+
+    // A daemon that stops answering is named, not silently left out.
+    let (sock, aside) = (b.path("runtime/shux/shux.sock"), b.path("aside.sock"));
+    std::fs::rename(&sock, &aside).expect("move b's socket aside");
+    let out = reader.run(&["--format", "plain", "attention"]);
+    std::fs::rename(&aside, &sock).expect("put b's socket back");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stderr.contains(&row(1, "instance")), "stderr: {stderr}");
 }
 
 /// The sessions `env`'s daemon has clients attached to.
@@ -328,6 +340,32 @@ fn prefix_a_takes_an_attach_to_a_pane_on_another_daemon() {
         "the attach never moved; screen:\n{}",
         host.capture("term", &pane)
     );
+    keys(&host, &pane, "--data", "AA==");
+    keys(&host, &pane, "--text", "d");
+    host.wait_for("term", &pane, "detached from session 'far'");
+}
+
+/// A jump to an attach socket that accepts and never answers gives the
+/// screen back, and the attach stays where it was.
+#[test]
+fn a_jump_to_an_attach_socket_that_never_answers_gives_the_screen_back() {
+    let mut a = Env::new(100, 30);
+    let mut b = Env::new(100, 30);
+    b.share_registry(&a);
+    a.pane_running("home", "echo home-pane");
+    b.pane_running("far", ASKING);
+    let mut host = Env::new(120, 34);
+    let pane = attach_in(&mut host, &a, "home", "");
+    host.wait_for("term", &pane, "home-pane");
+    keys(&host, &pane, "--data", "AA==");
+    keys(&host, &pane, "--text", "a");
+    host.wait_for("term", &pane, "WAITING ON");
+    let sock = b.path("runtime/shux/attach.sock");
+    std::fs::remove_file(&sock).expect("remove b's attach socket");
+    let _mute = std::os::unix::net::UnixListener::bind(&sock).expect("bind a mute socket");
+    keys(&host, &pane, "--data", "DQ==");
+    host.wait_for("term", &pane, "Stayed here");
+    assert_eq!(attached(&a), ["home"]);
 }
 
 /// A watcher has no attention screen: Prefix a there opens nothing, and the

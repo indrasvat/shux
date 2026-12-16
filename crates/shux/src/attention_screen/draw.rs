@@ -12,7 +12,7 @@ use super::words::{self, Group};
 
 /// Below this many columns the preview opens on its own, full width.
 pub const PREVIEW_MIN_COLS: u16 = 100;
-const MIN: (u16, u16) = (40, 10);
+pub const MIN: (u16, u16) = (40, 10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paint {
@@ -92,7 +92,7 @@ impl Canvas {
     pub fn put(&mut self, x: u16, y: u16, text: &str, style: Style, end: u16) -> u16 {
         let end = end.min(self.w);
         let mut x = x;
-        for ch in text.chars() {
+        for ch in text.chars().filter(|&c| !joins_glyphs(c)) {
             let w = ch.width().unwrap_or(0) as u16;
             if w == 0 {
                 if x > 0
@@ -120,15 +120,6 @@ impl Canvas {
             x += w;
         }
         x
-    }
-
-    pub fn row_text(&self, y: u16) -> String {
-        (0..self.w)
-            .filter_map(|x| {
-                let c = &self.cells[usize::from(y) * usize::from(self.w) + usize::from(x)];
-                (!c.text.is_empty()).then_some(c.text.as_str())
-            })
-            .collect()
     }
 
     /// The whole frame, drawn in one synchronized update. Without colour
@@ -162,6 +153,12 @@ impl Canvas {
         out.push_str("\x1b[?2026l");
         out.into_bytes()
     }
+}
+
+/// Joiners, variation selectors and skin tones: a terminal may merge the
+/// glyphs around them into one of a width the canvas cannot know.
+fn joins_glyphs(c: char) -> bool {
+    matches!(c, '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 fn sgr(s: &Style) -> String {
@@ -541,7 +538,7 @@ fn row_line(
             Style::fg(t.status_muted),
             right,
         );
-    } else if matches!(e.daemon.reach, Reach::Silent { .. }) {
+    } else if matches!(e.daemon.reach, Reach::Silent) {
         let why = format!(
             "{} is not answering · last known",
             words::clean(&e.daemon.label)
@@ -663,7 +660,7 @@ fn tail(screen: &Screen, t: &Theme) -> Option<(String, Rgb)> {
     let silent: Vec<String> = screen
         .daemons
         .iter()
-        .filter(|d| matches!(d.reach, Reach::Silent { .. } | Reach::Refused(_)))
+        .filter(|d| matches!(d.reach, Reach::Silent | Reach::Refused(_)))
         .map(|d| words::clean(&d.label))
         .collect();
     if !silent.is_empty() {
@@ -848,5 +845,27 @@ fn screen_rows(cv: &mut Canvas, frame: &FrameEnvelope, x0: u16, x1: u16, y: u16,
             let text: String = text.chars().filter(|c| !c.is_control()).collect();
             cv.put(x0 + col, row_y, &text, s, x1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_after_a_joined_emoji_lands_where_the_canvas_put_it() {
+        let mut cv = Canvas::new(24, 1);
+        let end = cv.put(
+            0,
+            0,
+            "a👨\u{200d}👩\u{200d}👧 ❤\u{fe0f}👍\u{1f3fd}b",
+            Style::default(),
+            24,
+        );
+        cv.put(end, 0, "|", Style::default(), 24);
+        let mut vt = shux_vt::VirtualTerminal::new(1, 24);
+        vt.process(&cv.to_ansi(false));
+        let at = vt.grid().visible_row(0).get(usize::from(end)).map(|c| c.ch);
+        assert_eq!(at, Some('|'), "{:?}", vt.capture_text(None));
     }
 }

@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use crossterm::event::Event;
 
+use super::feed::{self, Lost};
 use super::screen::{Daemon, Reach, Screen};
 use super::words::{self, Row};
-use super::{Exit, Ui, feed};
+use super::{Exit, Ui};
 use crate::cli::OutputFormat;
 use crate::style;
 
@@ -186,22 +187,7 @@ pub async fn read_all(found: Vec<Daemon>) -> Screen {
         }
         let read = async {
             let mut s = feed::connect(&d.socket).await?;
-            let v = feed::call(
-                &mut s,
-                "attention.list",
-                serde_json::json!({}),
-                Duration::from_secs(2),
-            )
-            .await?;
-            if v["instance"].as_str() != Some(d.instance.as_str()) {
-                return Err(
-                    "what answers on its socket is not the daemon its entry names".to_string(),
-                );
-            }
-            let rows: Vec<Row> =
-                serde_json::from_value(v["rows"].clone()).map_err(|e| e.to_string())?;
-            let counts = serde_json::from_value(v["counts"].clone()).unwrap_or_default();
-            Ok((rows, counts))
+            feed::read(&mut s, &d.instance).await
         };
         Some((d.instance.clone(), read.await))
     });
@@ -209,9 +195,9 @@ pub async fn read_all(found: Vec<Daemon>) -> Screen {
     let mut screen = Screen::new(found);
     for (instance, result) in results.into_iter().flatten() {
         match result {
-            Ok((rows, counts)) => screen.listing(&instance, rows, counts),
-            Err(why) if why.contains("not the daemon") => screen.refused(&instance, why),
-            Err(_) => screen.silent(&instance),
+            Ok(r) => screen.listing(&instance, r.rows, r.counts),
+            Err(Lost::Refused(why)) => screen.refused(&instance, why),
+            Err(Lost::Silent(_)) => screen.silent(&instance),
         }
     }
     screen

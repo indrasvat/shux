@@ -110,7 +110,7 @@ pub(crate) async fn run_attach(
         })),
     };
     match shux_ui::attach::run_attach(&attach_path, cfg).await {
-        Ok(reason) => {
+        Ok((reason, session_name)) => {
             match reason {
                 shux_ui::ExitReason::Detached => {
                     println!("[detached from session '{session_name}']");

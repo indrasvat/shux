@@ -49,10 +49,20 @@ pub struct Connector {
 }
 
 impl Connector {
-    /// An attach to `session` on `socket`, accepted by its daemon, or why not.
+    /// An attach to `session` on `socket`, accepted by its daemon within
+    /// `JUMP_WITHIN`, or why not.
     pub async fn to(&self, socket: &Path, session: &str) -> Result<Connected, String> {
-        crate::attach::handshake(socket, session, self.plain, false)
+        let shake = crate::attach::handshake(socket, session, self.plain, false);
+        tokio::time::timeout(JUMP_WITHIN, shake)
             .await
+            .map_err(|_| {
+                format!(
+                    "its daemon did not accept within {}s",
+                    JUMP_WITHIN.as_secs()
+                )
+            })?
             .map_err(|e| format!("{e:#}"))?
     }
 }
+
+const JUMP_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);

@@ -1679,7 +1679,7 @@ fn attention_state(reach: &crate::attention_screen::screen::Reach) -> String {
     match reach {
         Reach::Checking => "checking".into(),
         Reach::Live => "live".into(),
-        Reach::Silent { .. } => "not answering".into(),
+        Reach::Silent => "not answering".into(),
         Reach::Refused(why) => format!("refused: {why}"),
     }
 }
@@ -1737,6 +1737,15 @@ pub fn print_attention_plain(screen: &crate::attention_screen::screen::Screen) {
             "{group}\t{}\t{title}\t{detail}",
             words::location(&e.daemon.label, e.row)
         );
+    }
+    use crate::attention_screen::screen::Reach;
+    for d in &screen.daemons {
+        let why = match &d.reach {
+            Reach::Live => continue,
+            Reach::Refused(why) => format!("refused: {}", words::clean(why)),
+            _ => "not answering; its rows are missing".to_string(),
+        };
+        eprintln!("{} {}: {why}", warning("!"), words::clean(&d.label));
     }
 }
 

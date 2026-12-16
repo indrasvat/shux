@@ -41,23 +41,18 @@ pub enum Group {
     Done,
 }
 
-/// Display text: control characters removed, whitespace runs kept as one space.
+/// Display text: controls and invisible characters removed, whitespace runs
+/// kept as one space.
 pub fn clean(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_whitespace() {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
-        } else if !c.is_control() && !is_bidi(c) {
-            out.push(c);
-        }
-    }
-    out.trim().to_string()
-}
-
-fn is_bidi(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    let spaced: String = s
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let safe = shux_program_status::display::sanitize_for_display(&spaced);
+    safe.split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn capitalised(s: &str) -> String {
@@ -278,13 +273,10 @@ mod tests {
     #[test]
     fn program_authored_text_reaches_the_screen_without_controls() {
         let mut need = row(Group::Need, None);
-        need.text = Some("rm -rf /\x1b[2J\x07 now\u{202e}?\n\tok".into());
+        need.text =
+            Some("rm -rf /\x1b[2J\x07 now\u{202e}?\u{E0041}\u{200B}\u{FEFF}\u{3164}\n\tok".into());
         need.window = "a\x1b]0;x\x07b".into();
         let (one, two) = lines(&need);
-        assert!(
-            one.chars().all(|c| !c.is_control() && !is_bidi(c)),
-            "{one:?}"
-        );
         assert!(two.chars().all(|c| !c.is_control()), "{two:?}");
         assert_eq!(one, "Rm -rf /[2J now? ok");
     }

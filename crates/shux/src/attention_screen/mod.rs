@@ -49,13 +49,6 @@ pub struct Ui {
     colour: bool,
 }
 
-/// The current time in Unix milliseconds.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 /// `NO_COLOR` set to anything but empty turns colour off.
 pub fn colour_wanted() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
@@ -93,7 +86,7 @@ impl Ui {
         let view = View {
             theme: &theme,
             preview: &self.preview,
-            now_ms: now_ms(),
+            now_ms: crate::attention::now_ms(),
         };
         let (canvas, hits, scroll) = draw::draw(&self.screen, &view, w, h);
         self.hits = hits;
@@ -150,8 +143,13 @@ impl Ui {
     fn event(&mut self, event: Event) -> Option<Exit> {
         let effect = match event {
             Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                let (page, narrow) = (self.page(), self.narrow());
-                self.screen.key(k, page, narrow)
+                let size = crossterm::terminal::size().unwrap_or((80, 24));
+                if admits(&k, size) {
+                    let (page, narrow) = (self.page(), self.narrow());
+                    self.screen.key(k, page, narrow)
+                } else {
+                    Effect::None
+                }
             }
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::ScrollUp => self.screen.key(arrow(true), 1, false),
@@ -256,6 +254,13 @@ impl Ui {
     }
 }
 
+/// Whether `key` may act at terminal `size`: while the screen is too small
+/// to show its rows, only leaving does.
+fn admits(key: &crossterm::event::KeyEvent, (w, h): (u16, u16)) -> bool {
+    use crossterm::event::KeyCode;
+    (w >= draw::MIN.0 && h >= draw::MIN.1) || matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+}
+
 fn arrow(up: bool) -> crossterm::event::KeyEvent {
     let code = if up {
         crossterm::event::KeyCode::Up
@@ -268,17 +273,18 @@ fn arrow(up: bool) -> crossterm::event::KeyEvent {
 /// Focuses `row`'s pane in its daemon, after checking that daemon is the
 /// one the registry named.
 pub async fn focus(daemon: &Daemon, row: &Row) -> Result<(), String> {
+    let label = words::clean(&daemon.label);
     let mut s = feed::connect(&daemon.socket)
         .await
-        .map_err(|why| format!("{} is not answering: {why}", words::clean(&daemon.label)))?;
-    let within = Duration::from_secs(2);
-    let who = feed::call(&mut s, "attention.list", serde_json::json!({}), within).await?;
-    if who["instance"].as_str() != Some(daemon.instance.as_str()) {
-        return Err(format!(
-            "{} has restarted since; try again",
-            words::clean(&daemon.label)
-        ));
+        .map_err(|lost| format!("{label} is not answering: {}", lost.why()))?;
+    match feed::read(&mut s, &daemon.instance).await {
+        Ok(_) => {}
+        Err(feed::Lost::Refused(_)) => {
+            return Err(format!("{label} has restarted since; try again"));
+        }
+        Err(feed::Lost::Silent(why)) => return Err(format!("{label} is not answering: {why}")),
     }
+    let within = Duration::from_secs(2);
     let params = serde_json::json!({ "id": row.window_id });
     feed::call(&mut s, "window.focus", params, within)
         .await
@@ -288,4 +294,22 @@ pub async fn focus(daemon: &Daemon, row: &Row) -> Result<(), String> {
         .await
         .map_err(|why| feed::gone_or(&why))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn a_screen_too_small_to_show_its_rows_only_lets_you_leave() {
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        for c in [KeyCode::Char('d'), KeyCode::Enter, KeyCode::Char('j')] {
+            assert!(!admits(&key(c), (39, 24)), "{c:?}");
+            assert!(!admits(&key(c), (80, 9)), "{c:?}");
+            assert!(admits(&key(c), (40, 10)), "{c:?}");
+        }
+        assert!(admits(&key(KeyCode::Char('q')), (12, 4)));
+        assert!(admits(&key(KeyCode::Esc), (12, 4)));
+    }
 }

@@ -27,9 +27,7 @@ pub enum Reach {
     Checking,
     Live,
     /// Stopped answering, or never did; its rows are the last it gave.
-    Silent {
-        answered: bool,
-    },
+    Silent,
     /// Its entry, or what answered on its socket, cannot be trusted.
     Refused(String),
 }
@@ -56,11 +54,13 @@ pub struct Screen {
     selected_at: usize,
     /// The person has moved the selection; until then it follows the top row.
     chosen: bool,
+    /// A daemon took the chosen row away and another took its place.
+    replaced: bool,
     pub filter: String,
     pub editing_filter: bool,
     /// The preview, full width, below 100 columns.
     pub preview_open: bool,
-    undo: Vec<(String, String)>,
+    undo: Vec<(String, String, String)>,
     /// A short message in the footer, until the next key.
     pub flash: Option<String>,
     /// First list line shown; kept by the drawing.
@@ -109,9 +109,18 @@ impl Screen {
                 None => kept.push(d),
             }
         }
+        // What is left are the daemons that stopped.
+        if let Some(d) = self.daemons.iter().find(|d| !d.rows.is_empty()) {
+            let n = d.rows.len();
+            self.flash = Some(format!(
+                "{} has stopped; its {n} {} went with it",
+                super::words::clean(&d.label),
+                if n == 1 { "row" } else { "rows" }
+            ));
+        }
         self.daemons = kept;
         self.sort_daemons();
-        self.reselect();
+        self.reselect_after_change();
     }
 
     pub fn listing(&mut self, instance: &str, rows: Vec<Row>, counts: Counts) {
@@ -120,13 +129,12 @@ impl Screen {
             d.counts = counts;
             d.reach = Reach::Live;
         }
-        self.reselect();
+        self.reselect_after_change();
     }
 
     pub fn silent(&mut self, instance: &str) {
         if let Some(d) = self.daemons.iter_mut().find(|d| d.instance == instance) {
-            let answered = matches!(d.reach, Reach::Live | Reach::Silent { answered: true });
-            d.reach = Reach::Silent { answered };
+            d.reach = Reach::Silent;
         }
     }
 
@@ -135,7 +143,7 @@ impl Screen {
             d.reach = Reach::Refused(why);
             d.rows.clear();
         }
-        self.reselect();
+        self.reselect_after_change();
     }
 
     /// Every daemon has answered, or will not.
@@ -202,18 +210,31 @@ impl Screen {
 
     /// Keeps a selection on the list: the same row while it is there, else
     /// the row that took its place.
-    fn reselect(&mut self) {
+    /// Returns whether a chosen row was replaced by another.
+    fn reselect(&mut self) -> bool {
         let (listed, at) = self.listed();
         match at {
             _ if !self.chosen && !listed.is_empty() => self.select(&listed, 0),
             Some(i) => self.selected_at = i,
             None if listed.is_empty() => self.selected = None,
-            None => self.select(&listed, self.selected_at.min(listed.len() - 1)),
+            None => {
+                self.select(&listed, self.selected_at.min(listed.len() - 1));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// As `reselect`, after a daemon changed the list: Enter must not go to
+    /// a row the person did not choose.
+    fn reselect_after_change(&mut self) {
+        if self.reselect() {
+            self.replaced = true;
         }
     }
 
     fn step(&mut self, by: isize) {
-        self.chosen = true;
+        (self.chosen, self.replaced) = (true, false);
         let (listed, at) = self.listed();
         if listed.is_empty() {
             return;
@@ -227,7 +248,7 @@ impl Screen {
 
     /// To the first row of the next (or previous) group, wrapping.
     fn next_group(&mut self, forward: bool) {
-        self.chosen = true;
+        (self.chosen, self.replaced) = (true, false);
         let (listed, at) = self.listed();
         let Some(at) = at else {
             return self.select(&listed, 0);
@@ -254,12 +275,16 @@ impl Screen {
         if at == Some(i) && again {
             return self.go();
         }
-        self.chosen = true;
+        (self.chosen, self.replaced) = (true, false);
         self.select(&listed, i);
         Effect::None
     }
 
-    fn go(&self) -> Effect {
+    fn go(&mut self) -> Effect {
+        if std::mem::take(&mut self.replaced) {
+            self.flash = Some("The row you had has gone; Enter again goes to this one".into());
+            return Effect::None;
+        }
         match self.selected() {
             Some(e) => Effect::Go {
                 instance: e.daemon.instance.clone(),
@@ -311,14 +336,26 @@ impl Screen {
             }
             KeyCode::Char('d') => {
                 if let Some(e) = self.selected() {
-                    let (instance, key) = (e.daemon.instance.clone(), e.row.key.clone());
+                    let (instance, key, label) = (
+                        e.daemon.instance.clone(),
+                        e.row.key.clone(),
+                        e.daemon.label.clone(),
+                    );
                     self.hide(&instance, &key);
-                    self.undo.push((instance.clone(), key.clone()));
+                    self.undo.push((instance.clone(), key.clone(), label));
                     return Effect::Dismiss { instance, key };
                 }
             }
             KeyCode::Char('u') => match self.undo.pop() {
-                Some((instance, key)) => return Effect::Restore { instance, key },
+                Some((instance, key, _)) if self.daemons.iter().any(|d| d.instance == instance) => {
+                    return Effect::Restore { instance, key };
+                }
+                Some((_, _, label)) => {
+                    let label = super::words::clean(&label);
+                    self.flash = Some(format!(
+                        "{label} has restarted since; its dismissals are gone"
+                    ));
+                }
                 None => self.flash = Some("Nothing to undo".into()),
             },
             KeyCode::Char('q') => return Effect::Close,
@@ -562,6 +599,69 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_that_stops_says_its_rows_went_with_it() {
+        let mut s = two_daemons();
+        let api = s.daemons.iter().find(|d| d.label == "hub").cloned();
+        s.registry(api.into_iter().collect());
+        assert_eq!(
+            s.flash.as_deref(),
+            Some("api has stopped; its 3 rows went with it")
+        );
+    }
+
+    #[test]
+    fn enter_after_the_chosen_row_went_away_does_not_go_to_its_neighbour() {
+        let mut s = two_daemons();
+        s.key(press(KeyCode::Down), 5, false);
+        let gone = selected_key(&s).expect("a selection");
+        let hub = s.daemons.iter().find(|d| d.label == "hub").cloned();
+        let mut api = s
+            .daemons
+            .iter()
+            .find(|d| d.label == "api")
+            .cloned()
+            .expect("api");
+        api.rows.retain(|r| r.key != gone);
+        let hub_rows = hub.map(|h| h.rows).unwrap_or_default();
+        s.listing(
+            "i2",
+            hub_rows.into_iter().filter(|r| r.key != gone).collect(),
+            Counts::default(),
+        );
+        s.listing("i1", api.rows, Counts::default());
+        assert_eq!(s.key(press(KeyCode::Enter), 5, false), Effect::None);
+        assert_eq!(
+            s.flash.as_deref(),
+            Some("The row you had has gone; Enter again goes to this one")
+        );
+        assert!(matches!(
+            s.key(press(KeyCode::Enter), 5, false),
+            Effect::Go { .. }
+        ));
+    }
+
+    #[test]
+    fn undo_for_a_daemon_that_restarted_says_so() {
+        let mut s = Screen::new(vec![daemon(
+            "i1",
+            "api",
+            vec![row("k", Group::Done, 1, "w")],
+        )]);
+        s.key(press(KeyCode::Down), 5, false);
+        s.key(press(KeyCode::Char('d')), 5, false);
+        s.registry(vec![daemon(
+            "i9",
+            "api",
+            vec![row("k", Group::Done, 1, "w")],
+        )]);
+        assert_eq!(s.key(press(KeyCode::Char('u')), 5, false), Effect::None);
+        assert_eq!(
+            s.flash.as_deref(),
+            Some("api has restarted since; its dismissals are gone")
+        );
+    }
+
+    #[test]
     fn typing_a_filter_is_text_and_esc_unwinds_one_level_at_a_time() {
         let mut s = two_daemons();
         s.key(press(KeyCode::Char('/')), 5, true);
@@ -641,7 +741,7 @@ mod tests {
         // A daemon that stops answering keeps its last rows.
         s.silent("i1");
         assert_eq!(keys(&s), ["n"]);
-        assert_eq!(s.daemons[0].reach, Reach::Silent { answered: true });
+        assert_eq!(s.daemons[0].reach, Reach::Silent);
     }
 
     #[test]

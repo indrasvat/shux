@@ -125,7 +125,8 @@ fn unmet_mode(
 /// Public entry point: connect to the daemon's attach socket, do the
 /// handshake, and run the bidirectional loop until detach or session
 /// end. Restores the terminal automatically.
-pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<ExitReason> {
+/// How the attach ended, and the session it was attached to by then.
+pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<(ExitReason, String)> {
     terminal::install_panic_hook();
 
     // Watched before the size is first read, so no resize falls between the
@@ -141,7 +142,7 @@ pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<Exit
     .await?
     {
         Ok(conn) => conn,
-        Err(why) => return Ok(ExitReason::Error(why)),
+        Err(why) => return Ok((ExitReason::Error(why), config.session_name)),
     };
 
     // From here on we MUST go through `guard.leave()` on any exit path: the
@@ -164,10 +165,12 @@ pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<Exit
             None => break ended,
         }
     };
+    let session = conn.here.session_name.clone();
+    let result = result.map(|reason| (reason, session.clone()));
     // A terminal that stopped reading blocks every write to it, so once a
     // signal has arrived nothing may wait on stdout, and until then a stuck
     // restore must not keep the signal from being honoured.
-    if let Ok(ExitReason::Signal(_)) = result {
+    if let Ok((ExitReason::Signal(_), _)) = result {
         guard.leave_bounded(SIGNAL_RESTORE_BUDGET);
         return result;
     }
@@ -179,7 +182,7 @@ pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<Exit
         signo = signals.recv() => {
             let _ = crossterm::terminal::disable_raw_mode();
             terminal::discard_unread_output(SIGNAL_RESTORE_BUDGET);
-            Ok(ExitReason::Signal(signo))
+            Ok((ExitReason::Signal(signo), session))
         }
     }
 }

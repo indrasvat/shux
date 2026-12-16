@@ -89,15 +89,20 @@ fn daemon(s: Scanned) -> Option<Daemon> {
 }
 
 /// Connects to a daemon's socket, refusing one another user answers on.
-pub async fn connect(socket: &Path) -> Result<UnixStream, String> {
+pub async fn connect(socket: &Path) -> Result<UnixStream, Lost> {
     let stream = tokio::time::timeout(CONNECT, UnixStream::connect(socket))
         .await
-        .map_err(|_| "did not accept a connection within a second".to_string())?
-        .map_err(|e| e.to_string())?;
-    let peer = stream.peer_cred().map_err(|e| e.to_string())?;
+        .map_err(|_| Lost::Silent("did not accept a connection within a second".into()))?
+        .map_err(|e| Lost::Silent(e.to_string()))?;
+    let peer = stream
+        .peer_cred()
+        .map_err(|e| Lost::Silent(e.to_string()))?;
     // SAFETY: geteuid has no preconditions.
     if peer.uid() != unsafe { libc::geteuid() } {
-        return Err(format!("its socket is served by uid {}", peer.uid()));
+        return Err(Lost::Refused(format!(
+            "its socket is served by uid {}",
+            peer.uid()
+        )));
     }
     Ok(stream)
 }
@@ -194,9 +199,47 @@ async fn registry_loop(tx: mpsc::UnboundedSender<Update>, cancel: CancellationTo
     }
 }
 
-enum Lost {
-    Silent,
+/// Why a daemon's rows could not be read. `Refused` is for good; `Silent`
+/// may pass.
+#[derive(Debug)]
+pub enum Lost {
+    Silent(String),
     Refused(String),
+}
+
+impl Lost {
+    pub fn why(self) -> String {
+        match self {
+            Self::Silent(why) | Self::Refused(why) => why,
+        }
+    }
+}
+
+/// One reading of a daemon's rows.
+pub struct Reading {
+    pub rows: Vec<Row>,
+    pub counts: Counts,
+    /// The event sequence to watch from.
+    pub seq: u64,
+}
+
+/// Reads the rows, refusing a daemon that is not the one `instance` names.
+pub async fn read(stream: &mut UnixStream, instance: &str) -> Result<Reading, Lost> {
+    let reply = call(stream, "attention.list", json!({}), REQUEST)
+        .await
+        .map_err(Lost::Silent)?;
+    if reply["instance"].as_str() != Some(instance) {
+        return Err(Lost::Refused(
+            "what answers on its socket is not the daemon its entry names".into(),
+        ));
+    }
+    let rows: Vec<Row> =
+        serde_json::from_value(reply["rows"].clone()).map_err(|e| Lost::Silent(e.to_string()))?;
+    Ok(Reading {
+        rows,
+        counts: serde_json::from_value(reply["counts"].clone()).unwrap_or_default(),
+        seq: reply["seq"].as_u64().unwrap_or(0),
+    })
 }
 
 /// The rows of one daemon, re-read whenever it says they changed.
@@ -212,7 +255,7 @@ async fn watch(
             lost = follow_one(&instance, &socket, &tx) => lost,
         };
         let update = match lost {
-            Lost::Silent => Update::Silent {
+            Lost::Silent(_) => Update::Silent {
                 instance: instance.clone(),
             },
             Lost::Refused(why) => Update::Refused {
@@ -228,15 +271,9 @@ async fn watch(
 }
 
 async fn follow_one(instance: &str, socket: &Path, tx: &mpsc::UnboundedSender<Update>) -> Lost {
-    let Ok(mut stream) = connect(socket).await.map_err(|why| {
-        // Another user's socket is refused for good; anything else may pass.
-        if why.starts_with("its socket is served by uid") {
-            Lost::Refused(why)
-        } else {
-            Lost::Silent
-        }
-    }) else {
-        return Lost::Silent;
+    let mut stream = match connect(socket).await {
+        Ok(s) => s,
+        Err(lost) => return lost,
     };
     let mut seq = match list(&mut stream, instance, tx).await {
         Ok(seq) => seq,
@@ -249,8 +286,9 @@ async fn follow_one(instance: &str, socket: &Path, tx: &mpsc::UnboundedSender<Up
             "timeout_ms": WATCH_HOLD_MS,
             "max_events": 64,
         });
-        let Ok(reply) = call(&mut stream, "events.watch", params, WATCH).await else {
-            return Lost::Silent;
+        let reply = match call(&mut stream, "events.watch", params, WATCH).await {
+            Ok(reply) => reply,
+            Err(why) => return Lost::Silent(why),
         };
         if reply["instance"].as_str() != Some(instance) {
             return Lost::Refused("another daemon now answers on its socket".into());
@@ -268,28 +306,19 @@ async fn follow_one(instance: &str, socket: &Path, tx: &mpsc::UnboundedSender<Up
     }
 }
 
-/// Reads the rows; the `seq` to watch from.
+/// Reads the rows and sends them to the screen; the `seq` to watch from.
 async fn list(
     stream: &mut UnixStream,
     instance: &str,
     tx: &mpsc::UnboundedSender<Update>,
 ) -> Result<u64, Lost> {
-    let reply = call(stream, "attention.list", json!({}), REQUEST)
-        .await
-        .map_err(|_| Lost::Silent)?;
-    if reply["instance"].as_str() != Some(instance) {
-        return Err(Lost::Refused(
-            "what answers on its socket is not the daemon its entry names".into(),
-        ));
-    }
-    let rows: Vec<Row> = serde_json::from_value(reply["rows"].clone()).map_err(|_| Lost::Silent)?;
-    let counts: Counts = serde_json::from_value(reply["counts"].clone()).unwrap_or_default();
+    let reading = read(stream, instance).await?;
     let _ = tx.send(Update::Listing {
         instance: instance.to_string(),
-        rows,
-        counts,
+        rows: reading.rows,
+        counts: reading.counts,
     });
-    Ok(reply["seq"].as_u64().unwrap_or(0))
+    Ok(reading.seq)
 }
 
 /// Dismissals, restores and previews for one daemon, one at a time, on a
@@ -361,7 +390,7 @@ async fn serve(
                 *stream = r.is_ok().then_some(s);
                 r
             }
-            Err(why) => Err(why),
+            Err(lost) => Err(lost.why()),
         },
     };
     let update = match ask {
