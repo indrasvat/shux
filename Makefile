@@ -864,7 +864,7 @@ fmt: ## Format all code
 	@echo "$(COLOR_GREEN)✓ Formatting complete$(COLOR_RESET)"
 
 .PHONY: check-after-hygiene
-check-after-hygiene: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory check-ci-parity test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate
+check-after-hygiene: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory check-ci-parity test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate check-installer
 
 .PHONY: check
 check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards (what pre-commit runs)
@@ -876,7 +876,7 @@ check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards (
 	@echo ""
 
 .PHONY: ci
-ci: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-test-groups check-test-inventory check-ci-parity test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
+ci: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-test-groups check-test-inventory check-ci-parity test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate check-installer ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
 	@echo ""
 	@echo "$(COLOR_GREEN)$(COLOR_BOLD)✓ CI pipeline passed!$(COLOR_RESET)"
 	@echo ""
@@ -1007,6 +1007,10 @@ check-no-bin-mods: ## Assert crates/shux/src/main.rs declares no modules (lib/bi
 .PHONY: check-skill-docs
 check-skill-docs: ## Verify agent-facing skill gotchas match shipped CLI shapes
 	@bash scripts/check-skill-docs.sh
+
+.PHONY: check-installer
+check-installer: ## install.sh asks for the shux skill by name and fails loudly when it does not install
+	@bash scripts/install-skill-selftest.sh
 
 FUZZ_SECONDS ?= 60
 FUZZ_PROGRAM_STATUS := program_status_decode program_status_table scanner_vs_vte vt_program_status_stream vt_command_capture

@@ -11,6 +11,7 @@ REPO="indrasvat/shux"
 BINARY="shux"
 DEFAULT_DIR="${HOME}/.local/bin"
 SKILL_PACKAGE="indrasvat/shux"
+SKILL_NAME="shux"
 
 # --- Colors (Catppuccin-leaning palette: cyan accent on warm subtext) ---------
 #
@@ -398,30 +399,31 @@ install_binary() {
     install -m 755 "${src}" "${INSTALL_DIR}/${BINARY}"
 }
 
-# --- Agent skill (optional) ---------------------------------------------------
+# --- Agent skill --------------------------------------------------------------
 
-# install_skill installs the shux agent skill globally via npx so
-# agents (Claude Code, Codex, etc.) can discover it. Best-effort:
-# no npx → friendly skip; install fails → warn and keep going. The
-# binary is the source of truth, the skill is just the agent
-# onboarding sugar.
+# install_skill installs the shux agent skill globally via npx. Without
+# --no-skill, a skill that does not install (no npx, or npx failing) ends
+# the installer non-zero, the binary already in place.
 install_skill() {
     if [ "${INSTALL_SKILL}" -ne 1 ]; then
         info "Skipping agent skill install (--no-skill)"
         return
     fi
 
+    skill_cmd="npx skills add ${SKILL_PACKAGE} --skill ${SKILL_NAME} --global --yes"
+    installed="${BINARY} ${VERSION} is installed in ${INSTALL_DIR}, but its agent skill is not"
     if ! command -v npx >/dev/null 2>&1; then
-        warn "npx not found — skipping agent skill"
-        info "Install later with: ${BOLD}npx skills add ${SKILL_PACKAGE} --global --yes${RESET}"
-        return
+        error_exit "${installed}: npx was not found. Install Node.js and run '${skill_cmd}', or pass --no-skill for the binary alone."
     fi
 
-    info "Running: npx skills add ${SKILL_PACKAGE} --global --yes"
-    if npx --yes skills add "${SKILL_PACKAGE}" --global --yes >/dev/null 2>&1; then
+    info "Running: ${skill_cmd}"
+    # By name: the skills CLI exits 0 having skipped a SKILL.md it cannot parse.
+    skill_log="${tmpdir}/skill.log"
+    if npx --yes skills add "${SKILL_PACKAGE}" --skill "${SKILL_NAME}" --global --yes >"${skill_log}" 2>&1; then
         success "Agent skill installed (use 'shux' from any AI agent)"
     else
-        warn "npx skills add failed — install later with the same command"
+        if [ -f "${skill_log}" ]; then sed 's/^/    /' "${skill_log}" >&2; fi
+        error_exit "${installed}: '${skill_cmd}' failed (output above)"
     fi
 }
 

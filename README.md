@@ -46,6 +46,13 @@ verified by SHA-256 and dropped into `~/.local/bin`:
 curl -sSfL https://raw.githubusercontent.com/indrasvat/shux/main/install.sh | bash
 ```
 
+It also installs the shux agent skill with `npx` (Node.js), and exits non-zero
+if that fails. Pass `--no-skill` for the binary alone:
+
+```bash
+curl -sSfL https://raw.githubusercontent.com/indrasvat/shux/main/install.sh | bash -s -- --no-skill
+```
+
 Pin a version or change the install dir:
 
 ```bash
