@@ -283,6 +283,23 @@ pub enum EventData {
         command: Vec<String>,
     },
 
+    /// A command typed into a pane's shell ended, as the shell reported it
+    /// over OSC 133.
+    PaneCommandEnded {
+        pane_id: PaneId,
+        window_id: WindowId,
+        session_id: SessionId,
+        /// `None` when the end carried none, or was inferred.
+        exit_code: Option<i32>,
+        /// The text the shell named at its start (`cmdline_url`), if any.
+        command: Option<String>,
+        /// `end`, `prompt` or `next_command`.
+        ended_by: String,
+    },
+
+    /// The panes that need a person changed; `attention.list` has the rows.
+    AttentionChanged { need: u32, fail: u32, done: u32 },
+
     /// A pane was respawned.
     PaneRespawned {
         pane_id: PaneId,
@@ -512,6 +529,8 @@ impl EventData {
             EventData::PaneTitleChanged { .. } => "pane.title_changed",
             EventData::PaneCwdChanged { .. } => "pane.cwd_changed",
             EventData::PaneExited { .. } => "pane.exited",
+            EventData::PaneCommandEnded { .. } => "pane.command_ended",
+            EventData::AttentionChanged { .. } => "attention.changed",
             EventData::PaneRespawned { .. } => "pane.respawned",
             EventData::PaneCommandCompleted { .. } => "pane.command_completed",
             EventData::PaneOutput { .. } => "pane.output",

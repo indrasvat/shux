@@ -233,6 +233,7 @@ pub(crate) fn register_events_methods(
                         "next_seq": next_seq,
                         "gap": gap,
                         "lagged": lagged,
+                        "instance": crate::registry::instance(),
                     }))
                 }
             },
@@ -270,6 +271,7 @@ pub(crate) fn register_events_methods(
                     Ok(serde_json::json!({
                         "events": json,
                         "current_seq": bus.current_seq(),
+                        "instance": crate::registry::instance(),
                     }))
                 }
             },

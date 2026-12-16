@@ -193,6 +193,9 @@ pub(crate) const WIRE_1: &[(&str, shux_rpc::Accepts)] = &[
         "window.snapshot",
         &["cols", "rows", "session_id", "window_id"],
     ),
+    ("attention.dismiss", &["key"]),
+    ("attention.list", &[]),
+    ("attention.restore", &["key"]),
 ];
 
 /// Each `state.apply` op kind → the fields it takes.

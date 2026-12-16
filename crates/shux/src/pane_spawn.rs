@@ -272,6 +272,54 @@ impl StagedOutput {
     }
 }
 
+/// A command that ended: exit code, text, how it ended.
+type CommandEnded = (Option<i32>, Option<String>, &'static str);
+
+/// Commands that ended since the one that started at `floor`, which moves
+/// past them. More than the terminal keeps in one read: the rest are let go.
+fn ended_since(vt: &shux_vt::VirtualTerminal, floor: &mut u64) -> Vec<CommandEnded> {
+    let mut ended = Vec::new();
+    loop {
+        match vt.command_after(*floor) {
+            shux_vt::CommandLookup::Found(c) => {
+                *floor = c.started;
+                let text = vt.command_text(c.started).map(str::to_owned);
+                ended.push((c.exit_code, text, c.ended_by.as_str()));
+            }
+            shux_vt::CommandLookup::Overrun => *floor = shux_vt::program_status_as_of(),
+            shux_vt::CommandLookup::Pending => return ended,
+        }
+    }
+}
+
+fn publish_commands_ended(
+    bus: &shux_core::bus::EventBus,
+    graph: &shux_core::graph::GraphHandle,
+    pane_id: shux_core::model::PaneId,
+    ended: Vec<CommandEnded>,
+) {
+    if ended.is_empty() {
+        return;
+    }
+    let snap = graph.snapshot();
+    let Some(window_id) = snap.panes.get(&pane_id).map(|p| p.window_id) else {
+        return;
+    };
+    let Some(session_id) = snap.windows.get(&window_id).map(|w| w.session_id) else {
+        return;
+    };
+    for (exit_code, command, ended_by) in ended {
+        bus.publish(shux_core::event::EventData::PaneCommandEnded {
+            pane_id,
+            window_id,
+            session_id,
+            exit_code,
+            command,
+            ended_by: ended_by.to_owned(),
+        });
+    }
+}
+
 /// Per-pane async task that owns the PtyHandle and handles both reads and writes.
 ///
 /// Reads from the PTY and feeds VT + CommandEngine. Receives writes from the
@@ -299,6 +347,8 @@ async fn run_pane_pty_task(
     // PROMPT_COMMAND re-emits OSC 2 on every prompt; without this
     // local diff we'd flood the graph + event bus.
     let mut last_osc_title: Option<String> = None;
+    // The start of the last command published as ended.
+    let mut ended_floor = shux_vt::program_status_as_of();
 
     let mut staged = StagedOutput::new();
     let mut task_exit = PtyTaskExit::Natural;
@@ -345,6 +395,8 @@ async fn run_pane_pty_task(
                                 break;
                             }
                             let boundaries_moved = state.boundaries_moved.clone();
+                            let mut commands_ended = Vec::new();
+                            let mut marks_moved = false;
                             let mut resume_reports = Vec::new();
                             let mut cleared = None;
                             let (vt_title, terminal_responses, rev_state, alt_switched, status) =
@@ -364,8 +416,9 @@ async fn run_pane_pty_task(
                                     let clears = vt.primary_grid().scrollback_clears();
                                     cleared = Some((clears_before, clears));
                                     resume_reports = vt.take_resume_reports();
-                                    if vt.boundary_marks() != marks_before {
-                                        boundaries_moved.send_modify(|n| *n += 1);
+                                    marks_moved = vt.boundary_marks() != marks_before;
+                                    if marks_moved {
+                                        commands_ended = ended_since(vt, &mut ended_floor);
                                     }
                                     if let Some(probe) = &probe {
                                         probe.mark_handled();
@@ -397,6 +450,13 @@ async fn run_pane_pty_task(
                             }
                             if !resume_reports.is_empty() {
                                 crate::program_resume::on_reports(&mut state, pane_id, resume_reports);
+                            }
+                            // On the bus before a waiter, woken below, can answer.
+                            if let Some(bus) = &state.event_bus {
+                                publish_commands_ended(bus, &graph, pane_id, commands_ended);
+                            }
+                            if marks_moved {
+                                boundaries_moved.send_modify(|n| *n += 1);
                             }
                             // LENS-R-003: publish in the same critical section as
                             // the grid mutation, once per Class-A batch.

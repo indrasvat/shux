@@ -167,6 +167,33 @@ fn commands_report_their_own_ends(shell: &str) {
     let first = result(&out);
     assert_eq!(first["outcome"], "completed", "{shell}: {first}");
     assert_eq!(first["exit_code"], 1, "{shell}: {first}");
+    assert_eq!(first["command"], "false", "{shell}: {first}");
+    // On the bus before any waiter hears of it.
+    let history = env.ok(&[
+        "--format",
+        "json",
+        "events",
+        "history",
+        "-f",
+        "pane.command_ended",
+    ]);
+    let ended: Vec<_> = history
+        .lines()
+        .map(|l| {
+            let e: serde_json::Value = serde_json::from_str(l).expect("json");
+            let d = &e["data"]["data"];
+            (
+                d["pane_id"].clone(),
+                d["exit_code"].clone(),
+                d["command"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ended,
+        [(pane.clone().into(), 1.into(), "false".into())],
+        "{shell}: {history}"
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -200,12 +227,36 @@ fn commands_report_their_own_ends(shell: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn shux");
-    type_line(&env, "sh -c 'exit 3'");
+    type_line(&env, "sh -c 'exit 3'  # 100%");
     let r = result(&waiter.wait_with_output().expect("waiter"));
     assert_eq!(
         (r["outcome"].as_str(), r["exit_code"].as_i64()),
         (Some("completed"), Some(3)),
         "{shell}: {r}"
+    );
+    assert_eq!(r["command"], "sh -c 'exit 3'  # 100%", "{shell}: {r}");
+
+    // A line the history leaves out is not named by the one before it.
+    type_line(
+        &env,
+        "HISTCONTROL=ignorespace; setopt histignorespace 2>/dev/null",
+    );
+    let after = r["started"].as_u64().expect("started");
+    let r = result(
+        &wait(&env, &pane, after, "20s")
+            .output()
+            .expect("spawn shux"),
+    );
+    type_line(&env, " true");
+    let after = r["started"].as_u64().expect("started");
+    let r = result(
+        &wait(&env, &pane, after, "20s")
+            .output()
+            .expect("spawn shux"),
+    );
+    assert!(
+        r["command"].is_null() || r["command"] == " true",
+        "{shell}: a hidden line was named as another: {r}"
     );
 }
 
@@ -259,7 +310,7 @@ fn the_script_installs_once_and_old_bash_is_told_why_not() {
         .expect("bash");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "__shux_osc133_precmd && :; echo mine|\\e]133;C;shux=$((__shux_osc133_ran[0] = $$))\\a",
+        "__shux_osc133_precmd && :; echo mine|\\e]133;C;shux=$((__shux_osc133_ran[0] = $$));cmdline_url=$(__shux_osc133_line \\!)\\a",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

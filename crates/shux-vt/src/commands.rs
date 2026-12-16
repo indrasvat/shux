@@ -211,6 +211,8 @@ pub(crate) struct CommandBoundaries {
     /// What the screen showed for each command's line, by start stamp,
     /// kept as long as its record.
     lines: VecDeque<(u64, Vec<String>)>,
+    /// Each command's text, by start stamp, when its start named it.
+    texts: VecDeque<(u64, String)>,
     /// Inputs the shell drew a new prompt after without starting a command,
     /// by the stamp of that prompt.
     rejected: VecDeque<(u64, Vec<String>)>,
@@ -227,11 +229,20 @@ impl CommandBoundaries {
     /// did not write. `cols`: the terminal's width, which pins the line
     /// editor's end-of-line mark.
     /// `line`: what the screen showed from the prompt to this start.
-    pub(crate) fn on_start(&mut self, seq_len: usize, cols: usize, line: Vec<String>) {
+    pub(crate) fn on_start(
+        &mut self,
+        seq_len: usize,
+        cols: usize,
+        line: Vec<String>,
+        text: Option<String>,
+    ) {
         self.close(None, EndedBy::NextCommand, seq_len, cols);
         let started = next_generation();
         self.open = Some(started);
         self.lines.push_back((started, line));
+        if let Some(text) = text {
+            self.texts.push_back((started, text));
+        }
         self.state = ShellState::Running;
         self.line = Line::None;
         self.edited = false;
@@ -393,6 +404,13 @@ impl CommandBoundaries {
         {
             self.lines.pop_front();
         }
+        while self
+            .texts
+            .front()
+            .is_some_and(|(s, _)| *s <= self.dropped_through)
+        {
+            self.texts.pop_front();
+        }
         while self.kept_bytes > OUTPUT_BUDGET
             || self
                 .outputs
@@ -412,6 +430,14 @@ impl CommandBoundaries {
             .iter()
             .find(|(s, _)| *s == started)
             .map(|(_, c)| c.view())
+    }
+
+    /// The text the start of the command at `started` named, while kept.
+    pub(crate) fn text(&self, started: u64) -> Option<&str> {
+        self.texts
+            .iter()
+            .find(|(s, _)| *s == started)
+            .map(|(_, t)| t.as_str())
     }
 
     /// The running command's output so far, if it started above `floor`.
@@ -570,7 +596,7 @@ mod tests {
         let mut b = CommandBoundaries::default();
         assert!(!b.seen());
         let floor = crate::program_status::as_of();
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
         assert!(b.seen() && b.running());
         assert_eq!(b.first_after(floor), CommandLookup::Pending);
         b.on_end(Some(7), 0, 80);
@@ -585,11 +611,11 @@ mod tests {
     #[test]
     fn a_command_already_running_at_the_floor_is_not_the_next_one() {
         let mut b = CommandBoundaries::default();
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
         let floor = crate::program_status::as_of();
         b.on_end(Some(0), 0, 80);
         assert_eq!(b.first_after(floor), CommandLookup::Pending);
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
         b.on_end(Some(3), 0, 80);
         assert_eq!(found(&b, floor).exit_code, Some(3));
     }
@@ -600,7 +626,7 @@ mod tests {
         let mut b = CommandBoundaries::default();
         let floor = crate::program_status::as_of();
         for code in [1, 2] {
-            b.on_start(0, 80, Vec::new());
+            b.on_start(0, 80, Vec::new(), None);
             b.on_end(Some(code), 0, 80);
         }
         let first = found(&b, floor);
@@ -617,12 +643,12 @@ mod tests {
     fn a_prompt_or_a_new_start_ends_a_command_that_never_reported() {
         let mut b = CommandBoundaries::default();
         let floor = crate::program_status::as_of();
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
         b.on_prompt(0, 80, None);
         let c = found(&b, floor);
         assert_eq!((c.exit_code, c.ended_by), (None, EndedBy::Prompt));
-        b.on_start(0, 80, Vec::new());
-        b.on_start(0, 80, Vec::new());
+        b.on_start(0, 80, Vec::new(), None);
+        b.on_start(0, 80, Vec::new(), None);
         let c = found(&b, c.started);
         assert_eq!((c.exit_code, c.ended_by), (None, EndedBy::NextCommand));
         b.on_prompt(0, 80, None);
@@ -635,7 +661,7 @@ mod tests {
         let mut b = CommandBoundaries::default();
         let floor = crate::program_status::as_of();
         for _ in 0..KEEP_ENDED + 1 {
-            b.on_start(0, 80, Vec::new());
+            b.on_start(0, 80, Vec::new(), None);
             b.on_end(Some(0), 0, 80);
         }
         assert_eq!(b.first_after(floor), CommandLookup::Overrun);

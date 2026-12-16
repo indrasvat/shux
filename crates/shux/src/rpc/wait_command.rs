@@ -97,7 +97,11 @@ pub(crate) async fn wait_command(
                         ),
                         _ => None,
                     };
-                    Some((lookup, vt.commands_seen(), text))
+                    let command = match lookup {
+                        CommandLookup::Found(c) => vt.command_text(c.started).map(str::to_owned),
+                        _ => None,
+                    };
+                    Some((lookup, vt.commands_seen(), text, command))
                 }
                 _ if ended.is_some() || incarnation.is_some() => {
                     return gone(ended.unwrap_or("killed"));
@@ -110,7 +114,8 @@ pub(crate) async fn wait_command(
                 _ => None,
             }
         };
-        let (lookup, seen, text) = looked.unwrap_or((CommandLookup::Pending, false, None));
+        let (lookup, seen, text, command) =
+            looked.unwrap_or((CommandLookup::Pending, false, None, None));
         match lookup {
             CommandLookup::Found(c) => {
                 let mut result = json!({
@@ -120,6 +125,7 @@ pub(crate) async fn wait_command(
                     "started": c.started,
                     "ended": c.ended,
                     "ended_by": c.ended_by.as_str(),
+                    "command": command,
                 });
                 match text {
                     Some(Some((text, truncated))) => {

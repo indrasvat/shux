@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shux shell integration for bash: tells shux where each command starts
-# (OSC 133;C), how it ended (133;D;<exit>) and where the prompt starts
+# (OSC 133;C, with the command's text), how it ended (133;D;<exit>) and where the prompt starts
 # (133;A), so `shux pane wait-command` needs no marker of yours.
 #
 # Add to ~/.bashrc, after ble.sh and starship (a hook added after this one
@@ -25,9 +25,26 @@ __shux_osc133_install() {
     [[ $- == *e* ]] && return 0
     return "$1"
   }
+  # The command line percent-encoded into REPLY, at most 1 KiB of it
+  # (kitty's `cmdline_url`).
+  __shux_osc133_url() {
+    local LC_ALL=C s c h i
+    s=${1:0:1024}
+    REPLY=''
+    for ((i = 0; i < ${#s}; i++)); do
+      c=${s:i:1}
+      case $c in
+        [a-zA-Z0-9._~/-]) REPLY+=$c ;;
+        *) printf -v h '%%%02X' "'$c" && REPLY+=$h ;;
+      esac
+    done
+  }
   if [[ -n ${BLE_VERSION-} ]]; then
     # ble.sh draws its own marks after a command; report the end before them.
-    __shux_osc133_start() { printf '\e]133;C\a'; }
+    __shux_osc133_start() {
+      __shux_osc133_url "$1"
+      printf '\e]133;C;cmdline_url=%s\a' "$REPLY"
+    }
     __shux_osc133_end() {
       local ec=$?
       printf '\e]133;D;%s\a' "$ec"
@@ -45,10 +62,23 @@ __shux_osc133_install() {
   fi
   # PS0 is expanded in this shell, not a subshell: the arithmetic marks that
   # this shell started the command, and rides harmlessly as a C parameter.
+  # The line PS0 runs for, read back from history. `$1` is its number as
+  # PS0's `\!` gives it: the prompt's HISTCMD only when history kept the line,
+  # so a line it left out is never named by the one before.
+  __shux_osc133_line() {
+    [[ $1 == "${__shux_osc133_next-}" ]] || return 0
+    local h
+    h=$(HISTTIMEFORMAT='' builtin history 1)
+    [[ $h =~ ^\ *[0-9]+\*?\ \ (.*)$ ]] || return 0
+    __shux_osc133_url "${BASH_REMATCH[1]}"
+    printf '%s' "$REPLY"
+  }
   # shellcheck disable=SC2016  # expanded at each prompt, not now
-  [[ ${PS0-} == *'133;C;shux='* ]] || PS0+='\e]133;C;shux=$((__shux_osc133_ran[0] = $$))\a'
+  [[ ${PS0-} == *'133;C;shux='* ]] ||
+    PS0+='\e]133;C;shux=$((__shux_osc133_ran[0] = $$));cmdline_url=$(__shux_osc133_line \!)\a'
   __shux_osc133_precmd() {
     local ec=$?
+    __shux_osc133_next=$HISTCMD
     # Only a command this shell started ends here: a new shell's first
     # prompt (`bash`, `sudo -i` typed into this one) must not end its parent's.
     # With promptvars off PS0 cannot mark that, so every prompt reports.

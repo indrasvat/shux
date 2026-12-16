@@ -1649,6 +1649,102 @@ pub fn print_workspace_status(ws: &serde_json::Value) {
     }
 }
 
+/// `daemon list --format json`: `{"registry": …, "daemons": [...]}`, each
+/// daemon with `state` `live`, `gone` or `refused` (with `why`).
+pub fn daemon_list_json(scanned: &[crate::registry::Scanned]) -> serde_json::Value {
+    use crate::registry::Scanned;
+    let daemons: Vec<_> = scanned
+        .iter()
+        .map(|s| match s {
+            Scanned::Live(e) | Scanned::Gone(e) => {
+                let mut v = serde_json::to_value(e).unwrap_or_default();
+                let state = if matches!(s, Scanned::Live(_)) {
+                    "live"
+                } else {
+                    "gone"
+                };
+                v["state"] = state.into();
+                v
+            }
+            Scanned::Refused { name, why } => {
+                serde_json::json!({"entry": name, "state": "refused", "why": why})
+            }
+        })
+        .collect();
+    serde_json::json!({ "daemons": daemons })
+}
+
+/// `daemon list`: one line per daemon, live ones first.
+pub fn print_daemon_list(registry: &std::path::Path, scanned: &[crate::registry::Scanned]) {
+    use crate::registry::Scanned;
+    let live: Vec<_> = scanned
+        .iter()
+        .filter_map(|s| match s {
+            Scanned::Live(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    if live.is_empty() {
+        println!("{}", muted("no daemons running"));
+    }
+    let width = live
+        .iter()
+        .map(|e| display_width(&safe_label(&e.label)))
+        .max()
+        .unwrap_or(0);
+    for e in &live {
+        let c = e.counts;
+        let counts = format!(
+            "{}  {}  {}",
+            if c.need > 0 {
+                warning(format!("◆ {} need you", c.need)).to_string()
+            } else {
+                muted("◆ 0 need you").to_string()
+            },
+            if c.fail > 0 {
+                error(format!("✕ {} failed", c.fail)).to_string()
+            } else {
+                muted("✕ 0 failed").to_string()
+            },
+            if c.done > 0 {
+                success(format!("✓ {} done", c.done)).to_string()
+            } else {
+                muted("✓ 0 done").to_string()
+            },
+        );
+        println!(
+            "{} {}  {}  {}  {}",
+            success("●"),
+            accent(pad_right(&safe_label(&e.label), width)),
+            success("live"),
+            counts,
+            muted(format!(
+                "pid {} · v{} · {}",
+                e.pid,
+                e.version,
+                e.socket.display()
+            )),
+        );
+    }
+    for s in scanned {
+        match s {
+            Scanned::Gone(e) => println!(
+                "{} {}  {}",
+                muted("○"),
+                muted(safe_label(&e.label)),
+                muted(format!("gone · pid {} · entry removed", e.pid))
+            ),
+            Scanned::Refused { name, why } => println!(
+                "{} {}  {}",
+                warning("!"),
+                warning(format!("refused {}", safe_label(name))),
+                muted(format!("{why} · in {}", registry.display()))
+            ),
+            Scanned::Live(_) => {}
+        }
+    }
+}
+
 /// Print where each pane of a window sits (`window.layout`'s answer).
 pub fn print_window_layout(title: &str, layout: &serde_json::Value) -> Printed {
     let mut out = io::stdout().lock();

@@ -298,7 +298,7 @@ A command typed into a pane's shell, ended, as the shell reports it over OSC
 ```json
 pane.wait_command { "pane_id": "uuid", "after": 41, "timeout_ms": 30000, "output": true }
   → { "outcome": "completed", "exit_code": 1, "started": 57, "ended": 58, "ended_by": "end",
-      "stdout": "...", "truncated": false }
+      "command": "make test", "stdout": "...", "truncated": false }
   | { "outcome": "timeout", "no_integration": false }
   | { "outcome": "overrun", "kept": 32 }
   | { "outcome": "pane_gone", "reason": "exited" | "killed" | "respawned" | "not_started" }
@@ -310,6 +310,15 @@ pane.wait_command { "pane_id": "uuid", "after": 41, "timeout_ms": 30000, "output
 - **`exit_code`** is null when the end carried none, or when the end was
   inferred: `ended_by: "prompt"` (for example after `exec bash`) or
   `"next_command"`.
+- **`command`** is the line the shell started, as display text: the shipped
+  integration sends it on the start mark (`133;C;cmdline_url=`, kitty's
+  percent-encoded form), and it is decoded, control characters removed, at
+  most 1 KiB. Null when the shell sent none, or, under plain bash, when its
+  history did not keep the line (`HISTCONTROL=ignorespace`): it is never the
+  line before. Program-authored, like any output: display it, never run it.
+- **Every end is also an event:** `pane.command_ended { pane_id, window_id,
+  session_id, exit_code, command, ended_by }`, on the bus before any waiter
+  is answered.
 - **A nested shell that also reports boundaries** (`bash`, `ssh`,
   `docker exec -it` into an integrated shell) ends the outer command at its
   first prompt, with `ended_by: "prompt"` and no exit code. Its own commands
@@ -804,11 +813,53 @@ atomicity).
 
 ```json
 { "count": 100 } →
-  { "events": [{"seq": 1, "type": "session.created", "data": {...}, "ts": ...}, ...] }
+  { "events": [{"seq": 1, "type": "session.created", "data": {...}, "ts": ...}, ...],
+    "current_seq": 812, "instance": "uuid" }
 ```
 
 Events are sequenced and gap-detectable. Excludes `pane.output` (those
 flow through the data-plane sealed bus, not the event history).
+`events.history` and `events.watch` replies carry the daemon's `instance`,
+drawn when it starts: a watcher that sees it change knows the daemon
+restarted and `seq` began again, so it re-reads state instead of resuming.
+
+### `attention.list` / `attention.dismiss` / `attention.restore`
+
+The panes of this daemon that need a person, decided by the daemon from what
+it already sees: agents' OSC 7501 reports, the shell's command ends and
+programs exiting. Scratch (lens) sessions are never listed.
+
+```json
+attention.list {} → { "instance": "uuid", "label": "api", "seq": 812,
+  "counts": { "need": 1, "fail": 1, "done": 0 },
+  "rows": [{ "key": "<pane>:<incarnation>:need:<episode>", "group": "need",
+    "kind": "permission", "app": "claude-code", "text": "approve Bash: make release",
+    "command": null, "exit_code": null, "signal": null, "since": 1797404345416,
+    "pane_id": "uuid", "window_id": "uuid", "session_id": "uuid", "session": "api",
+    "window": "agent", "window_index": 1, "pane_index": 1, "panes_in_window": 1,
+    "program": "claude" }] }
+attention.dismiss { "key": "…" } → { "dismissed": true | false }
+attention.restore { "key": "…" } → { "restored": true | false }
+```
+
+| `group` | When | Gone when |
+|---|---|---|
+| `need` | a record of the pane is `blocked`; `text` is its words | none is |
+| `fail`, `kind: "command"` | the last command that ended exited with a code other than 0 and 130 | a later one ends 0 or 130 |
+| `fail`, `kind: "agent"` | a record is in `error` | it leaves `error`, or the program exits |
+| `fail`, `kind: "program"` | the pane's program exited non-zero or by a signal | the pane is killed |
+| `done` | a record is `done` and no writable client is looking at the pane | a writable client looks at it once |
+
+- **Episodes.** A row lasts from when its pane entered that condition until
+  it left it; `since` is that start, and rows queue by it (`need` longest
+  waiting first, `fail` and `done` newest first). The key names the episode:
+  `dismiss` hides that one only, the pane's next episode shows again, and both
+  calls answer `false` for a key whose episode has ended.
+- **`seq`** is read before the rows: resume `events.watch` from it with the
+  `attention.changed` filter, and on a `gap`, `lagged` or a new `instance`,
+  call `attention.list` again.
+- `attention.changed { need, fail, done }` is published whenever the rows change.
+- `text` and `command` are program-authored display text.
 
 ### `system.version`
 

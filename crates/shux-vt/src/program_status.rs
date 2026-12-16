@@ -157,8 +157,9 @@ pub(crate) enum CutAction {
     PromptStart {
         editor: Option<crate::commands::LineEditor>,
     },
-    /// OSC 133 `C`: a typed command started.
-    CommandStart,
+    /// OSC 133 `C`: a typed command started, with its text when the shell
+    /// sent `cmdline_url=` (kitty's convention).
+    CommandStart { cmdline: Option<String> },
     /// OSC 133 `D[;exit]`: it ended; `None` when no exit code came with it.
     CommandEnd { exit_code: Option<i32> },
     /// OSC 7577: the body after `7577;` exactly as received, control bytes
@@ -312,7 +313,9 @@ impl OscStatusScanner {
             // its field ended inside the prefix. A body short of the prefix
             // was not cut: the excess was ignored control bytes.
             match classify(&self.body, bel) {
-                Some(CutAction::CommandStart) => Some(CutAction::CommandStart),
+                Some(CutAction::CommandStart { .. }) => {
+                    Some(CutAction::CommandStart { cmdline: None })
+                }
                 Some(CutAction::CommandEnd { .. }) => Some(CutAction::CommandEnd {
                     exit_code: exit_field(&self.body, self.body.len() >= POISONED_PREFIX),
                 }),
@@ -353,12 +356,61 @@ fn classify(body: &[u8], bel: bool) -> Option<CutAction> {
         b'A' => Some(CutAction::PromptStart {
             editor: crate::commands::LineEditor::named(params),
         }),
-        b'C' => Some(CutAction::CommandStart),
+        b'C' => Some(CutAction::CommandStart {
+            cmdline: params
+                .split(|&b| b == b';')
+                .find_map(|p| p.strip_prefix(b"cmdline_url="))
+                .filter(|v| !v.is_empty() && v.iter().all(|b| b.is_ascii_graphic()))
+                .map(cmdline_text),
+        }),
         b'D' => Some(CutAction::CommandEnd {
             exit_code: exit_field(body, false),
         }),
         _ => None,
     }
+}
+
+/// Bytes of command text kept from a `cmdline_url`.
+pub(crate) const MAX_CMDLINE: usize = 1024;
+
+/// A percent-encoded command line (printable ASCII only; anything else was
+/// never encoded) as display text: invalid UTF-8 replaced,
+/// whitespace controls as spaces, other controls removed, capped at
+/// [`MAX_CMDLINE`] bytes.
+fn cmdline_text(encoded: &[u8]) -> String {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut raw = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < encoded.len() {
+        let pair = encoded
+            .get(i + 1)
+            .copied()
+            .and_then(hex)
+            .zip(encoded.get(i + 2).copied().and_then(hex));
+        match (encoded[i], pair) {
+            (b'%', Some((hi, lo))) => {
+                raw.push(hi << 4 | lo);
+                i += 3;
+            }
+            (b, _) => {
+                raw.push(b);
+                i += 1;
+            }
+        }
+    }
+    let mut text = String::new();
+    for c in String::from_utf8_lossy(&raw).chars() {
+        let c = match c {
+            '\t' | '\n' | '\r' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if text.len() + c.len_utf8() > MAX_CMDLINE {
+            break;
+        }
+        text.push(c);
+    }
+    text
 }
 
 /// A `133;D` body's exit code: its first field, a plain decimal number,
@@ -606,6 +658,49 @@ mod tests {
         s.extend(std::iter::repeat_n(b'a', MAX_SEQUENCE_BYTES * 2));
         s.extend_from_slice(b"\x07\x1b]7501;state=done\x07");
         assert_eq!(cuts(&[&s]), [report(b"state=done", true)]);
+    }
+
+    fn start(cmdline: Option<&str>) -> CutAction {
+        CutAction::CommandStart {
+            cmdline: cmdline.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_command_start_carries_its_cmdline_url_as_text() {
+        assert_eq!(
+            cuts(&[
+                b"\x1b]133;C;cmdline_url=make%20test%20%7C%20tail\x07",
+                b"\x1b]133;C;aid=4;cmdline_url=caf%C3%A9%0A%1B%5B2J\x1b\\",
+                b"\x1b]133;C\x07",
+                b"\x1b]133;C;cmdline_url=%ZZ%e2\x07",
+                // Not encoded: bash with promptvars off sends PS0 unexpanded.
+                b"\x1b]133;C;cmdline_url=$(__shux_osc133_line 5)\x07",
+                b"\x1b]133;C;cmdline_url=\x07",
+            ]),
+            [
+                start(Some("make test | tail")),
+                // Control characters never survive: the text reaches a screen.
+                start(Some("café [2J")),
+                start(None),
+                start(Some("%ZZ\u{fffd}")),
+                start(None),
+                start(None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cmdline_is_capped_and_an_oversized_start_still_starts() {
+        let mut s = b"\x1b]133;C;cmdline_url=".to_vec();
+        s.extend(std::iter::repeat_n(b'x', MAX_CMDLINE + 10));
+        s.push(0x07);
+        assert_eq!(cuts(&[&s]), [start(Some(&"x".repeat(MAX_CMDLINE)))]);
+
+        let mut s = b"\x1b]133;C;cmdline_url=".to_vec();
+        s.extend(std::iter::repeat_n(b'x', MAX_SEQUENCE_BYTES * 2));
+        s.push(0x07);
+        assert_eq!(cuts(&[&s]), [start(None)]);
     }
 
     #[test]

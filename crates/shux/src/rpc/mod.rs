@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use crate::pane_io::PaneIoState;
 
 pub(crate) mod accepts;
+pub(crate) mod attention;
 pub(crate) mod client;
 pub(crate) mod convert;
 pub(crate) mod daemon;
@@ -56,6 +57,13 @@ pub(crate) fn build_router(
     share: crate::share::Gateway,
 ) -> shux_rpc::Router {
     let (share_graph, share_scratch) = (graph.clone(), scratch_registry.clone());
+    let attention = crate::attention::spawn(
+        graph.clone(),
+        io_state.clone(),
+        event_bus.clone(),
+        cancel.clone(),
+    );
+    let attention_bus = event_bus.clone();
     crate::rpc::plugin::register_plugin_methods(
         crate::rpc::share::register_share_methods(
             crate::rpc::state::register_state_methods(
@@ -68,8 +76,12 @@ pub(crate) fn build_router(
                                         crate::rpc::client::register_client_methods(
                                             crate::rpc::session::register_session_methods(
                                                 crate::rpc::daemon::register_daemon_methods(
-                                                    shux_rpc::server::register_builtin_methods(
-                                                        shux_rpc::Router::builder(),
+                                                    crate::rpc::attention::register_attention_methods(
+                                                        shux_rpc::server::register_builtin_methods(
+                                                            shux_rpc::Router::builder(),
+                                                        ),
+                                                        attention,
+                                                        attention_bus,
                                                     ),
                                                     graph.clone(),
                                                     io_state.clone(),

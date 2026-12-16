@@ -22,6 +22,7 @@
 //! that way.
 
 pub mod attach;
+pub mod attention;
 pub mod cli;
 pub mod client;
 pub mod client_log;
@@ -50,6 +51,7 @@ pub mod patience;
 pub(crate) mod procinfo;
 pub mod program_resume;
 pub mod program_status;
+pub mod registry;
 pub mod resume_report;
 pub(crate) mod resume_restore;
 pub mod rpc;

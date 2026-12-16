@@ -788,3 +788,33 @@ fn nothing_is_trimmed_without_a_named_editor() {
         [b"x" as &[u8], BLE_MARK_80].concat()
     );
 }
+
+/// A start's `cmdline_url` is the command's text for as long as its record
+/// is kept, however the bytes were split; a start without one has none.
+#[test]
+fn a_command_keeps_the_text_its_start_named() {
+    for bytewise in [false, true] {
+        let mut vt = vt();
+        let floor = shux_vt::program_status_as_of();
+        let stream = [
+            &b"\x1b]133;C;cmdline_url=make%20test\x07"[..],
+            b"out\r\n",
+            &d(";2"),
+            C,
+            &d(";0"),
+        ]
+        .concat();
+        feed(&mut vt, &stream, bytewise);
+        let ended = ended_after(&vt, floor);
+        let texts: Vec<_> = ended.iter().map(|c| vt.command_text(c.started)).collect();
+        assert_eq!(texts, [Some("make test"), None], "bytewise={bytewise}");
+    }
+    let mut vt = vt();
+    let floor = shux_vt::program_status_as_of();
+    vt.process_with_responses(&[b"\x1b]133;C;cmdline_url=first\x07", &d(";0")[..]].concat());
+    let first = ended_after(&vt, floor)[0];
+    for _ in 0..shux_vt::COMMANDS_KEPT {
+        vt.process_with_responses(&[C, &d(";0")].concat());
+    }
+    assert_eq!(vt.command_text(first.started), None, "kept past its record");
+}
