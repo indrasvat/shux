@@ -1,3 +1,10 @@
+## [0.73.1](https://github.com/indrasvat/shux/compare/v0.73.0...v0.73.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **install:** the shux agent skill installs again, and a failed install says so ([#351](https://github.com/indrasvat/shux/issues/351)) ([f60bdf9](https://github.com/indrasvat/shux/commit/f60bdf9d9698c25775bee9c42cf81d8b7a52878f)), closes [#333](https://github.com/indrasvat/shux/issues/333) [#349](https://github.com/indrasvat/shux/issues/349)
+
 # [0.73.0](https://github.com/indrasvat/shux/compare/v0.72.0...v0.73.0) (2026-12-16)
 
 
