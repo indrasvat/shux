@@ -215,10 +215,17 @@ async fn while_live(gw: &Gateway, admitted: &Admitted, work: impl Future<Output 
         () = session_gone(gw, admitted.session) => Exit::Ended(EndReason::SessionEnded),
         exit = work => exit,
     };
-    match admitted.live.reason() {
+    let exit = match admitted.live.reason() {
         Some(why) => Exit::Ended(why),
         None => exit,
+    };
+    // A stream that fell behind ended itself; any other end is a cutoff.
+    if let Exit::Ended(why) = exit
+        && why != EndReason::Lagging
+    {
+        gw.note_cutoff(admitted.session, admitted.live.position());
     }
+    exit
 }
 
 /// Resolves once the stream's link has expired: rechecked at the monotonic
@@ -406,10 +413,12 @@ async fn serve(
                 Queued::Text(t) => (Message::Text(t.into()), 0),
             };
             writing.store(bytes > 0, Ordering::Relaxed);
+            admitted.live.begin(bytes);
             if let Err(exit) = socket_write(ws.send(message)).await {
                 return exit;
             }
             writing.store(false, Ordering::Relaxed);
+            admitted.live.wrote(bytes);
             gw.inner.sent.fetch_add(bytes, Ordering::Relaxed);
         }
         let ack_due = (credit.in_flight() > 0).then(|| last_progress + wire::ACK_DEADLINE);

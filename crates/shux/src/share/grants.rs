@@ -267,6 +267,15 @@ pub type SlotTo = tokio::sync::oneshot::Sender<tokio::sync::OwnedSemaphorePermit
 
 /// One live stream of one viewer: ended through `stop`, and `done` once its
 /// socket is gone.
+/// How far a stream's terminal bytes had got when it was cut off. Nothing
+/// past `begun` reaches the viewer, and a frame that ends past `written`
+/// reaches it cut short, never whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cutoff {
+    pub begun: u64,
+    pub written: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Live {
     stream: u64,
@@ -276,6 +285,10 @@ pub struct Live {
     slot_to: Arc<std::sync::Mutex<Option<SlotTo>>>,
     /// Its attach is open and drawing: it counts as watching.
     drawing: Arc<std::sync::atomic::AtomicBool>,
+    /// Terminal bytes whose write it has begun.
+    begun: Arc<std::sync::atomic::AtomicU64>,
+    /// Terminal bytes whose write has finished.
+    written: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Live {
@@ -287,6 +300,23 @@ impl Live {
             done: CancellationToken::new(),
             slot_to: Arc::default(),
             drawing: Arc::default(),
+            begun: Arc::default(),
+            written: Arc::default(),
+        }
+    }
+    pub fn begin(&self, bytes: u64) {
+        self.begun
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn wrote(&self, bytes: u64) {
+        self.written
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Terminal bytes whose write it has begun, then those written.
+    pub fn position(&self) -> Cutoff {
+        Cutoff {
+            begun: self.begun.load(std::sync::atomic::Ordering::SeqCst),
+            written: self.written.load(std::sync::atomic::Ordering::SeqCst),
         }
     }
     /// Ends the stream for its replacement, which takes its slot through

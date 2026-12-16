@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::attach::AttachDeps;
 use grants::{Admit, Live, Now, Redeemed, Refused, Store};
-pub use grants::{CreateError, CreateOpts, EndReason, GrantId, GrantInfo, Uses, ViewerId};
+pub use grants::{CreateError, CreateOpts, Cutoff, EndReason, GrantId, GrantInfo, Uses, ViewerId};
 pub use tunnel::{Probe, TunnelError};
 
 /// Streams open at once, across the daemon.
@@ -249,6 +249,9 @@ pub(crate) struct Inner {
     /// The daemon's own shutdown.
     shutdown: CancellationToken,
     sent: AtomicU64,
+    /// The last stream cut off: its session, and the terminal bytes it
+    /// had begun and written.
+    cutoff: StdMutex<Option<(SessionId, Cutoff)>>,
     clock: fn() -> Now,
     /// Wakes streams to recheck expiry when the clock moves other than by
     /// time passing; the 10 s check catches a wall clock that jumps.
@@ -341,6 +344,7 @@ impl Gateway {
                 changed: tokio::sync::Notify::new(),
                 shutdown,
                 sent: AtomicU64::new(0),
+                cutoff: StdMutex::default(),
                 clock,
                 clock_moved: tokio::sync::Notify::new(),
             }),
@@ -830,6 +834,18 @@ impl Gateway {
     /// Terminal bytes written to viewers' sockets, over the gateway's life.
     pub fn bytes_sent(&self) -> u64 {
         self.inner.sent.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_cutoff(&self, session: SessionId, at: Cutoff) {
+        *lock(&self.inner.cutoff) = Some((session, at));
+    }
+
+    /// Where the last stream cut off was cut, if that stream watched
+    /// `session`. A stream that fell behind was not cut off.
+    pub fn cutoff(&self, session: SessionId) -> Option<Cutoff> {
+        lock(&self.inner.cutoff)
+            .filter(|&(s, _)| s == session)
+            .map(|(_, at)| at)
     }
 
     /// The marker a tunnel being probed answers with at `host`.

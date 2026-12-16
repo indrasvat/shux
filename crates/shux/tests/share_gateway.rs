@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use shux::daemon_boot::InProcess;
 use shux::share::{CreateOpts, Gateway, GrantId, Origin, Uses};
+use shux_core::model::SessionId;
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, AttachClientFrame, AttachHello, AttachReady, AttachServerFrame,
 };
@@ -1468,10 +1469,16 @@ fn an_absolute_form_request_for_another_authority_is_not_served() {
     });
 }
 
-/// What a server's frames carried: the binary payload of every complete
-/// frame (offset prefix excluded), and its text frames.
-fn parse_frames(raw: &[u8]) -> (u64, Vec<String>) {
-    let (mut at, mut payload, mut texts) = (0usize, 0u64, Vec::new());
+/// How far a server's binary frames reach in the stream (offset prefix
+/// plus length): the furthest whole frame, and a final frame cut short.
+fn frames_reach(raw: &[u8]) -> (u64, Option<u64>) {
+    let reach = |body: &[u8], len: u64| {
+        let offset = body
+            .get(..8)
+            .map_or(0, |o| u64::from_be_bytes(o.try_into().unwrap()));
+        offset + len - 8
+    };
+    let (mut at, mut whole) = (0usize, 0u64);
     while let Some(&[b0, b1]) = raw.get(at..at + 2) {
         let (mut len, mut head) = (u64::from(b1 & 0x7f), 2usize);
         if len == 126 {
@@ -1488,24 +1495,50 @@ fn parse_frames(raw: &[u8]) -> (u64, Vec<String>) {
             head = 10;
         }
         let end = at + head + usize::try_from(len).unwrap();
+        let binary = b0 & 0x0f == 0x2;
         let Some(body) = raw.get(at + head..end) else {
-            break;
+            let short = raw.get(at + head..).filter(|b| binary && b.len() >= 8);
+            return (whole, short.map(|b| reach(b, len)));
         };
-        match b0 & 0x0f {
-            0x2 => payload += len - 8,
-            0x1 => texts.push(String::from_utf8_lossy(body).to_string()),
-            _ => {}
+        if binary {
+            whole = whole.max(reach(body, len));
         }
         at = end;
     }
-    (payload, texts)
+    (whole, None)
+}
+
+/// A viewer cut off at `at`, after `cut` bytes had gone out, got `raw`:
+/// whole frames only up to what was written by the cutoff, and nothing
+/// begun after it.
+fn assert_cut_off_at(raw: &[u8], at: shux::share::Cutoff, cut: u64) {
+    let (whole, short) = frames_reach(raw);
+    assert!(
+        at.written >= cut,
+        "the cutoff saw {at:?}, short of the {cut} bytes sent"
+    );
+    assert!(
+        whole <= at.written,
+        "a whole frame reaching stream position {whole} got through; writes finished by the cutoff end at {}",
+        at.written
+    );
+    if let Some(short) = short {
+        assert!(
+            short <= at.begun,
+            "a frame reaching stream position {short} got through; writes begun by the cutoff end at {}",
+            at.begun
+        );
+    }
 }
 
 /// A viewer whose origin write is blocked partway through a chunk on a
 /// socket that holds almost nothing and reads nothing, on a flooding
-/// session `name`. Returns its host (kept attached), its link, the cookie, the socket and
-/// the terminal bytes the origin had sent when it stuck.
-async fn stalled_viewer(rig: &Rig, name: &str) -> (Host, GrantId, String, TcpStream, u64) {
+/// session `name`. Returns its host (kept attached), its link, the cookie, the socket,
+/// the terminal bytes the origin had sent when it stuck, and the session.
+async fn stalled_viewer(
+    rig: &Rig,
+    name: &str,
+) -> (Host, GrantId, String, TcpStream, u64, SessionId) {
     let flood = serde_json::json!([
         "sh",
         "-c",
@@ -1546,7 +1579,8 @@ async fn stalled_viewer(rig: &Rig, name: &str) -> (Host, GrantId, String, TcpStr
             .await
             .expect("ack");
     };
-    (host, id, cookie, tcp, cut)
+    let session = session.parse().expect("session id");
+    (host, id, cookie, tcp, cut, session)
 }
 
 #[test]
@@ -1554,7 +1588,7 @@ fn a_revoked_viewer_gets_no_terminal_bytes_past_the_cutoff() {
     let _ = dirs();
     runtime().block_on(async {
         let rig = Rig::start("cutoff").await;
-        let (_host, id, _, mut tcp, cut) = stalled_viewer(&rig, "cutoff").await;
+        let (_host, id, _, mut tcp, cut, session) = stalled_viewer(&rig, "cutoff").await;
         // Read alongside the revoke, so anything the origin still writes
         // gets through.
         let reader = tokio::spawn(async move {
@@ -1564,11 +1598,11 @@ fn a_revoked_viewer_gets_no_terminal_bytes_past_the_cutoff() {
         });
         rig.gw.revoke(&id).await.expect("revoke");
         let raw = reader.await.expect("reader");
-        let (payload, _) = parse_frames(&raw);
-        assert!(
-            payload <= cut,
-            "{payload} terminal bytes reached the viewer; the origin had sent {cut} before the cutoff"
-        );
+        let at = rig
+            .gw
+            .cutoff(session)
+            .expect("no cutoff was taken on the revoke");
+        assert_cut_off_at(&raw, at, cut);
         rig.stop().await;
     });
 }
@@ -1578,7 +1612,7 @@ fn deleting_the_session_cuts_off_a_viewer_whose_write_is_blocked() {
     let _ = dirs();
     runtime().block_on(async {
         let rig = Rig::start("killcut").await;
-        let (_host, id, cookie, mut tcp, cut) = stalled_viewer(&rig, "killcut").await;
+        let (_host, id, cookie, mut tcp, cut, session) = stalled_viewer(&rig, "killcut").await;
         rig.rpc("session.kill", serde_json::json!({ "name": "killcut" }))
             .await;
         // Reading drains the socket, so the blocked write completes: only a
@@ -1589,11 +1623,13 @@ fn deleting_the_session_cuts_off_a_viewer_whose_write_is_blocked() {
             closed.is_ok(),
             "the socket stayed open after its session was deleted"
         );
-        let (payload, _) = parse_frames(&raw);
-        assert!(
-            payload <= cut,
-            "{payload} terminal bytes reached the viewer; the origin had sent {cut} before the cutoff"
-        );
+        // The blocked write may finish before the cutoff is taken; a write
+        // it interrupts may not finish after it.
+        let at = rig
+            .gw
+            .cutoff(session)
+            .expect("no cutoff was taken on the deletion");
+        assert_cut_off_at(&raw, at, cut);
         assert_eq!(
             upgrade(rig.addr, &id, &cookie, ORIGIN).await.err(),
             Some(403),
