@@ -99,7 +99,7 @@ The whole check is one command keyed on its exit code:
 
 ```yaml
 # .github/workflows/ci.yml
-- run: curl -fsSL https://shux.pages.dev/install.sh | sh
+- run: curl -fsSL https://shux.pages.dev/install.sh | sh -s -- --no-skill
 - run: shux lens gate myapp.toml --report gate-report.json
 - if: failure()
   uses: actions/upload-artifact@v4

@@ -5,62 +5,63 @@ use std::path::{Path, PathBuf};
 
 use yaml_rust2::YamlLoader;
 
-fn skill_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for dir in ["skills", ".claude/skills"] {
-        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let f = e.path().join("SKILL.md");
-            if f.is_file() {
-                out.push(f);
-            }
+/// Every SKILL.md under `dir`, at any depth, as the skills CLI finds them.
+fn skill_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    for e in entries {
+        let path = e.expect("directory entry").path();
+        if path.is_dir() {
+            skill_files(&path, out);
+        } else if path.file_name().is_some_and(|n| n == "SKILL.md") {
+            out.push(path);
         }
     }
-    out.sort();
-    out
 }
 
-/// What a strict parser makes of `text`'s frontmatter, or why it cannot.
-fn frontmatter_problems(text: &str) -> Vec<String> {
-    let Some((front, _)) = text
+/// `text`'s frontmatter `name`, or why a strict parser cannot give one with
+/// a description.
+fn frontmatter_name(text: &str) -> Result<String, String> {
+    let text = text.replace("\r\n", "\n");
+    let (front, _) = text
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
-    else {
-        return vec!["no `---` frontmatter".into()];
+        .ok_or("no `---` frontmatter")?;
+    let docs = YamlLoader::load_from_str(front).map_err(|e| e.to_string())?;
+    let doc = docs.first().ok_or("empty frontmatter")?;
+    let field = |key: &str| {
+        doc[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or(format!("`{key}` is not a non-empty string"))
     };
-    let docs = match YamlLoader::load_from_str(front) {
-        Ok(docs) => docs,
-        Err(e) => return vec![e.to_string()],
-    };
-    ["name", "description"]
-        .into_iter()
-        .filter(|key| {
-            docs.first()
-                .and_then(|d| d[*key].as_str())
-                .is_none_or(str::is_empty)
-        })
-        .map(|key| format!("`{key}` is not a non-empty string"))
-        .collect()
+    field("description")?;
+    field("name")
 }
 
 #[test]
 fn every_skill_frontmatter_loads_as_strict_yaml() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let files = skill_files(&root);
+    let mut files = Vec::new();
+    for dir in ["skills", ".claude/skills"] {
+        skill_files(&root.join(dir), &mut files);
+    }
+    let mut bad = Vec::new();
+    for f in &files {
+        let text = std::fs::read_to_string(f).expect("read SKILL.md");
+        match frontmatter_name(&text) {
+            Err(why) => bad.push(format!("{}: {why}", f.display())),
+            // The installer asks the skills CLI for it by this name.
+            Ok(name) if f.ends_with("skills/shux/SKILL.md") && name != "shux" => {
+                bad.push(format!("{}: named `{name}`, not `shux`", f.display()));
+            }
+            Ok(_) => {}
+        }
+    }
     assert!(
         files.iter().any(|f| f.ends_with("skills/shux/SKILL.md")),
         "the shux skill was not found: {files:?}"
     );
-    let bad: Vec<String> = files
-        .iter()
-        .flat_map(|f| {
-            let text = std::fs::read_to_string(f).expect("read SKILL.md");
-            frontmatter_problems(&text)
-                .into_iter()
-                .map(move |why| format!("{}: {why}", f.display()))
-        })
-        .collect();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
