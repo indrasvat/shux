@@ -70,7 +70,7 @@ install() {
 
 fail=0
 ok()  { printf '  \033[32m✓\033[0m %s\n' "$1"; }
-bad() { printf '  \033[31m✗\033[0m %s\n%s\n' "$1" "$(sed 's/^/      /' <<<"$out")"; fail=1; }
+bad() { printf '  \033[31m✗\033[0m %s\n%s\n' "$1" "      ${out//$'\n'/$'\n'      }"; fail=1; }
 binary_in() { [[ -x "$work/dest/shux" ]]; }
 
 printf '\033[34m▶ install.sh end to end, offline (%s)\033[0m\n' "${INSTALLER#"$ROOT"/}"
