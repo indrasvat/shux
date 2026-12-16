@@ -902,6 +902,12 @@ deny: deny-ready ## Run license/advisory audit (strict)
 	@cargo deny check
 	@echo "$(COLOR_GREEN)✓ Audit passed$(COLOR_RESET)"
 
+.PHONY: update-dep
+update-dep: ## Move one dependency to its newest semver-compatible release in Cargo.lock (and fuzz/Cargo.lock): PKG=<crate>
+	@test -n "$(PKG)" || { echo "update-dep: PKG=<crate> is required" >&2; exit 2; }
+	cargo update -p $(PKG)
+	cargo update --manifest-path fuzz/Cargo.toml -p $(PKG)
+
 .PHONY: deny-soft
 deny-soft: ## Run license/advisory audit (non-blocking)
 	@echo "$(COLOR_BLUE)▶ Running cargo-deny (advisory)...$(COLOR_RESET)"
