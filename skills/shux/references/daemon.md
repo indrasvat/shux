@@ -142,6 +142,8 @@ started it. Use them only on a daemon you started yourself, in your own
 `XDG_RUNTIME_DIR`, with no `SHUX_SOCKET` set (it overrides the runtime dir), and with
 the same `XDG_STATE_HOME` the daemon ran under (that is where `--discard` looks).
 `--discard` works with no daemon running, and kills a daemon that ignores SIGTERM.
+It cannot be undone: the saved workspace and every pane's saved scrollback are deleted,
+and nothing brings them back.
 
 ## Every daemon of yours
 

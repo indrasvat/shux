@@ -99,7 +99,22 @@ The whole check is one command keyed on its exit code:
 
 ```yaml
 # .github/workflows/ci.yml
-- run: curl -fsSL https://shux.pages.dev/install.sh | sh -s -- --no-skill
+# A pinned release, checked against a digest you committed: CI runs exactly
+# the binary you chose. On a version bump, take the new digest from the
+# release's .sha256 asset. For an arm64 runner, use the aarch64-linux asset
+# and its digest.
+- name: Install shux
+  shell: bash
+  env:
+    SHUX_VERSION: v0.73.1
+    SHUX_SHA256: 312ff6e255b42d05cacc27b70a8b348b592c8c73f3694642d4f1c046a0734a63  # x86_64-linux
+  run: |
+    set -euo pipefail
+    f="shux-${SHUX_VERSION}-x86_64-linux.tar.gz"
+    curl -fsSLO "https://github.com/indrasvat/shux/releases/download/${SHUX_VERSION}/${f}"
+    echo "${SHUX_SHA256}  ${f}" | sha256sum -c -
+    tar -xzf "${f}"
+    sudo install "${f%.tar.gz}/shux" /usr/local/bin/shux
 - run: shux lens gate myapp.toml --report gate-report.json
 - if: failure()
   uses: actions/upload-artifact@v4

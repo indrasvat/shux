@@ -238,9 +238,9 @@ layout, a fresh shell in each pane's last directory, below that pane's old scrol
 in colour and one `shux: restored after a daemon restart` line. `daemon stop` ends the programs;
 after `kill -9` or a crash they can run on until that next daemon stops the shells it
 can prove are its own. So stopping the daemon is not cleanup on its own: kill your
-sessions. `daemon stop` and `daemon stop --discard` (which also forgets the saved
-workspace) act on every session on that daemon, so use them only on one you started in
-your own `XDG_RUNTIME_DIR`. Details: [references/daemon.md](references/daemon.md).
+sessions. `daemon stop` and `daemon stop --discard` (which also deletes the saved
+workspace and scrollback, for good) act on every session on that daemon, so use them only
+on one you started in your own `XDG_RUNTIME_DIR`. Details: [references/daemon.md](references/daemon.md).
 
 **Coding agents come back too**, in the same conversation, once their session-start hook
 is installed (`shux resume install claude|codex|grok|agy`). A restored pane that resumes
@@ -279,7 +279,7 @@ For a **person** to watch a session live in a browser (a reviewer, a demo), neve
 agent-to-agent work. Needs `cloudflared` (`brew install cloudflared`).
 
 ```sh
-shux share -s demo                  # one link: 1 guest, 1 hour (the defaults)
+test -n "${SHUX_PANE_ID:-}" && shux share -s demo   # in a pane: 1 guest, 1 hour
 shux share list                     # links, expiry, uses left, viewers
 shux share stop                     # end every link, close the tunnel
 ```
@@ -290,19 +290,20 @@ Rules, every time:
   is no remote typing, and no flag adds it. They see whatever the session's
   panes show, so a secret printed in a shared pane is a secret shared. They
   do not see the status bar, other sessions, or anything else on the machine.
-- **Keep links short-lived and few.** `--for` is at most 24h; `--uses 0`
-  (up to 32 guests) requires `--for`. Ask for the least that works.
+- **Keep links short-lived and few.** `--for` is at most 24h; `--uses 0` (no
+  use limit; 32 guests hold a seat, 4 watch at once) requires `--for`. Ask for the least
+  that works.
 - **Never post a link anywhere public**: no issue, PR, commit, channel, log,
   transcript or chat with more than the intended person. Hand it to the user
   and let them send it privately. Anyone holding an unused link can watch.
 - **Always `shux share stop` when done**, and before you finish your task.
   `shux share list` must show no links when you leave.
-- **Inside any shux pane the link is never printed.** There (`SHUX_PANE_ID`
-  set), `shux share` copies it to the clipboard and prints only its id, uses
-  and expiry (`--format json` gives `"url": null`, `"deliver": "clipboard"`);
-  with no clipboard, or with `--qr`, it refuses before making a link. `shux
-  rpc call share.create` is held to the same rule. Only a terminal outside
-  shux gets the URL as text.
+- **Run `shux share` in a shux pane, so the link never reaches your output.**
+  There (check that `SHUX_PANE_ID` is set and non-empty) it copies the link to
+  the clipboard and prints only its id, uses and expiry (`--format json` gives `"url": null`, `"deliver":
+  "clipboard"`); with no clipboard, or with `--qr`, it refuses before making a
+  link. `shux rpc call share.create` refuses inside a pane. Only a terminal
+  outside shux gets the URL as text, into your tool output and transcript.
 - Cloudflare's edge sees the stream in plaintext. Don't share what Cloudflare
   must not see. The link's secret is after `#` and never reaches a log.
 
