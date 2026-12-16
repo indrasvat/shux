@@ -20,6 +20,8 @@ use crate::program_status::next_generation;
 /// Ended commands kept for [`CommandBoundaries::first_after`]; a floor older
 /// than the oldest one reads as [`CommandLookup::Overrun`].
 pub const KEEP_ENDED: usize = 32;
+/// Ends held for their announcement; more than one read can carry.
+const UNANNOUNCED_KEPT: usize = 4096;
 /// Output bytes kept per command; past it the rest is dropped and reported.
 pub const OUTPUT_LIMIT: usize = 1 << 20;
 /// Output bytes kept across ended commands; the oldest go first past it.
@@ -212,6 +214,8 @@ pub(crate) struct CommandBoundaries {
     /// kept as long as its record.
     /// With the text its start named, if any.
     lines: VecDeque<(u64, Vec<String>, Option<String>)>,
+    /// Ends not yet taken by `take_unannounced`, newest last.
+    unannounced: VecDeque<(CommandRecord, Option<String>)>,
     /// Inputs the shell drew a new prompt after without starting a command,
     /// by the stamp of that prompt.
     rejected: VecDeque<(u64, Vec<String>)>,
@@ -379,12 +383,18 @@ impl CommandBoundaries {
             .saturating_sub(eol_mark_len(tail, cols, self.editor));
         self.open_output.bytes.truncate(payload);
         self.open_output.truncated = payload > OUTPUT_LIMIT;
-        self.ended.push_back(CommandRecord {
+        let record = CommandRecord {
             started,
             ended: next_generation(),
             exit_code,
             ended_by,
-        });
+        };
+        self.ended.push_back(record);
+        if self.unannounced.len() == UNANNOUNCED_KEPT {
+            self.unannounced.pop_front();
+        }
+        let text = self.text(started).map(str::to_owned);
+        self.unannounced.push_back((record, text));
         let output = std::mem::take(&mut self.open_output);
         self.kept_bytes += output.bytes.len();
         self.outputs.push_back((started, output));
@@ -429,14 +439,15 @@ impl CommandBoundaries {
             .and_then(|(_, _, t)| t.as_deref())
     }
 
+    /// Every command that ended since the last call, oldest first, with its
+    /// text: none is lost to `KEEP_ENDED`.
+    pub(crate) fn take_unannounced(&mut self) -> Vec<(CommandRecord, Option<String>)> {
+        self.unannounced.drain(..).collect()
+    }
+
     /// The newest command that ended, while kept.
     pub(crate) fn last_ended(&self) -> Option<CommandRecord> {
         self.ended.back().copied()
-    }
-
-    /// Every command that started above this stamp is still kept.
-    pub(crate) fn kept_from(&self) -> u64 {
-        self.dropped_through
     }
 
     /// The running command's output so far, if it started above `floor`.

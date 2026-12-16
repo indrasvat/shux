@@ -91,6 +91,27 @@ fn row_of<'a>(rows: &'a [serde_json::Value], session: &str) -> Option<&'a serde_
     rows.iter().find(|r| r["session"] == session)
 }
 
+/// A question reworded under the same record shows its new words, though
+/// the change moves no bus event, only the terminal's status.
+#[test]
+fn a_reworded_question_shows_its_new_words() {
+    let mut env = Env::new(80, 24);
+    let next = env.work("reword.next");
+    env.pane_running(
+        "ask",
+        &format!(
+            "printf '\\033]7501;state=blocked:id=q:msg=Zmlyc3Q=\\033\\\\'\n\
+             while [ ! -e '{}' ]; do sleep 0.05; done\n\
+             printf '\\033]7501;state=blocked:id=q:msg=c2Vjb25k\\033\\\\'",
+            next.display()
+        ),
+    );
+    let text = |env: &Env| row_of(&rows(env), "ask").map(|r| r["text"].clone());
+    shux_testkit::wait_until("the first words", || text(&env) == Some("first".into()));
+    std::fs::write(&next, "").expect("write the go file");
+    shux_testkit::wait_until("the new words", || text(&env) == Some("second".into()));
+}
+
 /// Real panes reporting through the real protocols each give the row the
 /// design names, or none; a dismissal hides one episode and is undone.
 #[test]

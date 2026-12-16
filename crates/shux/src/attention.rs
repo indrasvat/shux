@@ -75,19 +75,29 @@ pub struct Row {
     pub since: u64,
 }
 
+/// Which of a pane's conditions a row is: one per status record, one for the
+/// program's exit, one for the last command.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Slot {
+    Record(Option<shux_program_status::RecordId>),
+    Program,
+    Command,
+}
+
 /// One pane in one condition now.
 #[derive(Debug, Clone)]
 pub(crate) struct Condition {
     pub pane: PaneId,
     pub incarnation: u64,
     pub group: Group,
-    /// Within its group, a pane shows only its lowest-ranked condition; the
-    /// others keep their episodes meanwhile.
-    pub rank: u8,
+    pub slot: Slot,
+    /// Within its group, a pane lists only its lowest-ranked undismissed
+    /// condition; the others keep their episodes meanwhile.
+    pub rank: u32,
     /// What makes it the same episode while present: a failed command's
-    /// start stamp, a record's last report in any other state.
+    /// start stamp, the report that moved a record into its state.
     pub fingerprint: u64,
-    /// A writable client is looking at the pane.
+    /// A writable client is looking at the pane, or looked since the last look.
     pub focused: bool,
     pub detail: Detail,
     pub place: Place,
@@ -104,29 +114,28 @@ struct Episode {
 
 #[derive(Debug, Default)]
 pub(crate) struct Board {
-    episodes: HashMap<(PaneId, Group, u8), Episode>,
+    episodes: HashMap<(PaneId, Group, Slot), Episode>,
     dismissed: HashSet<String>,
-    /// The rows the conditions call for, before dismissals.
-    shown: Vec<Row>,
+    /// The rows the conditions call for, with their rank, before dismissals.
+    shown: Vec<(u32, Row)>,
     /// The rows as last reported changed.
     published: Vec<Row>,
     next_episode: u64,
 }
 
 impl Board {
-    /// Take the conditions as they stand at `now`; true when the rows changed.
-    pub(crate) fn apply(&mut self, conditions: Vec<Condition>, now: u64) -> bool {
-        let mut top: HashMap<(PaneId, Group), u8> = HashMap::new();
-        for c in &conditions {
-            let rank = top.entry((c.pane, c.group)).or_insert(c.rank);
-            *rank = (*rank).min(c.rank);
-        }
+    /// Take the conditions as they stand at `now`.
+    pub(crate) fn apply(&mut self, conditions: Vec<Condition>, now: u64) {
+        let troubled: HashSet<PaneId> = conditions
+            .iter()
+            .filter(|c| c.group != Group::Done)
+            .map(|c| c.pane)
+            .collect();
         let mut present = HashSet::new();
         let mut current = HashSet::new();
         let mut rows = Vec::new();
         for c in conditions {
-            let slot = (c.pane, c.group, c.rank);
-            present.insert(slot);
+            let slot = (c.pane, c.group, c.slot);
             let fresh = Episode {
                 id: self.next_episode + 1,
                 since: now,
@@ -134,7 +143,8 @@ impl Board {
                 incarnation: c.incarnation,
                 seen: false,
             };
-            let ep = self.episodes.entry(slot).or_insert(fresh);
+            let ep = self.episodes.entry(slot.clone()).or_insert(fresh);
+            present.insert(slot);
             if ep.id == fresh.id
                 || ep.fingerprint != c.fingerprint
                 || ep.incarnation != c.incarnation
@@ -155,23 +165,21 @@ impl Board {
                 ep.id
             );
             current.insert(key.clone());
-            let troubled = |g| top.contains_key(&(c.pane, g));
-            let behind = top[&(c.pane, c.group)] < c.rank
-                || (c.group == Group::Done && (troubled(Group::Need) || troubled(Group::Fail)));
-            if ep.seen || behind {
+            if ep.seen || (c.group == Group::Done && troubled.contains(&c.pane)) {
                 continue;
             }
-            rows.push(Row {
+            let row = Row {
                 key,
                 group: c.group,
                 detail: c.detail,
                 place: c.place,
                 since: ep.since,
-            });
+            };
+            rows.push((c.rank, row));
         }
         self.episodes.retain(|k, _| present.contains(k));
         self.dismissed.retain(|k| current.contains(k));
-        rows.sort_by(|a, b| {
+        rows.sort_by(|(_, a), (_, b)| {
             let queue = match a.group {
                 // The longest waiting first.
                 Group::Need => a.since.cmp(&b.since),
@@ -185,20 +193,38 @@ impl Board {
                 .then(a.place.pane_index.cmp(&b.place.pane_index))
         });
         self.shown = rows;
-        let rows = self.rows();
-        let changed = rows != self.published;
-        self.published = rows;
-        changed
     }
 
-    fn listed(&self) -> impl Iterator<Item = &Row> {
-        self.shown
-            .iter()
-            .filter(|r| !self.dismissed.contains(&r.key))
+    /// The counts, when the listed rows differ from those last reported.
+    fn settle(&mut self) -> Option<Counts> {
+        let rows = self.rows();
+        if rows == self.published {
+            return None;
+        }
+        self.published = rows;
+        Some(self.counts())
+    }
+
+    /// Each pane's lowest-ranked undismissed row per group.
+    fn listed(&self) -> Vec<&Row> {
+        let live = || {
+            self.shown
+                .iter()
+                .filter(|(_, r)| !self.dismissed.contains(&r.key))
+        };
+        let mut top: HashMap<(&str, Group), u32> = HashMap::new();
+        for (rank, r) in live() {
+            let t = top.entry((&r.place.pane_id, r.group)).or_insert(*rank);
+            *t = (*t).min(*rank);
+        }
+        live()
+            .filter(|(rank, r)| top[&(r.place.pane_id.as_str(), r.group)] == *rank)
+            .map(|(_, r)| r)
+            .collect()
     }
 
     pub(crate) fn rows(&self) -> Vec<Row> {
-        self.listed().cloned().collect()
+        self.listed().into_iter().cloned().collect()
     }
 
     pub(crate) fn counts(&self) -> Counts {
@@ -215,7 +241,7 @@ impl Board {
 
     /// Hide the row `key` names; false when no row has it now.
     pub(crate) fn dismiss(&mut self, key: &str) -> bool {
-        self.shown.iter().any(|r| r.key == key) && self.dismissed.insert(key.to_owned())
+        self.shown.iter().any(|(_, r)| r.key == key) && self.dismissed.insert(key.to_owned())
     }
 
     /// Lift a dismissal; an episode that has ended has none to lift.
@@ -229,11 +255,40 @@ fn failed(code: Option<i32>) -> bool {
     matches!(code, Some(c) if c != 0 && c != 130)
 }
 
+/// Panes a client moved onto since the last look, and windows it switched to:
+/// a finish there was on screen even if focus has moved on since.
+#[derive(Debug, Default)]
+pub(crate) struct Glimpsed {
+    panes: HashSet<PaneId>,
+    windows: HashSet<shux_core::model::WindowId>,
+}
+
+impl Glimpsed {
+    fn note(&mut self, data: &shux_core::event::EventData) {
+        use shux_core::event::EventData;
+        match data {
+            EventData::PaneFocused { pane_id, .. } => {
+                self.panes.insert(*pane_id);
+            }
+            EventData::WindowActivated { window_id, .. } => {
+                self.windows.insert(*window_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Pane `pid` of window `wid`, whose active pane is `active`, was on screen.
+    fn covers(&self, wid: &shux_core::model::WindowId, active: &PaneId, pid: &PaneId) -> bool {
+        self.panes.contains(pid) || (self.windows.contains(wid) && active == pid)
+    }
+}
+
 /// Every pane's conditions now. One io hold, so a pane's records, commands
 /// and incarnation describe the same instant.
 pub(crate) fn conditions(
     snap: &shux_core::graph::SessionGraphSnapshot,
     io: &PaneIoState,
+    glimpsed: &Glimpsed,
 ) -> Vec<Condition> {
     let guests = io.clients.guests();
     let watched: HashSet<SessionId> = io
@@ -273,9 +328,9 @@ pub(crate) fn conditions(
                     panes_in_window: panes.len(),
                     program: pane.command.first().cloned(),
                 };
+                let on_top = session.active_window == *wid && window.active_pane == *pid;
                 let focused = watched.contains(sid)
-                    && session.active_window == *wid
-                    && window.active_pane == *pid;
+                    && (on_top || glimpsed.covers(wid, &window.active_pane, pid));
                 let incarnation = io.incarnations.get(pid).copied().unwrap_or(0);
                 pane_conditions(
                     *pid,
@@ -305,13 +360,14 @@ fn pane_conditions(
         .and_then(|vt| vt.program_status_records())
         .map(|r| r.records)
         .unwrap_or_default();
-    let first = |state: State| records.iter().find(|r| r.state == state);
+    let in_state = |state: State| records.iter().filter(move |r| r.state == state);
     let words = |r: &shux_program_status::RecordView| r.msg.clone().or_else(|| r.title.clone());
-    let mut push = |group, rank, fingerprint, detail| {
+    let mut push = |group, slot, rank, fingerprint, detail| {
         out.push(Condition {
             pane: pid,
             incarnation,
             group,
+            slot,
             rank,
             fingerprint,
             focused,
@@ -319,35 +375,40 @@ fn pane_conditions(
             place: place.clone(),
         })
     };
+    let record = |r: &shux_program_status::RecordView| Slot::Record(r.id.clone());
     let exited = pane.exit_status.is_some();
-    if let Some(r) = first(State::Blocked).filter(|_| !exited) {
-        let detail = Detail {
-            kind: r.kind.map(|k| k.as_str().to_owned()),
-            app: r.app.clone(),
-            text: words(r),
-            ..Detail::default()
-        };
-        push(Group::Need, 0, episode_of(r, State::Blocked), detail);
+    if !exited {
+        for (i, r) in (0..).zip(in_state(State::Blocked)) {
+            let detail = Detail {
+                kind: r.kind.map(|k| k.as_str().to_owned()),
+                app: r.app.clone(),
+                text: words(r),
+                ..Detail::default()
+            };
+            push(Group::Need, record(r), i, r.entered, detail);
+        }
     }
     if exited && (pane.exit_status != Some(0) || pane.exit_signal.is_some()) {
         let detail = Detail {
             kind: Some("program".into()),
-            app: first(State::Error).and_then(|r| r.app.clone()),
+            app: in_state(State::Error).next().and_then(|r| r.app.clone()),
             command: Some(pane.command.join(" ")),
             exit_code: pane.exit_status.filter(|_| pane.exit_signal.is_none()),
             signal: pane.exit_signal,
             ..Detail::default()
         };
-        push(Group::Fail, 0, 0, detail);
+        push(Group::Fail, Slot::Program, 0, 0, detail);
     }
-    if let Some(r) = first(State::Error).filter(|_| !exited) {
-        let detail = Detail {
-            kind: Some("agent".into()),
-            app: r.app.clone(),
-            text: words(r),
-            ..Detail::default()
-        };
-        push(Group::Fail, 1, episode_of(r, State::Error), detail);
+    if !exited {
+        for (i, r) in (1..).zip(in_state(State::Error)) {
+            let detail = Detail {
+                kind: Some("agent".into()),
+                app: r.app.clone(),
+                text: words(r),
+                ..Detail::default()
+            };
+            push(Group::Fail, record(r), i, r.entered, detail);
+        }
     }
     if let Some(c) = vt.filter(|_| !exited).and_then(|vt| vt.last_command())
         && failed(c.exit_code)
@@ -360,39 +421,33 @@ fn pane_conditions(
             exit_code: c.exit_code,
             ..Detail::default()
         };
-        push(Group::Fail, 2, c.started, detail);
+        push(Group::Fail, Slot::Command, u32::MAX, c.started, detail);
     }
-    if let Some(r) = first(State::Done) {
+    for (i, r) in (0..).zip(in_state(State::Done)) {
         let detail = Detail {
             app: r.app.clone(),
             text: words(r),
             ..Detail::default()
         };
-        push(Group::Done, 0, episode_of(r, State::Done), detail);
+        push(Group::Done, record(r), i, r.entered, detail);
     }
-}
-
-/// A record in `state` stays one episode until it reports another state.
-fn episode_of(r: &shux_program_status::RecordView, state: State) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let left = State::ALL
-        .iter()
-        .filter(|s| **s != state)
-        .map(|s| r.last_reported(*s))
-        .max();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&r.id, left).hash(&mut h);
-    h.finish()
 }
 
 /// The daemon's attention board, shared by its task and its RPCs.
 #[derive(Clone)]
 pub struct Attention {
     board: Arc<std::sync::Mutex<Board>>,
-    wake: Arc<Notify>,
+    bus: shux_core::bus::EventBus,
 }
 
 impl Attention {
+    fn new(bus: shux_core::bus::EventBus) -> Self {
+        Self {
+            board: Arc::default(),
+            bus,
+        }
+    }
+
     fn board(&self) -> std::sync::MutexGuard<'_, Board> {
         self.board.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -402,16 +457,28 @@ impl Attention {
         (b.rows(), b.counts())
     }
 
+    /// Change the board and report it before anyone can see it changed.
+    fn change<T>(&self, f: impl FnOnce(&mut Board) -> T) -> T {
+        let mut board = self.board();
+        let out = f(&mut board);
+        if let Some(counts) = board.settle() {
+            self.bus
+                .publish(shux_core::event::EventData::AttentionChanged {
+                    need: counts.need,
+                    fail: counts.fail,
+                    done: counts.done,
+                });
+            crate::registry::set_counts(counts);
+        }
+        out
+    }
+
     pub(crate) fn dismiss(&self, key: &str) -> bool {
-        let done = self.board().dismiss(key);
-        self.wake.notify_one();
-        done
+        self.change(|b| b.dismiss(key))
     }
 
     pub(crate) fn restore(&self, key: &str) -> bool {
-        let done = self.board().restore(key);
-        self.wake.notify_one();
-        done
+        self.change(|b| b.restore(key))
     }
 }
 
@@ -435,45 +502,46 @@ const TRIGGERS: &[&str] = &[
     "client.disconnected",
 ];
 
+/// Events one look takes in before it looks: a flood is seen in batches,
+/// not starved behind its own tail.
+const LOOK_BATCH: usize = 1024;
+
 /// Start the task that keeps the board current: it recomputes on every
-/// event that can change a row, and on a dismiss or restore.
+/// event that can change a row, and whenever a pane's terminal says its
+/// status or commands moved.
 pub fn spawn(
     graph: shux_core::graph::GraphHandle,
     io: Arc<Mutex<PaneIoState>>,
     bus: shux_core::bus::EventBus,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Attention {
-    let attention = Attention {
-        board: Arc::default(),
-        wake: Arc::new(Notify::new()),
-    };
+    let attention = Attention::new(bus.clone());
     let task = attention.clone();
     let mut sub = bus.subscribe_filtered(TRIGGERS.iter().map(|s| (*s).to_owned()).collect());
     tokio::spawn(async move {
+        let wake: Arc<Notify> = io.lock().await.attention_wake.clone();
+        let mut glimpsed = Glimpsed::default();
         loop {
             let conditions = {
                 let state = io.lock().await;
-                conditions(&graph.snapshot(), &state)
+                conditions(&graph.snapshot(), &state, &std::mem::take(&mut glimpsed))
             };
-            let (changed, counts) = {
-                let mut board = task.board();
-                (board.apply(conditions, now_ms()), board.counts())
-            };
-            if changed {
-                bus.publish(shux_core::event::EventData::AttentionChanged {
-                    need: counts.need,
-                    fail: counts.fail,
-                    done: counts.done,
-                });
-                crate::registry::set_counts(counts);
-            }
-            tokio::select! {
+            task.change(|b| b.apply(conditions, now_ms()));
+            let first = tokio::select! {
                 () = cancel.cancelled() => break,
-                () = task.wake.notified() => {}
-                ev = sub.recv() => if ev.is_none() { break },
+                () = wake.notified() => None,
+                ev = sub.recv() => match ev {
+                    Some(ev) => Some(ev),
+                    None => break,
+                },
+            };
+            // One look covers the events already waiting.
+            let waiting = std::iter::from_fn(|| sub.try_recv()).take(LOOK_BATCH);
+            for ev in first.into_iter().chain(waiting) {
+                if let shux_core::bus::SubscriptionEvent::Event(ev) = ev {
+                    glimpsed.note(&ev.data);
+                }
             }
-            // One look covers every event already waiting.
-            while sub.try_recv().is_some() {}
         }
     });
     attention
@@ -488,6 +556,7 @@ mod tests {
             pane,
             incarnation: 1,
             group,
+            slot: Slot::Program,
             rank: 0,
             fingerprint,
             focused,
@@ -559,6 +628,85 @@ mod tests {
         assert_eq!(b.rows().len(), 1, "the new question stayed dismissed");
     }
 
+    /// Board rows for what the pane `p`, whose terminal is `vt`, reports now.
+    fn look(b: &mut Board, vt: &shux_vt::VirtualTerminal, p: PaneId, now: u64) {
+        let mut cs = reported(vt);
+        cs.iter_mut().for_each(|c| c.pane = p);
+        b.apply(cs, now);
+    }
+
+    #[test]
+    fn a_dismissed_question_stays_dismissed_while_another_comes_and_goes() {
+        let (mut vt, p, mut b) = (terminal(), PaneId::new(), Board::default());
+        vt.process(b"\x1b]7501;state=blocked:id=a:msg=YQ==\x1b\\");
+        look(&mut b, &vt, p, 1);
+        assert!(b.dismiss(&keys(&b)[0]));
+        vt.process(b"\x1b]7501;state=blocked:id=b:msg=Yg==\x1b\\");
+        look(&mut b, &vt, p, 2);
+        vt.process(b"\x1b]7501;state=clear:id=b\x1b\\");
+        look(&mut b, &vt, p, 3);
+        assert!(b.rows().is_empty(), "{:?}", b.rows());
+    }
+
+    #[test]
+    fn a_record_cleared_and_asked_again_unseen_is_a_new_episode() {
+        let (mut vt, p, mut b) = (terminal(), PaneId::new(), Board::default());
+        vt.process(b"\x1b]7501;state=blocked:id=q\x1b\\");
+        look(&mut b, &vt, p, 1);
+        assert!(b.dismiss(&keys(&b)[0]));
+        vt.process(b"\x1b]7501;state=clear:id=q\x1b\\\x1b]7501;state=blocked:id=q\x1b\\");
+        look(&mut b, &vt, p, 2);
+        assert_eq!(b.rows().len(), 1, "the new question stayed dismissed");
+    }
+
+    /// A dismiss undone before the board looks again still tells listeners
+    /// twice: they saw neither change otherwise.
+    #[tokio::test]
+    async fn every_dismiss_and_undo_is_announced_when_it_happens() {
+        let bus = shux_core::bus::EventBus::new();
+        let mut sub = bus.subscribe_filtered(vec!["attention.changed".into()]);
+        let a = Attention::new(bus);
+        a.change(|b| b.apply(vec![cond(PaneId::new(), Group::Need, 0, false)], 1));
+        let key = a.snapshot().0.remove(0).key;
+        let need = |sub: &mut shux_core::bus::Subscription| match sub.try_recv() {
+            Some(shux_core::bus::SubscriptionEvent::Event(e)) => match e.data {
+                shux_core::event::EventData::AttentionChanged { need, .. } => Some(need),
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(need(&mut sub), Some(1));
+        assert!(a.dismiss(&key) && a.restore(&key));
+        assert_eq!((need(&mut sub), need(&mut sub)), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn a_pane_or_window_glimpsed_since_the_last_look_counts_as_seen() {
+        use shux_core::event::EventData;
+        use shux_core::model::WindowId;
+        let (p, q, r) = (PaneId::new(), PaneId::new(), PaneId::new());
+        let (w, v) = (WindowId::new(), WindowId::new());
+        let mut g = Glimpsed::default();
+        g.note(&EventData::PaneFocused {
+            pane_id: p,
+            window_id: w,
+            session_id: SessionId::new(),
+            previous_pane_id: None,
+        });
+        g.note(&EventData::WindowActivated {
+            window_id: v,
+            session_id: SessionId::new(),
+            previous_window_id: None,
+        });
+        assert!(g.covers(&w, &r, &p), "a pane focused and left");
+        assert!(
+            g.covers(&v, &q, &q),
+            "the active pane of a window switched to"
+        );
+        assert!(!g.covers(&v, &q, &r), "a hidden pane of that window");
+        assert!(!g.covers(&w, &r, &r), "an unglimpsed pane");
+    }
+
     #[test]
     fn a_dismissal_shows_at_once_and_so_does_its_undo() {
         let p = PaneId::new();
@@ -601,7 +749,7 @@ mod tests {
     fn a_lasting_condition_keeps_its_age_and_a_dismissal_lasts_one_episode() {
         let p = PaneId::new();
         let mut b = Board::default();
-        assert!(b.apply(vec![cond(p, Group::Need, 0, false)], 10));
+        b.apply(vec![cond(p, Group::Need, 0, false)], 10);
         let first = keys(&b);
         // Reported again later: the same episode, the same age.
         b.apply(vec![cond(p, Group::Need, 0, false)], 50);

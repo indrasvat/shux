@@ -724,10 +724,10 @@ impl VirtualTerminal {
         self.commands.last_ended()
     }
 
-    /// A floor `command_after` answers from: every command that started
-    /// above it is still kept.
-    pub fn commands_kept_from(&self) -> u64 {
-        self.commands.kept_from()
+    /// Every command that ended since the last call, oldest first, with the
+    /// text its start named.
+    pub fn take_command_ends(&mut self) -> Vec<(CommandRecord, Option<String>)> {
+        self.commands.take_unannounced()
     }
 
     /// What the ended command that started at `started` wrote, while kept.

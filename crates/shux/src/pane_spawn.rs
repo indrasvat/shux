@@ -272,31 +272,11 @@ impl StagedOutput {
     }
 }
 
-/// A command that ended: exit code, text, how it ended.
-type CommandEnded = (Option<i32>, Option<String>, &'static str);
-
-/// Commands that ended since the one that started at `floor`, which moves
-/// past them. More than the terminal keeps in one read: the oldest are let go.
-fn ended_since(vt: &shux_vt::VirtualTerminal, floor: &mut u64) -> Vec<CommandEnded> {
-    let mut ended = Vec::new();
-    loop {
-        match vt.command_after(*floor) {
-            shux_vt::CommandLookup::Found(c) => {
-                *floor = c.started;
-                let text = vt.command_text(c.started).map(str::to_owned);
-                ended.push((c.exit_code, text, c.ended_by.as_str()));
-            }
-            shux_vt::CommandLookup::Overrun => *floor = vt.commands_kept_from(),
-            shux_vt::CommandLookup::Pending => return ended,
-        }
-    }
-}
-
 fn publish_commands_ended(
     bus: &shux_core::bus::EventBus,
     graph: &shux_core::graph::GraphHandle,
     pane_id: shux_core::model::PaneId,
-    ended: Vec<CommandEnded>,
+    ended: Vec<(shux_vt::CommandRecord, Option<String>)>,
 ) {
     if ended.is_empty() {
         return;
@@ -308,14 +288,14 @@ fn publish_commands_ended(
     let Some(session_id) = snap.windows.get(&window_id).map(|w| w.session_id) else {
         return;
     };
-    for (exit_code, command, ended_by) in ended {
+    for (c, command) in ended {
         bus.publish(shux_core::event::EventData::PaneCommandEnded {
             pane_id,
             window_id,
             session_id,
-            exit_code,
+            exit_code: c.exit_code,
             command,
-            ended_by: ended_by.to_owned(),
+            ended_by: c.ended_by.as_str().to_owned(),
         });
     }
 }
@@ -347,8 +327,8 @@ async fn run_pane_pty_task(
     // PROMPT_COMMAND re-emits OSC 2 on every prompt; without this
     // local diff we'd flood the graph + event bus.
     let mut last_osc_title: Option<String> = None;
-    // The start of the last command published as ended.
-    let mut ended_floor = shux_vt::program_status_as_of();
+    // The status generation attention last heard about.
+    let mut status_told = 0;
 
     let mut staged = StagedOutput::new();
     let mut task_exit = PtyTaskExit::Natural;
@@ -418,7 +398,7 @@ async fn run_pane_pty_task(
                                     resume_reports = vt.take_resume_reports();
                                     marks_moved = vt.boundary_marks() != marks_before;
                                     if marks_moved {
-                                        commands_ended = ended_since(vt, &mut ended_floor);
+                                        commands_ended = vt.take_command_ends();
                                     }
                                     if let Some(probe) = &probe {
                                         probe.mark_handled();
@@ -444,6 +424,14 @@ async fn run_pane_pty_task(
                                 crate::pane_history::note_clears(
                                     &state, pane_id, incarnation, before, after,
                                 );
+                            }
+                            if let Some(status) = &status
+                                && status.generation != status_told
+                            {
+                                // A record's words can change with no change
+                                // the graph's summary shows.
+                                status_told = status.generation;
+                                state.attention_wake.notify_one();
                             }
                             if let (Some(status), Some(channel)) = (status, state.status.get(&pane_id)) {
                                 channel.publish(status);
@@ -1426,6 +1414,8 @@ async fn spawn_pane_pty_unshared(
             }
         }
         let replaced = state.vts.insert(pane_id, vt).is_some();
+        // `pane.respawned` fired before this terminal replaced the old one.
+        state.attention_wake.notify_one();
         state.status_sealed.remove(&pane_id);
         state.revisions.insert(pane_id, rev_tx);
         state.pty_pids.insert(pane_id, pid);
@@ -1584,23 +1574,24 @@ fn spawn_failure_hint_for(detail: &str, shell: &shux_core::config::ShellConfig) 
 mod tests {
     use super::*;
 
-    /// One read can end more commands than the terminal keeps: every one it
-    /// still keeps is reported, the newest last.
+    /// One read can end more commands than the terminal keeps for waiters:
+    /// every end is still announced, in order.
     #[test]
-    fn a_read_ending_more_commands_than_kept_reports_the_kept_ones() {
+    fn a_read_ending_more_commands_than_kept_announces_every_one() {
         let mut vt = shux_vt::VirtualTerminal::new(24, 80);
-        let mut floor = shux_vt::program_status_as_of();
         let mut bytes = Vec::new();
         for n in 0..40 {
             bytes.extend(format!("\x1b]133;C;cmdline_url=c{n}\x07\x1b]133;D;{n}\x07").bytes());
         }
         vt.process(&bytes);
-        let ended = ended_since(&vt, &mut floor);
-        assert_eq!(ended.len(), shux_vt::COMMANDS_KEPT, "{ended:?}");
-        assert_eq!(
-            ended.last().map(|e| (e.0, e.1.as_deref())),
-            Some((Some(39), Some("c39")))
-        );
+        let ended: Vec<_> = vt
+            .take_command_ends()
+            .into_iter()
+            .map(|(c, text)| (c.exit_code, text))
+            .collect();
+        let want: Vec<_> = (0..40).map(|n| (Some(n), Some(format!("c{n}")))).collect();
+        assert_eq!(ended, want);
+        assert!(vt.take_command_ends().is_empty(), "announced twice");
     }
 
     // ── `[shell]` → pane spawn plan (issue #132) ──────────────────────

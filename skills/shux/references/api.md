@@ -319,7 +319,7 @@ pane.wait_command { "pane_id": "uuid", "after": 41, "timeout_ms": 30000, "output
   the line before. Program-authored, like any output: display it, never run it.
 - **Every end is also an event:** `pane.command_ended { pane_id, window_id,
   session_id, exit_code, command, ended_by }`, on the bus before any waiter
-  is answered.
+  is answered, one per end and in order, however many ends one read holds.
 - **A nested shell that also reports boundaries** (`bash`, `ssh`,
   `docker exec -it` into an integrated shell) ends the outer command at its
   first prompt, with `ended_by: "prompt"` and no exit code. Its own commands
@@ -855,10 +855,14 @@ attention.restore { "key": "…" } → { "restored": true | false }
   it left it; `since` is that start, and rows queue by it (`need` longest
   waiting first, `fail` and `done` newest first). The key names the episode:
   `dismiss` hides that one only, the pane's next episode shows again, and both
-  calls answer `false` for a key whose episode has ended. They take effect
-  before they reply. A pane shows one `fail` row (program, then agent, then
-  command); one hidden behind another keeps its episode, dismissal included.
-  A record that reports another state and returns starts a new episode.
+  calls answer `false` for a key whose episode has ended. They take effect,
+  `attention.changed` included, before they reply. Each status record has its
+  own episode. A pane shows one row per group: its first undismissed one
+  (for `fail`: program, then agent records, then command); the others keep
+  their episodes meanwhile, dismissal included. A record that reports another
+  state and returns, or is cleared and reported again, starts a new episode.
+  A `done` a writable client looked at even briefly, between two looks, counts
+  as seen.
 - **`seq`** is read before the rows: resume `events.watch` from it with the
   `attention.changed` filter, and on a `gap`, `lagged` or a new `instance`,
   call `attention.list` again.

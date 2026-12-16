@@ -134,7 +134,15 @@ impl Registry {
             .file_name()
             .ok_or_else(|| refuse("has no name".into()))?;
         std::fs::create_dir_all(parent_path)?;
-        let parent = File::open(parent_path)?;
+        let parent = nix::fcntl::open(
+            parent_path,
+            OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_RDONLY,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            Errno::ENOTDIR => refuse("its parent is not a directory".into()),
+            e => errno(e),
+        })?;
         let p = fstat(parent.as_fd()).map_err(errno)?;
         let mode = p.st_mode as u32;
         let shared = mode & 0o022 != 0 && mode & 0o1000 == 0;
@@ -275,7 +283,8 @@ impl Registry {
         }
         match Flock::lock(file, FlockArg::LockSharedNonblock) {
             Ok(_) => Lock::Free,
-            Err(_) => Lock::Held,
+            Err((_, Errno::EWOULDBLOCK)) => Lock::Held,
+            Err(_) => Lock::Unusable("its lock cannot be tested"),
         }
     }
 
@@ -419,24 +428,51 @@ fn keep_entry(
             tracing::error!(error = %e, "daemon registry unavailable; this daemon is not discoverable");
         })
         .ok();
-    for note in notes {
+    let write = |counts| match own.as_mut() {
+        Some((registry, entry, _)) if entry.counts != counts => {
+            let next = Entry {
+                counts,
+                ..entry.clone()
+            };
+            registry.write(&next)?;
+            *entry = next;
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+    let done = follow(notes, write, std::time::Duration::from_secs(1));
+    if let Some((registry, _, registration)) = own.take() {
+        registry.unregister(registration);
+    }
+    if let Some(done) = done {
+        let _ = done.send(());
+    }
+}
+
+/// Write the newest counts through `write`, retrying one that failed every
+/// `retry` until it lands or newer ones replace it. Returns `Leave`'s ack.
+fn follow(
+    notes: &std::sync::mpsc::Receiver<Note>,
+    mut write: impl FnMut(Counts) -> io::Result<()>,
+    retry: std::time::Duration,
+) -> Option<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut unwritten = None;
+    loop {
+        let note = match unwritten {
+            Some(_) => notes.recv_timeout(retry),
+            None => notes.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
         match note {
-            Note::Counts(counts) => {
-                if let Some((registry, entry, _)) = own.as_mut()
-                    && entry.counts != counts
-                {
-                    entry.counts = counts;
-                    if let Err(e) = registry.write(entry) {
-                        tracing::warn!(error = %e, "daemon registry: counts not written");
-                    }
-                }
-            }
-            Note::Leave(done) => {
-                if let Some((registry, _, registration)) = own.take() {
-                    registry.unregister(registration);
-                }
-                let _ = done.send(());
-                return;
+            Ok(Note::Counts(counts)) => unwritten = Some(counts),
+            Ok(Note::Leave(done)) => return Some(done),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+        if let Some(counts) = unwritten {
+            match write(counts) {
+                Ok(()) => unwritten = None,
+                Err(e) => tracing::warn!(error = %e, "daemon registry: counts not written yet"),
             }
         }
     }
@@ -699,6 +735,40 @@ mod tests {
         unsafe { std::env::set_var("SHUX_REGISTRY_DIR", "relative/reg") };
         let err = default_dir().unwrap_err().to_string();
         assert!(err.contains("SHUX_REGISTRY_DIR"), "{err}");
+    }
+
+    #[test]
+    fn counts_that_failed_to_land_are_written_once_they_can_be() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = written.clone();
+        let mut fail_next = true;
+        let writer = std::thread::spawn(move || {
+            follow(
+                &rx,
+                |c| {
+                    log.lock().unwrap().push((c, !fail_next));
+                    if std::mem::take(&mut fail_next) {
+                        Err(io::Error::other("disk full"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                std::time::Duration::from_millis(5),
+            )
+        });
+        let wanted = Counts {
+            need: 3,
+            fail: 0,
+            done: 0,
+        };
+        tx.send(Note::Counts(wanted)).unwrap();
+        shux_testkit::wait_until("the failed write retried", || {
+            written.lock().unwrap().last() == Some(&(wanted, true))
+        });
+        let (done, _wait) = std::sync::mpsc::channel();
+        tx.send(Note::Leave(done)).unwrap();
+        assert!(writer.join().unwrap().is_some());
     }
 
     // The daemon's own entry: counts from before it joined are kept, a stop
