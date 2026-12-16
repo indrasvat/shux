@@ -223,8 +223,7 @@ async fn while_live(gw: &Gateway, admitted: &Admitted, work: impl Future<Output 
     if let Exit::Ended(why) = exit
         && why != EndReason::Lagging
     {
-        let begun = admitted.live.begun();
-        gw.inner.begun_at_cutoff.store(begun, Ordering::SeqCst);
+        gw.note_cutoff(admitted.session, admitted.live.begun());
     }
     exit
 }

@@ -249,7 +249,9 @@ pub(crate) struct Inner {
     /// The daemon's own shutdown.
     shutdown: CancellationToken,
     sent: AtomicU64,
-    begun_at_cutoff: AtomicU64,
+    /// The last stream cut off: its session, and the terminal bytes it
+    /// had begun.
+    cutoff: StdMutex<Option<(SessionId, u64)>>,
     clock: fn() -> Now,
     /// Wakes streams to recheck expiry when the clock moves other than by
     /// time passing; the 10 s check catches a wall clock that jumps.
@@ -342,7 +344,7 @@ impl Gateway {
                 changed: tokio::sync::Notify::new(),
                 shutdown,
                 sent: AtomicU64::new(0),
-                begun_at_cutoff: AtomicU64::new(0),
+                cutoff: StdMutex::default(),
                 clock,
                 clock_moved: tokio::sync::Notify::new(),
             }),
@@ -834,11 +836,17 @@ impl Gateway {
         self.inner.sent.load(Ordering::Relaxed)
     }
 
-    /// The terminal bytes whose write the last stream cut off had begun
-    /// when it was cut: none past it reaches that viewer. A stream that
-    /// ended by falling behind was not cut off and leaves it alone.
-    pub fn bytes_begun_at_cutoff(&self) -> u64 {
-        self.inner.begun_at_cutoff.load(Ordering::SeqCst)
+    pub(crate) fn note_cutoff(&self, session: SessionId, begun: u64) {
+        *lock(&self.inner.cutoff) = Some((session, begun));
+    }
+
+    /// The stream position its writes had reached when the last stream cut
+    /// off was cut, if that stream watched `session`: no terminal byte past
+    /// it reaches that viewer. A stream that fell behind was not cut off.
+    pub fn bytes_begun_at_cutoff(&self, session: SessionId) -> Option<u64> {
+        lock(&self.inner.cutoff)
+            .filter(|&(s, _)| s == session)
+            .map(|(_, begun)| begun)
     }
 
     /// The marker a tunnel being probed answers with at `host`.
