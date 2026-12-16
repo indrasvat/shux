@@ -15,14 +15,21 @@ const LINE: u64 = 256 << 20;
 fn an_overlong_log_line_is_skipped_without_being_held() {
     let dir = tempfile::tempdir().expect("dir");
     let fake = dir.path().join("cloudflared");
+    // The line is this MiB written over and over: `tr` would spend ~10 s of
+    // CPU making it on macOS, and minutes on a loaded runner.
+    let chunk = dir.path().join("chunk");
+    std::fs::write(&chunk, vec![b'x'; 1 << 20]).expect("write the chunk");
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\n/usr/bin/head -c {LINE} /dev/zero | /usr/bin/tr '\\0' x >&2\n\
+            "#!/bin/sh\nset -e\ni=0\n\
+             while [ $i -lt {mib} ]; do /bin/cat '{chunk}'; i=$((i + 1)); done >&2\n\
              printf '\\n' >&2\n\
              echo 'INF |  Your quick Tunnel has been created! Visit it at:  |' >&2\n\
              echo 'INF |  https://long-line.trycloudflare.com  |' >&2\n\
-             exec /bin/sleep 3600.297\n"
+             exec /bin/sleep 3600.297\n",
+            mib = LINE >> 20,
+            chunk = chunk.display(),
         ),
     )
     .expect("write the stand-in");
