@@ -110,9 +110,9 @@ print("" if p is None or p.get("exit_status") is None else p["exit_status"])')"
   fi
 
   screen="$(sx pane capture -s "${session}" -p "${pane}")"
-  if printf '%s' "${screen}" | grep -q TRUECOLOR \
-    && printf '%s' "${screen}" | grep -q INDEXED \
-    && printf '%s' "${screen}" | grep -q BASIC; then
+  if grep -q TRUECOLOR <<<"${screen}" \
+    && grep -q INDEXED <<<"${screen}" \
+    && grep -q BASIC <<<"${screen}"; then
     say "  rep ${rep}: PASS  exit_status=${status}  screen carries the probe"
     pass=$((pass + 1))
   else

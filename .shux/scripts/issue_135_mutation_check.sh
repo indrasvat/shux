@@ -111,7 +111,7 @@ failures_of() {
   printf '%s\n' "$1" | sed -n 's/^    \([a-z0-9_:]*\)$/\1/p' | sort -u | tr '\n' ' '
 }
 
-has_run() { printf '%s\n' "$1" | grep -q '^test result:'; }
+has_run() { grep -q '^test result:' <<<"$1"; }
 
 # ---------------------------------------------------------------------------
 # Baseline. Credit nothing until the unmutated suites are proven green.
@@ -171,7 +171,7 @@ PY
   if ! has_run "${log}"; then
     # Compile failure counts as a survivor: a mutation must be a behaviour
     # change the tests catch, not a syntax error.
-    if printf '%s\n' "${log}" | grep -q '^error'; then
+    if grep -q '^error' <<<"${log}"; then
       printf '%-46s %s\n' "${name}" "DID NOT COMPILE"
       survivors+=("${name} (did not compile)")
       continue
@@ -193,7 +193,7 @@ PY
   if [ -z "${killers}" ]; then
     printf '%-46s %s\n' "${name}" "SURVIVED"
     survivors+=("${name}")
-  elif ! printf '%s\n' " ${killers} " | grep -qF " ${anchor} "; then
+  elif ! grep -qF " ${anchor} " <<<" ${killers} "; then
     # Something failed, but not the test this defect is documented as covered
     # by. Crediting that would let an unrelated test stand in for the anchor —
     # the battery would stay green through a refactor that moved the real

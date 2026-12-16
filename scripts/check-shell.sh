@@ -58,7 +58,7 @@ trap 'rm -f "${list_file}"' EXIT
             *.sh | *.bash) continue ;;
         esac
         if head -c 128 -- "$file" 2>/dev/null | head -n 1 |
-            grep -qE '^#!.*[ /](ba)?sh$'; then
+            grep -E '^#!.*[ /](ba)?sh$' >/dev/null; then
             printf '%s\0' "$file"
         fi
     done < <(git ls-files -z)

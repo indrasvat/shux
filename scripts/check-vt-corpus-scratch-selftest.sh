@@ -170,7 +170,7 @@ ln -s "${repo}" "${scratch}/refresh-link"
 if run_harness "${scratch}/refresh-link" VT_CORPUS_QA="${repo}/${tracked_qa_rel}"; then
     leaked="$(grep -rlF -e "${repo}" -e "${scratch}/refresh-link" \
         --include='*.json' "${repo}/${tracked_qa_rel}" || true)"
-    if ! dirty "${repo}" | grep -q "${tracked_qa_rel}/synthetic-probe-diff.png"; then
+    if ! dirty "${repo}" | grep "${tracked_qa_rel}/synthetic-probe-diff.png" >/dev/null; then
         fail "VT_CORPUS_QA did not redirect evidence into ${tracked_qa_rel}" "${scratch}/refresh-link.log"
     elif [[ ! -s "${repo}/${tracked_qa_rel}/synthetic-probe-pixel.json" ]]; then
         fail "a VT_CORPUS_QA run wrote no pixel metric" "${scratch}/refresh-link.log"

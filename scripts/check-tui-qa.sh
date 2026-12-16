@@ -23,7 +23,7 @@ rel_path() {
 is_tracked_or_staged() {
     local rel="$1"
     git -C "$REPO_ROOT" ls-files --error-unmatch "$rel" >/dev/null 2>&1 ||
-        git -C "$REPO_ROOT" diff --cached --name-only -- "$rel" | grep -qxF "$rel"
+        git -C "$REPO_ROOT" diff --cached --name-only -- "$rel" | grep -xF "$rel" >/dev/null
 }
 
 manifest_path_to_abs() {
@@ -75,7 +75,7 @@ require_png_file() {
             add_error "$label must be non-empty: $(rel_path "$abs")"
             return
         fi
-        if ! head -c 8 "$abs" | od -A n -t x1 | tr -d ' \n' | grep -qx '89504e470d0a1a0a'; then
+        if ! head -c 8 "$abs" | od -A n -t x1 | tr -d ' \n' | grep -x '89504e470d0a1a0a' >/dev/null; then
             add_error "$label must be a PNG file: $(rel_path "$abs")"
         fi
     fi

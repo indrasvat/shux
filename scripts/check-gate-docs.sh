@@ -78,7 +78,7 @@ else
 fi
 
 # Exit 4 is reserved for CLI-level I/O and must never appear as a status code.
-if echo "$shipped_codes" | grep -qx 4; then
+if grep -qx 4 <<<"$shipped_codes"; then
   err "GateStatus::exit_code() returns the reserved CLI code 4"
 else
   ok "exit 4 stays reserved for CLI-level I/O errors"
@@ -95,7 +95,7 @@ raw_keys=$(
 # Keys the doc is allowed to name because the parser genuinely accepts them.
 for key in mask steps env terminal cwd command name description deadline_ms; do
   in_parser=no; in_doc=no
-  echo "$raw_keys" | grep -qx "$key" && in_parser=yes
+  grep -qx "$key" <<<"$raw_keys" && in_parser=yes
   # The doc must actually TEACH the key — otherwise an emptied gate.md sails past this
   # section, which is exactly the vacuous pass a gate must never have.
   grep -qE "^[[:space:]]*\\[{0,2}${key}\\b|\\\`${key}\\\`" "$DOC" && in_doc=yes
@@ -134,7 +134,7 @@ for d in "${GATE_DOCS[@]}"; do
   # A pattern kill is unreliable (the runtime dir is not in the daemon's argv) and
   # destructive to other checkouts. `shux daemon stop` is exact.
   # A doc that WARNS against pkill is doing the right thing; only flag a recommendation.
-  if grep -nE 'pkill|killall' "$d" | grep -qivE 'never|do not|don.t|instead of|rather than'; then
+  if grep -nE 'pkill|killall' "$d" | grep -ivE 'never|do not|don.t|instead of|rather than' >/dev/null; then
     err "$rel recommends pattern-killing; teach \`shux daemon stop\`"
     grep -nE 'pkill|killall' "$d" | grep -ivE 'never|do not|don.t|instead of|rather than' | sed 's/^/      /'
   else
