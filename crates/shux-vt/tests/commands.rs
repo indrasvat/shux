@@ -818,3 +818,56 @@ fn a_command_keeps_the_text_its_start_named() {
     }
     assert_eq!(vt.command_text(first.started), None, "kept past its record");
 }
+
+fn cell_text() -> impl Strategy<Value = Vec<u8>> {
+    prop::collection::vec(
+        prop_oneof![4 => 0x20u8..0x7f, 1 => Just(b'\n'), 1 => Just(0x1b)],
+        0..40,
+    )
+}
+
+/// A `cmdline_url`, encoded or not, with escapes for controls and bidi marks.
+fn cmdline() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop_oneof![
+            4 => (0x21u8..0x7f).prop_map(|b| (b as char).to_string()),
+            1 => prop::sample::select(vec!["%1B%5B2J", "%E2%80%AE", "%0A", "%ZZ", "%C3%A9"])
+                .prop_map(str::to_owned),
+        ],
+        0..60,
+    )
+    .prop_map(|parts| parts.concat())
+}
+
+fn frame(vt: &VirtualTerminal) -> (String, String, String) {
+    use shux_vt::{FrameEnvelope, MaskSet};
+    (
+        FrameEnvelope::from_terminal(vt, &MaskSet::new()).to_canonical_json(),
+        vt.capture_text(None),
+        format!("{:?}", vt.cursor()),
+    )
+}
+
+proptest! {
+    /// A start's command text is never drawn: the frame, scrollback and
+    /// cursor are what the same stream draws with a bare start, however the
+    /// reads fall.
+    #[test]
+    fn a_cmdline_changes_nothing_a_pane_shows(
+        before in cell_text(),
+        after in cell_text(),
+        line in cmdline(),
+        cut in any::<prop::sample::Index>(),
+    ) {
+        let bare = [before.as_slice(), b"\x1b\\", C, after.as_slice()].concat();
+        let start = format!("\x1b]133;C;cmdline_url={line}\x07");
+        let with = [before.as_slice(), b"\x1b\\", start.as_bytes(), after.as_slice()].concat();
+        let mut a = vt();
+        a.process_with_responses(&bare);
+        let mut b = vt();
+        let at = cut.index(with.len() + 1);
+        b.process_with_responses(&with[..at]);
+        b.process_with_responses(&with[at..]);
+        prop_assert_eq!(frame(&a), frame(&b));
+    }
+}
