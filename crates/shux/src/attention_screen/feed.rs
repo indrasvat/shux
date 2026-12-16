@@ -176,6 +176,7 @@ impl Feed {
                 d.socket.clone(),
                 ask_rx,
                 self.tx.clone(),
+                self.cancel.clone(),
             )));
         }
     }
@@ -353,16 +354,18 @@ async fn list(
 
 /// Dismissals, restores and previews for one daemon, one at a time, on a
 /// connection of their own.
-/// Ends once its asks stop: what was queued is still sent.
+/// Ends once its asks stop: what was queued is still sent. Once `closing`,
+/// previews (in flight or queued) are dropped so edits go first.
 async fn answer(
     socket: PathBuf,
     mut asks: mpsc::UnboundedReceiver<Ask>,
     tx: mpsc::UnboundedSender<Update>,
+    closing: CancellationToken,
 ) {
     let mut stream: Option<UnixStream> = None;
     while let Some(ask) = asks.recv().await {
-        // Closed: nobody is left to see a preview.
-        if matches!(ask, Ask::Glance { .. }) && asks.is_closed() {
+        // Closing: nobody is left to see a preview.
+        if matches!(ask, Ask::Glance { .. }) && closing.is_cancelled() {
             continue;
         }
         // Only the newest preview matters: older ones queued behind it go.
@@ -381,7 +384,17 @@ async fn answer(
             }
             other => other,
         };
-        serve(&socket, &mut stream, ask, &tx).await;
+        if matches!(ask, Ask::Glance { .. }) {
+            let dropped = tokio::select! {
+                () = serve(&socket, &mut stream, ask, &tx) => false,
+                () = closing.cancelled() => true,
+            };
+            if dropped {
+                stream = None;
+            }
+        } else {
+            serve(&socket, &mut stream, ask, &tx).await;
+        }
     }
 }
 
@@ -454,5 +467,80 @@ pub fn gone_or(why: &str) -> String {
         "That pane has gone away".into()
     } else {
         why.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    /// A daemon that answers dismissals and never answers a preview.
+    async fn daemon_that_hangs_on_previews(mut s: UnixStream, seen: mpsc::UnboundedSender<String>) {
+        loop {
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).await.is_err() {
+                return;
+            }
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            if s.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let req: Value = serde_json::from_slice(&body).expect("request is JSON");
+            let method = req["method"].as_str().unwrap_or_default().to_string();
+            let _ = seen.send(method.clone());
+            if method == "attention.dismiss" {
+                let reply = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0", "id": req["id"], "result": {"dismissed": true}
+                }))
+                .expect("reply serialises");
+                let sent = async {
+                    s.write_all(&(reply.len() as u32).to_be_bytes()).await?;
+                    s.write_all(&reply).await
+                };
+                if sent.await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_drops_a_preview_in_flight_so_a_dismissal_goes_next() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                tokio::spawn(daemon_that_hangs_on_previews(s, seen_tx.clone()));
+            }
+        });
+        let (asks_tx, asks) = mpsc::unbounded_channel();
+        let (tx, _updates) = mpsc::unbounded_channel();
+        let closing = CancellationToken::new();
+        let answering = tokio::spawn(answer(socket, asks, tx, closing.clone()));
+
+        // The connection is open: a preview that stalls on it is retried.
+        asks_tx
+            .send(Ask::Dismiss { key: "k0".into() })
+            .expect("send");
+        assert_eq!(seen.recv().await.as_deref(), Some("attention.dismiss"));
+        asks_tx
+            .send(Ask::Glance {
+                req: 1,
+                pane: "p".into(),
+            })
+            .expect("send");
+        assert_eq!(seen.recv().await.as_deref(), Some("pane.glance"));
+        asks_tx
+            .send(Ask::Dismiss { key: "k".into() })
+            .expect("send");
+        closing.cancel();
+        drop(asks_tx);
+        // Not a retried preview first: that would spend the time closing has.
+        assert_eq!(seen.recv().await.as_deref(), Some("attention.dismiss"));
+        answering.await.expect("answer ends");
     }
 }

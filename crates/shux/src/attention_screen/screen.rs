@@ -61,6 +61,8 @@ pub struct Screen {
     /// The preview, full width, below 100 columns.
     pub preview_open: bool,
     undo: Vec<Dismissed>,
+    /// Dismissals no listing has answered yet: a refused one puts its row back.
+    unconfirmed: Vec<Dismissed>,
     /// A short message in the footer, until the next key.
     pub flash: Option<String>,
     /// First list line shown; kept by the drawing.
@@ -68,7 +70,7 @@ pub struct Screen {
 }
 
 /// A dismissal `u` can take back.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Dismissed {
     instance: String,
     label: String,
@@ -137,6 +139,7 @@ impl Screen {
             d.counts = counts;
             d.reach = Reach::Live;
         }
+        self.unconfirmed.retain(|u| u.instance != instance);
         self.reselect_after_change();
     }
 
@@ -351,6 +354,7 @@ impl Screen {
                     };
                     let (instance, key) = (gone.instance.clone(), gone.row.key.clone());
                     self.hide(&instance, &key);
+                    self.unconfirmed.push(gone.clone());
                     self.undo.push(gone);
                     return Effect::Dismiss { instance, key };
                 }
@@ -383,11 +387,12 @@ impl Screen {
         Effect::None
     }
 
-    /// The daemon did not take the dismissal of `key`: its row comes back
-    /// and there is nothing to undo for it.
+    /// The daemon did not take the dismissal of `key`: there is nothing to
+    /// undo for it, and its row comes back unless a newer listing has spoken.
     pub fn not_dismissed(&mut self, key: &str, why: String) {
-        if let Some(i) = self.undo.iter().rposition(|u| u.row.key == key) {
-            let u = self.undo.remove(i);
+        self.undo.retain(|u| u.row.key != key);
+        if let Some(i) = self.unconfirmed.iter().position(|u| u.row.key == key) {
+            let u = self.unconfirmed.remove(i);
             if let Some(d) = self.daemons.iter_mut().find(|d| d.instance == u.instance)
                 && !d.rows.iter().any(|r| r.key == key)
             {
@@ -680,6 +685,31 @@ mod tests {
         );
         assert_eq!(s.key(press(KeyCode::Char('u')), 5, false), Effect::None);
         assert_eq!(s.flash.as_deref(), Some("Nothing to undo"));
+    }
+
+    #[test]
+    fn a_refused_dismissal_does_not_bring_back_a_row_a_newer_listing_dropped() {
+        let mut s = two_daemons();
+        s.key(press(KeyCode::Char('d')), 5, false);
+        s.listing(
+            "i2",
+            vec![row("f-new", Group::Fail, 900, "tests")],
+            Counts::default(),
+        );
+        s.not_dismissed("n-old", "Not dismissed: hub is not answering".into());
+        assert!(!keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
+    }
+
+    #[test]
+    fn a_refused_dismissal_already_undone_still_brings_the_row_back() {
+        let mut s = two_daemons();
+        s.key(press(KeyCode::Char('d')), 5, false);
+        assert!(matches!(
+            s.key(press(KeyCode::Char('u')), 5, false),
+            Effect::Restore { .. }
+        ));
+        s.not_dismissed("n-old", "Not dismissed: hub is not answering".into());
+        assert!(keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
     }
 
     #[test]

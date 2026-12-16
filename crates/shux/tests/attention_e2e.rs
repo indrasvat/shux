@@ -273,16 +273,25 @@ fn shux_attention_lists_every_daemon_in_one_queue() {
     );
 
     // A daemon that stops answering is named, not silently left out.
-    let (sock, aside) = (b.path("runtime/shux/shux.sock"), b.path("aside.sock"));
-    std::fs::rename(&sock, &aside).expect("move b's socket aside");
+    // Frozen, not moved aside: a running daemon rebinds a missing socket.
+    let b_pid: i32 = std::fs::read_to_string(b.path("runtime/shux/shux.pid"))
+        .expect("b's pidfile")
+        .trim()
+        .parse()
+        .expect("a pid");
+    // SAFETY: kill(2) on the daemon this test started.
+    assert_eq!(unsafe { libc::kill(b_pid, libc::SIGSTOP) }, 0);
     let out = reader.run(&["--format", "plain", "attention"]);
-    std::fs::rename(&aside, &sock).expect("put b's socket back");
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(b_pid, libc::SIGCONT) }, 0);
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
-    assert!(stderr.contains(&row(1, "instance")), "stderr: {stderr}");
+    let warned: Vec<_> = stderr.lines().collect();
+    assert_eq!(warned.len(), 1, "stderr: {stderr}");
+    assert!(warned[0].contains("not answering"), "stderr: {stderr}");
 }
 
 /// The sessions `env`'s daemon has clients attached to.
@@ -404,8 +413,11 @@ fn a_refused_jump_leaves_the_attach_where_it_was() {
     keys(&host, &pane, "--text", "a");
     host.wait_for("term", &pane, "WAITING ON");
 
-    // Its RPC socket still answers, so only the attach is refused.
-    std::fs::remove_file(b.path("runtime/shux/attach.sock")).expect("remove attach socket");
+    // Its RPC socket still answers, so only the attach is refused. A dead
+    // socket file, not a missing one: the daemon rebinds a missing path.
+    let attach_sock = b.path("runtime/shux/attach.sock");
+    std::fs::remove_file(&attach_sock).expect("remove attach socket");
+    drop(std::os::unix::net::UnixListener::bind(&attach_sock).expect("bind a dead socket"));
     keys(&host, &pane, "--data", "DQ==");
     host.wait_for("term", &pane, "Stayed here");
     assert_eq!(attached(&a), ["home"]);

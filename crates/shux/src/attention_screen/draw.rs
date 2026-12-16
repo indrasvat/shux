@@ -342,7 +342,7 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
             let silent = screen
                 .daemons
                 .iter()
-                .filter(|d| d.reach == Reach::Silent)
+                .filter(|d| matches!(d.reach, Reach::Silent | Reach::Refused(_)))
                 .count();
             let s = |k: usize| if k == 1 { "" } else { "s" };
             if silent > 0 {
@@ -895,25 +895,27 @@ mod tests {
 
     #[test]
     fn a_daemon_that_never_answered_is_not_all_clear() {
-        let silent = super::super::screen::Daemon {
-            instance: "i1".into(),
-            label: "api".into(),
-            socket: "/tmp/api.sock".into(),
-            runtime_dir: "/tmp".into(),
-            counts: Default::default(),
-            reach: Reach::Silent,
-            rows: Vec::new(),
-        };
-        let view = View {
-            theme: &Theme::DEFAULT,
-            preview: &Preview::None,
-            now_ms: 0,
-        };
-        let (cv, _, _) = draw(&Screen::new(vec![silent]), &view, 120, 34);
-        let mut vt = shux_vt::VirtualTerminal::new(34, 120);
-        vt.process(&cv.to_ansi(false));
-        let text = vt.capture_text(None);
-        assert!(!text.contains("All clear"), "{text}");
-        assert!(text.contains("1 of 1 daemon not answering"), "{text}");
+        for reach in [Reach::Silent, Reach::Refused("refused".into())] {
+            let unread = super::super::screen::Daemon {
+                instance: "i1".into(),
+                label: "api".into(),
+                socket: "/tmp/api.sock".into(),
+                runtime_dir: "/tmp".into(),
+                counts: Default::default(),
+                reach,
+                rows: Vec::new(),
+            };
+            let view = View {
+                theme: &Theme::DEFAULT,
+                preview: &Preview::None,
+                now_ms: 0,
+            };
+            let (cv, _, _) = draw(&Screen::new(vec![unread]), &view, 120, 34);
+            let mut vt = shux_vt::VirtualTerminal::new(34, 120);
+            vt.process(&cv.to_ansi(false));
+            let text = vt.capture_text(None);
+            assert!(!text.contains("All clear"), "{text}");
+            assert!(text.contains("1 of 1 daemon not answering"), "{text}");
+        }
     }
 }
