@@ -1,0 +1,188 @@
+# Generated with the fixture in scripts/attention-gate.sh; run it with
+# make test-attention-gate (UPDATE=1 blesses).
+
+name = "attention-theme-maxed"
+description = "shux attention over two fixture daemons, 120x34, maxed config."
+command = ["/tmp/shux-attn-gate/bin/shux", "attention"]
+
+[env]
+PATH = "/tmp/shux-attn-gate/bin:/usr/bin:/bin"
+SHUX_REGISTRY_DIR = "/tmp/shux-attn-gate/registry"
+XDG_CONFIG_HOME = "/tmp/shux-attn-gate/config-maxed"
+
+[terminal]
+rows = 34
+cols = 120
+respond_to_queries = false
+
+[[mask]]
+row = 2
+col = 51
+width = 5
+
+[[mask]]
+row = 3
+col = 51
+width = 5
+
+[[mask]]
+row = 4
+col = 51
+width = 5
+
+[[mask]]
+row = 5
+col = 51
+width = 5
+
+[[mask]]
+row = 6
+col = 51
+width = 5
+
+[[mask]]
+row = 7
+col = 51
+width = 5
+
+[[mask]]
+row = 8
+col = 51
+width = 5
+
+[[mask]]
+row = 9
+col = 51
+width = 5
+
+[[mask]]
+row = 10
+col = 51
+width = 5
+
+[[mask]]
+row = 11
+col = 51
+width = 5
+
+[[mask]]
+row = 12
+col = 51
+width = 5
+
+[[mask]]
+row = 13
+col = 51
+width = 5
+
+[[mask]]
+row = 14
+col = 51
+width = 5
+
+[[mask]]
+row = 15
+col = 51
+width = 5
+
+[[mask]]
+row = 16
+col = 51
+width = 5
+
+[[mask]]
+row = 17
+col = 51
+width = 5
+
+[[mask]]
+row = 18
+col = 51
+width = 5
+
+[[mask]]
+row = 19
+col = 51
+width = 5
+
+[[mask]]
+row = 20
+col = 51
+width = 5
+
+[[mask]]
+row = 21
+col = 51
+width = 5
+
+[[mask]]
+row = 22
+col = 51
+width = 5
+
+[[mask]]
+row = 23
+col = 51
+width = 5
+
+[[mask]]
+row = 24
+col = 51
+width = 5
+
+[[mask]]
+row = 25
+col = 51
+width = 5
+
+[[mask]]
+row = 26
+col = 51
+width = 5
+
+[[mask]]
+row = 27
+col = 51
+width = 5
+
+[[mask]]
+row = 28
+col = 51
+width = 5
+
+[[mask]]
+row = 29
+col = 51
+width = 5
+
+[[mask]]
+row = 30
+col = 51
+width = 5
+
+[[mask]]
+row = 31
+col = 51
+width = 5
+
+[[mask]]
+row = 32
+col = 51
+width = 5
+
+[[steps]]
+action = "wait_for_text"
+text = "daemons · live"
+timeout_ms = 20000
+
+[[steps]]
+action = "hold_settle"
+hold_ms = 300
+quiet_ms = 400
+timeout_ms = 10000
+
+[[steps]]
+action = "expect_golden"
+name = "open"
+tier = "cell"
+retries = 2

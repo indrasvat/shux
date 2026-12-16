@@ -1,0 +1,13 @@
+# Every theme token the attention screen reads, set away from its default.
+[theme]
+border_focused = "#fabd2f"
+border_unfocused = "#665c54"
+status_bg = "#282828"
+status_fg = "#ebdbb2"
+status_accent = "#83a598"
+status_muted = "#928374"
+status_branch = "#d3869b"
+status_ok = "#b8bb26"
+status_error = "#fb4934"
+status_attention = "#fe8019"
+status_shared = "#8ec07c"
