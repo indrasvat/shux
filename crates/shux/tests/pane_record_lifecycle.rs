@@ -105,6 +105,41 @@ impl Rig {
         );
     }
 
+    /// [`Self::wait_text`] for a needle at the end of long output: a load
+    /// that slows the output down does not fail it, a pane whose screen
+    /// stops changing for a whole budget does. Three budgets at most, so it
+    /// fails, and cleans up, before nextest's 120 s kill.
+    fn wait_text_while_printing(&self, session: &str, pane: &str, needle: &str) {
+        let budget = shux_testkit::BUDGET_MS.to_string();
+        let mut last = self.ok(&["pane", "capture", "-s", session, "-p", pane]);
+        for _ in 0..3 {
+            let out = self.run(&[
+                "pane",
+                "wait-for",
+                "-s",
+                session,
+                "-p",
+                pane,
+                "--text",
+                needle,
+                "--timeout-ms",
+                &budget,
+            ]);
+            if out.status.success() {
+                return;
+            }
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(why.contains("timed out"), "wait-for failed: {why}");
+            let screen = self.ok(&["pane", "capture", "-s", session, "-p", pane]);
+            assert!(
+                screen != last,
+                "{needle} never appeared in {session}, and its pane stopped printing: {why}"
+            );
+            last = screen;
+        }
+        panic!("{needle} never appeared in {session} within three budgets of printing");
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.out.path().join(name)
     }
@@ -323,14 +358,25 @@ fn a_daemon_stop_leaves_the_whole_recording_on_disk() {
             "i=0; while [ $i -lt 65536 ]; do printf '{COLOUR_PROBE}%060d\\n' $i; i=$((i+1)); done; printf 'TA%s\\n' IL"
         ),
     );
-    rig.wait_text("tail", &pane, "TAIL");
+    rig.wait_text_while_printing("tail", &pane, "TAIL");
     rig.ok(&["daemon", "stop"]);
 
     let raw = std::fs::read(&to).expect("recording");
-    let text = String::from_utf8_lossy(&raw);
-    let last = format!("{:060}", 65535);
+    let text = String::from_utf8_lossy(&raw); // Every row, in order, then the marker.
+    let mut at = 0;
+    for i in 0..65536 {
+        let row = format!("{i:060}");
+        let Some(p) = text[at..].find(&row) else {
+            panic!(
+                "the recording lost row {i} of 65536: {} bytes, from there {:?}",
+                raw.len(),
+                text[at..].chars().take(120).collect::<String>()
+            );
+        };
+        at += p + row.len();
+    }
     assert!(
-        text.contains(&last) && text.contains("TAIL"),
+        text[at..].contains("TAIL"),
         "the recording lost its tail: {} bytes, ends {:?}",
         raw.len(),
         &text[text.len().saturating_sub(120)..]
