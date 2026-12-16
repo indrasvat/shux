@@ -755,6 +755,14 @@ test-lens-scratch-reap: nextest-ready ## Run the P5 scratch reap signal-order te
 test-lens-gate: nextest-ready ## Run the lens-gate GREEN dogfood suite (task 078; capture on real shux TUIs + cross-path PNG) serially under the leak guard
 	$(call lens_run,Running lens-gate dogfood suite (task 078),--test lens_gate_capture)
 
+.PHONY: check-attention-gate
+check-attention-gate: ## attention-gate.sh never runs a binary it finds in its /tmp root, and refuses a symlinked one
+	@bash scripts/attention-gate-selftest.sh
+
+.PHONY: test-attention-gate
+test-attention-gate: build check-attention-gate ## The attention screen's lens-gate goldens at 80/120/200 and four theme states, over two fixture daemons (UPDATE=1 blesses)
+	@UPDATE=$(UPDATE) scripts/attention-gate.sh target/debug/shux
+
 .PHONY: test-lens-gate-comparator
 test-lens-gate-comparator: nextest-ready ## Run the task-079 comparator suite (parity corpus + divergence fixtures + OSC-4 daemon isolation) serially under the leak guard
 	$(call lens_run,Running lens-gate comparator suite (task 079),--test lens_gate_parity --test lens_gate_divergence --test diff_palette_isolation)
@@ -856,7 +864,7 @@ fmt: ## Format all code
 	@echo "$(COLOR_GREEN)✓ Formatting complete$(COLOR_RESET)"
 
 .PHONY: check-after-hygiene
-check-after-hygiene: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory check-ci-parity test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune
+check-after-hygiene: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory check-ci-parity test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate
 
 .PHONY: check
 check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards (what pre-commit runs)
@@ -868,7 +876,7 @@ check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards (
 	@echo ""
 
 .PHONY: ci
-ci: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-test-groups check-test-inventory check-ci-parity test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
+ci: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-test-groups check-test-inventory check-ci-parity test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
 	@echo ""
 	@echo "$(COLOR_GREEN)$(COLOR_BOLD)✓ CI pipeline passed!$(COLOR_RESET)"
 	@echo ""

@@ -37,6 +37,7 @@ use shux_rpc::attach::{
 };
 use shux_rpc::create_codec;
 
+use crate::attention::{Connected, Connector, Here, Keys, Outcome};
 use crate::client::{ClientConfig, ExitReason, encode_key_event};
 use crate::keybinding::{BindingTarget, KeybindingRegistry};
 use crate::terminal::{self, TerminalGuard};
@@ -124,66 +125,25 @@ fn unmet_mode(
 /// Public entry point: connect to the daemon's attach socket, do the
 /// handshake, and run the bidirectional loop until detach or session
 /// end. Restores the terminal automatically.
-pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<ExitReason> {
+/// How the attach ended, and the session it was attached to by then.
+pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<(ExitReason, String)> {
     terminal::install_panic_hook();
 
     // Watched before the size is first read, so no resize falls between the
     // two: the input thread's own resize events start only after the handshake.
-    let resized = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+    let mut resized = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
         .context("watch for terminal resizes")?;
-    let (cols, rows) = TerminalGuard::size().context("terminal size")?;
-    let graphics = terminal_can_draw_images();
-
-    let stream = UnixStream::connect(socket_path)
-        .await
-        .with_context(|| format!("connect to attach socket {}", socket_path.display()))?;
-    let mut framed = Framed::new(stream, create_codec());
-
-    // 1. Send the hello.
-    let hello = AttachHello {
-        protocol: ATTACH_PROTOCOL_VERSION,
-        session_name: Some(config.session_name.clone()),
-        cols,
-        rows,
-        client_version: env!("CARGO_PKG_VERSION").to_string(),
-        graphics,
-        plain: config.plain,
-        read_only: config.read_only,
-        no_color: no_color_asked(std::env::var_os("NO_COLOR").as_deref()),
+    let mut conn = match handshake(
+        socket_path,
+        &config.session_name,
+        config.plain,
+        config.read_only,
+    )
+    .await?
+    {
+        Ok(conn) => conn,
+        Err(why) => return Ok((ExitReason::Error(why), config.session_name)),
     };
-    framed
-        .send(Bytes::from(serde_json::to_vec(&hello)?))
-        .await
-        .context("send hello")?;
-
-    // 2. Receive AttachReady.
-    let first = framed
-        .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("daemon closed connection before AttachReady"))?
-        .context("read ready")?;
-    let ready: AttachReady = serde_json::from_slice(&first).context("parse ready")?;
-    let (session_id, session_name) = match ready {
-        AttachReady::Ok {
-            session_id,
-            session_name,
-            protocol,
-            plain,
-            read_only,
-            ..
-        } => {
-            if let Some(why) = unmet_mode(&config, protocol, plain, read_only) {
-                return Ok(ExitReason::Error(why));
-            }
-            (session_id, session_name)
-        }
-        AttachReady::Error { code, message } => {
-            return Ok(ExitReason::Error(format!(
-                "attach denied: {code}: {message}"
-            )));
-        }
-    };
-    tracing::info!(session = %session_name, %session_id, graphics, "attach: ready");
 
     // From here on we MUST go through `guard.leave()` on any exit path: the
     // panic hook covers panics, `signals` covers kills.
@@ -192,14 +152,25 @@ pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<Exit
     if config.plain {
         guard.leave_cursor_style();
     }
-    let result = tokio::select! {
-        r = run_loop(&mut framed, &config, resized, (cols, rows)) => r,
-        signo = signals.recv() => Ok(ExitReason::Signal(signo)),
+    let mut input = Input::start();
+    let result = loop {
+        let mut next = None;
+        let ended = tokio::select! {
+            r = run_loop(&mut conn, &config, &mut resized, &mut input, &mut next) => r,
+            signo = signals.recv() => Ok(ExitReason::Signal(signo)),
+        };
+        match next {
+            // The old attach is dropped here, once the new one is accepted.
+            Some(switched) => conn = switched,
+            None => break ended,
+        }
     };
+    let session = conn.here.session_name.clone();
+    let result = result.map(|reason| (reason, session.clone()));
     // A terminal that stopped reading blocks every write to it, so once a
     // signal has arrived nothing may wait on stdout, and until then a stuck
     // restore must not keep the signal from being honoured.
-    if let Ok(ExitReason::Signal(_)) = result {
+    if let Ok((ExitReason::Signal(_), _)) = result {
         guard.leave_bounded(SIGNAL_RESTORE_BUDGET);
         return result;
     }
@@ -211,9 +182,209 @@ pub async fn run_attach(socket_path: &Path, config: ClientConfig) -> Result<Exit
         signo = signals.recv() => {
             let _ = crossterm::terminal::disable_raw_mode();
             terminal::discard_unread_output(SIGNAL_RESTORE_BUDGET);
-            Ok(ExitReason::Signal(signo))
+            Ok((ExitReason::Signal(signo), session))
         }
     }
+}
+
+/// Connects to an attach socket, says hello and reads the daemon's answer:
+/// an attach it accepted, or why not. Touches no terminal state.
+pub(crate) async fn handshake(
+    socket_path: &Path,
+    session_name: &str,
+    plain: bool,
+    read_only: bool,
+) -> Result<std::result::Result<Connected, String>> {
+    let (cols, rows) = TerminalGuard::size().context("terminal size")?;
+    let graphics = terminal_can_draw_images();
+    let stream = UnixStream::connect(socket_path)
+        .await
+        .with_context(|| format!("connect to attach socket {}", socket_path.display()))?;
+    let owner = stream
+        .peer_cred()
+        .context("read the attach socket's owner")?
+        .uid();
+    if owner != nix::unistd::geteuid().as_raw() {
+        return Ok(Err(format!(
+            "{} is served by another user (uid {owner})",
+            socket_path.display()
+        )));
+    }
+    let mut framed = Framed::new(stream, create_codec());
+    let hello = AttachHello {
+        protocol: ATTACH_PROTOCOL_VERSION,
+        session_name: Some(session_name.to_string()),
+        cols,
+        rows,
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        graphics,
+        plain,
+        read_only,
+        no_color: no_color_asked(std::env::var_os("NO_COLOR").as_deref()),
+    };
+    framed
+        .send(Bytes::from(serde_json::to_vec(&hello)?))
+        .await
+        .context("send hello")?;
+    let first = framed
+        .next()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("daemon closed connection before AttachReady"))?
+        .context("read ready")?;
+    let ready: AttachReady = serde_json::from_slice(&first).context("parse ready")?;
+    match ready {
+        AttachReady::Ok {
+            session_id,
+            session_name,
+            protocol,
+            plain: got_plain,
+            read_only: got_read_only,
+            ..
+        } => {
+            let asked = ClientConfig {
+                plain,
+                read_only,
+                ..ClientConfig::default()
+            };
+            if let Some(why) = unmet_mode(&asked, protocol, got_plain, got_read_only) {
+                return Ok(Err(why));
+            }
+            tracing::info!(session = %session_name, %session_id, graphics, "attach: ready");
+            Ok(Ok(Connected {
+                framed,
+                here: Here {
+                    attach_socket: socket_path.to_path_buf(),
+                    session_id,
+                    session_name,
+                },
+                size: (cols, rows),
+            }))
+        }
+        AttachReady::Error { code, message } => {
+            Ok(Err(format!("attach denied: {code}: {message}")))
+        }
+    }
+}
+
+/// The terminal's events, read on a thread of their own for the client's
+/// whole life, across every attach it moves to.
+struct Input {
+    keys: Keys,
+    /// The last numbered frame written to the terminal. Read as each event
+    /// is, so a mouse event names the frame on screen when it happened, not
+    /// one written while it waited in the channel.
+    written: WrittenFrame,
+}
+
+impl Input {
+    fn start() -> Self {
+        let (key_tx, keys) = tokio::sync::mpsc::channel::<(Event, Option<u64>)>(64);
+        // Decided once: a hung-up terminal can stop answering as a terminal.
+        let terminal = input_terminal();
+        let written = WrittenFrame::default();
+        let reader_frame = written.clone();
+        std::thread::spawn(move || {
+            loop {
+                // Long, because the wait ends in a busy loop over its last
+                // fraction of a millisecond; the timeout only bounds how long
+                // this thread outlives the attach.
+                match crossterm::event::poll(Duration::from_secs(1)) {
+                    Ok(true) => match crossterm::event::read() {
+                        Ok(ev) => {
+                            if key_tx.blocking_send((ev, reader_frame.current())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(false)
+                        if key_tx.is_closed()
+                            || terminal.as_ref().is_some_and(terminal_hung_up) =>
+                    {
+                        break;
+                    }
+                    Ok(false) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { keys, written }
+    }
+}
+
+/// Runs the attention screen over this attach while still answering its
+/// daemon, whose frames are not drawn meanwhile. `Some` ends this attach:
+/// how it ended while the screen was open, or `switch` now holds the attach
+/// to move to.
+async fn open_attention<K, St>(
+    sink: &mut K,
+    stream: &mut St,
+    keys: &mut Keys,
+    config: &ClientConfig,
+    here: &Here,
+    last_size: &mut ((u16, u16), Option<(u16, u16)>),
+    switch: &mut Option<Connected>,
+) -> Result<Option<ExitReason>>
+where
+    K: futures::Sink<Bytes> + Unpin,
+    K::Error: std::error::Error + Send + Sync + 'static,
+    St: futures::Stream<Item = std::io::Result<bytes::BytesMut>> + Unpin,
+{
+    let Some(host) = config.attention.as_ref().filter(|_| !config.read_only) else {
+        return Ok(None);
+    };
+    let connector = Connector {
+        plain: config.plain,
+    };
+    let screen = host.open(here, keys, &connector);
+    tokio::pin!(screen);
+    let mut ended = None;
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut screen => break outcome,
+            frame = stream.next(), if ended.is_none() => {
+                let frame = match frame {
+                    Some(Ok(b)) => serde_json::from_slice::<AttachServerFrame>(&b).ok(),
+                    Some(Err(_)) | None => {
+                        ended = Some(ExitReason::ConnectionLost);
+                        continue;
+                    }
+                };
+                match frame {
+                    Some(AttachServerFrame::Ping) => {
+                        let pong = serde_json::to_vec(&AttachClientFrame::Pong)?;
+                        sink.send(Bytes::from(pong)).await.ok();
+                    }
+                    Some(AttachServerFrame::DetachAck) => ended = Some(ExitReason::Detached),
+                    Some(AttachServerFrame::SessionEnded { reason }) => {
+                        ended = Some(if reason == "removed" {
+                            ExitReason::Removed
+                        } else {
+                            ExitReason::SessionEnded
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    if let Outcome::Switch(next) = outcome {
+        *switch = Some(*next);
+        return Ok(Some(ExitReason::Detached));
+    }
+    if ended.is_some() {
+        return Ok(ended);
+    }
+    // The terminal may have changed size while the screen had it.
+    report_size(sink, last_size).await?;
+    let redraw = AttachClientFrame::Action {
+        kind: ActionKind::Redraw,
+        args: ActionArgs::default(),
+    };
+    sink.send(Bytes::from(serde_json::to_vec(&redraw)?))
+        .await
+        .context("send redraw")?;
+    Ok(None)
 }
 
 /// Bytes of a paste per frame. A pane's input channel counts frames, not
@@ -251,19 +422,19 @@ fn terminal_hung_up(terminal: &OwnedFd) -> bool {
             .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
 }
 
-async fn run_loop<S>(
-    framed: &mut Framed<S, tokio_util::codec::LengthDelimitedCodec>,
+/// One attach, until it ends or the attention screen chose another: then
+/// `switch` holds it and the reason returned means nothing.
+async fn run_loop(
+    conn: &mut Connected,
     config: &ClientConfig,
-    mut resized: tokio::signal::unix::Signal,
-    // The size the hello reported.
-    hello_size: (u16, u16),
-) -> Result<ExitReason>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
+    resized: &mut tokio::signal::unix::Signal,
+    input: &mut Input,
+    switch: &mut Option<Connected>,
+) -> Result<ExitReason> {
     // The cell's pixels are first said just below, with the size.
-    let mut last_size = (hello_size, None);
-    let (mut sink, mut stream) = framed.split();
+    let mut last_size = (conn.size, None);
+    let here = conn.here.clone();
+    let (mut sink, mut stream) = (&mut conn.framed).split();
     let mut stdout = tokio::io::stdout();
     let mut prefix_active = false;
     // True once we've sent a PrefixTapped frame for this attach.
@@ -290,40 +461,8 @@ where
     let mut size_check = tokio::time::interval(Duration::from_secs(5));
     size_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Spawn input reader: poll crossterm events on a blocking thread,
-    // forward via channel.
-    let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<(Event, Option<u64>)>(64);
-    // Decided once: a hung-up terminal can stop answering as a terminal.
-    let terminal = input_terminal();
-    // The last numbered frame written to the terminal. Read as each event is,
-    // so a mouse event names the frame on screen when it happened, not one
-    // written while it waited in the channel.
-    let written_frame = WrittenFrame::default();
-    let reader_frame = written_frame.clone();
-    std::thread::spawn(move || {
-        loop {
-            // Long, because the wait ends in a busy loop over its last
-            // fraction of a millisecond; the timeout only bounds how long
-            // this thread outlives the attach.
-            match crossterm::event::poll(Duration::from_secs(1)) {
-                Ok(true) => match crossterm::event::read() {
-                    Ok(ev) => {
-                        if key_tx.blocking_send((ev, reader_frame.current())).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                },
-                Ok(false)
-                    if key_tx.is_closed() || terminal.as_ref().is_some_and(terminal_hung_up) =>
-                {
-                    break;
-                }
-                Ok(false) => continue,
-                Err(_) => break,
-            }
-        }
-    });
+    let key_rx = &mut input.keys;
+    let written_frame = &input.written;
 
     loop {
         tokio::select! {
@@ -416,6 +555,17 @@ where
                                 continue;
                             }
                             if let Some(target) = bindings.resolve_prefix(key) {
+                                if *target == BindingTarget::Attention {
+                                    let end = open_attention(
+                                        &mut sink, &mut stream, key_rx, config, &here,
+                                        &mut last_size, switch,
+                                    )
+                                    .await?;
+                                    if let Some(end) = end {
+                                        return Ok(end);
+                                    }
+                                    continue;
+                                }
                                 send_binding_target(&mut sink, target, event_frame).await?;
                                 continue;
                             }
@@ -443,6 +593,17 @@ where
                         }
                         // Bare-key Tier-1 actions (Alt+key etc.).
                         if let Some(target) = bindings.resolve_root(key) {
+                            if *target == BindingTarget::Attention {
+                                let end = open_attention(
+                                    &mut sink, &mut stream, key_rx, config, &here,
+                                    &mut last_size, switch,
+                                )
+                                .await?;
+                                if let Some(end) = end {
+                                    return Ok(end);
+                                }
+                                continue;
+                            }
                             send_binding_target(&mut sink, target, event_frame).await?;
                             continue;
                         }
@@ -611,6 +772,8 @@ where
             },
         },
         BindingTarget::Detach => AttachClientFrame::Detach,
+        // Opened by the client itself; nothing goes to the daemon.
+        BindingTarget::Attention => return Ok(()),
     };
     let bytes = serde_json::to_vec(&frame)?;
     sink.send(Bytes::from(bytes))

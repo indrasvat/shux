@@ -119,6 +119,8 @@ jobs:
         run: make shellcheck
       - name: make prune keeps what is in use and removes the safe set
         run: make check-prune
+      - name: The attention gate never runs what it finds in its /tmp root
+        run: make check-attention-gate
 
   frozen-guard:
     name: Lens frozen-path guard

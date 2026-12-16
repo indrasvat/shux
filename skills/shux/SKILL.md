@@ -402,6 +402,8 @@ Need plain text of the screen?     → pane.capture    (shux pane capture)
 Need to block until text appears?  → pane.wait_for   (shux pane wait-for --text|--regex)
 Need to know when an agent in a
 pane is blocked on you or done?    → pane.wait_status (shux pane wait-status -p <PANE> --state blocked,done)
+Need every pane, on every daemon,
+that needs you, failed or is done? → shux --format json attention; Prefix a in an attach
 Need one command's output and exit
 code from a shell that exists?     → pane.run_command (shux pane run -s S -p P -c '<cmd>')
 Need to wait for one command typed
@@ -485,7 +487,7 @@ it reads off a screen.
   id or a 4+ character id prefix. An unnamed window is called after what it runs (`nvim`,
   then `nvim-2`), and `--name 3` is refused.
 - `lens run` answers in a `.result` envelope: `jq -r .result.pane_id`.
-- `session kill` and the `-s/--session` flag on every `pane`/`window` subcommand (incl. snapshots) accept a session NAME **or** a UUID — including the `session_id` a `lens run` response hands you for its scratch session. UUID-shaped input (hyphenated or 32-hex) resolves as an ID first, falling back to a session NAMED that string; the ID wins when both match (warning printed). Exceptions: `session rename`, `session save`, and `session attach` are NAME-only.
+- `session kill` and the `-s/--session` flag on every `pane`/`window` subcommand (incl. snapshots) accept a session NAME **or** a UUID — including the `session_id` a `lens run` response hands you for its scratch session. UUID-shaped input (hyphenated or 32-hex) resolves as an ID first, falling back to a session NAMED that string; the ID wins when both match (warning printed). Exceptions: `session rename` and `session save` are NAME-only; `session attach` takes a name or a UUID, names first (the attention screen prints it with the UUID).
 - `lens run`, `pane glance`, and `pane diff --heat` output can contain whatever the pane displays, including secrets. No automated redaction — don't glance/diff a pane you didn't spawn yourself unless asked to.
 - `shux state apply foo.toml` atomically commits the graph but PTY spawn outcomes are reported per-pane in `spawn_results`. A spawn failure does not roll back the graph.
 - The first pane of the first template window is folded into the session's auto-created initial window — there is no phantom default-shell pane.

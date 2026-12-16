@@ -1674,6 +1674,86 @@ pub fn daemon_list_json(scanned: &[crate::registry::Scanned]) -> serde_json::Val
     serde_json::json!({ "daemons": daemons })
 }
 
+fn attention_state(reach: &crate::attention_screen::screen::Reach) -> String {
+    use crate::attention_screen::screen::Reach;
+    match reach {
+        Reach::Checking => "checking".into(),
+        Reach::Live => "live".into(),
+        Reach::Silent => "not answering".into(),
+        Reach::Refused(why) => format!("refused: {why}"),
+    }
+}
+
+/// `attention --format json`: every daemon with its `state`, and every row
+/// in the screen's order, with the words the screen shows for it.
+pub fn attention_json(screen: &crate::attention_screen::screen::Screen) -> serde_json::Value {
+    use crate::attention_screen::words;
+    let daemons: Vec<_> = screen
+        .daemons
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "label": d.label,
+                "instance": d.instance,
+                "socket": d.socket,
+                "state": attention_state(&d.reach),
+                "counts": d.counts,
+            })
+        })
+        .collect();
+    let rows: Vec<_> = screen
+        .entries()
+        .iter()
+        .map(|e| {
+            let (title, detail) = words::lines(e.row);
+            let mut v = serde_json::to_value(e.row).unwrap_or_default();
+            v["daemon"] = e.daemon.label.clone().into();
+            v["instance"] = e.daemon.instance.clone().into();
+            v["location"] = words::location(&e.daemon.label, e.row).into();
+            v["title"] = title.into();
+            v["detail"] = detail.into();
+            v
+        })
+        .collect();
+    serde_json::json!({ "daemons": daemons, "rows": rows })
+}
+
+pub fn print_attention_json(screen: &crate::attention_screen::screen::Screen) {
+    println!("{}", attention_json(screen));
+}
+
+/// `attention --format plain`: group, location, title and detail per row,
+/// tab-separated, in the screen's order.
+pub fn print_attention_plain(screen: &crate::attention_screen::screen::Screen) {
+    use crate::attention_screen::words;
+    for e in screen.entries() {
+        let (title, detail) = words::lines(e.row);
+        let group = match e.row.group {
+            words::Group::Need => "need",
+            words::Group::Fail => "fail",
+            words::Group::Done => "done",
+        };
+        println!(
+            "{group}\t{}\t{title}\t{detail}",
+            words::location(&e.daemon.label, e.row)
+        );
+    }
+    use crate::attention_screen::screen::Reach;
+    for d in &screen.daemons {
+        let why = match &d.reach {
+            Reach::Live => continue,
+            Reach::Refused(why) => format!("refused: {}", words::clean(why)),
+            _ => "not answering; its rows are missing".to_string(),
+        };
+        eprintln!("{} {}: {why}", warning("!"), words::clean(&d.label));
+    }
+}
+
+/// Where Enter on the attention screen went, once the screen has closed.
+pub fn print_attention_went(what: &str) {
+    println!("{} {what}", success("✓"));
+}
+
 /// `daemon list`: one line per daemon, live ones first.
 pub fn print_daemon_list(registry: &std::path::Path, scanned: &[crate::registry::Scanned]) {
     print!("{}", daemon_list_text(registry, scanned));

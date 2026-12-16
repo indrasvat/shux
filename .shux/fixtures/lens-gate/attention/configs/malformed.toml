@@ -1,0 +1,6 @@
+# Two tokens that are not colours, and one that is: each bad one falls back to
+# its default, the good one applies.
+[theme]
+status_attention = "not-a-colour"
+status_error = "#zzzzzz"
+status_ok = "#00ff00"

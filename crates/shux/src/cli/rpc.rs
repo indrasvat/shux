@@ -331,7 +331,7 @@ mod resend_tests {
     }
 }
 
-async fn call_once(
+pub(crate) async fn call_once(
     stream: &mut tokio::net::UnixStream,
     method: &str,
     params: &serde_json::Value,

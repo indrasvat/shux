@@ -82,10 +82,16 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Windows",
-        entries: &[Entry {
-            key: "Prefix c / n / p",
-            desc: "Create / next / previous window",
-        }],
+        entries: &[
+            Entry {
+                key: "Prefix c / n / p",
+                desc: "Create / next / previous window",
+            },
+            Entry {
+                key: "Prefix a",
+                desc: "Every pane that needs you, on all daemons",
+            },
+        ],
     },
     Section {
         title: "Mouse",
@@ -129,12 +135,8 @@ const SECTIONS: &[Section] = &[
         title: "Session & misc",
         entries: &[
             Entry {
-                key: "Prefix d",
-                desc: "Detach client",
-            },
-            Entry {
-                key: "Prefix r",
-                desc: "Force full redraw",
+                key: "Prefix d / r",
+                desc: "Detach client / force full redraw",
             },
             Entry {
                 key: "Prefix ?",
@@ -477,6 +479,7 @@ mod tests {
         assert!(s.contains("Pane focus"), "missing 'Pane focus' section");
         assert!(s.contains("Copy mode"), "missing 'Copy mode' section");
         assert!(s.contains("Esc or q"), "missing dismiss hint");
+        assert!(s.contains("Prefix a"), "missing the attention screen");
         assert!(s.contains("\x1b["), "missing ANSI escape sequences");
     }
 

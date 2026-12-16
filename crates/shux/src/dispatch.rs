@@ -102,12 +102,15 @@ pub(crate) async fn run_attach(
             crossterm::event::KeyModifiers::CONTROL,
         ),
         keybindings: cfg_snapshot.keybindings.clone(),
-        live_config: Some(live_config),
+        live_config: Some(live_config.clone()),
         plain,
         read_only,
+        attention: Some(std::sync::Arc::new(crate::attention_screen::host::Host {
+            config: live_config,
+        })),
     };
     match shux_ui::attach::run_attach(&attach_path, cfg).await {
-        Ok(reason) => {
+        Ok((reason, session_name)) => {
             match reason {
                 shux_ui::ExitReason::Detached => {
                     println!("[detached from session '{session_name}']");
@@ -140,7 +143,7 @@ pub(crate) async fn run_attach(
 /// shell then sees the real cause: `bash` aborts a script whose child died of
 /// SIGINT, but not one whose child exited 130. The client has already restored
 /// the default action.
-fn die_by_signal(signo: i32) -> ! {
+pub(crate) fn die_by_signal(signo: i32) -> ! {
     use nix::sys::signal::{Signal, raise};
     if let Ok(sig) = Signal::try_from(signo) {
         let _ = raise(sig);
@@ -161,6 +164,7 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         args.command,
         Some(
             Command::Version
+                | Command::Attention
                 | Command::Daemon { .. }
                 | Command::Config { .. }
                 | Command::Resume { .. }
@@ -1147,6 +1151,8 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         }
 
         Some(Command::Version) => cli::handle_version(&socket_path, args.format).await,
+
+        Some(Command::Attention) => crate::attention_screen::standalone::run(args.format).await,
 
         Some(Command::Resume { command }) => match command {
             cli::ResumeCommand::Install { agent } => {

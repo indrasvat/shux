@@ -15,6 +15,8 @@ use crate::keys::{KeyPress, parse_key_notation};
 pub enum BindingTarget {
     Action(ActionKind, ActionArgs),
     Detach,
+    /// Opens the attention screen; never sent to the daemon.
+    Attention,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +159,7 @@ impl KeybindingRegistry {
             ("?", action(ActionKind::ToggleHelp)),
             ("[", action(ActionKind::EnterCopyMode)),
             ("d", BindingTarget::Detach),
+            ("a", BindingTarget::Attention),
         ] {
             self.insert(BindingTable::Prefix, key, target, BindingSource::BuiltIn)?;
         }
@@ -253,6 +256,7 @@ fn parse_action(name: &str) -> Result<BindingTarget, KeybindingError> {
         "toggle-help" | "help" => action(ActionKind::ToggleHelp),
         "copy-mode" | "copy-enter" | "enter-copy-mode" => action(ActionKind::EnterCopyMode),
         "detach" | "session-detach" => BindingTarget::Detach,
+        "attention" | "attention-screen" => BindingTarget::Attention,
         _ => return Err(KeybindingError::UnknownAction(name.into())),
     };
     Ok(target)
@@ -276,6 +280,17 @@ mod tests {
         let reg = KeybindingRegistry::new("ctrl-space").unwrap();
         let target = reg.resolve_prefix(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
         assert_eq!(target, Some(&action(ActionKind::EnterCopyMode)));
+    }
+
+    #[test]
+    fn prefix_a_opens_the_attention_screen_and_the_name_binds_it() {
+        let reg = KeybindingRegistry::new("ctrl-space").unwrap();
+        let a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        assert_eq!(reg.resolve_prefix(a), Some(&BindingTarget::Attention));
+        let overrides = HashMap::from([("alt-w".to_string(), "attention".to_string())]);
+        let reg = KeybindingRegistry::with_overrides("ctrl-space", &overrides).unwrap();
+        let w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT);
+        assert_eq!(reg.resolve_root(w), Some(&BindingTarget::Attention));
     }
 
     #[test]

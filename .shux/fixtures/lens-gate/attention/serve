@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# The fixture's crashed server: two log lines, then exit 1.
+printf '\033[38;2;116;199;236mINFO\033[0m serving on :8080\n'
+printf '\033[38;2;237;135;150mERROR\033[0m bind: address already in use\n'
+exit 1

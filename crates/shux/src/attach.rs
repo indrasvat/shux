@@ -2483,13 +2483,21 @@ async fn run_render_loop(
                     });
                 let mut bar = build_status_bar_shared(&snap, &live_theme, &render_ctx);
                 populate_bar(&mut bar, &live_cfg, &segments).await;
+                let here = crate::pane_chrome::waiting_count(
+                    &snap,
+                    attached.session_id,
+                    &live_cfg.program_status,
+                );
+                let status = &live_cfg.program_status;
+                let everywhere = if attached.read_only || !(status.enabled && status.status_bar) {
+                    here
+                } else {
+                    crate::registry::need_everywhere() as usize
+                };
                 crate::statusbar_build::append_waiting(
                     &mut bar,
-                    crate::pane_chrome::waiting_count(
-                        &snap,
-                        attached.session_id,
-                        &live_cfg.program_status,
-                    ),
+                    here,
+                    everywhere,
                     &live_theme,
                     nerd_fonts,
                     cols,

@@ -164,6 +164,18 @@ pub enum Command {
     /// tab-separated `cli` and `daemon` lines.
     Version,
 
+    /// Every pane, in every daemon of yours, that needs you: a question, a
+    /// failure, a finish.
+    ///
+    /// Opens a screen (also `Prefix a` in an attach): the list on the left,
+    /// the selected pane's words and screen on the right. Enter goes to the
+    /// pane: outside shux this terminal attaches to it; inside a pane, its
+    /// own daemon focuses it and another daemon's is named. `d` dismisses a
+    /// row, `u` brings it back, `/` filters, `q` closes. With `--format
+    /// json` or `plain`, or no terminal, prints every daemon's rows instead.
+    /// Never starts a daemon.
+    Attention,
+
     /// The background daemon that owns every session, pane, and PTY.
     Daemon {
         #[command(subcommand)]

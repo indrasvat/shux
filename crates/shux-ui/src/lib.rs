@@ -7,6 +7,7 @@
 //! TUI client event loop.
 
 pub mod attach;
+pub mod attention;
 pub mod borders;
 pub mod buffer;
 pub mod chrome;
