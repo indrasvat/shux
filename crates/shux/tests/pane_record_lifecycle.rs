@@ -105,6 +105,38 @@ impl Rig {
         );
     }
 
+    /// [`Self::wait_text`] for a needle at the end of long output: a load
+    /// that slows the output down cannot fail it, only a pane whose screen
+    /// stops changing for a whole budget can.
+    fn wait_text_while_printing(&self, session: &str, pane: &str, needle: &str) {
+        let budget = shux_testkit::BUDGET_MS.to_string();
+        let mut last = String::new();
+        loop {
+            let out = self.run(&[
+                "pane",
+                "wait-for",
+                "-s",
+                session,
+                "-p",
+                pane,
+                "--text",
+                needle,
+                "--timeout-ms",
+                &budget,
+            ]);
+            if out.status.success() {
+                return;
+            }
+            let screen = self.ok(&["pane", "capture", "-s", session, "-p", pane]);
+            assert!(
+                screen != last,
+                "{needle} never appeared in {session}, and its pane stopped printing: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            last = screen;
+        }
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.out.path().join(name)
     }
@@ -323,7 +355,7 @@ fn a_daemon_stop_leaves_the_whole_recording_on_disk() {
             "i=0; while [ $i -lt 65536 ]; do printf '{COLOUR_PROBE}%060d\\n' $i; i=$((i+1)); done; printf 'TA%s\\n' IL"
         ),
     );
-    rig.wait_text("tail", &pane, "TAIL");
+    rig.wait_text_while_printing("tail", &pane, "TAIL");
     rig.ok(&["daemon", "stop"]);
 
     let raw = std::fs::read(&to).expect("recording");
