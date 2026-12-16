@@ -6,6 +6,8 @@
 
 mod pane_e2e;
 
+use std::io::Write as _;
+
 use pane_e2e::{COLOUR_PROBE, Env};
 use serde_json::Value;
 
@@ -98,7 +100,7 @@ fn run(env: &Env, session: &str, pane: &str, cmd: &str) -> String {
         .to_owned()
 }
 
-/// Panes run a plain interactive bash; a `claude` stub on PATH appends its
+/// Panes run interactive bash; a `claude` stub on PATH appends its
 /// argv to `stub.log` and waits for input.
 fn fixture() -> Env {
     let env = Env::new(100, 30);
@@ -113,9 +115,23 @@ fn fixture() -> Env {
     std::fs::write(bin.join("claude"), stub).unwrap();
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rc = env.path("bash.rc");
+    std::fs::write(
+        &rc,
+        r#"if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404)); then
+    bind 'set enable-bracketed-paste on'
+else
+    PROMPT_COMMAND='printf "\033]133;A;shux-editor=readline\007"'
+fi
+"#,
+    )
+    .unwrap();
     std::fs::write(
         env.path("config/shux/config.toml"),
-        "[shell]\ncommand = [\"bash\", \"--noprofile\", \"--norc\", \"-i\"]\n",
+        format!(
+            "[shell]\ncommand = [\"bash\", \"--noprofile\", \"--rcfile\", \"{}\", \"-i\"]\n",
+            rc.display()
+        ),
     )
     .unwrap();
     env
@@ -394,25 +410,51 @@ fn the_handoff_is_never_typed_into_a_program_that_replaced_the_shell() {
     let p = start(&mut env, "rx");
     recorded(&env, "rx", &p);
     kill_daemon(&env);
-    let rc = env.path("exec-sleep.rc");
-    std::fs::write(&rc, "stty -icanon -echo\nexec sleep 300\n").unwrap();
+    let rc = env.path("bash.rc");
     std::fs::write(
-        env.path("config/shux/config.toml"),
+        rc,
         format!(
-            "[shell]\ncommand = [\"bash\", \"--noprofile\", \"--rcfile\", \"{}\", \"-i\"]\n",
-            rc.display()
+            "stty -icanon -echo\nprintf '{COLOUR_PROBE} startup\\n'\n{}\nexec cat\n",
+            stay(&env)
         ),
     )
     .unwrap();
     let p2 = pane(&env, "rx");
-    let screen = shux_testkit::wait_for("the handoff to give up", || {
-        let s = ok(&env, &["pane", "capture", "-s", "rx", "-p", &p2]);
-        s.contains("was not resumed").then_some(s)
+    env.wait_for("rx", &p2, "BASIC startup");
+    let mut release = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(env.path("hold"))
+        .unwrap();
+    release.write_all(b"\n").unwrap();
+    let last = shux_testkit::wait_for("the handoff to refuse", || {
+        let last = json(&env, &["pane", "status", &p2])["result"]["last_restore"].clone();
+        (!last.is_null()).then_some(last)
     });
-    assert!(screen.contains("not a shell"), "{screen}");
+    assert_eq!(last["resumed"], false, "{last}");
+    assert!(
+        last["reason"].as_str().unwrap().contains("not a shell"),
+        "{last}"
+    );
+    // With TTY echo off, this can only appear after cat has read all prior input.
+    ok(
+        &env,
+        &[
+            "pane",
+            "send-keys",
+            "-s",
+            "rx",
+            "-p",
+            &p2,
+            "--text",
+            "cat-input-probe",
+        ],
+    );
+    env.wait_for("rx", &p2, "cat-input-probe");
+    let screen = ok(&env, &["pane", "capture", "-s", "rx", "-p", &p2]);
     assert!(
         !screen.contains("__resume-exec"),
-        "the line was typed: {screen}"
+        "the line reached cat: {screen}"
     );
     assert!(stub_runs(&env).is_empty());
 }
