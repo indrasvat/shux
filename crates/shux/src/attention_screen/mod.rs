@@ -243,12 +243,19 @@ impl Ui {
         Some((e.daemon.instance.clone(), e.row.pane_id.clone()))
     }
 
-    /// A new selection drops the old preview at once and asks for its own.
     fn follow_selection(&mut self) {
-        let now = self
-            .screen
-            .selected()
-            .map(|e| (e.daemon.instance.clone(), e.row.key.clone()));
+        let shown = !self.narrow() || self.screen.preview_open;
+        self.follow(shown);
+    }
+
+    /// A new selection, or the preview coming into view, drops the old
+    /// preview at once and asks for its own.
+    fn follow(&mut self, shown: bool) {
+        let target = self.screen.selected().filter(|_| shown).map(|e| {
+            let (d, r) = (&e.daemon.instance, &e.row);
+            ((d.clone(), r.key.clone()), r.pane_id.clone())
+        });
+        let now = target.as_ref().map(|(id, _)| id.clone());
         if now == self.preview_for {
             return;
         }
@@ -256,7 +263,7 @@ impl Ui {
         self.req += 1;
         self.since = self.req;
         self.preview = Preview::None;
-        if let Some((instance, pane)) = self.preview_target() {
+        if let Some(((instance, _), pane)) = target {
             self.preview = Preview::Loading;
             self.feed.ask(
                 &instance,
@@ -352,5 +359,34 @@ mod tests {
             result: Err("stale".into()),
         });
         assert!(matches!(&ui.preview, Preview::Failed(w) if w == "second"));
+    }
+
+    #[tokio::test]
+    async fn opening_the_narrow_preview_asks_for_it_at_once() {
+        let config = shux_core::config::ConfigHandle::load_or_default(std::path::Path::new(
+            "/nonexistent/shux.toml",
+        ));
+        let mut ui = Ui::open(Vec::new(), config);
+        let row: Row = serde_json::from_value(serde_json::json!({
+            "key": "k", "group": "need", "pane_id": "p", "window_id": "w",
+            "session_id": "s", "session": "s", "window": "agent", "window_index": 1,
+            "pane_index": 1, "panes_in_window": 1, "since": 1,
+        }))
+        .expect("a row");
+        ui.screen = Screen::new(vec![Daemon {
+            reach: screen::Reach::Live,
+            instance: "i".into(),
+            label: "api".into(),
+            socket: "/nonexistent/shux.sock".into(),
+            runtime_dir: "/nonexistent".into(),
+            counts: Default::default(),
+            rows: Vec::new(),
+        }]);
+        ui.screen.listing("i", vec![row], Default::default());
+        ui.follow(false);
+        assert!(matches!(ui.preview, Preview::None));
+        // The same row, now on screen: not a wait for the next refresh.
+        ui.follow(true);
+        assert!(matches!(ui.preview, Preview::Loading));
     }
 }

@@ -141,6 +141,12 @@ retries = 2
 action = "keys"
 keys = ["<Right>"]
 
+# The pane's own screen, not the loading line: require content, then settle.
+[[steps]]
+action = "wait_for_text"
+text = "Bumped version"
+timeout_ms = 20000
+
 [[steps]]
 action = "hold_settle"
 hold_ms = 300
