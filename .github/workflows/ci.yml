@@ -502,7 +502,7 @@ jobs:
         with:
           tool: cargo-deny@0.20.2  # the pin in scripts/ensure-deny.sh
       # The arguments cargo-deny-action v2.1.1 passed.
-      - run: cargo deny --log-level warn --manifest-path ./Cargo.toml --all-features check
+      - run: cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check
 
   # Beta-toolchain clippy — forward-looking lint pass. `continue-on-error`
   # alone makes it non-blocking, so it runs EVERYWHERE, PRs included.
