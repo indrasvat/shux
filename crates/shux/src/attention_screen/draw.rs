@@ -561,10 +561,14 @@ fn row_line(
         style.bold = true;
         cv.put(4, y, &clip(&one, text_end - 4), style, text_end);
         let label = words::clean(&e.daemon.label);
-        let loc = if e.row.panes_in_window > 1 {
-            clip_middle(&loc, loc_w)
-        } else {
-            clip(&loc, loc_w)
+        let prefix = format!("{label} › ");
+        let pw = plain_width(&prefix);
+        // A pane keeps its `.N` and its session's start; the label stays whole.
+        let loc = match loc.strip_prefix(&prefix) {
+            Some(rest) if e.row.panes_in_window > 1 && loc_w >= pw + 3 => {
+                prefix.clone() + &clip_middle(rest, loc_w - pw)
+            }
+            _ => clip(&loc, loc_w),
         };
         let start = loc_x + loc_w - plain_width(&loc);
         // The daemon's label in its own colour, the rest muted.
@@ -1122,6 +1126,30 @@ mod tests {
                 assert!(lines.iter().any(|l| l.contains(p)), "{w}: {p}\n{lines:#?}");
             }
         }
+    }
+
+    #[test]
+    fn panes_of_two_sessions_read_apart_at_forty_columns() {
+        let rows: Vec<Row> = ["frontend-app", "backend-api"]
+            .into_iter()
+            .flat_map(|session| {
+                (1..=2).map(move |i| {
+                    let mut r = row(&format!("{session}{i}"), Group::Need, 1, "agent");
+                    r.text = Some("Is waiting on you".into());
+                    r.session = session.into();
+                    (r.panes_in_window, r.pane_index) = (2, i);
+                    r
+                })
+            })
+            .collect();
+        let s = Screen::new(vec![daemon("i1", "hub", rows)]);
+        let (lines, _, _) = frame(&s, MIN.0, 24);
+        let firsts: std::collections::HashSet<String> = lines
+            .iter()
+            .filter(|l| l.contains("Is waiting"))
+            .map(|l| l.replace('▌', " "))
+            .collect();
+        assert_eq!(firsts.len(), 4, "{lines:#?}");
     }
 
     #[test]
