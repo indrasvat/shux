@@ -196,7 +196,7 @@ check-test-opt-out: ## Assert no integration test declares test = false (so make
 	@bash scripts/check-test-opt-out.sh
 
 .PHONY: check-test-inventory
-check-test-inventory: nextest-ready ## Assert no test stopped being compiled since BASE_REF, unless a TEST-MOVE:/TEST-RETIRE: trailer names it
+check-test-inventory: nextest-ready check-test-shortcuts ## Check shortcuts and assert tests still compile since BASE_REF, unless named in a TEST-MOVE:/TEST-RETIRE: trailer
 	@bash scripts/check-test-inventory-selftest.sh
 	@bash scripts/check-test-inventory.sh
 
@@ -250,7 +250,7 @@ test-focus: nextest-ready ## Run one crate's tests matching a filter: PKG=<crate
 	@.shux/scripts/no_leak_guard.sh $(NEXTEST_RUN) -p $(PKG) $(FILTER)
 
 .PHONY: mutants
-mutants: nextest-ready ## Mutants of one file the suite lets survive: PKG=<crate> FILE=<path> (docs/testing.md#adding-a-test)
+mutants: nextest-ready ## Mutants of one file the suite lets survive: PKG=<crate> FILE=<path>
 	@test -n "$(PKG)" && test -n "$(FILE)" || { echo "mutants: PKG=<crate> FILE=<path> are required" >&2; exit 2; }
 	@command -v cargo-mutants >/dev/null || { echo "mutants: cargo-mutants is not installed (make install-tools)" >&2; exit 2; }
 	@.shux/scripts/no_leak_guard.sh cargo mutants --colors always --test-tool nextest -p $(PKG) -f $(FILE) --output .shux/out/mutants
@@ -955,6 +955,10 @@ check-test-timing: ## No timing in disguise in test code: the ast-grep rules in 
 check-test-ignores: ## Every #[ignore] names an open issue ("see #N") or is a "generator:"; issue state read with gh
 	@bash scripts/check-test-ignores-selftest.sh
 	@bash scripts/check-test-ignores.sh
+
+.PHONY: check-test-shortcuts
+check-test-shortcuts: ## Reject test shortcuts added since the merge base (BASE_REF, SHORTCUT_HEAD)
+	@uv run --script scripts/check-test-shortcuts.py --base "$(or $(BASE_REF),origin/main)" $(if $(SHORTCUT_HEAD),--head "$(SHORTCUT_HEAD)") $(if $(SHORTCUT_HOOK),--hook,--self-test)
 
 .PHONY: flake-gate-selftest
 flake-gate-selftest: ## Prove the flake gate selects, tiers and counts what it says (stub cargo; no build)

@@ -35,6 +35,8 @@ commit-msg:
 #                         rendering path costs nothing (issue #123).
 pre-push:
   commands:
+    test-shortcuts:
+      run: make check-test-shortcuts SHORTCUT_HEAD=HEAD
     vt-qa:
       run: make check-vt-qa
     test:

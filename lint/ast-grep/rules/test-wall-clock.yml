@@ -2,7 +2,7 @@ id: test-wall-clock
 language: rust
 severity: error
 message: "a test reads the clock; success must not depend on elapsed time. Wait with shux_testkit, or drive a paused tokio clock / test_clock seam"
-note: "docs/testing.md#which-wait-to-use"
+note: ".claude/rules/testing.md#which-wait-to-use"
 files:
   - "crates/*/tests/**/*.rs"
   - "crates/shux/src/rpc/test_harness.rs"
@@ -17,7 +17,7 @@ id: test-wall-clock-unit
 language: rust
 severity: error
 message: "a test reads the clock; success must not depend on elapsed time. Wait with shux_testkit, or drive a paused tokio clock / test_clock seam"
-note: "docs/testing.md#which-wait-to-use"
+note: ".claude/rules/testing.md#which-wait-to-use"
 files:
   - "crates/*/src/**/*.rs"
 ignores:
