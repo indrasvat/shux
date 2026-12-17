@@ -309,8 +309,8 @@ mod tests {
         })
     }
 
-    /// A stop begins only for the instance, sessions and panes it names; a
-    /// refusal changes nothing, and one that begins takes no new session.
+    /// A stop begins only for the instance, sessions (at their versions)
+    /// and panes it names; a refusal begins no shutdown.
     #[tokio::test]
     async fn a_stop_ends_only_what_was_listed() {
         let h = RpcHarness::new();
@@ -332,6 +332,17 @@ mod tests {
         let seen = listed(&h);
         h.seed_session("b").await;
         let refused = stop_with(&h, seen).await.expect_err("an unlisted session");
+        assert_eq!(refused.code, shux_rpc::ErrorCode::VersionConflict.code());
+
+        let (b, _, _) = h.seed_session("c").await;
+        let seen = listed(&h);
+        h.graph
+            .rename_session(b, "renamed".into(), None)
+            .await
+            .unwrap();
+        let refused = stop_with(&h, seen)
+            .await
+            .expect_err("a session at another version");
         assert_eq!(refused.code, shux_rpc::ErrorCode::VersionConflict.code());
         assert!(!h.cancel.is_cancelled(), "a refused stop began a shutdown");
 
