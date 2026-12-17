@@ -52,6 +52,16 @@ impl Env {
             .env("NO_COLOR", "1")
             .env("SHELL", "/bin/sh")
             .current_dir(self.root.path().join("work"));
+        // A git hook exports these; the status bar's git segment would then
+        // name this repository's branch instead of the scratch directory's.
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            cmd.env_remove(var);
+        }
         cmd
     }
 
