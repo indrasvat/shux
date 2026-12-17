@@ -710,7 +710,7 @@ where
 
 /// One cell's size in pixels, when the terminal reports its own (TIOCGWINSZ).
 fn cell_pixels() -> Option<(u16, u16)> {
-    let w = crossterm::terminal::window_size().ok()?;
+    let w = crate::terminal::window_size().ok()?;
     (w.width > 0 && w.height > 0 && w.columns > 0 && w.rows > 0)
         .then(|| (w.width / w.columns, w.height / w.rows))
 }

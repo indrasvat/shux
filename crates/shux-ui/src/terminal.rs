@@ -162,8 +162,45 @@ impl TerminalGuard {
 
     /// Query the current terminal size.
     pub fn size() -> io::Result<(u16, u16)> {
-        terminal::size()
+        size()
     }
+}
+
+/// Columns and rows of the terminal drawn on; see [`window_size`].
+pub fn size() -> io::Result<(u16, u16)> {
+    match stdout_size() {
+        Some(w) => Ok((w.columns, w.rows)),
+        None => terminal::size(),
+    }
+}
+
+/// The size of the terminal drawn on: stdout's when it is one with a size,
+/// else crossterm's answer. crossterm asks `/dev/tty` first, which is another
+/// terminal when stdout is not the controlling one.
+pub fn window_size() -> io::Result<terminal::WindowSize> {
+    stdout_size().map_or_else(terminal::window_size, Ok)
+}
+
+fn stdout_size() -> Option<terminal::WindowSize> {
+    use std::io::IsTerminal;
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    let mut ws = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ fills the winsize it is given and nothing else.
+    let measured = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } != -1;
+    // A terminal nobody has sized yet reports 0x0.
+    (measured && ws.ws_row > 0 && ws.ws_col > 0).then_some(terminal::WindowSize {
+        rows: ws.ws_row,
+        columns: ws.ws_col,
+        width: ws.ws_xpixel,
+        height: ws.ws_ypixel,
+    })
 }
 
 /// Point stdout and stderr at `/dev/null`, so nothing more reaches the

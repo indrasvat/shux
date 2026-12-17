@@ -87,7 +87,7 @@ impl Ui {
 
     /// Draws the screen as it is now.
     pub async fn draw<W: AsyncWrite + Unpin>(&mut self, out: &mut W) {
-        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (w, h) = shux_ui::terminal::size().unwrap_or((80, 24));
         let theme = shux_core::theme::Theme::resolve(&self.config.current().theme);
         let view = View {
             theme: &theme,
@@ -138,18 +138,18 @@ impl Ui {
     }
 
     fn page(&self) -> usize {
-        let (_, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (_, h) = shux_ui::terminal::size().unwrap_or((80, 24));
         usize::from(h.saturating_sub(4)) / 3
     }
 
     fn narrow(&self) -> bool {
-        crossterm::terminal::size().map_or(true, |(w, _)| w < draw::PREVIEW_MIN_COLS)
+        shux_ui::terminal::size().map_or(true, |(w, _)| w < draw::PREVIEW_MIN_COLS)
     }
 
     fn event(&mut self, event: Event) -> Option<Exit> {
         let effect = match event {
             Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                let size = crossterm::terminal::size().unwrap_or((80, 24));
+                let size = shux_ui::terminal::size().unwrap_or((80, 24));
                 if admits(&k, size) {
                     let (page, narrow) = (self.page(), self.narrow());
                     self.screen.key(k, page, narrow)

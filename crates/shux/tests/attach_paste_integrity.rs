@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::pty::Winsize;
 use shux_testkit::BUDGET;
 use shux_vt::{Color, VirtualTerminal};
 
@@ -141,13 +142,25 @@ struct Client {
     stop: Option<OwnedFd>,
     drain: Option<std::thread::JoinHandle<()>>,
     process: KillOnDrop,
+    /// A controlling terminal other than the one drawn on; dropped after the
+    /// client is killed.
+    _controlling: Option<nix::pty::OpenptyResult>,
 }
 
 impl Client {
     fn attach(h: &Harness) -> Self {
         let mut command = Command::new(&h.bin);
         command.args(["session", "attach", "paste"]);
-        Self::run(h, command)
+        Self::run(h, command, None, SCREEN)
+    }
+
+    /// Attaches in a session whose controlling terminal is another one, of
+    /// `size`, while drawing on its own: as `git push` under lefthook leaves
+    /// `make test`, inside a 0x0 terminal of lefthook's.
+    fn attach_controlled_by(h: &Harness, size: Winsize, drawn: Winsize) -> Self {
+        let mut command = Command::new(&h.bin);
+        command.args(["session", "attach", "paste"]);
+        Self::run(h, command, Some(size), drawn)
     }
 
     /// Attaches with the terminal as the client's controlling terminal and
@@ -170,19 +183,37 @@ impl Client {
             &format!(r#"trap '' HUP; exec "$0" session create paste --ensure 0<&{fd} {fd}<&-"#),
         ]);
         command.arg(&h.bin);
-        let client = Self::run(h, command);
+        let client = Self::run(h, command, None, SCREEN);
         drop(read);
         client
     }
 
-    fn run(h: &Harness, mut command: Command) -> Self {
-        let size = nix::pty::Winsize {
-            ws_row: 30,
-            ws_col: 100,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let pty = nix::pty::openpty(Some(&size), None).expect("openpty");
+    fn run(h: &Harness, mut command: Command, ctty: Option<Winsize>, drawn: Winsize) -> Self {
+        // Held for the client's life: closing its master would hang it up.
+        let controlling = ctty.map(|size| {
+            let pty = nix::pty::openpty(Some(&size), None).expect("openpty");
+            for fd in [&pty.master, &pty.slave] {
+                nix::fcntl::fcntl(fd, nix::fcntl::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC))
+                    .expect("set FD_CLOEXEC");
+            }
+            pty
+        });
+        if let Some(pty) = &controlling {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let fd = pty.slave.as_raw_fd();
+            // SAFETY: setsid and ioctl only, both async-signal-safe, between
+            // fork and exec; `controlling` outlives the spawn.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setsid() == -1 || libc::ioctl(fd, libc::TIOCSCTTY as _, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let pty = nix::pty::openpty(Some(&drawn), None).expect("openpty");
         // Not inherited: a client holding the terminal's other end open would
         // keep it from ever hanging up.
         for fd in [&pty.master, &pty.slave] {
@@ -259,6 +290,7 @@ impl Client {
             stop: Some(stop),
             drain: Some(drain),
             process,
+            _controlling: controlling,
         };
 
         // The client draws its first frame only once raw mode is on and the
@@ -568,6 +600,35 @@ fn a_client_whose_terminal_hung_up_exits() {
     );
 }
 
+/// A client sizes itself by the terminal it draws on. Measured through its
+/// controlling terminal instead, a 0x0 one there left it drawing nothing (#354).
+#[test]
+fn a_client_sizes_itself_by_the_terminal_it_draws_on() {
+    let h = Harness::new();
+    pane_session(&h, "while :; do sleep 3600; done");
+    let client = Client::attach_controlled_by(&h, UNSIZED, SCREEN);
+    assert_status_bar_on_last_row(&client);
+}
+
+/// A terminal drawn on that nobody has sized yet says 0x0; the client then
+/// sizes itself by its controlling terminal rather than drawing nothing.
+#[test]
+fn an_unsized_terminal_drawn_on_falls_back_to_the_controlling_one() {
+    let h = Harness::new();
+    pane_session(&h, "while :; do sleep 3600; done");
+    let client = Client::attach_controlled_by(&h, SCREEN, UNSIZED);
+    assert_status_bar_on_last_row(&client);
+}
+
+fn assert_status_bar_on_last_row(client: &Client) {
+    let bar = find_cell(&client.screen(), "paste").map(|(row, _)| row);
+    assert_eq!(
+        bar,
+        Some(usize::from(SCREEN.ws_row) - 1),
+        "the status bar, naming the session, is not on the 30-row terminal's last row"
+    );
+}
+
 /// A client reading its terminal through `/dev/tty` has nothing to watch on
 /// stdin: an empty pipe there is no hangup, and the attach stays up.
 #[cfg(target_os = "linux")]
@@ -658,8 +719,22 @@ fn an_idle_attach_client_sleeps() {
 /// What the client's terminal shows: its output replayed through a VT the
 /// size of the PTY. The renderer positions every cell, so the raw bytes never
 /// hold a word contiguously.
+/// The terminal a client draws on, unless a test says otherwise.
+const SCREEN: Winsize = Winsize {
+    ws_row: 30,
+    ws_col: 100,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
+const UNSIZED: Winsize = Winsize {
+    ws_row: 0,
+    ws_col: 0,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
+
 fn screen_of(bytes: &std::sync::Mutex<Vec<u8>>) -> VirtualTerminal {
-    let mut vt = VirtualTerminal::new(30, 100);
+    let mut vt = VirtualTerminal::new(usize::from(SCREEN.ws_row), usize::from(SCREEN.ws_col));
     vt.process(&bytes.lock().unwrap_or_else(|e| e.into_inner()));
     vt
 }
