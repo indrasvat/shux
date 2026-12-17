@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::pty::Winsize;
 use shux_testkit::BUDGET;
 use shux_vt::{Color, VirtualTerminal};
 
@@ -150,16 +151,16 @@ impl Client {
     fn attach(h: &Harness) -> Self {
         let mut command = Command::new(&h.bin);
         command.args(["session", "attach", "paste"]);
-        Self::run(h, command, None)
+        Self::run(h, command, None, SCREEN)
     }
 
     /// Attaches in a session whose controlling terminal is another one, of
     /// `size`, while drawing on its own: as `git push` under lefthook leaves
     /// `make test`, inside a 0x0 terminal of lefthook's.
-    fn attach_controlled_by(h: &Harness, size: nix::pty::Winsize) -> Self {
+    fn attach_controlled_by(h: &Harness, size: Winsize, drawn: Winsize) -> Self {
         let mut command = Command::new(&h.bin);
         command.args(["session", "attach", "paste"]);
-        Self::run(h, command, Some(size))
+        Self::run(h, command, Some(size), drawn)
     }
 
     /// Attaches with the terminal as the client's controlling terminal and
@@ -182,12 +183,12 @@ impl Client {
             &format!(r#"trap '' HUP; exec "$0" session create paste --ensure 0<&{fd} {fd}<&-"#),
         ]);
         command.arg(&h.bin);
-        let client = Self::run(h, command, None);
+        let client = Self::run(h, command, None, SCREEN);
         drop(read);
         client
     }
 
-    fn run(h: &Harness, mut command: Command, ctty: Option<nix::pty::Winsize>) -> Self {
+    fn run(h: &Harness, mut command: Command, ctty: Option<Winsize>, drawn: Winsize) -> Self {
         // Held for the client's life: closing its master would hang it up.
         let controlling = ctty.map(|size| {
             let pty = nix::pty::openpty(Some(&size), None).expect("openpty");
@@ -212,13 +213,7 @@ impl Client {
                 });
             }
         }
-        let size = nix::pty::Winsize {
-            ws_row: 30,
-            ws_col: 100,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let pty = nix::pty::openpty(Some(&size), None).expect("openpty");
+        let pty = nix::pty::openpty(Some(&drawn), None).expect("openpty");
         // Not inherited: a client holding the terminal's other end open would
         // keep it from ever hanging up.
         for fd in [&pty.master, &pty.slave] {
@@ -611,17 +606,25 @@ fn a_client_whose_terminal_hung_up_exits() {
 fn a_client_sizes_itself_by_the_terminal_it_draws_on() {
     let h = Harness::new();
     pane_session(&h, "while :; do sleep 3600; done");
-    let zero = nix::pty::Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let client = Client::attach_controlled_by(&h, zero);
+    let client = Client::attach_controlled_by(&h, UNSIZED, SCREEN);
+    assert_status_bar_on_last_row(&client);
+}
+
+/// A terminal drawn on that nobody has sized yet says 0x0; the client then
+/// sizes itself by its controlling terminal rather than drawing nothing.
+#[test]
+fn an_unsized_terminal_drawn_on_falls_back_to_the_controlling_one() {
+    let h = Harness::new();
+    pane_session(&h, "while :; do sleep 3600; done");
+    let client = Client::attach_controlled_by(&h, SCREEN, UNSIZED);
+    assert_status_bar_on_last_row(&client);
+}
+
+fn assert_status_bar_on_last_row(client: &Client) {
     let bar = find_cell(&client.screen(), "paste").map(|(row, _)| row);
     assert_eq!(
         bar,
-        Some(29),
+        Some(usize::from(SCREEN.ws_row) - 1),
         "the status bar, naming the session, is not on the 30-row terminal's last row"
     );
 }
@@ -716,8 +719,22 @@ fn an_idle_attach_client_sleeps() {
 /// What the client's terminal shows: its output replayed through a VT the
 /// size of the PTY. The renderer positions every cell, so the raw bytes never
 /// hold a word contiguously.
+/// The terminal a client draws on, unless a test says otherwise.
+const SCREEN: Winsize = Winsize {
+    ws_row: 30,
+    ws_col: 100,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
+const UNSIZED: Winsize = Winsize {
+    ws_row: 0,
+    ws_col: 0,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
+
 fn screen_of(bytes: &std::sync::Mutex<Vec<u8>>) -> VirtualTerminal {
-    let mut vt = VirtualTerminal::new(30, 100);
+    let mut vt = VirtualTerminal::new(usize::from(SCREEN.ws_row), usize::from(SCREEN.ws_col));
     vt.process(&bytes.lock().unwrap_or_else(|e| e.into_inner()));
     vt
 }
