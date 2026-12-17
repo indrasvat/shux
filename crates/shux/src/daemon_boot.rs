@@ -510,7 +510,10 @@ pub(crate) async fn handle_daemon_command(
             let registry = crate::registry::Registry::open(&crate::registry::default_dir()?)?;
             let mut scanned = registry.scan()?;
             if let Some(named) = named {
-                scanned = crate::registry::serving(scanned, named).map_err(anyhow::Error::msg)?;
+                scanned = crate::registry::serving(scanned, named);
+                if scanned.is_empty() {
+                    anyhow::bail!(crate::registry::none_serves(named));
+                }
             }
             match format {
                 cli::OutputFormat::Json => println!("{}", style::daemon_list_json(&scanned)),

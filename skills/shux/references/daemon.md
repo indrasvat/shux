@@ -178,7 +178,9 @@ first. Each row says in plain words what happened and what to do, and where:
 - **Open it:** `Prefix a` in a writable attach, or `shux attention` in any terminal.
   It never starts a daemon, and a daemon that does not answer within a second never
   holds it up: its rows stay, marked `not answering · last known`, and the header says
-  `1 of 3 not answering` instead of `live`. `Enter` on such a row says so and stays.
+  `1 of 3 not answering` (`1 down` when narrow) instead of `live`. A daemon that
+  freezes later is noticed when its next reply is missed, within about 7 s. `Enter`
+  on such a row says so and stays.
 - **Keys:** `↑`/`↓` or `j`/`k` move, `Tab` jumps a group, `Enter` goes to the pane,
   `d` dismisses a row and `u` undoes it, `/` filters, `q` or `Esc` closes. The footer
   always lists them. Below 100 columns the preview opens with `→`.

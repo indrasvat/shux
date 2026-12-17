@@ -580,58 +580,58 @@ fn header(cv: &mut Canvas, screen: &Screen, t: &Theme) {
     let bg = Some(Paint::Rgb(t.status_bg));
     cv.band(0, 0, w, bg);
     let c = screen.counts();
-    let counts = |short: bool| {
+    let parts = |labels: [&str; 3]| {
         [
-            (
-                c.need,
-                if short { "need" } else { "need you" },
-                t.status_attention,
-            ),
-            (
-                c.fail,
-                if short { "fail" } else { "failed" },
-                t.status_error,
-            ),
-            (c.done, "done", t.status_ok),
+            (c.need, t.status_attention),
+            (c.fail, t.status_error),
+            (c.done, t.status_ok),
         ]
-        .map(|(n, label, colour)| {
-            (
-                format!("{n} {label}"),
-                if n == 0 { t.status_muted } else { colour },
-            )
+        .into_iter()
+        .zip(labels)
+        .map(|((n, colour), label)| {
+            let colour = if n == 0 { t.status_muted } else { colour };
+            (format!("{n} {label}"), colour)
         })
+        .collect::<Vec<_>>()
     };
-    // The full title and labels when they fit, else the short ones.
-    let full = counts(false);
+    let (state, brief, colour) = health(screen, t);
+    let sw = plain_width(&state);
+    // The full title and labels when they fit (with a warning, if any), else
+    // the short ones.
+    let full = parts(["need you", "failed", "done"]);
     let full_w =
         1 + plain_width("◆ attention") + full.iter().map(|(s, _)| 3 + plain_width(s)).sum::<u16>();
-    let (title, parts) = if full_w < w {
-        ("attention", full)
+    let short = if brief.is_some() {
+        full_w + 4 + sw >= w
     } else {
-        ("", counts(true))
+        full_w >= w
+    };
+    let parts = if short {
+        parts(["need", "fail", "done"])
+    } else {
+        full
     };
     let mut x = cv.put(1, 0, "◆", Style::fg(t.status_attention), w);
-    if !title.is_empty() {
-        x = cv.put(x + 1, 0, title, Style::fg(t.status_fg).bold(), w);
+    if !short {
+        x = cv.put(x + 1, 0, "attention", Style::fg(t.status_fg).bold(), w);
     }
     for (i, (text, colour)) in parts.iter().enumerate() {
-        x = cv.put(
-            x + if i == 0 && title.is_empty() { 1 } else { 3 },
-            0,
-            text,
-            Style::fg(*colour),
-            w,
-        );
+        let gap = if i == 0 && short { 1 } else { 3 };
+        x = cv.put(x + gap, 0, text, Style::fg(*colour), w);
     }
-    let (state, colour) = health(screen, t);
+    let state = match brief {
+        Some(brief) if x + 4 + sw >= w => brief,
+        _ => state,
+    };
     let sw = plain_width(&state);
     if x + 4 + sw < w {
         cv.put(w - 1 - sw, 0, &state, Style::fg(colour), w);
     }
 }
 
-/// The header's word on the daemons: live only when every one answers.
-fn health(screen: &Screen, t: &Theme) -> (String, Rgb) {
+/// The header's word on the daemons: live only when every one answers. A
+/// warning comes with a short form, for a header too narrow for the long one.
+fn health(screen: &Screen, t: &Theme) -> (String, Option<String>, Rgb) {
     let n = screen.daemons.len();
     let s = if n == 1 { "" } else { "s" };
     let unread = screen
@@ -640,21 +640,20 @@ fn health(screen: &Screen, t: &Theme) -> (String, Rgb) {
         .filter(|d| matches!(d.reach, Reach::Silent | Reach::Refused(_)))
         .count();
     if n == 0 {
-        ("no daemons".into(), t.status_muted)
+        ("no daemons".into(), None, t.status_muted)
     } else if !screen.settled() {
         let answered = screen
             .daemons
             .iter()
             .filter(|d| d.reach != Reach::Checking)
             .count();
-        (
-            format!("checking {answered} of {n} daemons"),
-            t.status_muted,
-        )
+        let state = format!("checking {answered} of {n} daemon{s}");
+        (state, None, t.status_muted)
     } else if unread > 0 {
-        (format!("{unread} of {n} not answering"), t.status_error)
+        let state = format!("{unread} of {n} not answering");
+        (state, Some(format!("{unread} down")), t.status_error)
     } else {
-        (format!("{n} daemon{s} · live"), t.status_muted)
+        (format!("{n} daemon{s} · live"), None, t.status_muted)
     }
 }
 
@@ -762,12 +761,15 @@ fn preview(
     let colour = group_colour(t, row.group);
     let muted = Style::fg(t.status_muted);
     let mut y = top;
-    let place = format!(
+    let mut place = format!(
         "{} › session {} · window {}",
         words::clean(&e.daemon.label),
         words::clean(&row.session),
         words::clean(&row.window)
     );
+    if row.panes_in_window > 1 {
+        place.push_str(&format!(" · pane {}", row.pane_index));
+    }
     let tag = format!(
         "{} {}",
         glyph(row.group),
@@ -986,9 +988,25 @@ mod tests {
         let (lines, _, _) = frame(&s, 120, 34);
         assert!(!lines[0].contains("live"), "{}", lines[0]);
         assert!(lines[0].contains("1 of 2 not answering"), "{}", lines[0]);
+        // However narrow: the header is the one place that always shows.
+        for w in [MIN.0, 50, 60] {
+            let (lines, _, _) = frame(&s, w, MIN.1);
+            let said = lines[0].contains("1 of 2 not answering") || lines[0].contains("1 down");
+            assert!(said, "{w}: {}", lines[0]);
+        }
 
         let (lines, _, _) = frame(&Screen::new(Vec::new()), 120, 34);
         assert!(!lines[0].contains("live"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn the_preview_names_the_pane_the_row_names() {
+        let mut r = row("r", Group::Need, 1, "agent");
+        (r.panes_in_window, r.pane_index) = (2, 2);
+        let mut s = Screen::new(vec![daemon("i1", "hub", Vec::new())]);
+        s.listing("i1", vec![r], Default::default());
+        let (lines, _, _) = frame(&s, 120, 34);
+        assert!(lines.iter().any(|l| l.contains("· pane 2")), "{lines:#?}");
     }
 
     #[test]

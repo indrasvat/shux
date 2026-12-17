@@ -69,7 +69,7 @@ pub fn scan(only: Option<&Path>) -> Result<Vec<Daemon>, String> {
         .scan()
         .map_err(|e| unread(&format!("{}: {e}", dir.display())))?;
     if let Some(socket) = only {
-        scanned = crate::registry::serving(scanned, socket)?;
+        scanned = crate::registry::serving(scanned, socket);
     }
     Ok(scanned.into_iter().filter_map(daemon).collect())
 }

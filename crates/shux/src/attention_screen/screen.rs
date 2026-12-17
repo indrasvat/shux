@@ -47,7 +47,7 @@ type RowId = (String, String);
 type Listed = Vec<(RowId, Group)>;
 
 /// How long a footer message stays without a key.
-pub const FLASH_MS: u64 = 5_000;
+const FLASH_MS: u64 = 5_000;
 
 #[derive(Debug, Default)]
 pub struct Screen {
@@ -319,7 +319,7 @@ impl Screen {
         let Some(e) = self.selected() else {
             return Effect::None;
         };
-        if matches!(e.daemon.reach, Reach::Silent | Reach::Refused(_)) {
+        if e.daemon.reach == Reach::Silent {
             let label = super::words::clean(&e.daemon.label);
             self.say(format!(
                 "{label} is not answering; this row is the last it gave"

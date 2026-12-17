@@ -358,6 +358,33 @@ fn socket_names_the_one_daemon_to_read() {
     }
 }
 
+/// A screen narrowed by `--socket` lets go of its daemon when it stops, as
+/// the unnarrowed screen does.
+#[test]
+fn a_narrowed_screen_lets_go_of_a_daemon_that_stops() {
+    let a = Env::new(80, 24);
+    let mut b = Env::new(80, 24);
+    b.share_registry(&a);
+    b.pane_running("ask", ASKING);
+    instance_of(&b);
+    let b_socket = b.path("runtime/shux/shux.sock");
+    let mut host = Env::new(100, 30);
+    let pane = run_in(
+        &mut host,
+        "term",
+        &a,
+        &format!("--socket '{}' attention", b_socket.display()),
+    );
+    host.wait_for("term", &pane, "WAITING ON");
+    b.ok(&["daemon", "stop"]);
+    host.wait_for("term", &pane, "has stopped");
+    assert!(
+        !host.capture("term", &pane).contains("WAITING ON"),
+        "{}",
+        host.capture("term", &pane)
+    );
+}
+
 /// The sessions `env`'s daemon has clients attached to.
 fn attached(env: &Env) -> Vec<String> {
     env.ok(&["--format", "plain", "client", "list"])
@@ -491,6 +518,35 @@ fn a_jump_to_an_attach_socket_that_never_answers_gives_the_screen_back() {
     let _mute = std::os::unix::net::UnixListener::bind(&sock).expect("bind a mute socket");
     keys(&host, &pane, "--data", "DQ==");
     host.wait_for("term", &pane, "Stayed here");
+    assert_eq!(attached(&a), ["home"]);
+}
+
+/// Esc while the attach handshake hangs gives up at once and keeps the screen.
+#[test]
+fn esc_gives_up_on_an_attach_handshake_that_hangs() {
+    let mut a = Env::new(100, 30);
+    let mut b = Env::new(100, 30);
+    b.share_registry(&a);
+    a.pane_running("home", "echo home-pane");
+    b.pane_running("far", ASKING);
+    let mut host = Env::new(120, 34);
+    let pane = attach_in(&mut host, &a, "home", "");
+    host.wait_for("term", &pane, "home-pane");
+    keys(&host, &pane, "--data", "AA==");
+    keys(&host, &pane, "--text", "a");
+    host.wait_for("term", &pane, "WAITING ON");
+    let sock = b.path("runtime/shux/attach.sock");
+    std::fs::remove_file(&sock).expect("remove b's attach socket");
+    let _mute = std::os::unix::net::UnixListener::bind(&sock).expect("bind a mute socket");
+    keys(&host, &pane, "--data", "DQ==");
+    host.wait_for("term", &pane, "Esc stays here");
+    keys(&host, &pane, "--data", "Gw==");
+    host.wait_for("term", &pane, "Stayed here");
+    let screen = host.capture("term", &pane);
+    assert!(
+        screen.contains("WAITING ON") && !screen.contains("Stayed here:"),
+        "{screen}"
+    );
     assert_eq!(attached(&a), ["home"]);
 }
 

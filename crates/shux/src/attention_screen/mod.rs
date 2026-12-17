@@ -369,6 +369,7 @@ mod tests {
             .run(unless_given_up(std::future::pending::<()>(), &mut keys))
             .await;
         assert_eq!(went, Some(None), "Esc did not give up the jump");
+        assert!(keys.try_recv().is_err(), "a key before Esc gave up");
 
         // A jump that ends is not given up, keys or not.
         let went = unless_given_up(async { 7 }, &mut keys).await;

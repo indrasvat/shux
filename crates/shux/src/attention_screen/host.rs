@@ -57,9 +57,10 @@ impl AttentionHost for Host {
                 }
                 // By id: a name may have changed, and an unknown id is never
                 // created.
-                match connect.to(&attach, &row.session_id).await {
-                    Ok(next) => break Outcome::Switch(Box::new(next)),
-                    Err(why) => ui.flash(format!("Stayed here: {why}")),
+                match super::unless_given_up(connect.to(&attach, &row.session_id), keys).await {
+                    Some(Ok(next)) => break Outcome::Switch(Box::new(next)),
+                    Some(Err(why)) => ui.flash(format!("Stayed here: {why}")),
+                    None => ui.flash("Stayed here"),
                 }
             };
             ui.finish().await;
