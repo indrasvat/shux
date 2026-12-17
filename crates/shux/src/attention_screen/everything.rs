@@ -496,18 +496,28 @@ impl Screen {
         if self.all.dialog.is_some() {
             return self.dialog_key(key);
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(prompt) = &mut self.all.prompt {
             match key.code {
                 KeyCode::Esc => self.all.prompt = None,
                 KeyCode::Backspace => {
                     prompt.text.pop();
                 }
+                KeyCode::Char('u') if ctrl => prompt.text.clear(),
+                // A duration that does not parse stays to be fixed.
                 KeyCode::Enter => {
-                    let text = std::mem::take(&mut prompt.text);
-                    self.all.prompt = None;
-                    self.mark_quiet(&text);
+                    if parse_duration(&prompt.text).is_some() {
+                        let text = std::mem::take(&mut prompt.text);
+                        self.all.prompt = None;
+                        self.mark_quiet(&text);
+                    } else {
+                        let text = words::clean(&prompt.text);
+                        self.say(format!(
+                            "Not a duration: \"{text}\"; a whole number and s, m, h or d"
+                        ));
+                    }
                 }
-                KeyCode::Char(c) if c.is_ascii_alphanumeric() && prompt.text.len() < 8 => {
+                KeyCode::Char(c) if !ctrl && !c.is_control() && prompt.text.len() < 12 => {
                     prompt.text.push(c);
                 }
                 _ => {}
@@ -524,17 +534,21 @@ impl Screen {
                 KeyCode::Backspace => {
                     self.all.filter.pop();
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('u') if ctrl => self.all.filter.clear(),
+                KeyCode::Char(c) if !ctrl => {
                     self.all.filter.push(c);
                 }
                 _ => {}
             }
-            // Typing puts the cursor on the first session that matches.
+            // Typing puts the cursor on the first row that is itself a match,
+            // else on the first session.
             if !self.all.filter.is_empty() {
+                let needle = self.all.filter.to_lowercase();
                 let nodes = self.nodes();
                 let first = nodes
                     .iter()
-                    .find(|n| matches!(n, Node::Session(..)))
+                    .find(|n| own_text(n).to_lowercase().contains(&needle))
+                    .or_else(|| nodes.iter().find(|n| matches!(n, Node::Session(..))))
                     .or(nodes.first())
                     .map(Node::id);
                 drop(nodes);
@@ -546,7 +560,6 @@ impl Screen {
             self.all_reselect();
             return Effect::None;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return Effect::Close,
             KeyCode::Char('a') => {
@@ -619,28 +632,49 @@ impl Screen {
             ));
             return;
         };
-        let mut n = 0;
+        // A filter on screen limits it to the sessions it shows.
+        let shown: Option<HashSet<(String, String)>> = (!self.all.filter.is_empty()).then(|| {
+            self.nodes()
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Session(d, s) => Some((d.instance.clone(), s.id.clone())),
+                    _ => None,
+                })
+                .collect()
+        });
+        let mut found = Vec::new();
         for d in self.daemons.iter().filter(|d| cannot_act(d).is_none()) {
             let Some(ov) = d.overview.as_deref() else {
                 continue;
             };
             for s in &ov.sessions {
+                let key = (d.instance.clone(), s.id.clone());
                 let shared = ov.shares.links.iter().any(|l| l.session_id == s.id);
                 let still = s.quiet_ms() >= at_least
                     && s.clients.is_empty()
                     && !shared
                     && !self.all.here.is(s)
-                    && s.panes().all(|p| !p.busy() && !p.recording);
+                    && s.panes().all(|p| !p.busy() && !p.recording)
+                    && shown.as_ref().is_none_or(|v| v.contains(&key));
                 if still {
-                    n += usize::from(self.all.marks.insert((d.instance.clone(), s.id.clone())));
+                    found.push(key);
                 }
             }
         }
+        let mut n = 0;
+        for key in found {
+            n += usize::from(self.all.marks.insert(key));
+        }
         let text = words::clean(text);
+        let among = if shown.is_some() {
+            " the filter shows"
+        } else {
+            ""
+        };
         self.say(match n {
-            0 => format!("No session running nothing has been quiet {text} or more"),
-            1 => format!("Marked 1 session quiet {text}+ with nothing running · K kills"),
-            n => format!("Marked {n} sessions quiet {text}+ with nothing running · K kills"),
+            0 => format!("No session{among} running nothing has been quiet {text} or more"),
+            1 => format!("Marked 1 session{among} quiet {text}+ with nothing running · K kills"),
+            n => format!("Marked {n} sessions{among} quiet {text}+ with nothing running · K kills"),
         });
     }
 
@@ -991,6 +1025,16 @@ impl Screen {
 fn toggle(set: &mut HashSet<String>, key: &str) {
     if !set.remove(key) {
         set.insert(key.to_owned());
+    }
+}
+
+/// What a row is called on its own, as the filter matches it.
+fn own_text(n: &Node<'_>) -> String {
+    match n {
+        Node::Daemon(d) => d.label.clone(),
+        Node::Session(_, s) => s.name.clone(),
+        Node::Window(_, _, w) => w.name.clone(),
+        Node::Pane(.., p) => pane_text(p),
     }
 }
 
@@ -1991,5 +2035,47 @@ pub(super) mod tests {
         open(&mut screen, 'K');
         assert!(screen.all.dialog.is_none());
         assert_eq!(screen.flash(), Some("d-j has no sessions"));
+    }
+
+    /// Searching for a daemon's name lands on the daemon, where S stops it.
+    #[test]
+    fn a_filter_naming_a_daemon_lands_on_its_row() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 0)],
+        )]);
+        screen.all_key(press(KeyCode::Char('/')), 10);
+        type_in(&mut screen, "d-i");
+        assert_eq!(screen.all.selected, Some(NodeId::Daemon("i".into())));
+    }
+
+    /// A duration that does not parse stays in the prompt to be fixed, and
+    /// any character it holds is kept as typed.
+    #[test]
+    fn a_bad_duration_stays_in_the_prompt_to_be_fixed() {
+        let mut screen = all(vec![daemon("i", Vec::new())]);
+        screen.all_key(press(KeyCode::Char('i')), 10);
+        screen.all_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 10);
+        type_in(&mut screen, "1.5h");
+        screen.all_key(press(KeyCode::Enter), 10);
+        assert_eq!(
+            screen.all.prompt.as_ref().map(|p| p.text.as_str()),
+            Some("1.5h")
+        );
+        assert!(screen.flash().is_some_and(|f| f.contains("Not a duration")));
+    }
+
+    /// `i` under a filter marks only the sessions the filter shows.
+    #[test]
+    fn quiet_marking_keeps_to_what_the_filter_shows() {
+        let quiet = |id: &str| session(id, vec![pane(&format!("{id}p"), false, 10_800_000)], 0);
+        let mut screen = all(vec![daemon("i", vec![quiet("a"), quiet("b")])]);
+        screen.all_key(press(KeyCode::Char('/')), 10);
+        type_in(&mut screen, "name-a");
+        screen.all_key(press(KeyCode::Enter), 10);
+        screen.all_key(press(KeyCode::Char('i')), 10);
+        screen.all_key(press(KeyCode::Enter), 10);
+        let marks: Vec<_> = screen.all.marks.iter().cloned().collect();
+        assert_eq!(marks, [("i".to_owned(), "a".to_owned())]);
     }
 }

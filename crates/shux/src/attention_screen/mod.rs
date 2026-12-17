@@ -204,7 +204,15 @@ impl Ui {
                     self.screen.key(k, page, narrow)
                 }
             }
-            Event::Mouse(_) if self.screen.all.dialog.is_some() => Effect::None,
+            // An open dialog, prompt or filter field holds every click.
+            Event::Mouse(_)
+                if self.screen.view == Showing::All
+                    && (self.screen.all.dialog.is_some()
+                        || self.screen.all.prompt.is_some()
+                        || self.screen.all.editing_filter) =>
+            {
+                Effect::None
+            }
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::ScrollUp if self.screen.view == Showing::All => {
                     self.screen.all_key(arrow(true), 1)
@@ -570,5 +578,38 @@ mod tests {
             ui.preview_for,
             Some(("i".to_owned(), "all tree-p".to_owned()))
         );
+    }
+
+    /// A double click on the tree while the `i` prompt is open goes nowhere:
+    /// the prompt holds the screen until it is answered or cancelled.
+    #[tokio::test]
+    async fn a_click_does_not_reach_the_tree_through_the_quiet_prompt() {
+        use crossterm::event::{KeyModifiers, MouseEvent};
+        use everything::tests::{daemon, pane, session};
+        let config = shux_core::config::ConfigHandle::load_or_default(std::path::Path::new(
+            "/nonexistent/shux.toml",
+        ));
+        let mut ui = Ui::open(
+            Vec::new(),
+            None,
+            config,
+            Default::default(),
+            Default::default(),
+        );
+        ui.screen = everything::tests::all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 0)],
+        )]);
+        ui.screen.all.prompt = Some(everything::Prompt { text: "2h".into() });
+        ui.hits = vec![(3, 1)];
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(ui.event(click.clone()).is_none());
+        assert!(ui.event(click).is_none(), "the double click went through");
+        assert!(ui.screen.all.prompt.is_some());
     }
 }

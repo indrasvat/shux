@@ -216,7 +216,8 @@ show who is attached, share links and `you are here`. The selected pane's live s
 is on the right.
 
 - **Keys:** `←`/`→` fold, `Enter` goes there, `Space` marks a session, `i` marks every
-  session quiet at least a typed duration that runs nothing, `/` filters, `D` detaches,
+  session quiet at least a typed duration that runs nothing (only those a filter shows,
+  when one is on), `/` filters, `D` detaches,
   `S` stops a daemon (daemon rows only), `K` kills the selected pane, window or session,
   every session of a selected daemon, or the marked sessions.
 - **Detach, stop and kill differ.** Detach lets terminals go and keeps every program.

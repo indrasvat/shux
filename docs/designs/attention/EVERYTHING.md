@@ -27,7 +27,7 @@ registry `shux daemon list` already reads.
 | Detach | `D`: the clients attached to the selected session, every session of a selected daemon, or the marked sessions |
 | Stop a daemon | `S` on a daemon row |
 | Kill | `K`: the selected pane, window or session; on a daemon row, every session in it; or the marked sessions |
-| Filter | `/` then text (daemon, session, window or program) |
+| Filter | `/` then text (daemon, session, window or program); the cursor lands on the first row whose own name matches; `^U` clears |
 | Close | `q`, or `Esc` when nothing is open or marked |
 
 Scripts: `shux attention --all --format json` prints every daemon's tree (shape below);
@@ -152,7 +152,9 @@ name typed. In a bulk action, the screen's own daemon acts last.
 
 `Space` marks sessions. `i` marks every session that is quiet at least a typed duration
 (`30m`, `2h`, `1d`; default `2h`) **and runs nothing**: every pane is a shell at its
-prompt, no agent, nobody attached, no share link, no recording, not yours. The header
+prompt, no agent, nobody attached, no share link, no recording, not yours. Under a
+filter it marks only the sessions the filter shows; a duration that does not parse stays
+in the prompt to be fixed. The header
 shows `N marked`; `Esc` clears marks, and so does leaving the view. With marks, `D` and
 `K` act on the marked sessions only, and the footer says so.
 

@@ -1036,16 +1036,18 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, w: u16, h: u16) {
         return;
     }
     if a.editing_filter || a.prompt.is_some() {
-        let (what, text) = match &a.prompt {
+        let (what, text, hint) = match &a.prompt {
             Some(p) => (
-                "mark sessions quiet, running nothing, at least: ",
+                "mark idle sessions quiet at least: ",
                 p.text.as_str(),
+                "30m 2h 1d",
             ),
-            None => ("filter: ", a.filter.as_str()),
+            None => ("filter: ", a.filter.as_str(), "^U clears"),
         };
         let x = cv.put(1, y, what, label, w);
         let x = cv.put(x, y, text, Style::fg(t.status_fg), w);
         let x = cv.put(x, y, "▏", Style::fg(t.status_accent), w);
+        let x = cv.put(x + 2, y, hint, label, w);
         let x = cv.put(x + 3, y, "↵", key, w);
         let x = cv.put(
             x + 1,
