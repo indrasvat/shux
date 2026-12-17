@@ -472,6 +472,7 @@ pub(crate) async fn handle_daemon_command(
     command: cli::DaemonCommand,
     format: cli::OutputFormat,
     socket: &Path,
+    named: Option<&Path>,
 ) -> anyhow::Result<()> {
     let ours = our_live_daemon(socket);
 
@@ -507,7 +508,10 @@ pub(crate) async fn handle_daemon_command(
         }
         cli::DaemonCommand::List => {
             let registry = crate::registry::Registry::open(&crate::registry::default_dir()?)?;
-            let scanned = registry.scan()?;
+            let mut scanned = registry.scan()?;
+            if let Some(named) = named {
+                scanned = crate::registry::serving(scanned, named).map_err(anyhow::Error::msg)?;
+            }
             match format {
                 cli::OutputFormat::Json => println!("{}", style::daemon_list_json(&scanned)),
                 cli::OutputFormat::Plain => style::print_daemon_list_plain(&scanned),

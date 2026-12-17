@@ -71,7 +71,7 @@ Every row has two lines: what, then who and the one action.
 
 App names: `claude-code` → Claude Code, `codex` → Codex, `grok` → Grok, `agy` →
 Antigravity, otherwise the reported app, otherwise the pane's program name.
-Location column: `<daemon> › <window>` plus `.<n>` when the window has more than one
+Location column: `<daemon> › <session>:<window>` plus `.<n>` when the window has more than one
 pane. Age: `12s`, `4m`, `2h`, `3d`. Program-authored text (agent words, command text)
 is display text only: control characters are removed before it reaches a screen.
 
@@ -91,14 +91,14 @@ strings. Colours come only from the user's resolved `Theme`.
  ◆ attention   2 need you   2 failed   1 done                3 daemons · 9 panes · live
                                                      │
   NEEDS YOU 2                                        │  api › session api · window agent    ◆ permission
- ▌◆ Approve Bash: make release 2…  api › agent   8m │  ─────────────────────────────────────────────
+ ▌◆ Approve Bash: make relea…  api › api:agent   8m │  ─────────────────────────────────────────────
  ▌  Claude Code · approve or deny                    │  WAITING ON
                                                      │  approve Bash: make release 2>&1
-  ◆ Answer: Should greeting() be…  hub › agent   5m │
+  ◆ Answer: Should greeting(…  hub › ops:agent   5m │
     Claude Code · answer it                          │  ON SCREEN NOW
                                                      │  (the pane's last lines, in its own colours)
   FAILED 2                                           │
-  ✕ make test failed               api › tests   2m │
+  ✕ make test failed           api › api:tests   2m │
     exit 2 · read the output, fix, re-run            │
   …                                                  │   ↵ go to this pane    d dismiss
  ↑↓ j k move   ↵ go   d dismiss   u undo   / filter   q close              old not answering

@@ -59,10 +59,15 @@ pub fn colour_wanted() -> bool {
 }
 
 impl Ui {
-    /// `found` is the registry as first read; reading the daemons starts now.
-    pub fn open(found: Vec<Daemon>, config: shux_core::config::ConfigHandle) -> Self {
+    /// `found` is the registry as first read, of only the daemon serving
+    /// `only` when given; reading the daemons starts now.
+    pub fn open(
+        found: Vec<Daemon>,
+        only: Option<std::path::PathBuf>,
+        config: shux_core::config::ConfigHandle,
+    ) -> Self {
         let (tx, updates) = mpsc::unbounded_channel();
-        let mut feed = Feed::start(tx);
+        let mut feed = Feed::start(tx, only);
         let screen = Screen::new(found);
         feed.follow(&screen.daemons);
         Self {
@@ -294,6 +299,32 @@ fn arrow(up: bool) -> crossterm::event::KeyEvent {
     crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
 }
 
+/// `work`'s result, or `None` once Esc or `q` gives up on it. Other keys
+/// pressed meanwhile are dropped.
+pub async fn unless_given_up<F: std::future::Future>(
+    work: F,
+    keys: &mut Keys,
+) -> Option<F::Output> {
+    let gave_up = async {
+        while let Some((event, _)) = keys.recv().await {
+            if let Event::Key(k) = event
+                && k.kind == KeyEventKind::Press
+                && matches!(
+                    k.code,
+                    crossterm::event::KeyCode::Esc | crossterm::event::KeyCode::Char('q')
+                )
+            {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        out = work => Some(out),
+        () = gave_up => None,
+    }
+}
+
 /// Focuses `row`'s pane in its daemon, after checking that daemon is the
 /// one the registry named.
 pub async fn focus(daemon: &Daemon, row: &Row) -> Result<(), String> {
@@ -326,6 +357,24 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    #[tokio::test]
+    async fn esc_gives_up_on_a_jump_that_does_not_end() {
+        let (tx, mut keys) = mpsc::channel(4);
+        let key = |c| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
+        tx.send((key(KeyCode::Char('j')), None))
+            .await
+            .expect("send");
+        tx.send((key(KeyCode::Esc), None)).await.expect("send");
+        let went = shux_testkit::Deadline::start()
+            .run(unless_given_up(std::future::pending::<()>(), &mut keys))
+            .await;
+        assert_eq!(went, Some(None), "Esc did not give up the jump");
+
+        // A jump that ends is not given up, keys or not.
+        let went = unless_given_up(async { 7 }, &mut keys).await;
+        assert_eq!(went, Some(7));
+    }
+
     #[test]
     fn a_screen_too_small_to_show_its_rows_only_lets_you_leave() {
         let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
@@ -343,7 +392,7 @@ mod tests {
         let config = shux_core::config::ConfigHandle::load_or_default(std::path::Path::new(
             "/nonexistent/shux.toml",
         ));
-        let mut ui = Ui::open(Vec::new(), config);
+        let mut ui = Ui::open(Vec::new(), None, config);
         // Asked for this selection (1), then refreshed (2) before 1 answered.
         (ui.req, ui.since) = (2, 1);
         let late = Update::Preview {
@@ -368,7 +417,7 @@ mod tests {
         let config = shux_core::config::ConfigHandle::load_or_default(std::path::Path::new(
             "/nonexistent/shux.toml",
         ));
-        let mut ui = Ui::open(Vec::new(), config);
+        let mut ui = Ui::open(Vec::new(), None, config);
         let row: Row = serde_json::from_value(serde_json::json!({
             "key": "k", "group": "need", "pane_id": "p", "window_id": "w",
             "session_id": "s", "session": "s", "window": "agent", "window_index": 1,

@@ -157,6 +157,8 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         crate::daemon::remember_typed_socket(typed);
     }
     let socket_path = args.socket_path();
+    // Only what `--socket` or `SHUX_SOCKET` named, not the default.
+    let named_socket = args.socket.as_ref().map(|_| socket_path.clone());
 
     // Decided before anything reads stdin or changes state. A command that
     // never reaches a daemon is this build's, whatever runs.
@@ -1147,12 +1149,14 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         }) => cli::handle_daemon_upgrade(&socket_path, when_idle, force, args.format).await,
 
         Some(Command::Daemon { command }) => {
-            handle_daemon_command(command, args.format, &socket_path).await
+            handle_daemon_command(command, args.format, &socket_path, named_socket.as_deref()).await
         }
 
         Some(Command::Version) => cli::handle_version(&socket_path, args.format).await,
 
-        Some(Command::Attention) => crate::attention_screen::standalone::run(args.format).await,
+        Some(Command::Attention) => {
+            crate::attention_screen::standalone::run(args.format, named_socket).await
+        }
 
         Some(Command::Resume { command }) => match command {
             cli::ResumeCommand::Install { agent } => {

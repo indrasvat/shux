@@ -44,9 +44,8 @@ fn word(s: &std::ffi::OsStr) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-pub async fn run(format: OutputFormat) -> anyhow::Result<()> {
-    let found =
-        feed::scan().map_err(|why| anyhow::anyhow!("cannot read the daemon registry: {why}"))?;
+pub async fn run(format: OutputFormat, only: Option<PathBuf>) -> anyhow::Result<()> {
+    let found = feed::scan(only.as_deref()).map_err(anyhow::Error::msg)?;
     let tty = std::io::stdout().is_terminal() && shux_ui::attach::terminal_available();
     if !matches!(format, OutputFormat::Text) || !tty {
         let screen = read_all(found).await;
@@ -65,7 +64,7 @@ pub async fn run(format: OutputFormat) -> anyhow::Result<()> {
     }
     let _stop_reload = stop_reload.drop_guard();
 
-    let mut ui = Ui::open(found, live);
+    let mut ui = Ui::open(found, only, live);
     // Installed before the terminal changes, so a kill always restores it.
     let mut signals = shux_ui::terminal::ShutdownSignals::install()?;
     shux_ui::terminal::install_panic_hook();
@@ -90,13 +89,14 @@ pub async fn run(format: OutputFormat) -> anyhow::Result<()> {
             Exit::Closed => break None,
             Exit::Go { daemon, row } => {
                 ui.flash(format!(
-                    "Going to {}…",
+                    "Going to {}… Esc stays here",
                     words::location(&daemon.label, &row)
                 ));
                 ui.draw(&mut out).await;
-                match go(&daemon, &row).await {
-                    Ok(after) => break Some(after),
-                    Err(why) => ui.flash(why),
+                match super::unless_given_up(go(&daemon, &row), &mut keys).await {
+                    Some(Ok(after)) => break Some(after),
+                    Some(Err(why)) => ui.flash(why),
+                    None => ui.flash("Stayed here"),
                 }
             }
         }

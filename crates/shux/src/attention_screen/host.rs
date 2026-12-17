@@ -20,14 +20,14 @@ impl AttentionHost for Host {
     ) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
             let mut out = tokio::io::stdout();
-            let (found, unread) = match tokio::task::spawn_blocking(feed::scan).await {
+            let (found, unread) = match tokio::task::spawn_blocking(|| feed::scan(None)).await {
                 Ok(Ok(found)) => (found, None),
                 Ok(Err(why)) => (Vec::new(), Some(why)),
                 Err(e) => (Vec::new(), Some(e.to_string())),
             };
-            let mut ui = Ui::open(found, self.config.clone());
+            let mut ui = Ui::open(found, None, self.config.clone());
             if let Some(why) = unread {
-                ui.flash(format!("cannot read the daemon registry: {why}"));
+                ui.flash(why);
             }
             let outcome = loop {
                 let (daemon, row) = match ui.run(keys, &mut out).await {
@@ -35,13 +35,20 @@ impl AttentionHost for Host {
                     Exit::Go { daemon, row } => (daemon, row),
                 };
                 ui.flash(format!(
-                    "Going to {}…",
+                    "Going to {}… Esc stays here",
                     words::location(&daemon.label, &row)
                 ));
                 ui.draw(&mut out).await;
-                if let Err(why) = super::focus(&daemon, &row).await {
-                    ui.flash(why);
-                    continue;
+                match super::unless_given_up(super::focus(&daemon, &row), keys).await {
+                    Some(Ok(())) => {}
+                    Some(Err(why)) => {
+                        ui.flash(why);
+                        continue;
+                    }
+                    None => {
+                        ui.flash("Stayed here");
+                        continue;
+                    }
                 }
                 let attach =
                     crate::daemon::attach_socket_path_in(&daemon.runtime_dir, &daemon.socket);

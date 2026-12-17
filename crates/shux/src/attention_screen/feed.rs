@@ -59,13 +59,18 @@ pub enum Ask {
     Glance { req: u64, pane: String },
 }
 
-/// The daemons the registry lists, as the screen first shows them.
-pub fn scan() -> Result<Vec<Daemon>, String> {
-    let dir = crate::registry::default_dir().map_err(|e| e.to_string())?;
-    let registry = Registry::open(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let scanned = registry
+/// The daemons the registry lists, as the screen first shows them; only the
+/// one serving `only`, when given.
+pub fn scan(only: Option<&Path>) -> Result<Vec<Daemon>, String> {
+    let unread = |e: &dyn std::fmt::Display| format!("cannot read the daemon registry: {e}");
+    let dir = crate::registry::default_dir().map_err(|e| unread(&e))?;
+    let registry = Registry::open(&dir).map_err(|e| unread(&format!("{}: {e}", dir.display())))?;
+    let mut scanned = registry
         .scan()
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+        .map_err(|e| unread(&format!("{}: {e}", dir.display())))?;
+    if let Some(socket) = only {
+        scanned = crate::registry::serving(scanned, socket)?;
+    }
     Ok(scanned.into_iter().filter_map(daemon).collect())
 }
 
@@ -137,9 +142,11 @@ pub struct Feed {
 const FINISH: Duration = Duration::from_secs(3);
 
 impl Feed {
-    pub fn start(tx: mpsc::UnboundedSender<Update>) -> Self {
+    /// Re-reads the registry on a period: only the daemon serving `only`,
+    /// when given.
+    pub fn start(tx: mpsc::UnboundedSender<Update>, only: Option<PathBuf>) -> Self {
         let cancel = CancellationToken::new();
-        tokio::spawn(registry_loop(tx.clone(), cancel.clone()));
+        tokio::spawn(registry_loop(tx.clone(), cancel.clone(), only));
         Self {
             tx,
             daemons: HashMap::new(),
@@ -217,9 +224,14 @@ async fn paced(d: Duration) {
     tokio::time::sleep(d).await;
 }
 
-async fn registry_loop(tx: mpsc::UnboundedSender<Update>, cancel: CancellationToken) {
+async fn registry_loop(
+    tx: mpsc::UnboundedSender<Update>,
+    cancel: CancellationToken,
+    only: Option<PathBuf>,
+) {
     while pause(&cancel, REGISTRY_EVERY).await {
-        let update = match tokio::task::spawn_blocking(scan).await {
+        let only = only.clone();
+        let update = match tokio::task::spawn_blocking(move || scan(only.as_deref())).await {
             Ok(Ok(found)) => Update::Registry(found),
             Ok(Err(why)) => Update::RegistryFailed(why),
             Err(e) => Update::RegistryFailed(e.to_string()),

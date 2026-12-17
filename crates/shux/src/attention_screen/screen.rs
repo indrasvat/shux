@@ -316,12 +316,19 @@ impl Screen {
             self.say("The row you had has gone; Enter again goes to this one".into());
             return Effect::None;
         }
-        match self.selected() {
-            Some(e) => Effect::Go {
-                instance: e.daemon.instance.clone(),
-                row: Box::new(e.row.clone()),
-            },
-            None => Effect::None,
+        let Some(e) = self.selected() else {
+            return Effect::None;
+        };
+        if matches!(e.daemon.reach, Reach::Silent | Reach::Refused(_)) {
+            let label = super::words::clean(&e.daemon.label);
+            self.say(format!(
+                "{label} is not answering; this row is the last it gave"
+            ));
+            return Effect::None;
+        }
+        Effect::Go {
+            instance: e.daemon.instance.clone(),
+            row: Box::new(e.row.clone()),
         }
     }
 
@@ -676,6 +683,18 @@ pub(crate) mod tests {
         s.say("second".into());
         s.expire(60_000 + FLASH_MS);
         assert_eq!(s.flash(), Some("second"));
+    }
+
+    #[test]
+    fn enter_on_a_daemon_that_is_not_answering_says_so_at_once() {
+        let mut s = two_daemons();
+        s.silent("i2");
+        assert_eq!(s.selected().map(|e| e.row.key.as_str()), Some("n-old"));
+        assert_eq!(s.key(press(KeyCode::Enter), 5, false), Effect::None);
+        assert_eq!(
+            s.flash(),
+            Some("hub is not answering; this row is the last it gave")
+        );
     }
 
     #[test]

@@ -62,6 +62,25 @@ pub enum Scanned {
     Refused { name: String, why: String },
 }
 
+/// The live entries whose daemon serves `socket` (the same file, however
+/// spelled); an error naming `socket` when none does.
+pub fn serving(scanned: Vec<Scanned>, socket: &Path) -> Result<Vec<Scanned>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let wanted = id(socket);
+    let kept: Vec<_> = scanned
+        .into_iter()
+        .filter(|s| matches!(s, Scanned::Live(e) if wanted.is_some() && id(&e.socket) == wanted))
+        .collect();
+    if kept.is_empty() {
+        return Err(format!(
+            "no running daemon of yours serves {}",
+            socket.display()
+        ));
+    }
+    Ok(kept)
+}
+
 /// `$SHUX_REGISTRY_DIR` (absolute, or an error), else
 /// `$XDG_STATE_HOME/shux/daemons`, else `~/.local/state/shux/daemons`: one
 /// place per user, whatever runtime directory or `TMPDIR` a daemon has.
