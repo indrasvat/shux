@@ -14005,6 +14005,13 @@ mod tests {
             WELCOME_TOAST_DWELL,
             shux_vt::monotonic_now_ns,
         ));
+        // The loop's setup also takes io_state; past the prelude, only the
+        // frame, stuck reading `onboarding`, holds it.
+        let deadline = shux_testkit::Deadline::start();
+        assert!(
+            matches!(deadline.run(rx.recv()).await, Some(Some(_))),
+            "no prelude"
+        );
         let io_state = fixture.io_state.clone();
         shux_testkit::wait_until_async("the frame to hold io_state", || {
             let io_state = io_state.clone();
