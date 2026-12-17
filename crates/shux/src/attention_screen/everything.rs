@@ -398,7 +398,19 @@ impl Screen {
                     self.all.selected_at = i;
                     return;
                 }
-                let i = self.all.selected_at.min(ids.len() - 1);
+                // Ended: its next sibling, else its previous one, else what held it.
+                let parent = self.all.selected.as_ref().and_then(NodeId::parent);
+                let at = self.all.selected_at.min(ids.len() - 1);
+                let sibling = |i: usize| ids[i].parent() == parent;
+                let i = if sibling(at) {
+                    at
+                } else if at > 0 && sibling(at - 1) {
+                    at - 1
+                } else {
+                    std::iter::successors(parent, NodeId::parent)
+                        .find_map(|p| ids.iter().position(|i| *i == p))
+                        .unwrap_or(at)
+                };
                 self.all.selected = Some(ids[i].clone());
                 self.all.selected_at = i;
             }
@@ -2162,5 +2174,35 @@ pub(super) mod tests {
         );
         screen.all.acting = false;
         assert_eq!(screen.all_key(press(KeyCode::Char('q')), 10), Effect::Close);
+    }
+
+    /// The last pane of a window killed hands the cursor to the pane above
+    /// it, not to the next window's row.
+    #[test]
+    fn after_a_pane_kill_the_cursor_stays_among_its_siblings() {
+        let two = |panes: &[&str]| {
+            let mut s = session("s", panes.iter().map(|p| pane(p, false, 0)).collect(), 0);
+            let mut w2 = s.windows[0].clone();
+            (w2.id, w2.index, w2.panes) = ("w2".into(), 2, vec![pane("q", false, 0)]);
+            s.windows.push(w2);
+            daemon("i", vec![s])
+        };
+        let mut screen = all(vec![two(&["p1", "p2"])]);
+        screen.all.toggled.insert("s".into());
+        select(
+            &mut screen,
+            NodeId::Pane("i".into(), "s".into(), "s-w".into(), "p2".into()),
+        );
+        let after = two(&["p1"]);
+        screen.overview("i", Ok(after.overview.expect("an overview")));
+        assert_eq!(
+            screen.all.selected,
+            Some(NodeId::Pane(
+                "i".into(),
+                "s".into(),
+                "s-w".into(),
+                "p1".into()
+            ))
+        );
     }
 }

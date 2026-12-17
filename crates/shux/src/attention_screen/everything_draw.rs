@@ -1124,6 +1124,18 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, w: u16, h: u16) {
             .sum::<u16>()
             + 1
     };
+    // Shorter words before fewer keys.
+    if width(&shown) > w {
+        for k in &mut shown {
+            k.1 = match k.1 {
+                "move" => "",
+                "mark quiet" => "quiet",
+                "needs you" => "needs",
+                "clear filter" => "unfilter",
+                other => other,
+            };
+        }
+    }
     while width(&shown) > w {
         let Some(i) = (0..shown.len()).max_by_key(|&i| (shown[i].2, i)) else {
             break;
@@ -1449,7 +1461,7 @@ mod tests {
         )]);
         select(&mut screen, NodeId::Session("i".into(), "s".into()));
         let f = footer(&screen, 80);
-        for want in ["↑↓ move", "↵ go", "K kill", "q close"] {
+        for want in ["↑↓", "↵ go", "K kill", "q close"] {
             assert!(f.contains(want), "{want:?} missing: {f}");
         }
         assert!(!f.contains("detach"), "nobody is attached: {f}");
@@ -1674,5 +1686,21 @@ mod tests {
             "{header}"
         );
         assert!(header.contains("filter: name-a"), "{header}");
+    }
+
+    /// At 80 columns a daemon row's footer still shows how to fold and how
+    /// to mark quiet sessions: words shorten before keys go.
+    #[test]
+    fn a_narrow_footer_shortens_words_before_dropping_keys() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 1)],
+        )]);
+        select(&mut screen, NodeId::Daemon("i".into()));
+        let lines = lines(&screen, 80, 24);
+        let footer = lines.last().expect("a footer");
+        assert!(footer.contains("←→ fold"), "{footer}");
+        assert!(footer.contains("i quiet"), "{footer}");
+        assert!(footer.contains("D detach"), "{footer}");
     }
 }
