@@ -249,7 +249,8 @@ fn heading(g: Group) -> &'static str {
 }
 
 pub(super) fn plain_width(s: &str) -> u16 {
-    s.chars().map(|c| c.width().unwrap_or(0) as u16).sum()
+    let w: usize = s.chars().map(|c| c.width().unwrap_or(0)).sum();
+    u16::try_from(w).unwrap_or(u16::MAX)
 }
 
 /// `s` cut to `w` columns, with `…` when cut.
@@ -989,6 +990,11 @@ pub(super) fn screen_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_wider_than_u16_measures_as_the_widest() {
+        assert_eq!(plain_width(&"x".repeat(70_000)), u16::MAX);
+    }
 
     #[test]
     fn text_after_a_joined_emoji_lands_where_the_canvas_put_it() {

@@ -293,12 +293,14 @@ fn cpu(pct: Option<f64>) -> String {
     }
 }
 
-/// CPU and memory summed over panes.
+/// CPU and memory summed over panes; CPU unknown only when no pane's is known.
 fn load<'a>(panes: impl Iterator<Item = &'a Pane>) -> (Option<f64>, u64) {
-    let mut c = Some(0.0);
+    let mut c = None;
     let mut m = 0;
     for p in panes {
-        c = c.zip(p.cpu_pct).map(|(a, b)| a + b);
+        if let Some(b) = p.cpu_pct {
+            c = Some(c.unwrap_or(0.0) + b);
+        }
         m += p.rss_bytes;
     }
     (c, m)
@@ -1409,6 +1411,19 @@ mod tests {
     use super::*;
     use crate::attention_screen::everything::NodeId;
     use crate::attention_screen::everything::tests::{all, daemon, pane, select, session};
+
+    #[test]
+    fn an_exited_pane_does_not_hide_the_others_cpu() {
+        let mut live = pane("a", false, 0);
+        live.cpu_pct = Some(12.5);
+        let mut gone = pane("b", false, 0);
+        gone.exited = Some(crate::overview::Exited {
+            code: Some(0),
+            signal: None,
+        });
+        assert_eq!(load([&live, &gone].into_iter()).0, Some(12.5));
+        assert_eq!(load([&gone].into_iter()).0, None);
+    }
 
     fn lines(screen: &Screen, w: u16, h: u16) -> Vec<String> {
         let view = View {

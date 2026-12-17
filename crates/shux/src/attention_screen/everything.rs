@@ -665,7 +665,7 @@ impl Screen {
                     && s.clients.is_empty()
                     && !shared
                     && !self.all.here.is(s)
-                    && s.panes().all(|p| !p.busy() && !p.recording)
+                    && s.panes().all(quiet_eligible)
                     && shown.as_ref().is_none_or(|v| v.contains(&key));
                 if still {
                     found.push(key);
@@ -1123,6 +1123,12 @@ fn plan(action: Action, d: &Daemon, scope: Scope, ends: Ends) -> Plan {
     }
 }
 
+/// A pane `i` may mark: a live shell known to hold its own terminal, running
+/// nothing and recording nothing.
+fn quiet_eligible(p: &Pane) -> bool {
+    p.exited.is_none() && p.foreground_job == Some(false) && !p.busy() && !p.recording
+}
+
 /// The words a pane is known by: its foreground job, else its program.
 pub fn pane_text(p: &Pane) -> String {
     let job = p
@@ -1397,6 +1403,7 @@ pub(super) mod tests {
             rows: 24,
             program: "bash -l".into(),
             foreground: agent.then(|| "claude".into()),
+            foreground_job: Some(agent),
             cwd: "/tmp".into(),
             running: false,
             quiet_ms,
@@ -1628,6 +1635,32 @@ pub(super) mod tests {
         screen.all_key(press(KeyCode::Enter), 10);
         let marked: Vec<&str> = screen.all.marks.iter().map(|(_, s)| s.as_str()).collect();
         assert_eq!(marked, ["login", "old"]);
+    }
+
+    #[test]
+    fn i_marks_no_session_whose_panes_it_cannot_vouch_for() {
+        let mut gone = pane("a", false, 9_000_000);
+        gone.exited = Some(crate::overview::Exited {
+            code: Some(0),
+            signal: None,
+        });
+        let mut unknown = pane("b", false, 9_000_000);
+        unknown.foreground_job = None;
+        let mut job = pane("c", false, 9_000_000);
+        job.foreground_job = Some(true);
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![
+                session("old", vec![pane("d", false, 9_000_000)], 0),
+                session("gone", vec![gone], 0),
+                session("unknown", vec![unknown], 0),
+                session("job", vec![job], 0),
+            ],
+        )]);
+        screen.all_key(press(KeyCode::Char('i')), 10);
+        screen.all_key(press(KeyCode::Enter), 10);
+        let marked: Vec<&str> = screen.all.marks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(marked, ["old"]);
     }
 
     #[test]

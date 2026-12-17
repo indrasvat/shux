@@ -216,8 +216,10 @@ show who is attached, share links and `you are here`. The selected pane's live s
 is on the right.
 
 - **Keys:** `←`/`→` fold, `Enter` goes there, `Space` marks a session, `i` marks every
-  session quiet at least a typed duration that runs nothing (only those a filter shows,
-  when one is on), `/` filters, `D` detaches,
+  session quiet at least a typed duration that runs nothing (every pane a live shell
+  shux has read holding its own terminal: a session with an exited pane, or a pane
+  shux cannot read, is left unmarked; under a filter, only sessions it shows),
+  `/` filters, `D` detaches,
   `S` stops a daemon (daemon rows only), `K` kills the selected pane, window or session,
   every session of a selected daemon, or the marked sessions.
 - **Detach, stop and kill differ.** Detach lets terminals go and keeps every program.
@@ -229,8 +231,8 @@ is on the right.
   session or your own session needs the session name typed; `S` and `K` on a daemon,
   its label; a bulk kill, `kill N`, and it keeps (and lists) protected sessions.
 - **Nothing is done on a daemon that is not answering, refused or too old.** Before
-  acting, each daemon is read again; if what would end differs from what was listed,
-  nothing is done. Kills carry `expected_version`.
+  acting, each daemon is read again; if what would end differs from what was listed
+  (a command or recording started counts), nothing is done. Kills carry `expected_version`.
 - **For scripts and agents:** `shux --format json attention --all` prints `{"view":
   "all", "daemons": [...], "rows": [...]}`: each daemon's `label`, `socket`, `state`
   (`live`, `not_answering`, `refused`, `too_old`), `why`, and, when live, its
