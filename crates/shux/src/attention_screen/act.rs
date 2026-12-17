@@ -44,7 +44,7 @@ pub async fn run_all(plans: &[Plan]) -> Result<String, String> {
         let ov = read_overview(&plan.socket, &plan.instance, &label).await?;
         if ends(plan.action, &plan.scope, &ov.sessions) != plan.ends {
             return Err(format!(
-                "{label} changed since you confirmed; nothing was done. Look again and retry"
+                "{label} changed since you confirmed; nothing was done, look again"
             ));
         }
         read.push(ov);
@@ -74,7 +74,7 @@ async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
             stop(plan).await?;
             Ok(if ov.restores {
                 format!(
-                    "Stopped {label}: its {} come back on the next shux command that reaches it",
+                    "Stopped {label}; its {} come back when a shux command next reaches it",
                     n(ov.sessions.len(), "session")
                 )
             } else {

@@ -138,3 +138,37 @@ fn a_kill_carries_the_version_it_was_confirmed_at() {
     assert_eq!(sessions(&env), ["new"]);
     env.owns("new");
 }
+
+/// The screen gets the list a kill left before the kill's result, so the
+/// killed row never shows under "Killed …".
+#[test]
+fn the_screen_hears_what_a_kill_left_before_its_result() {
+    use shux::attention_screen::feed::{Feed, Update};
+    let mut env = Env::new(80, 24);
+    env.pane_running("keep", "printf 'one\\n'");
+    env.pane_running("gone", "printf 'two\\n'");
+    let plan = kill_plan(&env, "gone");
+    let socket = plan.socket.clone();
+    tokio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut feed = Feed::start(tx, Some(socket));
+            feed.act(vec![plan]);
+            let mut listed: Option<Vec<String>> = None;
+            loop {
+                match rx.recv().await.expect("the feed ended first") {
+                    Update::Overview { result: Ok(ov), .. } => {
+                        listed = Some(ov.sessions.iter().map(|s| s.name.clone()).collect());
+                    }
+                    Update::Acted(done) => {
+                        done.expect("the kill");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(listed, Some(vec!["keep".to_string()]));
+            feed.finish().await;
+        });
+}

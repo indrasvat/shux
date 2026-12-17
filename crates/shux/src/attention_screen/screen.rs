@@ -84,7 +84,7 @@ pub struct Screen {
     /// Dismissals no listing has answered yet: a refused one puts its row back.
     unconfirmed: Vec<Dismissed>,
     /// A short message in the footer, and when a frame first showed it.
-    flash: Option<(String, Option<u64>)>,
+    pub(super) flash: Option<(String, Option<u64>)>,
     /// The flash is a jump's: the footer shows it alone.
     going: bool,
     /// First list line shown; kept by the drawing.
@@ -143,14 +143,38 @@ impl Screen {
                 None => kept.push(d),
             }
         }
-        // What is left are the daemons that stopped.
-        if let Some(d) = self.daemons.iter().find(|d| !d.rows.is_empty()) {
+        // What is left are the daemons that stopped; one stopped from this
+        // screen already said so.
+        let ours = std::mem::take(&mut self.all.stopping);
+        self.all.stopping = ours
+            .iter()
+            .filter(|i| kept.iter().any(|d| d.instance == **i))
+            .cloned()
+            .collect();
+        let all = self.view == super::everything::View::All;
+        if let Some(d) = self
+            .daemons
+            .iter()
+            .find(|d| (all || !d.rows.is_empty()) && !ours.contains(&d.instance))
+        {
             let n = d.rows.len();
-            self.say(format!(
-                "{} has stopped; its {n} {} went with it",
-                super::words::clean(&d.label),
-                if n == 1 { "row" } else { "rows" }
-            ));
+            let label = super::words::clean(&d.label);
+            // What the screen already says about this daemon (an action on
+            // it that did not happen) outranks that it left.
+            if all && self.flash().is_some_and(|f| f.starts_with(&label)) {
+                self.daemons = kept;
+                self.sort_daemons();
+                self.reselect_after_change();
+                return;
+            }
+            self.say(if all {
+                format!("{label} has stopped")
+            } else {
+                format!(
+                    "{label} has stopped; its {n} {} went with it",
+                    if n == 1 { "row" } else { "rows" }
+                )
+            });
         }
         self.daemons = kept;
         self.sort_daemons();
@@ -438,6 +462,7 @@ impl Screen {
             },
             KeyCode::Char('a') => {
                 self.view = super::everything::View::All;
+                self.all.from_need = true;
                 self.all_reselect();
             }
             KeyCode::Char('q') => return Effect::Close,

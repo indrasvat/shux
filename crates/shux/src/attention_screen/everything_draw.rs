@@ -48,7 +48,12 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
         (u32::from(w) * 56 / 100).clamp(60, 118) as u16
     };
     let (top, bottom) = (2u16, h - 1);
-    let height = usize::from(bottom - top);
+    let mut height = usize::from(bottom - top);
+    // An overflowing list gives its last row to where the rest is.
+    let overflow = nodes.len() > height;
+    if overflow {
+        height -= 1;
+    }
 
     // Column headings over the numbers.
     let muted = Style::fg(t.status_muted);
@@ -56,12 +61,15 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
     cv.put(cpu_x + CPU_W - 3, 1, "CPU", muted, list_w);
     cv.put(list_w - 1 - 3, 1, "MEM", muted, list_w);
 
-    let mut off = screen.all.scroll.min(nodes.len().saturating_sub(height));
+    let max_off = nodes.len().saturating_sub(height);
+    let mut off = screen.all.scroll.min(max_off);
     if let Some(s) = selected {
-        if s < off {
-            off = s;
-        } else if s >= off + height {
-            off = s + 1 - height;
+        // A few rows of context stay in view on either side of the cursor.
+        let margin = (height / 4).min(4);
+        if s < off + margin {
+            off = s.saturating_sub(margin);
+        } else if s + margin >= off + height {
+            off = (s + margin + 1).saturating_sub(height).min(max_off);
         }
     }
     if nodes.is_empty() {
@@ -90,24 +98,14 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
         hits.push((y, n));
         tree_row(&mut cv, screen, node, y, list_w, is_sel, view);
     }
-    if off > 0 {
-        cv.put(
-            list_w.saturating_sub(12),
-            top,
-            &format!("↑ {off} more"),
-            muted,
-            list_w,
-        );
-    }
-    let below = nodes.len().saturating_sub(off + height);
-    if below > 0 {
-        cv.put(
-            list_w.saturating_sub(12),
-            bottom - 1,
-            &format!("↓ {below} more"),
-            muted,
-            list_w,
-        );
+    if overflow {
+        let below = nodes.len().saturating_sub(off + height);
+        let more = match (off, below) {
+            (0, b) => format!("↓ {b} more below"),
+            (a, 0) => format!("↑ {a} more above"),
+            (a, b) => format!("↑ {a} above · ↓ {b} below"),
+        };
+        cv.put(4, bottom - 1, &more, muted, list_w);
     }
     if !narrow {
         for y in 1..bottom {
@@ -155,18 +153,26 @@ fn header(cv: &mut Canvas, screen: &Screen, t: &Theme) {
         s(sessions),
         s(panes)
     );
-    x = cv.put(
+    let filter = &screen.all.filter;
+    let right = match (screen.all.marks.len(), down(screen)) {
+        _ if !filter.is_empty() => Some((
+            format!("filter: {}", clip_middle(&words::clean(filter), 24)),
+            t.status_accent,
+        )),
+        (0, 0) => None,
+        (0, k) => Some((format!("{k} not answering"), t.status_error)),
+        (m, _) => Some((format!("{m} marked"), t.status_accent)),
+    };
+    // The summary gives way to what is on the right: it says why the list
+    // looks the way it does.
+    let rw = right.as_ref().map_or(0, |(r, _)| plain_width(r) + 3);
+    cv.put(
         x + 2,
         0,
-        &clip(&summary, w.saturating_sub(x + 2)),
+        &clip(&summary, w.saturating_sub(x + 2 + rw)),
         Style::fg(t.status_muted),
         w,
     );
-    let right = match (screen.all.marks.len(), down(screen)) {
-        (0, 0) => None,
-        (m, 0) => Some((format!("{m} marked"), t.status_accent)),
-        (_, k) => Some((format!("{k} not answering"), t.status_error)),
-    };
     if let Some((text, colour)) = right {
         let tw = plain_width(&text);
         if x + 3 + tw < w {
@@ -409,7 +415,13 @@ fn tree_row(
         Node::Daemon(d) => {
             let open =
                 d.overview.is_some() && !a.folded.contains(&d.instance) || !a.filter.is_empty();
-            let mut x = cv.put(2, y, fold(open), muted, text_end);
+            // Nothing to unfold where nothing was read.
+            let glyph = if d.overview.is_some() {
+                fold(open)
+            } else {
+                " "
+            };
+            let mut x = cv.put(2, y, glyph, muted, text_end);
             x = cv.put(
                 x + 1,
                 y,
@@ -742,22 +754,20 @@ fn detail(
             }
             facts(cv, &rows, x0, x1, &mut y, bottom, t);
             y += 1;
-            if y + 4 < bottom {
+            if blocked.is_none() && y + 4 < bottom {
                 heading(cv, "WHAT THE KEYS DO HERE", x0, x1, y, t);
                 y += 1;
-                keys(
-                    cv,
-                    &[
-                        ("D", "detach every attached terminal; programs keep running"),
-                        ("S", "stop the daemon: every program ends (not a kill)"),
-                        ("K", "kill every session, for good; the daemon stays up"),
-                    ],
-                    x0,
-                    x1,
-                    &mut y,
-                    bottom,
-                    t,
-                );
+                let attached = d
+                    .overview
+                    .as_deref()
+                    .is_some_and(|ov| ov.sessions.iter().any(|s| !s.clients.is_empty()));
+                let mut list = Vec::new();
+                if attached {
+                    list.push(("D", "detach every attached terminal; programs keep running"));
+                }
+                list.push(("S", "stop the daemon: every program ends (not a kill)"));
+                list.push(("K", "kill every session, for good; the daemon stays up"));
+                keys(cv, &list, x0, x1, &mut y, bottom, t);
             }
         }
         Node::Session(d, s) => {
@@ -804,7 +814,7 @@ fn detail(
                 window_lines(cv, d, w, x0, x1, &mut y, bottom - 5, t);
             }
             y = y.max(bottom.saturating_sub(5));
-            session_keys(cv, x0, x1, &mut y, bottom, t);
+            session_keys(cv, d, s, x0, x1, &mut y, bottom, t);
         }
         Node::Window(d, s, w) => {
             title(cv, &mut y, "window", &format!("{} {}", w.index, w.name));
@@ -823,7 +833,7 @@ fn detail(
             y += 1;
             window_lines(cv, d, w, x0, x1, &mut y, bottom - 5, t);
             y = y.max(bottom.saturating_sub(5));
-            session_keys(cv, x0, x1, &mut y, bottom, t);
+            session_keys(cv, d, s, x0, x1, &mut y, bottom, t);
         }
         Node::Pane(d, _, w, p) => {
             title(
@@ -924,22 +934,32 @@ fn detail(
     }
 }
 
-fn session_keys(cv: &mut Canvas, x0: u16, x1: u16, y: &mut u16, bottom: u16, t: &Theme) {
+/// The keys that work on a session's rows: the footer's, explained.
+#[expect(clippy::too_many_arguments, reason = "one block's inputs")]
+fn session_keys(
+    cv: &mut Canvas,
+    d: &Daemon,
+    s: &Session,
+    x0: u16,
+    x1: u16,
+    y: &mut u16,
+    bottom: u16,
+    t: &Theme,
+) {
     heading(cv, "WHAT THE KEYS DO HERE", x0, x1, *y, t);
     *y += 1;
-    keys(
-        cv,
-        &[
-            ("↵", "go there"),
-            ("D", "detach who is attached; programs keep running"),
-            ("K", "kill: ends what is listed, gone for good"),
-        ],
-        x0,
-        x1,
-        y,
-        bottom,
-        t,
-    );
+    if cannot_act(d).is_some() {
+        let why = "none: its daemon cannot be acted on now";
+        cv.put(x0, *y, &clip(why, x1 - x0), Style::fg(t.status_muted), x1);
+        *y += 1;
+        return;
+    }
+    let mut list = vec![("↵", "go there")];
+    if !s.clients.is_empty() {
+        list.push(("D", "detach who is attached; programs keep running"));
+    }
+    list.push(("K", "kill: ends what is listed, gone for good"));
+    keys(cv, &list, x0, x1, y, bottom, t);
 }
 
 #[expect(clippy::too_many_arguments, reason = "one block's inputs")]
@@ -1003,6 +1023,18 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, w: u16, h: u16) {
     let key = Style::fg(t.status_accent).bold();
     let label = Style::fg(t.status_muted);
     let a = &screen.all;
+    // A message takes the whole line while it shows: it answers the last key.
+    if let Some(text) = screen.flash().map(words::clean) {
+        let text = clip(&text, w.saturating_sub(2));
+        cv.put(1, y, &text, Style::fg(t.status_attention), w);
+        return;
+    }
+    if a.dialog.is_some() {
+        // The dialog carries its own keys; the list's do nothing now.
+        let x = cv.put(1, y, "esc", key, w);
+        cv.put(x + 1, y, "cancel", label, w);
+        return;
+    }
     if a.editing_filter || a.prompt.is_some() {
         let (what, text) = match &a.prompt {
             Some(p) => (
@@ -1028,49 +1060,83 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, w: u16, h: u16) {
     }
     let marked = format!("{} marked", a.marks.len());
     let (detach, kill) = (format!("detach {marked}"), format!("kill {marked}"));
-    let mut hints: Vec<(&str, &str)> = vec![("↑↓", "move"), ("←→", "fold"), ("↵", "go")];
-    if a.marks.is_empty() {
-        hints.extend([
-            ("␣", "mark"),
-            ("i", "mark quiet"),
-            ("D", "detach"),
-            ("S", "stop"),
-            ("K", "kill"),
-        ]);
-    } else {
-        hints.extend([
-            ("␣", "mark"),
-            ("esc", "clear marks"),
-            ("D", detach.as_str()),
-            ("K", kill.as_str()),
-        ]);
-    }
-    hints.extend([("/", "filter"), ("a", "needs you"), ("q", "close")]);
-    let tail = screen.flash().map(words::clean);
-    let tail_w = tail.as_ref().map_or(0, |s| plain_width(s) + 2);
-    let width = |h: &[(&str, &str)]| -> u16 {
+    let mut shown = footer_keys(screen, &detach, &kill);
+    let width = |h: &[(&str, &str, u8)]| -> u16 {
         h.iter()
-            .map(|(k, l)| plain_width(k) + 1 + plain_width(l) + 2)
+            .map(|(k, l, _)| plain_width(k) + 1 + plain_width(l) + 2)
             .sum::<u16>()
             + 1
     };
-    // Movement goes first; the actions, `a` and `q` stay longest.
-    let mut shown = hints;
-    while shown.len() > 4 && width(&shown) + tail_w > w {
-        shown.remove(0);
+    while width(&shown) > w {
+        let Some(i) = (0..shown.len()).max_by_key(|&i| (shown[i].2, i)) else {
+            break;
+        };
+        if shown[i].2 == 0 {
+            break;
+        }
+        shown.remove(i);
     }
     let mut x = 1;
-    for (k, l) in &shown {
+    for (k, l, _) in &shown {
         x = cv.put(x, y, k, key, w);
         x = cv.put(x + 1, y, l, label, w) + 2;
     }
-    if let Some(text) = tail {
-        let text = clip(&text, w.saturating_sub(x + 1));
-        let tw = plain_width(&text);
-        if tw > 0 {
-            cv.put(w - 1 - tw, y, &text, Style::fg(t.status_attention), w);
+}
+
+/// The keys that do something on the selected row, each with how early it
+/// is dropped when the footer is narrow (0: never).
+fn footer_keys<'a>(screen: &Screen, detach: &'a str, kill: &'a str) -> Vec<(&'a str, &'a str, u8)> {
+    let mut keys = vec![("↑↓", "move", 1)];
+    let node = screen.all_selected();
+    let foldable = match node {
+        Some(Node::Daemon(d)) => d.overview.is_some(),
+        Some(Node::Pane(..)) | None => false,
+        Some(_) => true,
+    };
+    if foldable {
+        keys.push(("←→", "fold", 6));
+    }
+    if !screen.all.marks.is_empty() {
+        keys.extend([
+            ("␣", "mark", 3),
+            ("esc", "clear marks", 0),
+            ("D", detach, 0),
+            ("K", kill, 0),
+        ]);
+    } else if let Some(node) = node {
+        let d = node.daemon();
+        let live = cannot_act(d).is_none();
+        let attached = match node {
+            Node::Daemon(_) => d
+                .overview
+                .as_deref()
+                .is_some_and(|ov| ov.sessions.iter().any(|s| !s.clients.is_empty())),
+            n => n.session().is_some_and(|s| !s.clients.is_empty()),
+        };
+        if live && !matches!(node, Node::Daemon(_)) {
+            keys.push(("↵", "go", 0));
+        }
+        if matches!(node, Node::Session(..)) {
+            keys.push(("␣", "mark", 3));
+        }
+        if live && attached {
+            keys.push(("D", "detach", 0));
+        }
+        if live && matches!(node, Node::Daemon(_)) {
+            keys.push(("S", "stop", 0));
+        }
+        if live {
+            keys.push(("K", "kill", 0));
         }
     }
+    if screen.all.marks.is_empty() {
+        if !screen.all.filter.is_empty() {
+            keys.push(("esc", "clear filter", 0));
+        }
+        keys.push(("i", "mark quiet", 5));
+    }
+    keys.extend([("/", "filter", 4), ("a", "needs you", 2), ("q", "close", 1)]);
+    keys
 }
 
 /// The dialog's size: width, consequence lines, list lines, height.
@@ -1082,7 +1148,9 @@ fn dialog_size(d: &Dialog, w: u16, h: u16) -> (u16, Vec<String>, usize, u16) {
     } else {
         d.kept.len().min(5) + 2
     };
-    let fixed = 2 + usize::from(d.here) * 2 + 2 + kept_lines + 1 + consequence.len() + 2 + 2;
+    // Frame 2, title and gap 2, the here warning 1, heading 1, gaps around the
+    // consequence 2, keys 1.
+    let fixed = 2 + usize::from(d.here) + 2 + kept_lines + 1 + consequence.len() + 2 + 1;
     let max_h = usize::from(h.saturating_sub(2));
     let list_room = max_h.saturating_sub(fixed).max(3).min(d.items.len().max(1));
     let bh = (fixed + list_room).min(max_h) as u16;
@@ -1104,6 +1172,14 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
     let inner = bw - 4;
     let (x0, y0) = ((w - bw) / 2, (h.saturating_sub(bh)) / 2);
     let bg = Some(Paint::Rgb(t.status_bg));
+    // Behind a dialog everything is muted, and its own rows (and one above
+    // and below) are cleared edge to edge: nothing half-cut beside it.
+    cv.dim(1, h - 1, Paint::Rgb(t.border_unfocused));
+    let clear = " ".repeat(usize::from(w));
+    for y in y0.saturating_sub(1).max(1)..(y0 + bh + 1).min(h - 1) {
+        cv.put(0, y, &clear, Style::default(), w);
+        cv.band(y, 0, w, None);
+    }
     let blank = " ".repeat(usize::from(bw));
     for y in y0..y0 + bh {
         cv.put(x0, y, &blank, Style::default(), x0 + bw);
@@ -1157,19 +1233,25 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
     cv.put(lx, y, what, Style::fg(t.status_muted).bold(), rx);
     y += 1;
     let scroll = d.scroll.min(d.items.len().saturating_sub(list_room));
-    for item in d.items.iter().skip(scroll).take(list_room) {
+    let below = d.items.len().saturating_sub(scroll + list_room);
+    let more = format!("↓ {below} more below (↓ PgDn End)");
+    for (i, item) in d.items.iter().skip(scroll).take(list_room).enumerate() {
         let x = lx + item.depth * 2;
         let style = if item.warn {
             Style::fg(t.status_attention)
         } else {
             Style::fg(t.status_fg)
         };
-        cv.put(x, y, &clip(&item.text, rx.saturating_sub(x)), style, rx);
+        // The last row shares its line with the "more below" marker.
+        let end = if below > 0 && i + 1 == list_room {
+            rx.saturating_sub(plain_width(&more) + 2)
+        } else {
+            rx
+        };
+        cv.put(x, y, &clip(&item.text, end.saturating_sub(x)), style, end);
         y += 1;
     }
-    let below = d.items.len().saturating_sub(scroll + list_room);
     if below > 0 {
-        let more = format!("↓ {below} more below (↑↓ scroll)");
         cv.put(
             rx - plain_width(&more),
             y - 1,
@@ -1233,7 +1315,7 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
             );
             let x = cv.put(x, by, "▏", Style::fg(t.status_accent), rx);
             let x = cv.put(x + 2, by, "↵", key, rx);
-            let x = cv.put(x + 1, by, d.action.verb(), label, rx);
+            let x = cv.put(x + 1, by, &d.action.verb().to_lowercase(), label, rx);
             let x = cv.put(x + 2, by, "esc", key, rx);
             cv.put(x + 1, by, "cancel", label, rx);
         }
@@ -1246,12 +1328,199 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
                 Style::fg(colour).bold(),
                 rx,
             );
-            let x = cv.put(x + 3, by, "n", key, rx);
+            let x = cv.put(x + 3, by, "n/↵", key, rx);
             let x = cv.put(x + 1, by, "cancel", label, rx);
             if d.items.len() > list_room {
                 let x = cv.put(x + 3, by, "↑↓", key, rx);
                 cv.put(x + 1, by, "scroll", label, rx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention_screen::everything::NodeId;
+    use crate::attention_screen::everything::tests::{all, daemon, pane, select, session};
+
+    fn lines(screen: &Screen, w: u16, h: u16) -> Vec<String> {
+        let view = View {
+            theme: &Theme::DEFAULT,
+            preview: &Preview::None,
+            now_ms: 0,
+        };
+        let (cv, _, _) = draw(screen, &view, w, h);
+        let mut vt = shux_vt::VirtualTerminal::new(usize::from(h), usize::from(w));
+        vt.process(&cv.to_ansi(false));
+        vt.capture_text(None).lines().map(str::to_owned).collect()
+    }
+
+    fn footer(screen: &Screen, w: u16) -> String {
+        lines(screen, w, 24).pop().unwrap_or_default()
+    }
+
+    #[test]
+    fn the_footer_names_the_keys_the_row_takes_even_when_narrow() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 0)],
+        )]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        let f = footer(&screen, 80);
+        for want in ["↑↓ move", "↵ go", "K kill", "q close"] {
+            assert!(f.contains(want), "{want:?} missing: {f}");
+        }
+        assert!(!f.contains("detach"), "nobody is attached: {f}");
+        assert!(!f.contains("stop"), "S is for a daemon row: {f}");
+        let wide = lines(&screen, 160, 34).join("\n");
+        assert!(
+            !wide.contains("detach who"),
+            "the detail pane agrees: {wide}"
+        );
+        screen.all_key(
+            crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('K')),
+            10,
+        );
+        let f = footer(&screen, 80);
+        assert!(!f.contains("move"), "a dialog is open: {f}");
+        // What the last key did is never crowded out.
+        screen.say("Nobody is attached to that session".into());
+        let f = footer(&screen, 80);
+        assert!(f.contains("Nobody is attached"), "{f}");
+
+        let mut frozen = daemon("i", vec![session("s", vec![pane("p", false, 0)], 1)]);
+        frozen.reach = Reach::Silent;
+        let mut screen = all(vec![frozen]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        let f = footer(&screen, 120);
+        for gone in ["go", "detach", "stop", "kill"] {
+            assert!(!f.contains(gone), "{gone:?} on a daemon not answering: {f}");
+        }
+        let mut unread = daemon("i", vec![]);
+        (unread.reach, unread.overview) = (Reach::Silent, None);
+        let mut screen = all(vec![unread]);
+        select(&mut screen, NodeId::Daemon("i".into()));
+        let f = footer(&screen, 120);
+        assert!(!f.contains("fold"), "nothing to unfold: {f}");
+    }
+
+    #[test]
+    fn a_long_list_says_how_much_is_below_without_covering_a_row() {
+        let sessions = (0..30)
+            .map(|i| {
+                session(
+                    &format!("s{i:02}"),
+                    vec![pane(&format!("p{i}"), false, 0)],
+                    0,
+                )
+            })
+            .collect();
+        let screen = all(vec![daemon("i", sessions)]);
+        let lines = lines(&screen, 80, 24);
+        let more = lines
+            .iter()
+            .find(|l| l.contains('↓'))
+            .expect("a line says what is below");
+        assert!(!more.contains("name-s"), "it covers a session: {more}");
+    }
+
+    #[test]
+    fn a_dialog_has_one_blank_line_between_what_happens_and_its_keys() {
+        for here in [false, true] {
+            let mut screen = all(vec![daemon(
+                "i",
+                vec![session("s", vec![pane("p", false, 0)], 0)],
+            )]);
+            if here {
+                screen.all.here.session = Some("s".into());
+            }
+            select(&mut screen, NodeId::Session("i".into(), "s".into()));
+            screen.all_key(
+                crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('K')),
+                10,
+            );
+            if let Some(d) = screen.all.dialog.as_mut() {
+                d.room = dialog_room(d, 120, 34);
+            }
+            let lines = lines(&screen, 120, 34);
+            let row = |needle: &str| {
+                lines
+                    .iter()
+                    .rposition(|l| l.contains(needle))
+                    .unwrap_or_else(|| panic!("{needle:?} in:\n{}", lines.join("\n")))
+            };
+            let keys = if here {
+                row("to confirm")
+            } else {
+                row("y kill")
+            };
+            let last = if here {
+                row("type its name")
+            } else {
+                row("never comes back")
+            };
+            assert_eq!(keys - last, 2, "here={here}:\n{}", lines.join("\n"));
+        }
+    }
+
+    #[test]
+    fn nothing_shows_beside_a_dialog() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 0)],
+        )]);
+        select(&mut screen, NodeId::Daemon("i".into()));
+        screen.all_key(
+            crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('S')),
+            10,
+        );
+        let lines = lines(&screen, 120, 34);
+        let top = lines
+            .iter()
+            .position(|l| l.contains('╭'))
+            .expect("a dialog");
+        let bottom = lines
+            .iter()
+            .position(|l| l.contains('╰'))
+            .expect("its foot");
+        for l in &lines[top..=bottom] {
+            let chars: Vec<char> = l.chars().collect();
+            let (a, b) = (
+                chars.iter().position(|c| "╭│╰".contains(*c)).unwrap_or(0),
+                chars.iter().rposition(|c| "╮│╯".contains(*c)).unwrap_or(0),
+            );
+            let outside: String = chars[..a].iter().chain(&chars[b + 1..]).collect();
+            assert!(outside.trim().is_empty(), "beside the dialog: {l:?}");
+        }
+    }
+
+    #[test]
+    fn the_cursor_keeps_rows_of_context_below_it() {
+        let sessions = (0..30)
+            .map(|i| {
+                session(
+                    &format!("s{i:02}"),
+                    vec![pane(&format!("p{i}"), false, 0)],
+                    0,
+                )
+            })
+            .collect();
+        let mut screen = all(vec![daemon("i", sessions)]);
+        select(&mut screen, NodeId::Session("i".into(), "s20".into()));
+        let lines = lines(&screen, 80, 24);
+        let at = lines
+            .iter()
+            .position(|l| l.contains("name-s20"))
+            .expect("the cursor's row shows");
+        let below = lines[at + 1..]
+            .iter()
+            .filter(|l| l.contains("name-s"))
+            .count();
+        assert!(
+            below >= 4,
+            "{below} rows below the cursor:\n{}",
+            lines.join("\n")
+        );
     }
 }

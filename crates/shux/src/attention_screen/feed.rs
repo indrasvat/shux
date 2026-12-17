@@ -221,7 +221,17 @@ impl Feed {
     pub fn act(&mut self, plans: Vec<super::everything::Plan>) {
         let tx = self.tx.clone();
         self.answering.push(tokio::spawn(async move {
-            let _ = tx.send(Update::Acted(super::act::run_all(&plans).await));
+            let done = super::act::run_all(&plans).await;
+            // The list shows what is left in the same frame as the result.
+            for p in &plans {
+                if let Ok(ov) = super::act::read_overview(&p.socket, &p.instance, &p.label).await {
+                    let _ = tx.send(Update::Overview {
+                        instance: p.instance.clone(),
+                        result: Ok(Box::new(ov)),
+                    });
+                }
+            }
+            let _ = tx.send(Update::Acted(done));
         }));
     }
 
@@ -462,7 +472,7 @@ pub async fn overview_once(
 }
 
 /// What a daemon from before `daemon.overview` says.
-pub const TOO_OLD: &str = "too old for this view: run shux daemon upgrade --when-idle";
+pub const TOO_OLD: &str = "too old: run shux daemon upgrade --when-idle";
 
 /// Reads the rows and sends them to the screen; the `seq` to watch from.
 async fn list(

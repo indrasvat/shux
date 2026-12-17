@@ -33,6 +33,15 @@ impl NodeId {
             Self::Daemon(i) | Self::Session(i, _) | Self::Window(i, ..) | Self::Pane(i, ..) => i,
         }
     }
+
+    fn parent(&self) -> Option<NodeId> {
+        match self {
+            Self::Daemon(_) => None,
+            Self::Session(i, _) => Some(Self::Daemon(i.clone())),
+            Self::Window(i, s, _) => Some(Self::Session(i.clone(), s.clone())),
+            Self::Pane(i, s, w, _) => Some(Self::Window(i.clone(), s.clone(), w.clone())),
+        }
+    }
 }
 
 /// A tree row with what it shows.
@@ -205,6 +214,10 @@ pub struct All {
     selected_at: usize,
     /// The selection was moved by hand.
     moved: bool,
+    /// Opened with `a` from the needs-you view: Esc goes back there.
+    pub from_need: bool,
+    /// Daemons a confirmed stop is ending: their leaving is no news.
+    pub stopping: HashSet<String>,
     pub marks: BTreeSet<(String, String)>,
     pub dialog: Option<Dialog>,
     pub prompt: Option<Prompt>,
@@ -311,6 +324,25 @@ impl Screen {
         out
     }
 
+    /// Whether what `id` names is still in the last overview read.
+    fn exists(&self, id: &NodeId) -> bool {
+        let Some(ov) = self
+            .daemons
+            .iter()
+            .find(|d| d.instance == id.instance())
+            .and_then(|d| d.overview.as_deref())
+        else {
+            return false;
+        };
+        let windows = || ov.sessions.iter().flat_map(|s| &s.windows);
+        match id {
+            NodeId::Daemon(_) => true,
+            NodeId::Session(_, s) => ov.sessions.iter().any(|x| x.id == *s),
+            NodeId::Window(_, _, w) => windows().any(|x| x.id == *w),
+            NodeId::Pane(.., p) => windows().flat_map(|w| &w.panes).any(|x| x.id == *p),
+        }
+    }
+
     pub fn all_selected_index(&self, nodes: &[Node<'_>]) -> Option<usize> {
         let sel = self.all.selected.as_ref()?;
         nodes.iter().position(|n| &n.id() == sel)
@@ -350,6 +382,20 @@ impl Screen {
             Some(i) => self.all.selected_at = i,
             None if ids.is_empty() => self.all.selected = None,
             None => {
+                // A row folded away hands the selection to what holds it; a
+                // row that ended, to the row now in its place.
+                let hidden = self.all.selected.as_ref().is_some_and(|s| self.exists(s));
+                let holder = std::iter::successors(
+                    self.all.selected.as_ref().and_then(NodeId::parent),
+                    NodeId::parent,
+                )
+                .filter(|_| hidden)
+                .find_map(|p| ids.iter().position(|i| *i == p).map(|i| (i, p)));
+                if let Some((i, id)) = holder {
+                    self.all.selected = Some(id);
+                    self.all.selected_at = i;
+                    return;
+                }
                 let i = self.all.selected_at.min(ids.len() - 1);
                 self.all.selected = Some(ids[i].clone());
                 self.all.selected_at = i;
@@ -391,12 +437,7 @@ impl Screen {
             return;
         };
         let id = node.id();
-        let parent = match &id {
-            NodeId::Daemon(_) => None,
-            NodeId::Session(i, _) => Some(NodeId::Daemon(i.clone())),
-            NodeId::Window(i, s, _) => Some(NodeId::Session(i.clone(), s.clone())),
-            NodeId::Pane(i, s, w, _) => Some(NodeId::Window(i.clone(), s.clone(), w.clone())),
-        };
+        let parent = id.parent();
         let is_open = match node {
             Node::Daemon(d) => d.overview.is_some() && !self.all.folded.contains(&d.instance),
             Node::Session(_, s) => self.all.session_open(s),
@@ -451,6 +492,7 @@ impl Screen {
 
     /// A key in the everything view.
     pub fn all_key(&mut self, key: KeyEvent, page: usize) -> Effect {
+        self.flash = None;
         if self.all.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -487,6 +529,20 @@ impl Screen {
                 }
                 _ => {}
             }
+            // Typing puts the cursor on the first session that matches.
+            if !self.all.filter.is_empty() {
+                let nodes = self.nodes();
+                let first = nodes
+                    .iter()
+                    .find(|n| matches!(n, Node::Session(..)))
+                    .or(nodes.first())
+                    .map(Node::id);
+                drop(nodes);
+                if first.is_some() {
+                    self.all.selected = first;
+                    self.all.moved = true;
+                }
+            }
             self.all_reselect();
             return Effect::None;
         }
@@ -496,6 +552,7 @@ impl Screen {
             KeyCode::Char('a') => {
                 // Marks never follow you out of the view they were made in.
                 self.all.marks.clear();
+                self.all.from_need = false;
                 self.view = View::Need;
             }
             KeyCode::Up | KeyCode::Char('k') => self.all_step(-1),
@@ -527,6 +584,10 @@ impl Screen {
             KeyCode::Esc if !self.all.filter.is_empty() => {
                 self.all.filter.clear();
                 self.all_reselect();
+            }
+            KeyCode::Esc if self.all.from_need => {
+                self.all.from_need = false;
+                self.view = View::Need;
             }
             KeyCode::Esc => return Effect::Close,
             _ => {}
@@ -614,13 +675,18 @@ impl Screen {
                 d.typed.clear();
                 self.say("That is not it; type it exactly as shown, or Esc".into());
             }
+            // The field shows only once the list was read; nothing goes in unseen.
+            KeyCode::Char(_) | KeyCode::Enter if d.needs.is_some() && !ctrl && !d.seen_all() => {
+                return self.confirm();
+            }
             KeyCode::Char(c) if d.needs.is_some() && !ctrl => {
                 if d.typed.chars().count() < 128 {
                     d.typed.push(c);
                 }
             }
             KeyCode::Char('y' | 'Y') => return self.confirm(),
-            KeyCode::Char('n' | 'N' | 'q') => self.all.dialog = None,
+            // No is the default: a bare Enter cancels.
+            KeyCode::Char('n' | 'N' | 'q') | KeyCode::Enter => self.all.dialog = None,
             _ => {}
         }
         Effect::None
@@ -640,6 +706,12 @@ impl Screen {
         };
         self.all.marks.clear();
         self.say(format!("{}…", d.title));
+        self.all.stopping.extend(
+            d.plans
+                .iter()
+                .filter(|p| p.action == Action::Stop)
+                .map(|p| p.instance.clone()),
+        );
         Effect::Act(d.plans)
     }
 
@@ -719,13 +791,40 @@ impl Screen {
             _ => None,
         };
         let title = title(action, &scope, &label, &sessions, &ends, on_daemon);
+        let typed = match (needs.is_some(), sessions.first()) {
+            (false, _) => "",
+            _ if on_daemon => " It is a whole daemon, so type its name.",
+            (true, Some(s)) if self.all.here.is(s) => {
+                " It is the session you are in, so type its name."
+            }
+            (true, Some(s)) if s.panes().any(Pane::has_agent) => {
+                " An agent runs in it, so type its name."
+            }
+            _ => " Someone is attached to it, so type its name.",
+        };
+        let grew = match (node, &scope) {
+            _ if action != Action::Kill => "",
+            (Node::Window(..), Scope::Sessions(_)) => {
+                "It is the session's only window, so the whole session ends. "
+            }
+            (Node::Pane(..), Scope::Sessions(_)) => {
+                "It is the session's only pane, so the whole session ends. "
+            }
+            (Node::Pane(..), Scope::Window(..)) => {
+                "It is the window's only pane, so the window closes too. "
+            }
+            _ => "",
+        };
         Ok(Dialog {
             action,
             title,
             here,
             items,
             kept: Vec::new(),
-            consequence: consequence(action, &scope, &label, ov, &ends, on_daemon),
+            consequence: format!(
+                "{grew}{}{typed}",
+                consequence(action, &scope, &label, ov, &ends, on_daemon)
+            ),
             needs,
             typed: String::new(),
             scroll: 0,
@@ -819,7 +918,7 @@ impl Screen {
         if plans.is_empty() {
             return Err(match (action, kept.is_empty()) {
                 (Action::Kill, false) => format!(
-                    "Every marked session is protected (an agent, someone attached, or yours); kill {} one at a time",
+                    "Protected (an agent, someone attached, or yours): kill {} one at a time",
                     if kept.len() == 1 { "it" } else { "them" }
                 ),
                 (Action::Detach, _) => "Nobody is attached to the marked sessions".into(),
@@ -981,7 +1080,17 @@ pub fn pane_state_word(p: &Pane) -> &'static str {
 }
 
 fn pane_item(p: &Pane, depth: u16) -> Item {
-    let mut text = format!("pane {}  {}", p.index, pane_text(p));
+    let (tags, warn) = pane_tags(p);
+    Item {
+        depth,
+        text: format!("pane {}  {}{tags}", p.index, pane_text(p)),
+        warn,
+    }
+}
+
+/// What makes a pane worth a second look, and whether it is.
+fn pane_tags(p: &Pane) -> (String, bool) {
+    let mut text = String::new();
     let mut warn = false;
     if p.has_agent() {
         let app = p
@@ -1003,7 +1112,7 @@ fn pane_item(p: &Pane, depth: u16) -> Item {
         text.push_str("  · recording");
         warn = true;
     }
-    Item { depth, text, warn }
+    (text, warn)
 }
 
 fn items(action: Action, scope: &Scope, sessions: &[&Session], here: &Here) -> Vec<Item> {
@@ -1016,6 +1125,19 @@ fn items(action: Action, scope: &Scope, sessions: &[&Session], here: &Here) -> V
         let attached = s.clients.len();
         if attached > 0 {
             head.push_str(&format!("  · {attached} attached"));
+        }
+        // One window holding one pane reads as one line: what runs in it.
+        if let ([w], Action::Stop | Action::Kill, Scope::Sessions(_) | Scope::Daemon) =
+            (s.windows.as_slice(), action, scope)
+            && let [p] = w.panes.as_slice()
+        {
+            let (tags, warn) = pane_tags(p);
+            out.push(Item {
+                depth: 0,
+                text: format!("{head}  ·  {}{tags}", pane_text(p)),
+                warn: warn || attached > 0 || here.is(s),
+            });
+            continue;
         }
         out.push(Item {
             depth: 0,
@@ -1188,7 +1310,7 @@ pub fn parse_duration(s: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::overview::{Agent, Client, Overview};
 
@@ -1270,13 +1392,13 @@ mod tests {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
 
-    fn select(screen: &mut Screen, id: NodeId) {
+    pub(crate) fn select(screen: &mut Screen, id: NodeId) {
         screen.all.selected = Some(id);
         screen.all.moved = true;
         screen.all_reselect();
     }
 
-    fn all(daemons: Vec<Daemon>) -> Screen {
+    pub(crate) fn all(daemons: Vec<Daemon>) -> Screen {
         let mut screen = Screen::new(daemons);
         screen.view = View::All;
         screen
@@ -1316,6 +1438,12 @@ mod tests {
             "{:?}",
             d.items
         );
+        assert!(
+            d.consequence
+                .ends_with("An agent runs in it, so type its name."),
+            "{}",
+            d.consequence
+        );
         // `y` is text here, never a confirmation.
         assert_eq!(screen.all_key(press(KeyCode::Char('y')), 10), Effect::None);
         assert_eq!(screen.all_key(press(KeyCode::Enter), 10), Effect::None);
@@ -1337,7 +1465,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_session_kills_on_y_and_enter_alone_never_does() {
+    fn a_plain_session_kills_on_y_and_a_bare_enter_cancels() {
         let mut screen = all(vec![daemon(
             "i",
             vec![session("s", vec![pane("p", false, 0)], 0)],
@@ -1349,6 +1477,8 @@ mod tests {
             None
         );
         assert_eq!(screen.all_key(press(KeyCode::Enter), 10), Effect::None);
+        assert!(screen.all.dialog.is_none(), "Enter is No");
+        open(&mut screen, 'K');
         assert!(matches!(
             screen.all_key(press(KeyCode::Char('y')), 10),
             Effect::Act(_)
@@ -1452,6 +1582,30 @@ mod tests {
     }
 
     #[test]
+    fn a_long_bulk_list_reads_one_line_a_session_and_takes_no_typing_unread() {
+        let ids: Vec<String> = (0..12).map(|i| format!("s{i}")).collect();
+        let mut screen = all(vec![daemon(
+            "i",
+            ids.iter()
+                .map(|s| session(s, vec![pane(&format!("p{s}"), false, 0)], 0))
+                .collect(),
+        )]);
+        for s in &ids {
+            screen.all.marks.insert(("i".into(), s.clone()));
+        }
+        open(&mut screen, 'K');
+        let d = screen.all.dialog.as_mut().expect("a dialog");
+        // A daemon line, then each session with what runs in it.
+        assert_eq!(d.items.len(), 1 + ids.len(), "{:?}", d.items);
+        assert_eq!(d.items[1].text, "session name-s0  ·  bash -l");
+        d.room = 4;
+        type_in(&mut screen, "kill 12");
+        let d = screen.all.dialog.as_ref().expect("still open");
+        assert_eq!(d.typed, "", "typed before the list was read");
+        assert!(screen.flash().is_some_and(|f| f.contains("more below")));
+    }
+
+    #[test]
     fn leaving_the_view_drops_the_marks() {
         let mut screen = all(vec![daemon(
             "i",
@@ -1489,7 +1643,7 @@ mod tests {
     fn killing_the_last_pane_kills_its_session_and_says_so() {
         let mut screen = all(vec![daemon(
             "i",
-            vec![session("s", vec![pane("p", false, 0)], 0)],
+            vec![session("s", vec![pane("p", false, 0)], 1)],
         )]);
         screen.all.toggled.insert("s".into());
         select(
@@ -1500,6 +1654,15 @@ mod tests {
         let d = screen.all.dialog.as_ref().expect("a dialog");
         assert_eq!(d.plans[0].scope, Scope::Sessions(vec![("s".into(), 1)]));
         assert!(d.title.starts_with("Kill session name-s"), "{}", d.title);
+        assert!(
+            d.consequence.starts_with("It is the session's only pane"),
+            "{}",
+            d.consequence
+        );
+        screen.all.dialog = None;
+        open(&mut screen, 'D');
+        let d = screen.all.dialog.as_ref().expect("a detach dialog");
+        assert!(!d.consequence.contains("ends"), "{}", d.consequence);
     }
 
     #[test]
@@ -1571,6 +1734,118 @@ mod tests {
         assert!(d.here);
         let order: Vec<&str> = d.plans.iter().map(|p| p.instance.as_str()).collect();
         assert_eq!(order, ["b", "a"]);
+    }
+
+    #[test]
+    fn a_filter_lands_on_its_first_match_and_clearing_it_keeps_your_place() {
+        let mut screen = all(vec![daemon(
+            "i",
+            ["a", "b", "c"]
+                .iter()
+                .map(|s| session(s, vec![pane(&format!("p{s}"), false, 0)], 0))
+                .collect(),
+        )]);
+        select(&mut screen, NodeId::Daemon("i".into()));
+        screen.all_key(press(KeyCode::Char('/')), 10);
+        type_in(&mut screen, "name-b");
+        let b = NodeId::Session("i".into(), "b".into());
+        assert_eq!(screen.all.selected, Some(b.clone()));
+        // Down onto its window, shown because the filter opens everything.
+        screen.all_key(press(KeyCode::Enter), 10);
+        screen.all_key(press(KeyCode::Down), 10);
+        assert!(matches!(screen.all.selected, Some(NodeId::Window(..))));
+        screen.all_key(press(KeyCode::Esc), 10);
+        assert_eq!(
+            screen.all.selected,
+            Some(b),
+            "folded away: its session holds it"
+        );
+    }
+
+    #[test]
+    fn after_a_kill_the_cursor_takes_the_next_row_not_the_daemon() {
+        let sessions = |ids: &[&str]| -> Vec<Session> {
+            ids.iter()
+                .map(|s| session(s, vec![pane(&format!("p{s}"), false, 0)], 0))
+                .collect()
+        };
+        let mut screen = all(vec![daemon("i", sessions(&["a", "b", "c"]))]);
+        select(&mut screen, NodeId::Session("i".into(), "b".into()));
+        let after = daemon("i", sessions(&["a", "c"]));
+        screen.overview("i", Ok(after.overview.expect("an overview")));
+        assert_eq!(
+            screen.all.selected,
+            Some(NodeId::Session("i".into(), "c".into()))
+        );
+    }
+
+    #[test]
+    fn a_stop_from_here_keeps_its_own_message_and_another_daemon_leaving_is_news() {
+        let mut ours = daemon("i", vec![session("s", vec![pane("p", false, 0)], 0)]);
+        ours.rows = vec![crate::attention_screen::screen::tests::row(
+            "r",
+            crate::attention_screen::words::Group::Need,
+            0,
+            "w",
+        )];
+        let other = daemon("j", vec![session("t", vec![pane("q", false, 0)], 0)]);
+        let mut screen = all(vec![ours, other.clone()]);
+        select(&mut screen, NodeId::Daemon("i".into()));
+        open(&mut screen, 'S');
+        type_in(&mut screen, "d-i");
+        assert!(matches!(
+            screen.all_key(press(KeyCode::Enter), 10),
+            Effect::Act(_)
+        ));
+        screen.registry(vec![other.clone()]);
+        assert!(
+            screen
+                .flash()
+                .is_some_and(|f| f.starts_with("Stop daemon d-i")),
+            "{:?}",
+            screen.flash()
+        );
+        screen.registry(vec![other.clone()]);
+        screen.say("d-j is not answering (refused); nothing was done".into());
+        screen.registry(vec![]);
+        assert_eq!(
+            screen.flash(),
+            Some("d-j is not answering (refused); nothing was done"),
+            "what an action did not do outranks that the daemon left"
+        );
+        screen.registry(vec![other]);
+        screen.say("Marks cleared".into());
+        screen.registry(vec![]);
+        assert_eq!(screen.flash(), Some("d-j has stopped"));
+    }
+
+    #[test]
+    fn a_message_answers_only_the_key_before_it() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 0)],
+        )]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        open(&mut screen, 'D');
+        assert!(screen.flash().is_some_and(|m| m.contains("Nobody")));
+        screen.all_key(press(KeyCode::Down), 10);
+        assert_eq!(screen.flash(), None);
+    }
+
+    #[test]
+    fn esc_goes_back_to_the_view_you_came_from_then_closes() {
+        let mut screen = Screen::new(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 0)],
+        )]);
+        screen.key(press(KeyCode::Char('a')), 10, false);
+        assert_eq!(screen.view, View::All);
+        assert_eq!(screen.all_key(press(KeyCode::Esc), 10), Effect::None);
+        assert_eq!(screen.view, View::Need);
+        assert_eq!(screen.key(press(KeyCode::Esc), 10, false), Effect::Close);
+        // Opened on everything (`--all`), Esc closes it.
+        let mut screen = all(vec![]);
+        assert_eq!(screen.all_key(press(KeyCode::Esc), 10), Effect::Close);
     }
 
     #[test]

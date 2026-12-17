@@ -86,6 +86,20 @@ impl Canvas {
         }
     }
 
+    /// Mutes rows `y0..y1` to one plain colour: what sits behind a dialog.
+    pub(super) fn dim(&mut self, y0: u16, y1: u16, fg: Paint) {
+        for y in y0..y1.min(self.h) {
+            for x in 0..self.w {
+                if let Some(c) = self.at(x, y) {
+                    c.style = Style {
+                        fg: Some(fg),
+                        ..Style::default()
+                    };
+                }
+            }
+        }
+    }
+
     /// Writes `text` from `x` up to (not including) column `end`; returns
     /// the column after it. A wide character that does not fit is left out.
     /// Keeps a cell's background when `style` has none.

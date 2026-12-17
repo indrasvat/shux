@@ -51,7 +51,7 @@ the obvious alternative and already means "next group" there.
     ▸ tests  ✕ make test failed  1 pane · quiet 4m      0.0%    7M │ quiet       24s
     ▸ agent  ◆ Trust this folder  2 panes · quiet 24s   0.0%  184M │ attached    nobody
   ▸ batch  not answering                                           │
-  ▸ billing  too old for this view: run shux daemon upgrade …      │ WINDOWS AND PANES
+  ▸ billing  too old: run shux daemon upgrade --when-idle          │ WINDOWS AND PANES
   ▾ hub  live · v0.74.0 · up 5m · 2 sessions            0.4%   75M │ 1 claude
     ▾ main  you are here  1 attached  ● running bash -lc …   40M   │   ◆ claude  Trust this folder
 ```
@@ -71,7 +71,7 @@ terminals get the tree alone) shows the selection:
 
 | Level | Shows |
 |---|---|
-| Daemon | label, then `live · v… · up … · N sessions`, `not answering`, `refused: why`, or `too old for this view: run shux daemon upgrade --when-idle`; summed CPU and memory |
+| Daemon | label, then `live · v… · up … · N sessions`, `not answering`, `refused: why`, or `too old: run shux daemon upgrade --when-idle`; summed CPU and memory |
 | Session | mark box while marking, name, `you are here`, `N attached`, `⇡ shared (N watching)`, its most pressing pane state, panes (and windows when more than one), `quiet …` |
 | Window | number, name, panes; folded: what its busiest pane runs |
 | Pane | number, state glyph, what it runs, one line of state, `⏺ rec` while recorded; CPU, memory |
@@ -170,14 +170,14 @@ On confirmation, before anything is done, **every** daemon in the action is read
 it must be the same instance, and the panes that would end (each with its version,
 foreground job, agent presence and exit) and the clients that would be let go must be
 exactly those listed. Any difference and nothing at all is done: "api changed since
-you confirmed; nothing was done. Look again and retry". Each kill then carries the
+you confirmed; nothing was done, look again". Each kill then carries the
 version it was confirmed at (`expected_version`), so the daemon itself refuses one that
 changed in between. A call that times out reports that it may still have happened.
 
 ### Results
 
 The footer says what happened: "Killed session scratch (2 panes)", "Detached 1 client
-on hub", "Stopped api: its 3 sessions come back on the next shux command that reaches
+on hub", "Stopped api; its 3 sessions come back when a shux command next reaches
 it", or why not. A bulk action stops at its first failure and says what was done before
 it.
 
