@@ -1,3 +1,10 @@
+## [0.73.3](https://github.com/indrasvat/shux/compare/v0.73.2...v0.73.3) (2026-12-17)
+
+
+### Bug Fixes
+
+* **attention:** name sessions, report frozen daemons, fit 40 columns, honour --socket ([#367](https://github.com/indrasvat/shux/issues/367)) ([e00d4bc](https://github.com/indrasvat/shux/commit/e00d4bc0023137f22a4313c05c145aee289dc383))
+
 ## [0.73.2](https://github.com/indrasvat/shux/compare/v0.73.1...v0.73.2) (2026-12-17)
 
 
