@@ -48,7 +48,7 @@ impl TerminalContext {
             format
         };
 
-        let width = crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80);
+        let width = shux_ui::terminal::size().map(|(w, _)| w).unwrap_or(80);
 
         Self {
             is_tty,

@@ -141,13 +141,25 @@ struct Client {
     stop: Option<OwnedFd>,
     drain: Option<std::thread::JoinHandle<()>>,
     process: KillOnDrop,
+    /// A controlling terminal other than the one drawn on; dropped after the
+    /// client is killed.
+    _controlling: Option<nix::pty::OpenptyResult>,
 }
 
 impl Client {
     fn attach(h: &Harness) -> Self {
         let mut command = Command::new(&h.bin);
         command.args(["session", "attach", "paste"]);
-        Self::run(h, command)
+        Self::run(h, command, None)
+    }
+
+    /// Attaches in a session whose controlling terminal is another one, of
+    /// `size`, while drawing on its own: as `git push` under lefthook leaves
+    /// `make test`, inside a 0x0 terminal of lefthook's.
+    fn attach_controlled_by(h: &Harness, size: nix::pty::Winsize) -> Self {
+        let mut command = Command::new(&h.bin);
+        command.args(["session", "attach", "paste"]);
+        Self::run(h, command, Some(size))
     }
 
     /// Attaches with the terminal as the client's controlling terminal and
@@ -170,12 +182,36 @@ impl Client {
             &format!(r#"trap '' HUP; exec "$0" session create paste --ensure 0<&{fd} {fd}<&-"#),
         ]);
         command.arg(&h.bin);
-        let client = Self::run(h, command);
+        let client = Self::run(h, command, None);
         drop(read);
         client
     }
 
-    fn run(h: &Harness, mut command: Command) -> Self {
+    fn run(h: &Harness, mut command: Command, ctty: Option<nix::pty::Winsize>) -> Self {
+        // Held for the client's life: closing its master would hang it up.
+        let controlling = ctty.map(|size| {
+            let pty = nix::pty::openpty(Some(&size), None).expect("openpty");
+            for fd in [&pty.master, &pty.slave] {
+                nix::fcntl::fcntl(fd, nix::fcntl::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC))
+                    .expect("set FD_CLOEXEC");
+            }
+            pty
+        });
+        if let Some(pty) = &controlling {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let fd = pty.slave.as_raw_fd();
+            // SAFETY: setsid and ioctl only, both async-signal-safe, between
+            // fork and exec; `controlling` outlives the spawn.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setsid() == -1 || libc::ioctl(fd, libc::TIOCSCTTY as _, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let size = nix::pty::Winsize {
             ws_row: 30,
             ws_col: 100,
@@ -259,6 +295,7 @@ impl Client {
             stop: Some(stop),
             drain: Some(drain),
             process,
+            _controlling: controlling,
         };
 
         // The client draws its first frame only once raw mode is on and the
@@ -565,6 +602,27 @@ fn a_client_whose_terminal_hung_up_exits() {
     assert!(
         client.hang_up(),
         "the client still runs {BUDGET:?} after its terminal hung up"
+    );
+}
+
+/// A client sizes itself by the terminal it draws on. Measured through its
+/// controlling terminal instead, a 0x0 one there left it drawing nothing (#354).
+#[test]
+fn a_client_sizes_itself_by_the_terminal_it_draws_on() {
+    let h = Harness::new();
+    pane_session(&h, "while :; do sleep 3600; done");
+    let zero = nix::pty::Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let client = Client::attach_controlled_by(&h, zero);
+    let bar = find_cell(&client.screen(), "paste").map(|(row, _)| row);
+    assert_eq!(
+        bar,
+        Some(29),
+        "the status bar, naming the session, is not on the 30-row terminal's last row"
     );
 }
 
