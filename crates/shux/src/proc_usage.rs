@@ -44,37 +44,40 @@ impl Sampler {
                 pids.sort_unstable();
                 pids.dedup();
                 let mut load = Load::default();
-                // A process unseen before counts all its CPU time only if it
-                // started since the last read (a job brought to the front
-                // did not); otherwise this read is its baseline.
-                let (mut used, mut since) = (0u64, None);
+                // Each process's share of a core over its own time in the
+                // window, summed. One unseen before counts all its CPU time,
+                // over the part of the window it lived, only if it started
+                // since the last read (a job brought to the front did not);
+                // otherwise this read is its baseline.
+                let mut pct: Option<f64> = None;
                 for pid in pids {
                     let Some(u) = usage(pid) else { continue };
                     let start = crate::procinfo::info(pid as u32).map(|i| i.start);
                     let key = (pid, start.unwrap_or(0));
                     seen.insert(key);
                     load.rss_bytes += u.rss;
-                    let from = match (self.last.get(&key), prev) {
-                        (Some(&(ns, at)), _) => Some((ns, at)),
-                        (None, Some((at, Some(clock)))) if start.is_some_and(|s| s >= clock) => {
-                            Some((0, at))
+                    let from = match (self.last.get(&key), prev, start, clock) {
+                        (Some(&(ns, at)), ..) => Some((ns, now.duration_since(at))),
+                        (None, Some((at, Some(was))), Some(s), Some(is))
+                            if s >= was && is > was =>
+                        {
+                            let lived = is.saturating_sub(s) as f64 / (is - was) as f64;
+                            Some((0, now.duration_since(at).mul_f64(lived.min(1.0))))
                         }
-                        (None, _) => None,
+                        _ => None,
                     };
-                    if let Some((ns, at)) = from {
-                        used += u.cpu_ns.saturating_sub(ns);
-                        since = Some(since.map_or(at, |s: Instant| s.min(at)));
+                    if let Some((ns, wall)) = from {
+                        let wall = wall.as_nanos() as f64;
+                        let share = if wall > 0.0 {
+                            u.cpu_ns.saturating_sub(ns) as f64 * 100.0 / wall
+                        } else {
+                            0.0
+                        };
+                        pct = Some(pct.unwrap_or(0.0) + share);
                     }
                     self.last.insert(key, (u.cpu_ns, now));
                 }
-                load.cpu_pct = since.map(|at| {
-                    let wall = now.duration_since(at).as_nanos() as f64;
-                    if wall > 0.0 {
-                        used as f64 * 100.0 / wall
-                    } else {
-                        0.0
-                    }
-                });
+                load.cpu_pct = pct;
                 load
             })
             .collect();
@@ -350,5 +353,38 @@ mod tests {
         let _joined = spawn(&["sleep", "600"], group[0]);
         let load = s.sample(std::slice::from_ref(&group))[0];
         assert!(load.cpu_pct.is_some(), "{load:?}");
+    }
+
+    /// A process that started long after the previous read reads its own
+    /// rate, over the time it has lived, not over the whole window.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn a_process_started_in_the_window_reads_over_its_own_life() {
+        #[cfg(target_os = "macos")]
+        let per_sec: u64 = 1_000_000;
+        #[cfg(target_os = "linux")]
+        // SAFETY: sysconf has no preconditions.
+        let per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        let clock = crate::procinfo::start_clock().expect("a start clock");
+        let window = std::time::Duration::from_secs(100);
+        let mut s = Sampler {
+            prev: Some((
+                Instant::now()
+                    .checked_sub(window)
+                    .expect("an instant 100s ago"),
+                Some(clock - 100 * per_sec),
+            )),
+            ..Sampler::default()
+        };
+        let busy = spawn(&["sh", "-c", "while :; do :; done"], 0);
+        let pid = busy.0.id() as i32;
+        shux_testkit::wait_for("the child to use 300ms of CPU", || {
+            usage(pid)
+                .is_some_and(|u| u.cpu_ns >= 300_000_000)
+                .then_some(())
+        });
+        let load = s.sample(&[vec![pid]])[0];
+        // Over the whole window it would read well under 1%.
+        assert!(load.cpu_pct.is_some_and(|p| p > 5.0), "{load:?}");
     }
 }
