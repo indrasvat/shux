@@ -390,7 +390,15 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
     };
     if narrow && screen.preview_open {
         if let Some(i) = selected {
-            preview(&mut cv, &entries[i], view, 1, w - 1, top, bottom);
+            preview(
+                &mut cv,
+                &entries[i],
+                view,
+                1,
+                w - 1,
+                top..bottom,
+                !screen.is_going(),
+            );
         }
         footer(&mut cv, screen, t, narrow, true);
         return (cv, hits, screen.scroll);
@@ -440,17 +448,15 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
         .collect();
     let hidden_above = shown.first().copied().unwrap_or(entries.len());
     let hidden_below = shown.last().map_or(0, |&l| entries.len() - 1 - l);
-    let widest = entries
-        .iter()
-        .map(|e| plain_width(&words::location(&e.daemon.label, e.row)))
-        .max()
-        .unwrap_or(0);
-    let loc_w: u16 = if narrow {
-        widest.min((w / 4).max(14))
-    } else {
-        widest.min(24)
-    };
     let age_w = 4u16;
+    let widest = |width: &dyn Fn(&Entry<'_>) -> u16| entries.iter().map(width).max().unwrap_or(0);
+    let loc_need = widest(&|e| plain_width(&words::location(&e.daemon.label, e.row)));
+    let title_need = widest(&|e| plain_width(&words::lines(e.row).0));
+    // Title and location share what the glyph, gaps and age leave: the
+    // location takes what it needs, cut only when the titles need the rest,
+    // and never below half.
+    let room = list_w.saturating_sub(8 + age_w);
+    let loc_w = loc_need.min(room.saturating_sub(title_need).max(room / 2));
     for (n, line) in lines.iter().enumerate().skip(off).take(height) {
         let y = top + (n - off) as u16;
         if n == off && above == 1 {
@@ -501,7 +507,15 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
             cv.put(list_w, y, "│", Style::fg(t.border_unfocused), w);
         }
         if let Some(i) = selected {
-            preview(&mut cv, &entries[i], view, list_w + 2, w - 1, top, bottom);
+            preview(
+                &mut cv,
+                &entries[i],
+                view,
+                list_w + 2,
+                w - 1,
+                top..bottom,
+                !screen.is_going(),
+            );
         }
     }
     footer(&mut cv, screen, t, narrow, false);
@@ -763,9 +777,10 @@ fn preview(
     view: &View<'_>,
     x0: u16,
     x1: u16,
-    top: u16,
-    bottom: u16,
+    rows: std::ops::Range<u16>,
+    buttons: bool,
 ) {
+    let (top, bottom) = (rows.start, rows.end);
     let t = view.theme;
     let w = x1.saturating_sub(x0);
     let row = e.row;
@@ -862,6 +877,9 @@ fn preview(
                 );
             }
         }
+    }
+    if !buttons {
+        return;
     }
     let x = cv.put(x0, button_y, "↵", Style::fg(t.status_accent).bold(), x1);
     let x = cv.put(
@@ -1026,13 +1044,20 @@ mod tests {
     fn a_jump_keeps_its_way_back_in_view_at_forty_columns() {
         let mut r = row("r", Group::Need, 1, "agent");
         r.session = "api".into();
-        let mut s = Screen::new(vec![daemon("i1", "api", vec![r.clone()])]);
+        let mut s = Screen::new(vec![daemon("i1", "api", Vec::new())]);
+        s.listing("i1", vec![r.clone()], Default::default());
         s.going(crate::attention_screen::words::going("api", &r));
         let (lines, _, _) = frame(&s, MIN.0, 24);
         let foot = lines.last().expect("a footer");
         assert!(foot.contains("Esc stays here"), "{foot}");
         // q gives up the jump; it closes nothing while one is under way.
         assert!(!foot.contains("close"), "{foot}");
+        // Nor does the preview offer keys that do something else now.
+        let (lines, _, _) = frame(&s, 120, 34);
+        assert!(
+            !lines.iter().any(|l| l.contains("go to this pane")),
+            "{lines:#?}"
+        );
         s.say("Stayed here".into());
         let (lines, _, _) = frame(&s, MIN.0, 24);
         assert!(lines.last().expect("a footer").contains("q close"));
@@ -1046,6 +1071,25 @@ mod tests {
         s.listing("i1", vec![r], Default::default());
         let (lines, _, _) = frame(&s, 120, 34);
         assert!(lines.iter().any(|l| l.contains("· pane 2")), "{lines:#?}");
+    }
+
+    #[test]
+    fn two_panes_of_one_window_read_apart_with_room_to_spare() {
+        let panes: Vec<Row> = (1..=2)
+            .map(|i| {
+                let mut r = row(&format!("p{i}"), Group::Need, i as u64, "agent");
+                r.session = "frontend-app".into();
+                (r.panes_in_window, r.pane_index) = (2, i);
+                r
+            })
+            .collect();
+        let s = Screen::new(vec![daemon("i1", "hub", panes)]);
+        for (w, h) in [(120, 34), (200, 50), (80, 24)] {
+            let (lines, _, _) = frame(&s, w, h);
+            for p in ["hub › frontend-app:agent.1", "hub › frontend-app:agent.2"] {
+                assert!(lines.iter().any(|l| l.contains(p)), "{w}: {p}\n{lines:#?}");
+            }
+        }
     }
 
     #[test]
