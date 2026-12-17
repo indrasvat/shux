@@ -7,7 +7,7 @@ use shux_rpc::{Policy, RpcError, Sensitivity};
 use tokio::sync::Mutex;
 
 use crate::overview::{
-    Agent, Client, Exited, LastCommand, Link, Overview, Pane, Session, Shares, Window,
+    Agent, Client, Exited, LastCommand, Link, Overview, Pane, Session, Shares, Window, is_shell,
 };
 use crate::pane_io::PaneIoState;
 use crate::proc_usage::Sampler;
@@ -16,6 +16,8 @@ use crate::proc_usage::Sampler;
 /// at afterwards.
 struct Held {
     leader: Option<i32>,
+    /// The terminal said which group holds it.
+    asked: bool,
     foreground: Option<i32>,
 }
 
@@ -125,6 +127,7 @@ async fn read(
                                     .pty_pids
                                     .get(pid)
                                     .and_then(|&l| i32::try_from(l).ok()),
+                                asked: front.is_some(),
                                 foreground: front.filter(|f| !f.leader).map(|f| f.group),
                             });
                             let exited = p.exit_status.is_some() || p.exit_signal.is_some();
@@ -145,6 +148,7 @@ async fn read(
                                 rows: vt.map_or(0, |v| v.grid().rows() as u16),
                                 program: p.command.join(" "),
                                 foreground: None,
+                                foreground_job: None,
                                 cwd: p.cwd.display().to_string(),
                                 running: !exited && vt.is_some_and(|v| v.command_running()),
                                 quiet_ms: vt.map_or(0, |v| {
@@ -244,13 +248,155 @@ fn finish(overview: &mut Overview, held: &[Held], sampler: &std::sync::Mutex<Sam
     for ((pane, h), load) in panes.zip(held).zip(loads) {
         pane.cpu_pct = load.cpu_pct.map(|p| (p * 10.0).round() / 10.0);
         pane.rss_bytes = load.rss_bytes;
+        if pane.exited.is_some() {
+            continue;
+        }
+        // An `exec` replaces the shell: what the pane runs is what it runs now.
+        let program = h.leader.and_then(command_line);
+        if let Some(now) = &program
+            && !(is_shell(now) && is_shell(&pane.program))
+        {
+            pane.program.clone_from(now);
+        }
         if let Some(group) = h.foreground {
-            pane.foreground = crate::procinfo::argv(group as u32).map(|argv| {
-                argv.iter()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join(" ")
+            pane.foreground = command_line(group).or_else(|| {
+                let mut members = crate::proc_usage::members(group);
+                members.sort_unstable();
+                members.into_iter().find_map(command_line)
             });
         }
+        pane.foreground_job = match (h.asked, h.foreground, &program) {
+            (true, Some(_), _) => Some(true),
+            (true, None, Some(_)) => Some(false),
+            _ => None,
+        };
+    }
+}
+
+/// `pid`'s command line, when it can be read.
+fn command_line(pid: i32) -> Option<String> {
+    let argv = crate::procinfo::argv(u32::try_from(pid).ok()?)?;
+    Some(
+        argv.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    /// A child killed and reaped however the test ends.
+    struct Child(std::process::Child);
+
+    impl Child {
+        /// `argv` in process group `group` (0: its own), its stdin a pipe
+        /// held open, so a shell waits on it.
+        fn spawn(argv: &[&str], group: i32) -> Self {
+            let child = std::process::Command::new(argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(group)
+                .spawn()
+                .expect("spawn a child");
+            Self(child)
+        }
+
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn finished(program: &str, held: Held) -> Pane {
+        let pane = serde_json::json!({ "id": "p", "version": 1,
+            "index": 1, "active": true, "cols": 80, "rows": 24,
+            "program": program, "foreground": null, "cwd": "/",
+            "running": false, "quiet_ms": 0, "last_command": null,
+            "exited": null, "agent": null, "resumes": null,
+            "recording": false, "cpu_pct": null, "rss_bytes": 0 });
+        let window = serde_json::json!({ "id": "w", "version": 1, "index": 1,
+            "name": "w", "active": true, "panes": [pane] });
+        let mut ov: Overview = serde_json::from_value(serde_json::json!({
+            "instance": "i", "label": "l", "version": "0", "pid": 1,
+            "started_at_ms": 0, "now_ms": 0, "restores": false,
+            "shares": { "tunnel": "off", "links": [] },
+            "sessions": [{ "id": "s", "version": 1, "name": "s", "created_at_ms": 0,
+                "clients": [], "windows": [window] }]
+        }))
+        .expect("an overview");
+        finish(&mut ov, &[held], &std::sync::Mutex::default());
+        ov.sessions.remove(0).windows.remove(0).panes.remove(0)
+    }
+
+    #[test]
+    fn a_shell_that_execd_a_program_runs_it() {
+        let now = Child::spawn(&["sleep", "600"], 0);
+        let pane = finished(
+            "bash --norc -i",
+            Held {
+                leader: Some(now.pid()),
+                asked: true,
+                foreground: None,
+            },
+        );
+        assert!(pane.runs_command(), "{pane:?}");
+        assert_eq!(pane.program, "sleep 600");
+    }
+
+    /// A pipeline whose first process has exited still holds the terminal.
+    #[test]
+    fn a_job_whose_leader_has_gone_still_runs() {
+        let shell = Child::spawn(&["sh"], 0);
+        let lead = Child::spawn(&["sleep", "601"], 0);
+        let group = lead.pid();
+        let _member = Child::spawn(&["sleep", "602"], group);
+        drop(lead);
+        let pane = finished(
+            "",
+            Held {
+                leader: Some(shell.pid()),
+                asked: true,
+                foreground: Some(group),
+            },
+        );
+        assert!(pane.runs_command(), "{pane:?}");
+        assert_eq!(pane.foreground.as_deref(), Some("sleep 602"));
+        assert_eq!(pane.foreground_job, Some(true));
+    }
+
+    /// A terminal that cannot be asked leaves the pane unknown, never idle.
+    #[test]
+    fn a_terminal_that_cannot_be_asked_is_unknown() {
+        let shell = Child::spawn(&["sh"], 0);
+        let pane = finished(
+            "",
+            Held {
+                leader: Some(shell.pid()),
+                asked: false,
+                foreground: None,
+            },
+        );
+        assert_eq!(pane.foreground_job, None);
+        let pane = finished(
+            "",
+            Held {
+                leader: Some(shell.pid()),
+                asked: true,
+                foreground: None,
+            },
+        );
+        assert_eq!(pane.foreground_job, Some(false), "{pane:?}");
     }
 }

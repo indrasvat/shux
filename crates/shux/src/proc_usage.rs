@@ -11,8 +11,8 @@ struct Usage {
     rss: u64,
 }
 
-/// What a set of processes uses: `cpu_pct` is `None` until each has been
-/// read once before.
+/// What a set of processes uses: `cpu_pct` is `None` until one of them has
+/// been read before, or started since the previous read.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Load {
     pub cpu_pct: Option<f64>,
@@ -24,6 +24,8 @@ pub(crate) struct Load {
 pub(crate) struct Sampler {
     /// By pid and start time, so a reused pid starts afresh.
     last: HashMap<(i32, u64), (u64, Instant)>,
+    /// When the previous read was, and the process start clock then.
+    prev: Option<(Instant, Option<u64>)>,
 }
 
 impl Sampler {
@@ -32,6 +34,8 @@ impl Sampler {
     pub(crate) fn sample(&mut self, groups: &[Vec<i32>]) -> Vec<Load> {
         let members = Members::read();
         let now = Instant::now();
+        let clock = crate::procinfo::start_clock();
+        let prev = self.prev.replace((now, clock));
         let mut seen = HashSet::new();
         let loads = groups
             .iter()
@@ -40,24 +44,26 @@ impl Sampler {
                 pids.sort_unstable();
                 pids.dedup();
                 let mut load = Load::default();
-                // A process new since the last read started within it, so
-                // all its CPU time counts; with no process read before,
-                // there is no window to measure over.
+                // A process unseen before counts all its CPU time only if it
+                // started since the last read (a job brought to the front
+                // did not); otherwise this read is its baseline.
                 let (mut used, mut since) = (0u64, None);
                 for pid in pids {
                     let Some(u) = usage(pid) else { continue };
-                    let key = (
-                        pid,
-                        crate::procinfo::info(pid as u32).map_or(0, |i| i.start),
-                    );
+                    let start = crate::procinfo::info(pid as u32).map(|i| i.start);
+                    let key = (pid, start.unwrap_or(0));
                     seen.insert(key);
                     load.rss_bytes += u.rss;
-                    match self.last.get(&key) {
-                        Some(&(ns, at)) => {
-                            used += u.cpu_ns.saturating_sub(ns);
-                            since = Some(since.map_or(at, |s: Instant| s.min(at)));
+                    let from = match (self.last.get(&key), prev) {
+                        (Some(&(ns, at)), _) => Some((ns, at)),
+                        (None, Some((at, Some(clock)))) if start.is_some_and(|s| s >= clock) => {
+                            Some((0, at))
                         }
-                        None => used += u.cpu_ns,
+                        (None, _) => None,
+                    };
+                    if let Some((ns, at)) = from {
+                        used += u.cpu_ns.saturating_sub(ns);
+                        since = Some(since.map_or(at, |s: Instant| s.min(at)));
                     }
                     self.last.insert(key, (u.cpu_ns, now));
                 }
@@ -124,6 +130,11 @@ impl Members {
     fn of(&self, _group: i32) -> Vec<i32> {
         Vec::new()
     }
+}
+
+/// The live members of process group `group`.
+pub(crate) fn members(group: i32) -> Vec<i32> {
+    Members::read().of(group)
 }
 
 #[cfg(target_os = "macos")]
@@ -307,6 +318,26 @@ mod tests {
         let gone = s.sample(std::slice::from_ref(&group));
         assert_eq!(gone[0].rss_bytes, 0);
         assert!(s.last.is_empty());
+    }
+
+    /// `fg` brings a job that ran elsewhere into a pane's groups: what it used
+    /// before then is not this window's.
+    #[test]
+    fn a_job_brought_to_the_front_counts_only_from_then() {
+        let lead = spawn(&["sleep", "600"], 0);
+        let job = spawn(&["sh", "-c", "while :; do :; done"], 0);
+        let job_pid = job.0.id() as i32;
+        shux_testkit::wait_for("the job to use a second of CPU", || {
+            usage(job_pid)
+                .is_some_and(|u| u.cpu_ns >= 1_000_000_000)
+                .then_some(())
+        });
+        let shell = lead.0.id() as i32;
+        let mut s = Sampler::default();
+        s.sample(&[vec![shell]]);
+        let load = s.sample(&[vec![shell, job_pid]])[0];
+        // One busy thread cannot use more than one core.
+        assert!(load.cpu_pct.is_none_or(|p| p <= 100.0), "{load:?}");
     }
 
     /// A shell loop starts a new child every pass; the group keeps a reading.

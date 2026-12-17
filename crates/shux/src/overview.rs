@@ -74,8 +74,13 @@ pub struct Pane {
     pub rows: u16,
     /// The pane's own program, as started; empty for the default shell.
     pub program: String,
-    /// The foreground job's command line, when it is not the pane's shell.
+    /// The foreground job's command line, when it is not the pane's shell
+    /// and can be read.
     pub foreground: Option<String>,
+    /// A process group other than the pane's own program holds its terminal,
+    /// its command line read or not; `None` when that cannot be told.
+    #[serde(default)]
+    pub foreground_job: Option<bool>,
     pub cwd: String,
     /// A command the shell reported (OSC 133) has started and not ended.
     pub running: bool,
@@ -128,15 +133,21 @@ impl Pane {
     /// pane's own program when that is not an interactive shell.
     pub fn runs_command(&self) -> bool {
         self.exited.is_none()
-            && (self.running || self.foreground.is_some() || !is_shell(&self.program))
+            && (self.running
+                || self.foreground.is_some()
+                || self.foreground_job == Some(true)
+                || !is_shell(&self.program))
     }
 
     /// What must not change between a confirmation and its act.
     pub fn fingerprint(&self) -> String {
         format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{:?}|{}|{}|{}|{}",
             self.version,
             self.foreground.as_deref().unwrap_or(""),
+            self.foreground_job,
+            self.running,
+            self.recording,
             self.has_agent(),
             self.exited.is_some(),
         )
@@ -144,10 +155,20 @@ impl Pane {
 }
 
 /// An interactive shell: empty (the default shell), or a shell given only
-/// options, none of them `-c` and no script to run.
-fn is_shell(program: &str) -> bool {
+/// options known to start one; anything else may run a command.
+pub(crate) fn is_shell(program: &str) -> bool {
     const SHELLS: &[&str] = &["bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "nu"];
-    // Options whose value is the next word.
+    const FLAGS: &[&str] = &[
+        "--login",
+        "--interactive",
+        "--norc",
+        "--noprofile",
+        "--noediting",
+        "--no-rcs",
+        "--no-config",
+        "--private",
+    ];
+    // Options whose value is the next word, or follows `=`.
     const TAKES_VALUE: &[&str] = &["--rcfile", "--init-file", "-o", "+o", "-O", "+O"];
     let words: Vec<&str> = program.split_whitespace().collect();
     let Some((first, args)) = words.split_first() else {
@@ -158,16 +179,22 @@ fn is_shell(program: &str) -> bool {
         .next()
         .unwrap_or(first)
         .trim_start_matches('-');
-    SHELLS.contains(&name)
-        && args.iter().enumerate().all(|(i, w)| {
-            if w.starts_with("--") {
-                return true;
-            }
-            if w.starts_with('-') || w.starts_with('+') {
-                return !w.contains('c');
-            }
-            i > 0 && TAKES_VALUE.contains(&args[i - 1])
-        })
+    if !SHELLS.contains(&name) {
+        return false;
+    }
+    let mut args = args.iter();
+    while let Some(w) = args.next() {
+        let known = FLAGS.contains(w)
+            || (TAKES_VALUE.contains(w) && args.next().is_some())
+            || w.split_once('=')
+                .is_some_and(|(k, _)| k.starts_with("--") && TAKES_VALUE.contains(&k))
+            || w.strip_prefix('-')
+                .is_some_and(|s| !s.is_empty() && s.chars().all(|c| matches!(c, 'i' | 'l')));
+        if !known {
+            return false;
+        }
+    }
+    true
 }
 
 impl Overview {
@@ -188,5 +215,61 @@ impl Session {
     /// The least quiet pane's quiet time.
     pub fn quiet_ms(&self) -> u64 {
         self.panes().map(|p| p.quiet_ms).min().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_given_an_option_it_may_run_a_command_by_is_not_at_a_prompt() {
+        for program in [
+            "",
+            "-zsh",
+            "bash -l",
+            "/bin/zsh -l -i",
+            "bash --rcfile /tmp/rc -i",
+        ] {
+            assert!(is_shell(program), "{program}");
+        }
+        for program in [
+            "fish --command=make",
+            "fish --init-command=make",
+            "bash --wordexp",
+            "bash -x deploy.sh",
+            "zsh -c make",
+        ] {
+            assert!(!is_shell(program), "{program}");
+        }
+    }
+
+    #[test]
+    fn starting_a_recording_or_a_command_changes_the_fingerprint() {
+        let pane: Pane = serde_json::from_value(serde_json::json!({
+            "id": "p", "version": 1, "index": 1, "active": true, "cols": 80,
+            "rows": 24, "program": "", "foreground": null, "foreground_job": false,
+            "cwd": "/", "running": false, "quiet_ms": 0, "last_command": null,
+            "exited": null, "agent": null, "resumes": null, "recording": false,
+            "cpu_pct": null, "rss_bytes": 0
+        }))
+        .expect("a pane");
+        let before = pane.fingerprint();
+        for change in [
+            Pane {
+                recording: true,
+                ..pane.clone()
+            },
+            Pane {
+                running: true,
+                ..pane.clone()
+            },
+            Pane {
+                foreground_job: Some(true),
+                ..pane.clone()
+            },
+        ] {
+            assert_ne!(change.fingerprint(), before, "{change:?}");
+        }
     }
 }

@@ -886,21 +886,28 @@ daemon.overview {} → { "instance": "uuid", "label": "api", "version": "0.74.0"
     "windows": [{ "id": "uuid", "version": 3, "index": 1, "name": "agents", "active": true,
       "panes": [{ "id": "uuid", "version": 2, "index": 1, "active": true,
         "cols": 118, "rows": 30, "program": "bash -l", "foreground": "claude",
-        "cwd": "/Users/me/w/api", "running": false, "quiet_ms": 4021,
+        "foreground_job": true, "cwd": "/Users/me/w/api", "running": false, "quiet_ms": 4021,
         "last_command": { "text": "make test", "exit_code": 2 }, "exited": null,
         "agent": { "app": "claude-code", "state": "blocked" }, "resumes": "claude",
         "recording": false, "cpu_pct": 12.5, "rss_bytes": 429916160 }] }] }] }
 ```
 
 - `restores`: a stop brings the sessions back (`[restore] workspace` is on).
-- `program` is the pane's own command line (empty for the default shell);
-  `foreground` the foreground job's, when it is not the pane's own process.
+- `program` is the pane's own process's command line now, so a shell that
+  `exec`'d a program shows that program (empty for the default shell);
+  `foreground` the foreground job's, when it is not the pane's own process and
+  can be read (from a live member when the job's leader has exited).
+- `foreground_job`: `true` when a process group other than the pane's own
+  program holds its terminal, even one whose command line cannot be read (a
+  root `su`); `false` when the pane's own program does; `null` when shux cannot
+  tell. Only `false` is evidence a shell is idle.
 - `running`: a command the shell reported (OSC 133) started and has not ended.
 - `quiet_ms`: since the pane's screen last changed. Quiet is not idle.
 - `exited`: `{ "code", "signal" }` once the pane's program has ended.
 - `cpu_pct`: share of one core used by the pane's shell and foreground process
   group since this daemon's previous `daemon.overview` (it can pass 100); `null`
-  on a first read. `rss_bytes`: their resident memory.
+  on a first read. A job that started before that read (one brought back with
+  `fg`) counts from this read on. `rss_bytes`: their resident memory.
 - Share links are described by session; their ids and URLs are never here.
 - `version`s are the ones `expected_version` takes on `session.kill`,
   `window.kill` and `pane.kill`.
