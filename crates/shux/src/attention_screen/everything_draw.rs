@@ -1152,7 +1152,8 @@ fn dialog_size(d: &Dialog, w: u16, h: u16) -> (u16, Vec<String>, usize, u16) {
     // consequence 2, keys 1.
     let fixed = 2 + usize::from(d.here) + 2 + kept_lines + 1 + consequence.len() + 2 + 1;
     let max_h = usize::from(h.saturating_sub(2));
-    let list_room = max_h.saturating_sub(fixed).max(3).min(d.items.len().max(1));
+    // No room for a line of the list: nothing can be read, so nothing confirms.
+    let list_room = max_h.saturating_sub(fixed).min(d.items.len().max(1));
     let bh = (fixed + list_room).min(max_h) as u16;
     (bw, consequence, list_room, bh)
 }
@@ -1234,7 +1235,7 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
     y += 1;
     let scroll = d.scroll.min(d.items.len().saturating_sub(list_room));
     let below = d.items.len().saturating_sub(scroll + list_room);
-    let more = format!("↓ {below} more below (↓ PgDn End)");
+    let more = format!("↓ {below} more below (↓ PgDn)");
     for (i, item) in d.items.iter().skip(scroll).take(list_room).enumerate() {
         let x = lx + item.depth * 2;
         let style = if item.warn {
@@ -1282,13 +1283,28 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
         }
     }
     y += 1;
-    for line in &consequence {
+    let by = y0 + bh - 2;
+    for line in consequence
+        .iter()
+        .take(usize::from(by.saturating_sub(y + 1)))
+    {
         cv.put(lx, y, line, Style::fg(t.status_fg), rx);
         y += 1;
     }
-    let by = y0 + bh - 2;
     let key = Style::fg(t.status_accent).bold();
     let label = Style::fg(t.status_muted);
+    if list_room == 0 {
+        let x = cv.put(
+            lx,
+            by,
+            "make the terminal taller to read this",
+            Style::fg(colour),
+            rx,
+        );
+        let x = cv.put(x + 3, by, "esc", key, rx);
+        cv.put(x + 1, by, "cancel", label, rx);
+        return;
+    }
     if !d.seen_all() {
         let x = cv.put(lx, by, "↓", key, rx);
         let x = cv.put(
@@ -1522,5 +1538,32 @@ mod tests {
             "{below} rows below the cursor:\n{}",
             lines.join("\n")
         );
+    }
+
+    /// A dialog too short for any of its list shows none of it and cannot
+    /// be confirmed, rather than drawing its keys over what ends.
+    #[test]
+    fn a_dialog_that_cannot_show_its_list_cannot_be_confirmed() {
+        let panes = (0..3).map(|i| pane(&format!("p{i}"), false, 0)).collect();
+        let mut screen = all(vec![daemon("i", vec![session("s", panes, 0)])]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        let key = |c| crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char(c));
+        screen.all_key(key('K'), 10);
+        let d = screen.all.dialog.as_mut().expect("a dialog");
+        d.room = dialog_room(d, 80, 10);
+        assert_eq!(d.room, 0);
+        let text = lines(&screen, 80, 10).join("\n");
+        assert!(text.contains("taller"), "{text}");
+        let first = screen
+            .all
+            .dialog
+            .as_ref()
+            .map(|d| d.items[d.items.len() - 1].text.clone());
+        assert!(first.is_some_and(|f| !text.contains(&f)), "{text}");
+        assert_eq!(
+            screen.all_key(key('y'), 10),
+            crate::attention_screen::screen::Effect::None
+        );
+        assert!(screen.all.dialog.is_some());
     }
 }

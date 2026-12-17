@@ -122,11 +122,11 @@ window and every pane's program, marking agents (`agent: Claude Code`), running 
 (`running now`) and recordings; for a detach, each client (terminal, read-only viewer,
 share guest, size). Then the consequence in plain words, then the keys.
 
-- Lists longer than the dialog scroll inside it (`↑↓`, `PgDn`, `End`). **It cannot be
+- Lists longer than the dialog scroll inside it (`↑↓`, `PgUp`/`PgDn`; nothing jumps past the middle). **It cannot be
   confirmed until every line has been on screen**: until then its last line says
   "read the whole list before confirming".
-- `y` confirms a plain one, `n`/`Esc` cancels. `↵` alone never confirms anything but a
-  typed name.
+- `y` confirms a plain one; `n`, `Esc` or a bare `↵` cancels. `↵` confirms only a typed
+  name, and a mistyped one stays in the field to be fixed.
 - While a dialog is open, every other key and the mouse go nowhere else.
 
 ### Typing the name

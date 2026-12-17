@@ -184,6 +184,12 @@ impl Ui {
         shux_ui::terminal::size().map_or(true, |(w, _)| w < draw::PREVIEW_MIN_COLS)
     }
 
+    /// Whether the view on screen shows a preview: the everything view only
+    /// beside its tree.
+    fn shown(&self) -> bool {
+        !self.narrow() || (self.screen.view == Showing::Need && self.screen.preview_open)
+    }
+
     fn event(&mut self, event: Event) -> Option<Exit> {
         let effect = match event {
             Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
@@ -296,23 +302,19 @@ impl Ui {
 
     /// The selected row's daemon and pane, while its preview is on screen.
     fn preview_target(&self) -> Option<(String, String)> {
-        let shown = !self.narrow() || self.screen.preview_open;
-        let e = self.screen.selected().filter(|_| shown)?;
-        Some((e.daemon.instance.clone(), e.row.pane_id.clone()))
+        let shown = self.shown();
+        wanted(&self.screen, shown).map(|((instance, _), pane)| (instance, pane))
     }
 
     fn follow_selection(&mut self) {
-        let shown = !self.narrow() || self.screen.preview_open;
+        let shown = self.shown();
         self.follow(shown);
     }
 
     /// A new selection, or the preview coming into view, drops the old
     /// preview at once and asks for its own.
     fn follow(&mut self, shown: bool) {
-        let target = self.screen.selected().filter(|_| shown).map(|e| {
-            let (d, r) = (&e.daemon.instance, &e.row);
-            ((d.clone(), r.key.clone()), r.pane_id.clone())
-        });
+        let target = wanted(&self.screen, shown);
         let now = target.as_ref().map(|(id, _)| id.clone());
         if now == self.preview_for {
             return;
@@ -331,6 +333,27 @@ impl Ui {
                 },
             );
         }
+    }
+}
+
+/// The daemon and pane whose screen the view wants, keyed so a new
+/// selection drops the old preview: the needs-you row, or the selected pane
+/// of the everything tree.
+fn wanted(screen: &Screen, shown: bool) -> Option<((String, String), String)> {
+    if !shown {
+        return None;
+    }
+    match screen.view {
+        Showing::Need => screen.selected().map(|e| {
+            let (d, r) = (&e.daemon.instance, &e.row);
+            ((d.clone(), r.key.clone()), r.pane_id.clone())
+        }),
+        Showing::All => match &screen.all.selected {
+            Some(everything::NodeId::Pane(i, _, _, p)) => {
+                Some(((i.clone(), format!("all {p}")), p.clone()))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -506,5 +529,45 @@ mod tests {
         // The same row, now on screen: not a wait for the next refresh.
         ui.follow(true);
         assert!(matches!(ui.preview, Preview::Loading));
+    }
+
+    /// The everything view previews the pane selected in its tree, not the
+    /// needs-you row left selected behind it.
+    #[tokio::test]
+    async fn the_everything_preview_follows_its_own_selection() {
+        use everything::tests::{daemon, pane, select, session};
+        let config = shux_core::config::ConfigHandle::load_or_default(std::path::Path::new(
+            "/nonexistent/shux.toml",
+        ));
+        let mut ui = Ui::open(
+            Vec::new(),
+            None,
+            config,
+            Default::default(),
+            Default::default(),
+        );
+        let row: Row = serde_json::from_value(serde_json::json!({
+            "key": "k", "group": "need", "pane_id": "need-p", "window_id": "w",
+            "session_id": "s", "session": "s", "window": "agent", "window_index": 1,
+            "pane_index": 1, "panes_in_window": 1, "since": 1,
+        }))
+        .expect("a row");
+        ui.screen = Screen::new(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("tree-p", false, 0)], 0)],
+        )]);
+        ui.screen.listing("i", vec![row], Default::default());
+        ui.screen.view = Showing::All;
+        ui.screen.all.toggled.insert("s".into());
+        select(
+            &mut ui.screen,
+            everything::NodeId::Pane("i".into(), "s".into(), "s-w".into(), "tree-p".into()),
+        );
+        ui.follow(true);
+        assert!(matches!(ui.preview, Preview::Loading));
+        assert_eq!(
+            ui.preview_for,
+            Some(("i".to_owned(), "all tree-p".to_owned()))
+        );
     }
 }

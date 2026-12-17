@@ -664,20 +664,20 @@ impl Screen {
             KeyCode::Down => d.scroll = (d.scroll + 1).min(last),
             KeyCode::PageUp => d.scroll = d.scroll.saturating_sub(d.room.max(1)),
             KeyCode::PageDown => d.scroll = (d.scroll + d.room.max(1)).min(last),
-            KeyCode::End => d.scroll = last,
             KeyCode::Backspace if d.needs.is_some() => {
                 d.typed.pop();
+            }
+            // No is the default: a bare Enter cancels.
+            KeyCode::Enter if d.typed.is_empty() => self.all.dialog = None,
+            // The field shows only once the list was read; nothing goes in unseen.
+            KeyCode::Char(_) if d.needs.is_some() && !ctrl && !d.seen_all() => {
+                return self.confirm();
             }
             KeyCode::Enter if d.needs.is_some() => {
                 if d.needs.as_deref() == Some(d.typed.as_str()) {
                     return self.confirm();
                 }
-                d.typed.clear();
-                self.say("That is not it; type it exactly as shown, or Esc".into());
-            }
-            // The field shows only once the list was read; nothing goes in unseen.
-            KeyCode::Char(_) | KeyCode::Enter if d.needs.is_some() && !ctrl && !d.seen_all() => {
-                return self.confirm();
+                self.say("That is not it: fix it with ⌫, or Esc".into());
             }
             KeyCode::Char(c) if d.needs.is_some() && !ctrl => {
                 if d.typed.chars().count() < 128 {
@@ -685,8 +685,7 @@ impl Screen {
                 }
             }
             KeyCode::Char('y' | 'Y') => return self.confirm(),
-            // No is the default: a bare Enter cancels.
-            KeyCode::Char('n' | 'N' | 'q') | KeyCode::Enter => self.all.dialog = None,
+            KeyCode::Char('n' | 'N' | 'q') => self.all.dialog = None,
             _ => {}
         }
         Effect::None
@@ -696,6 +695,10 @@ impl Screen {
         let Some(d) = &self.all.dialog else {
             return Effect::None;
         };
+        if d.room == 0 {
+            self.say("Make the terminal taller: what ends does not fit to be read".into());
+            return Effect::None;
+        }
         if !d.seen_all() {
             let left = d.items.len().saturating_sub(d.scroll + d.room);
             self.say(format!("Read the whole list first: {left} more below (↓)"));
@@ -1458,6 +1461,7 @@ pub(super) mod tests {
             screen.all.dialog.is_some(),
             "a wrong name closed the dialog"
         );
+        screen.all_key(press(KeyCode::Backspace), 10);
         type_in(&mut screen, "name-s");
         match screen.all_key(press(KeyCode::Enter), 10) {
             Effect::Act(plans) => {
@@ -1502,7 +1506,11 @@ pub(super) mod tests {
         assert_eq!(screen.all_key(press(KeyCode::Char('y')), 10), Effect::None);
         assert!(screen.flash().is_some_and(|f| f.contains("more below")));
         assert!(screen.all.dialog.is_some());
+        // End would skip the middle: only paging through counts as read.
         screen.all_key(press(KeyCode::End), 10);
+        assert_eq!(screen.all_key(press(KeyCode::Char('y')), 10), Effect::None);
+        screen.all_key(press(KeyCode::PageDown), 10);
+        screen.all_key(press(KeyCode::PageDown), 10);
         assert!(matches!(
             screen.all_key(press(KeyCode::Char('y')), 10),
             Effect::Act(_)
@@ -1905,5 +1913,35 @@ pub(super) mod tests {
                 "{action:?} {scope:?}"
             );
         }
+    }
+
+    /// A typed confirm: a bare Enter is No, and a mistyped name stays in the
+    /// field to be fixed rather than typed again.
+    #[test]
+    fn a_typed_confirm_cancels_on_a_bare_enter_and_keeps_a_typo() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", true, 0)], 0)],
+        )]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        open(&mut screen, 'K');
+        assert_eq!(
+            screen.all.dialog.as_ref().and_then(|d| d.needs.clone()),
+            Some("name-s".into())
+        );
+        screen.all_key(press(KeyCode::Enter), 10);
+        assert!(screen.all.dialog.is_none(), "Enter is No");
+
+        open(&mut screen, 'K');
+        type_in(&mut screen, "name-x");
+        screen.all_key(press(KeyCode::Enter), 10);
+        let d = screen.all.dialog.as_ref().expect("still asking");
+        assert_eq!(d.typed, "name-x");
+        screen.all_key(press(KeyCode::Backspace), 10);
+        type_in(&mut screen, "s");
+        assert!(matches!(
+            screen.all_key(press(KeyCode::Enter), 10),
+            Effect::Act(_)
+        ));
     }
 }
