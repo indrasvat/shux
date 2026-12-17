@@ -56,6 +56,16 @@ fi
 # the real one is a leak like any other.
 real_servers="${HOME:-/nonexistent}/.local/state/shux/servers"
 list_servers() { find "${real_servers}" -mindepth 1 -maxdepth 1 2>/dev/null | sort || true; }
+owned_by_foreign_daemon() {
+  local dir="$1" pid socket args binary
+  pid="$(cat "${dir}/owner" 2>/dev/null)" || return 1
+  case "${pid}" in ''|*[!0-9]*) return 1 ;; esac
+  socket="$(jq -er '.socket | strings | select(startswith("/"))' "${dir}/workspace.json" 2>/dev/null)" || return 1
+  args="$(ps -ww -p "${pid}" -o args= 2>/dev/null)" || return 1
+  binary="${args%" __daemon --socket ${socket}"}"
+  [ "${binary}" != "${args}" ] || return 1
+  case "${binary}" in /*/shux) ! path_in_checkout "${binary}" ;; *) return 1 ;; esac
+}
 servers_before="$(list_servers)"
 private_state=""
 if [ -z "${XDG_STATE_HOME:-}" ]; then
@@ -69,13 +79,14 @@ set +e
 cmd_status=$?
 set -e
 
-new_servers="$(comm -13 <(printf '%s\n' "${servers_before}") <(list_servers) | sed '/^$/d')"
-if [ -n "${new_servers}" ]; then
-  echo "shux leak guard: command wrote a workspace into the real state directory:" >&2
-  printf '  %s\n' "${new_servers}" >&2
-  echo "  a daemon there ran with XDG_STATE_HOME set to the real one" >&2
+while IFS= read -r dir; do
+  [ -n "${dir}" ] || continue
+  if owned_by_foreign_daemon "${dir}"; then
+    continue
+  fi
+  echo "shux leak guard: command wrote a workspace into the real state directory: ${dir}" >&2
   cmd_status=1
-fi
+done < <(comm -13 <(printf '%s\n' "${servers_before}") <(list_servers))
 
 # shellcheck disable=SC2207  # mapfile is bash 4+; macOS ships bash 3.2
 after_shux=($(shux_pids))
