@@ -61,6 +61,20 @@ impl Harness {
         self.create_session_running(name, &workload());
     }
 
+    async fn stand_in_attach(&self, name: &str) -> tokio::net::UnixListener {
+        self.create_session(name);
+        let socket = self.runtime_dir().join("shux/attach.sock");
+        shux_testkit::wait_until_async("the daemon's attach socket", || {
+            std::future::ready(socket.exists())
+        })
+        .await;
+        let pending = socket.with_extension("new");
+        let listener = tokio::net::UnixListener::bind(&pending).expect("bind stand-in");
+        // A gap between unlink and bind lets the daemon reclaim its socket.
+        std::fs::rename(pending, socket).expect("publish stand-in attach socket");
+        listener
+    }
+
     fn create_session_running(&self, name: &str, command: &str) {
         let params = serde_json::json!({ "name": name, "command": command });
         let out = self
@@ -671,10 +685,7 @@ fn unread_output(slave: &OwnedFd) -> usize {
 #[tokio::test]
 async fn a_signal_during_the_restore_ends_a_client_whose_terminal_stopped_reading() {
     let h = Harness::new();
-    h.create_session("sig-restoring");
-    let sock = h.runtime_dir().join("shux").join("attach.sock");
-    std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+    let listener = h.stand_in_attach("sig-restoring").await;
 
     let mut client = AttachedClient::spawn(&h, "sig-restoring");
     let before = client.initial.clone();
@@ -757,10 +768,7 @@ async fn a_signal_during_the_restore_ends_a_client_whose_terminal_stopped_readin
 #[tokio::test]
 async fn a_resize_during_the_handshake_reaches_the_daemon() {
     let h = Harness::new();
-    h.create_session("resize-handshake");
-    let sock = h.runtime_dir().join("shux").join("attach.sock");
-    std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+    let listener = h.stand_in_attach("resize-handshake").await;
 
     let client = AttachedClient::spawn(&h, "resize-handshake");
     let (stream, _) = tokio::time::timeout(BUDGET, listener.accept())
@@ -850,10 +858,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
 #[tokio::test]
 async fn a_connection_cut_mid_frame_is_reported_as_lost() {
     let h = Harness::new();
-    h.create_session("cut-mid-frame");
-    let sock = h.runtime_dir().join("shux").join("attach.sock");
-    std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+    let listener = h.stand_in_attach("cut-mid-frame").await;
 
     let mut client = AttachedClient::spawn(&h, "cut-mid-frame");
     let (stream, _) = tokio::time::timeout(BUDGET, listener.accept())
@@ -899,10 +904,7 @@ async fn a_connection_cut_mid_frame_is_reported_as_lost() {
 #[tokio::test]
 async fn plain_unconfirmed_by_the_daemon_fails_without_touching_the_terminal() {
     let h = Harness::new();
-    h.create_session("plain-refused");
-    let sock = h.runtime_dir().join("shux").join("attach.sock");
-    std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+    let listener = h.stand_in_attach("plain-refused").await;
 
     let mut client =
         AttachedClient::spawn_args(&h, &["session", "attach", "--plain", "plain-refused"]);
@@ -973,10 +975,7 @@ async fn read_only_unconfirmed_by_the_daemon_fails_without_touching_the_terminal
         ("read_only false", ok(Some(false))),
     ] {
         let h = Harness::new();
-        h.create_session("ro-refused");
-        let sock = h.runtime_dir().join("shux").join("attach.sock");
-        std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-        let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+        let listener = h.stand_in_attach("ro-refused").await;
 
         let mut client =
             AttachedClient::spawn_args(&h, &["session", "attach", "--read-only", "ro-refused"]);
