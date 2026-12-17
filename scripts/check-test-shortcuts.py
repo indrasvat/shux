@@ -9,11 +9,13 @@
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
 from decimal import Decimal
+from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 
@@ -31,7 +33,7 @@ TIMING_CALL = re.compile(
 )
 TEST_ATTR = re.compile(
     r"^#\!?\[\s*(?:(?:\w+::)*(?:test|rstest)\s*[\](]"
-    r"|cfg\s*\(\s*(?:test\s*\)|all\(\s*test\s*[,)]))"
+    r"|cfg\s*\(\s*(?:test\s*\)|all\(\s*(?:[^,()]+(?:\([^()]*\))?,\s*)*test\s*[,)]))"
 )
 WAIT_CALL = re.compile(r"\.\s*(?:try_recv|try_wait)\s*\(")
 WAIT_TEST = r"\w+\.(?:try_wait\(\)(?:\?|\.unwrap\(\))?\.is_none|try_recv\(\)\.is_err)\(\)"
@@ -141,7 +143,7 @@ def scoped(node: SgNode) -> bool:
     for item in [node, *node.ancestors()]:
         lead = item.prev()
         while lead is not None and lead.kind() in {"attribute_item", "line_comment", "block_comment"}:
-            if TEST_ATTR.match(lead.text()) and "not(test)" not in lead.text():
+            if TEST_ATTR.match(lead.text()):
                 return True
             lead = lead.prev()
     return False
@@ -211,7 +213,7 @@ def unsafe_commands(source: str) -> Counter[str]:
 
 def rust_scans(source: str, whole: bool, kit: bool) -> tuple[dict, Counter[str], Counter[str]]:
     root = parse(source, "rust")
-    whole |= any(TEST_ATTR.match(n.text()) for n in find(root, "inner_attribute_item"))
+    whole |= any(n.kind() == "inner_attribute_item" and TEST_ATTR.match(n.text()) for n in root.children())
     calls = [n for n in find(root, "call_expression") if whole or scoped(n)]
     problems, warnings = Counter(), Counter()
     if root.find(kind="ERROR") is not None:
@@ -238,6 +240,9 @@ def rust_scans(source: str, whole: bool, kit: bool) -> tuple[dict, Counter[str],
     for node in calls:
         text = node.text()
         if re.match(r'(?:std::process::)?Command::new\(\s*"(?:[^"]*/)?(?:pgrep|pkill)"\s*\)', text):
+            parent = node.parent()
+            if parent is not None and parent.kind() == "field_expression":
+                continue
             flag = re.search(r'"(?:-[a-zA-Z]*f[a-zA-Z]*|--full)"', text)
             if flag:
                 problems[f"argv-wide process matching: {text}"] += 1
@@ -287,6 +292,20 @@ def new_ignores(path: str, old: str, new: str) -> list[str]:
     return records
 
 
+def test_only_files(head: str | None) -> set[str]:
+    def scan(root: Path) -> set[str]:
+        result = subprocess.check_output(["bash", str(ROOT / "scripts/test-only-files.sh"), str(root)], text=True)
+        return {row.split("\t", 1)[0] for row in result.splitlines()}
+
+    if head is None:
+        return scan(ROOT)
+    source = subprocess.check_output(["git", "-C", str(ROOT), "archive", head, "crates"])
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=BytesIO(source)) as archive:
+        archive.extractall(tmp, members=(m for m in archive if m.isfile() and m.name.endswith(".rs")),
+                           filter="data")
+        return scan(Path(tmp))
+
+
 def check(base: str, head: str | None, file: str | None) -> bool:
     if file and file != CONFIG and not (file.startswith("crates/") and file.endswith(".rs")) and not (
         file.startswith(SHELL_DIRS) and file.endswith(".sh")
@@ -301,9 +320,6 @@ def check(base: str, head: str | None, file: str | None) -> bool:
         old_path = next(changes)
         if status.startswith("R"):
             paths[next(changes)] = old_path
-        elif status.startswith("C"):
-            copied = next(changes)
-            paths[copied] = copied
         else:
             paths[old_path] = old_path
     if head is None:
@@ -312,10 +328,7 @@ def check(base: str, head: str | None, file: str | None) -> bool:
                 paths[added] = added
     if file:
         paths = {file: paths[file]} if file in paths else {}
-    test_only = set()
-    if any(path.startswith("crates/") and path.endswith(".rs") for path in paths):
-        result = subprocess.check_output(["bash", str(ROOT / "scripts/test-only-files.sh"), str(ROOT)], text=True)
-        test_only = {row.split("\t", 1)[0] for row in result.splitlines()}
+    test_only = test_only_files(head) if any(path.startswith("crates/") and path.endswith(".rs") for path in paths) else set()
 
     def source(tree: str | None, path: str) -> str:
         if tree is None:
@@ -326,6 +339,7 @@ def check(base: str, head: str | None, file: str | None) -> bool:
 
     passed = True
     records = []
+    hook_warnings = []
     for path, old_path in sorted(paths.items()):
         if path == CONFIG:
             errors, warnings = config_changes(source(merge_base, old_path), source(head, path))
@@ -343,8 +357,7 @@ def check(base: str, head: str | None, file: str | None) -> bool:
             continue
         diagnostics(path, errors)
         if file and warnings:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
-                                                     "additionalContext": "\n".join(f"Warning: {path}: {message}" for message in warnings)}}))
+            hook_warnings.extend(warnings)
         else:
             diagnostics(path, warnings, warning=True)
         passed &= not errors
@@ -354,6 +367,11 @@ def check(base: str, head: str | None, file: str | None) -> bool:
         if result.returncode:
             diagnostics("test ignores", result.stdout.splitlines())
             passed = False
+    if hook_warnings and passed:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                                 "additionalContext": "\n".join(f"Warning: {file}: {message}" for message in hook_warnings)}}))
+    elif hook_warnings and file:
+        diagnostics(file, hook_warnings, warning=True)
     return passed
 
 
@@ -382,6 +400,10 @@ def self_test() -> None:
         assert compare_rust(path, old, new, description == "BUDGET")[0], description
         print(f"  ✓ rejects {description}")
     assert compare_rust("crates/shux/src/lib.rs", "", "fn t() { while rx.try_recv().is_err() {} }", False) == ([], [])
+    assert compare_rust("crates/shux/src/lib.rs", "",
+                        "#[cfg(all(unix, test))] fn t() { while rx.try_recv().is_err() {} }", False)[0]
+    assert compare_rust("crates/shux/src/lib.rs", "",
+                        "mod tests { #![cfg(test)] } fn t() { while rx.try_recv().is_err() {} }", False) == ([], [])
     assert compare_rust("crates/shux/tests/test.rs", "", "", True) == ([], [])
     assert not unsafe_commands("# pkill -f shux\necho pkill -f\npgrep -- -f\n")
     assert unsafe_commands("if command pgrep -if shux; then sudo /usr/bin/pkill --full shux; fi")
@@ -419,7 +441,7 @@ def main() -> int:
                     heads.append(sha)
         if not all(check(args.base, head, file) for head in heads):
             return 2 if args.hook else 1
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as err:
+    except (OSError, subprocess.CalledProcessError, tarfile.TarError, ValueError, KeyError) as err:
         diagnostics("cannot complete the check", [str(err)])
         return 2 if args.hook else 1
     if not args.hook:

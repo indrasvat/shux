@@ -60,17 +60,18 @@ case "${1:-}" in
     ;;
 *) echo "usage: check-test-ignores.sh [--scan FILE… | --validate]" >&2; exit 2 ;;
 esac
+syntax_only=0
+if ((validate_added)) && [[ "${GITHUB_ACTIONS:-}" == true && -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+    syntax_only=1
+fi
 
 fail=0
 declare -A state=()
 while IFS=$'\t' read -r where reason; do
     [[ -n "$where" ]] || continue
     if [[ "$reason" == - ]]; then
-        echo "✗ $where: a bare ignore; say why: \"see #N\" for an open issue, or \"generator: …\""
+        echo "✗ $where: a bare ignore; give a reason with \"see #N\" for an open issue"
         fail=1
-        continue
-    fi
-    if ((validate_added == 0)) && [[ "$reason" == generator:* ]]; then
         continue
     fi
     issues=()
@@ -80,18 +81,17 @@ while IFS=$'\t' read -r where reason; do
         rest="${rest#*"see #${BASH_REMATCH[1]}"}"
     done
     if ((${#issues[@]} == 0)); then
+        if ((validate_added == 0)) && [[ "$reason" == generator:* ]]; then
+            continue
+        fi
         echo "✗ $where: the reason \"$reason\" needs an open issue (\"see #N\")"
         fail=1
         continue
     fi
+    ((syntax_only == 0)) || continue
     for n in "${issues[@]}"; do
         if [[ -z "${state[$n]:-}" ]]; then
-            if [[ "${GITHUB_ACTIONS:-}" == true && -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && "$repo" == indrasvat/shux ]]; then
-                query=(curl --fail --silent --show-error --max-time 10 "https://api.github.com/repos/$repo/issues/$n")
-                state[$n]="$("${query[@]}" | jq -er '.state + " " + (has("pull_request") | tostring)')" || state[$n]=""
-            else
-                state[$n]="$(gh api "repos/$repo/issues/$n" --jq '.state + " " + (has("pull_request") | tostring)')" || state[$n]=""
-            fi
+            state[$n]="$(gh api "repos/$repo/issues/$n" --jq '.state + " " + (has("pull_request") | tostring)')" || state[$n]=""
             if [[ -z "${state[$n]}" ]]; then
                 echo "check-test-ignores: could not read issue #$n of $repo, so the ignore at $where is unchecked" >&2
                 exit 1
@@ -114,4 +114,8 @@ done <<<"$found"
 if ((fail)); then
     exit 1
 fi
-echo "✓ every ignore names a generator or an open issue"
+if ((syntax_only)); then
+    echo "✓ new ignores name issues; the authenticated CI Check job verifies their state"
+else
+    echo "✓ every ignore names a generator or an open issue"
+fi

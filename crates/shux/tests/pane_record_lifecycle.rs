@@ -513,28 +513,6 @@ fn seeded_schedules_end_command_and_recording_together() {
                 rec.stderr()
             ),
         }
-        let bytes = if matches!(ending, Ending::Signal(SIGKILL)) {
-            // An uncatchable signal reaps the CLI before the daemon learns its
-            // socket closed and flushes the recording. Observe the final row
-            // in the file itself before checking the preceding rows.
-            let last = format!("L{round}x{}", lines - 1);
-            shux_testkit::wait_for("the recording's final row after SIGKILL", || {
-                let bytes = std::fs::read(&to).expect("recording");
-                bytes
-                    .windows(last.len())
-                    .any(|row| row == last.as_bytes())
-                    .then_some(bytes)
-            })
-        } else {
-            std::fs::read(&to).expect("recording")
-        };
-        let file = String::from_utf8_lossy(&bytes);
-        for i in 0..lines {
-            assert!(
-                file.contains(&format!("L{round}x{i}")),
-                "round {round} {ending:?}: line {i} is missing from the file"
-            );
-        }
         if !matches!(ending, Ending::DaemonStop | Ending::PaneExit) {
             let again = rig.path("again.raw");
             let accepted = shux_testkit::poll_until(BUDGET, || {
@@ -557,6 +535,17 @@ fn seeded_schedules_end_command_and_recording_together() {
             assert!(
                 accepted,
                 "round {round} {ending:?}: the pane could not be recorded again"
+            );
+        }
+
+        // Admission is released only after the old writer has finalized,
+        // including when SIGKILL prevents the CLI waiting for that event.
+        let bytes = std::fs::read(&to).expect("recording");
+        let file = String::from_utf8_lossy(&bytes);
+        for i in 0..lines {
+            assert!(
+                file.contains(&format!("L{round}x{i}")),
+                "round {round} {ending:?}: line {i} is missing from the file"
             );
         }
     }

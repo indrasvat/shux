@@ -6,7 +6,8 @@ use crate::cell::{Cell, Color};
 
 #[cfg(test)]
 thread_local! {
-    static REGION_ROW_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REGION_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REGION_CLEARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A half-open dirty cell range on one visible row.
@@ -1274,7 +1275,7 @@ impl Grid {
     /// `Row::reset` clears `wrapped`.
     fn blank_row_at(&mut self, idx: usize) {
         #[cfg(test)]
-        REGION_ROW_OPS.set(REGION_ROW_OPS.get() + 1);
+        REGION_CLEARS.set(REGION_CLEARS.get() + 1);
         let cols = self.cols;
         let row = &mut self.raw[idx];
         if row.len() == cols {
@@ -1293,7 +1294,7 @@ impl Grid {
         while i < j {
             self.raw.swap(i, j);
             #[cfg(test)]
-            REGION_ROW_OPS.set(REGION_ROW_OPS.get() + 1);
+            REGION_SWAPS.set(REGION_SWAPS.get() + 1);
             i += 1;
             j -= 1;
         }
@@ -2085,14 +2086,21 @@ mod tests {
         for rows in [128, 1024] {
             let height = rows - 2;
             let mut terminal = crate::VirtualTerminal::new(rows, 1);
+            terminal.process(&b"x\r\n".repeat(2 * rows));
             terminal.process(format!("\x1b[2;{}r", rows - 1).as_bytes());
             for direction in ['S', 'T'] {
-                REGION_ROW_OPS.set(0);
+                REGION_SWAPS.set(0);
+                REGION_CLEARS.set(0);
                 terminal.process(format!("\x1b[{}{direction}", height - 1).as_bytes());
-                let ops = REGION_ROW_OPS.get();
-                assert!(
-                    (1..=2 * height).contains(&ops),
-                    "{direction}: {ops} row swaps and clears for {height} rows"
+                assert_eq!(
+                    REGION_SWAPS.get(),
+                    height - 1,
+                    "{direction}: swaps in one rotation"
+                );
+                assert_eq!(
+                    REGION_CLEARS.get(),
+                    height - 1,
+                    "{direction}: clears per displaced row"
                 );
             }
         }

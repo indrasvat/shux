@@ -92,34 +92,35 @@ impl TerminalGuard {
     /// Restore the terminal to its original state. This is also called
     /// automatically by Drop, but calling it explicitly allows error handling.
     pub fn leave(&mut self) -> io::Result<()> {
+        self.leave_to(&mut io::stdout(), drain_stdout);
+        Ok(())
+    }
+
+    fn leave_to(&mut self, out: &mut impl io::Write, drain: impl FnOnce()) {
         if !std::mem::replace(&mut self.active, false) {
-            return Ok(());
+            return;
         }
         // An exit can land between the parts of a frame, leaving an APC
         // string or a synchronized update open; close both before restoring.
-        let _ = execute!(io::stdout(), CloseInterruptedFrame);
+        let _ = execute!(out, CloseInterruptedFrame);
         if self.kitty_keyboard {
-            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
         if self.bracketed_paste {
-            let _ = execute!(io::stdout(), DisableBracketedPaste);
+            let _ = execute!(out, DisableBracketedPaste);
         }
         if self.mouse_capture {
-            let _ = execute!(io::stdout(), DisableMouseCapture);
+            let _ = execute!(out, DisableMouseCapture);
         }
         if self.alternate_screen {
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = execute!(out, LeaveAlternateScreen);
         }
         if self.raw_mode_enabled {
             let _ = disable_raw_mode();
         }
 
-        self.restore_cursor(&mut io::stdout());
-        // macOS discards a terminal's unread output when its session leader
-        // exits, so the restore must be taken before this process can go.
-        let _ = nix::sys::termios::tcdrain(io::stdout());
-
-        Ok(())
+        self.restore_cursor(out);
+        drain();
     }
 
     /// A plain attach: no cursor shape or colour was ever sent, so none is
@@ -145,25 +146,39 @@ impl TerminalGuard {
     /// a process exiting with output queued on its terminal waits in the
     /// kernel for it to drain, which a terminal that stopped reading never
     /// lets happen, not even after SIGKILL.
-    pub fn leave_bounded(mut self, timeout: Duration) {
+    pub fn leave_bounded(self, timeout: Duration) {
+        let done = self.restore_in_background(io::stdout(), drain_stdout);
+        if done.recv_timeout(timeout).is_err() {
+            discard_unread_output(timeout);
+        }
+    }
+
+    fn restore_in_background<W: io::Write + Send + 'static>(
+        mut self,
+        mut out: W,
+        drain: impl FnOnce() + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<W> {
         if self.raw_mode_enabled {
             let _ = disable_raw_mode();
             self.raw_mode_enabled = false;
         }
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = self.leave();
-            let _ = done_tx.send(());
+            self.leave_to(&mut out, drain);
+            let _ = done_tx.send(out);
         });
-        if done_rx.recv_timeout(timeout).is_err() {
-            discard_unread_output(timeout);
-        }
+        done_rx
     }
 
     /// Query the current terminal size.
     pub fn size() -> io::Result<(u16, u16)> {
         size()
     }
+}
+
+fn drain_stdout() {
+    // macOS discards unread output when the terminal's session leader exits.
+    let _ = nix::sys::termios::tcdrain(io::stdout());
 }
 
 /// Columns and rows of the terminal drawn on; see [`window_size`].
@@ -416,6 +431,34 @@ impl ShutdownSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_signal_restore_worker_writes_the_screen_reset() {
+        let guard = TerminalGuard {
+            raw_mode_enabled: false,
+            alternate_screen: true,
+            mouse_capture: true,
+            bracketed_paste: true,
+            kitty_keyboard: true,
+            restore_cursor_style: true,
+            active: true,
+        };
+        let restored = guard.restore_in_background(Vec::new(), || {});
+        let output = String::from_utf8(restored.recv().expect("terminal restore worker")).unwrap();
+        let (before, after) = output
+            .split_once("\x1b[?1049l")
+            .expect("leave alternate screen");
+        for sequence in ["\x1b[<1u", "\x1b[?1000l", "\x1b[?2004l"] {
+            assert!(
+                before.contains(sequence),
+                "missing {sequence:?}: {output:?}"
+            );
+        }
+        assert!(
+            after.contains("\x1b[?25h"),
+            "cursor stayed hidden: {output:?}"
+        );
+    }
 
     #[test]
     fn test_terminal_guard_is_send() {

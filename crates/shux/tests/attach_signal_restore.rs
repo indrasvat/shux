@@ -450,12 +450,12 @@ fn assert_signal_restores_terminal(sig: Signal) {
 }
 
 fn assert_screen_restored(tail: &[u8]) {
+    let left_screen = b"\x1b[?1049l";
     for (what, seq) in [
-        ("left the alternate screen", &b"\x1b[?1049l"[..]),
+        ("left the alternate screen", &left_screen[..]),
         ("popped the kitty keyboard flags", b"\x1b[<1u"),
         ("turned mouse tracking off", b"\x1b[?1000l"),
         ("turned bracketed paste off", b"\x1b[?2004l"),
-        ("showed the cursor", b"\x1b[?25h"),
     ] {
         // The end only: CI logs cut a long line, and the end is what matters.
         assert!(
@@ -465,6 +465,14 @@ fn assert_screen_restored(tail: &[u8]) {
             String::from_utf8_lossy(&tail[tail.len().saturating_sub(600)..])
         );
     }
+    let screen_exit = tail
+        .windows(left_screen.len())
+        .position(|bytes| bytes == left_screen)
+        .expect("left alternate screen");
+    assert!(
+        find(&tail[screen_exit + left_screen.len()..], b"\x1b[?25h"),
+        "the cursor was not shown after leaving the alternate screen"
+    );
 }
 
 #[test]

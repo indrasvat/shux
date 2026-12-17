@@ -25,8 +25,13 @@ case "${2##*/}" in
 esac
 EOF
 chmod +x "$work/bin/gh"
-guard() { env PATH="$work/bin:$PATH" bash "$work/tree/scripts/check-test-ignores.sh"; }
+guard() { env GITHUB_ACTIONS=false PATH="$work/bin:$PATH" bash "$work/tree/scripts/check-test-ignores.sh" "$@"; }
 t() { printf '%s\n' "$@" >"$work/tree/crates/k/tests/t.rs"; }
+added() {
+    local records
+    records="$(guard --scan "$work/tree/crates/k/tests/t.rs")" || return
+    guard --validate <<<"$records"
+}
 
 fail=0
 expect() { # expect <want-exit> <label> <cmd...>
@@ -55,12 +60,17 @@ t '#[test]' '#[ignore = "blocked on #1"]' 'fn t() {}'
 expect 1 "an issue named without \"see #N\" fails" guard
 t '#[test]' '#[ignore = "flaky under load: see #2"]' 'fn t() {}'
 expect 1 "an ignore whose issue is closed fails" guard
+expect 1 "a newly added ignore for a closed issue fails" added
 t '#[test]' '#[ignore = "see #3"]' 'fn t() {}'
 expect 1 "an issue gh cannot read fails, never passes unchecked" guard
 t '#[test]' '#[ignore = "waits on a VT fix: see #1"]' 'fn t() {}'
 expect 0 "an ignore naming an open issue passes" guard
+expect 0 "a newly added ignore for an open issue passes" added
 t '#[test]' '#[ignore = "generator: writes fixtures; run by hand"]' 'fn t() {}'
 expect 0 "a generator passes" guard
+expect 1 "a new generator ignore needs an issue" added
+t '#[test]' '#[ignore = "generator: writes fixtures; see #2"]' 'fn t() {}'
+expect 1 "a generator naming a closed issue fails" guard
 t '/// never #[ignore] a flaky test' '#[test]' 'fn ok() {}'
 expect 0 "a doc comment mentioning #[ignore] is not one" guard
 t '#[test]' '#[cfg_attr(unix, ignore = "waits on a VT fix: see #1")]' 'fn t() {}'
@@ -69,6 +79,7 @@ t '#[test]' '#[ignore = r"see #1"]' 'fn t() {}'
 expect 0 "a raw-string reason is read" guard
 t '/* #[ignore] */' '#[test]' 'fn ok() {}' '// #[ignore]' 'const S: &str = "a // b";'
 expect 0 "an ignore inside a comment is not one" guard
+expect 0 "no new ignores pass validation" added
 
 # Every one of these must fail.
 bad=(

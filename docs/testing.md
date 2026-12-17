@@ -119,7 +119,8 @@ the edited file. Lefthook passes the commit IDs Git is about to push.
 The check reads nextest's TOML, compares Rust duration literals at stable call
 sites, rejects recognized polling loops and argv-wide process matching, and
 requires an open issue for a new ignore using the validator from
-`make check-test-ignores`.
+`make check-test-ignores`. In CI, the history-aware job checks new reasons
+and the authenticated Check job verifies their issue state.
 It labels ambiguous shapes as warnings for review. Production Rust outside test
 scopes stays outside the wait and duration checks.
 
