@@ -44,9 +44,11 @@ fn word(s: &std::ffi::OsStr) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-pub async fn run(format: OutputFormat) -> anyhow::Result<()> {
-    let found =
-        feed::scan().map_err(|why| anyhow::anyhow!("cannot read the daemon registry: {why}"))?;
+pub async fn run(format: OutputFormat, only: Option<PathBuf>) -> anyhow::Result<()> {
+    let found = feed::scan(only.as_deref()).map_err(anyhow::Error::msg)?;
+    if let (Some(socket), true) = (&only, found.is_empty()) {
+        anyhow::bail!(crate::registry::none_serves(socket));
+    }
     let tty = std::io::stdout().is_terminal() && shux_ui::attach::terminal_available();
     if !matches!(format, OutputFormat::Text) || !tty {
         let screen = read_all(found).await;
@@ -65,7 +67,7 @@ pub async fn run(format: OutputFormat) -> anyhow::Result<()> {
     }
     let _stop_reload = stop_reload.drop_guard();
 
-    let mut ui = Ui::open(found, live);
+    let mut ui = Ui::open(found, only, live);
     // Installed before the terminal changes, so a kill always restores it.
     let mut signals = shux_ui::terminal::ShutdownSignals::install()?;
     shux_ui::terminal::install_panic_hook();
@@ -89,14 +91,12 @@ pub async fn run(format: OutputFormat) -> anyhow::Result<()> {
         match exit {
             Exit::Closed => break None,
             Exit::Go { daemon, row } => {
-                ui.flash(format!(
-                    "Going to {}…",
-                    words::location(&daemon.label, &row)
-                ));
+                ui.going(words::going(&daemon.label, &row));
                 ui.draw(&mut out).await;
-                match go(&daemon, &row).await {
-                    Ok(after) => break Some(after),
-                    Err(why) => ui.flash(why),
+                match super::unless_given_up(go(&daemon, &row), &mut keys).await {
+                    Some(Ok(after)) => break Some(after),
+                    Some(Err(why)) => ui.flash(why),
+                    None => ui.flash("Stayed here"),
                 }
             }
         }
@@ -151,14 +151,20 @@ fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>)>) {
 
 /// Whether `daemon` serves pane `id`: pane ids are unique across daemons,
 /// so this names the daemon this pane is in, whatever its socket is called.
-async fn holds_pane(daemon: &Daemon, id: &str) -> bool {
-    let Ok(mut s) = feed::connect(&daemon.socket).await else {
-        return false;
-    };
-    let params = serde_json::json!({ "pane_id": id });
-    feed::call(&mut s, "pane.status", params, Duration::from_secs(2))
+/// Only a daemon that answers can say no; one that does not is an error.
+async fn holds_pane(daemon: &Daemon, id: &str) -> Result<bool, String> {
+    let silent = |why: String| format!("{} is not answering: {why}", words::clean(&daemon.label));
+    let mut s = feed::connect(&daemon.socket)
         .await
-        .is_ok()
+        .map_err(|lost| silent(lost.why()))?;
+    let params = serde_json::json!({ "pane_id": id });
+    let asked = crate::cli::rpc::call_once(&mut s, "pane.status", &params);
+    match tokio::time::timeout(Duration::from_secs(2), asked).await {
+        Ok(Ok(_)) => Ok(true),
+        Ok(Err(crate::cli::rpc::RpcClientError::Rpc { .. })) => Ok(false),
+        Ok(Err(e)) => Err(silent(e.to_string())),
+        Err(_) => Err(silent("pane.status did not answer within 2s".into())),
+    }
 }
 
 /// Inside a shux pane no client can be moved: its own daemon focuses the
@@ -166,7 +172,7 @@ async fn holds_pane(daemon: &Daemon, id: &str) -> bool {
 async fn go(daemon: &Daemon, row: &Row) -> Result<After, String> {
     let place = words::location(&daemon.label, row);
     if let Some(me) = std::env::var_os("SHUX_PANE_ID") {
-        if !holds_pane(daemon, &me.to_string_lossy()).await {
+        if !holds_pane(daemon, &me.to_string_lossy()).await? {
             let (args, env) = reach(&daemon.socket, &daemon.runtime_dir);
             let mut line = match env {
                 Some(("TMPDIR", v)) => {
@@ -222,4 +228,33 @@ pub async fn read_all(found: Vec<Daemon>) -> Screen {
         }
     }
     screen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that accepts and never answers is not answering, never
+    /// "another daemon": the screen must not print an attach line for it.
+    #[tokio::test]
+    async fn a_daemon_that_never_answers_does_not_disown_the_pane() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let socket = dir.path().join("shux.sock");
+        let _mute = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let daemon = Daemon {
+            reach: super::super::screen::Reach::Live,
+            instance: "i".into(),
+            label: "api".into(),
+            socket,
+            runtime_dir: dir.path().into(),
+            counts: Default::default(),
+            rows: Vec::new(),
+        };
+        let held = holds_pane(&daemon, "p").await;
+        assert!(
+            held.as_ref()
+                .is_err_and(|why| why.contains("api is not answering")),
+            "{held:?}"
+        );
+    }
 }

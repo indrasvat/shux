@@ -259,6 +259,25 @@ fn clip(s: &str, w: u16) -> String {
     out
 }
 
+/// `s` cut to `w` columns in the middle, so its end (a pane's `.N`) stays.
+fn clip_middle(s: &str, w: u16) -> String {
+    if plain_width(s) <= w || w < 3 {
+        return clip(s, w);
+    }
+    let head = clip(s, (w - 1) / 2 + 1);
+    let mut tail = Vec::new();
+    let mut room = w - plain_width(&head);
+    for c in s.chars().rev() {
+        let cw = c.width().unwrap_or(0) as u16;
+        if cw > room {
+            break;
+        }
+        tail.push(c);
+        room -= cw;
+    }
+    head + &tail.iter().rev().collect::<String>()
+}
+
 /// Words wrapped to `w` columns, at most `max` lines; the last says `…` when cut.
 fn wrap(s: &str, w: u16, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -390,7 +409,15 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
     };
     if narrow && screen.preview_open {
         if let Some(i) = selected {
-            preview(&mut cv, &entries[i], view, 1, w - 1, top, bottom);
+            preview(
+                &mut cv,
+                &entries[i],
+                view,
+                1,
+                w - 1,
+                top..bottom,
+                !screen.is_going(),
+            );
         }
         footer(&mut cv, screen, t, narrow, true);
         return (cv, hits, screen.scroll);
@@ -398,6 +425,7 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
 
     // The list.
     let mut lines = Vec::new();
+    let mut first_at = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {
         if i == 0 || entries[i - 1].row.group != e.row.group {
             let n = entries
@@ -406,18 +434,13 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
                 .count();
             lines.push(Line::Heading(e.row.group, n));
         }
+        first_at.push(lines.len());
         lines.push(Line::First(i));
         lines.push(Line::Second(i));
         lines.push(Line::Blank);
     }
     let height = usize::from(bottom - top);
-    let sel_line = selected
-        .and_then(|s| {
-            lines
-                .iter()
-                .position(|l| matches!(l, Line::First(i) if *i == s))
-        })
-        .unwrap_or(0);
+    let sel_line = selected.map_or(0, |s| first_at[s]);
     let max_off = lines.len().saturating_sub(height);
     let mut off = screen.scroll.min(max_off);
     for _ in 0..2 {
@@ -434,46 +457,31 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
         off = off.min(max_off);
     }
 
-    let rows_in = |range: std::ops::Range<usize>| {
-        lines[range]
-            .iter()
-            .filter(|l| matches!(l, Line::First(_)))
-            .count()
-    };
-    let loc_w: u16 = if narrow {
-        14
-    } else {
-        entries
-            .iter()
-            .map(|e| plain_width(&words::location(&e.daemon.label, e.row)))
-            .max()
-            .unwrap_or(0)
-            .min(24)
-    };
-    let age_w = 4u16;
+    // The markers take the edge lines; a row cut by them or by the edge is
+    // left out whole, and the markers count what is left out.
+    let above = usize::from(off > 0);
+    let below = usize::from(off + height < lines.len());
+    let drawable = off + above..(off + height).min(lines.len()) - below;
+    let shown: Vec<usize> = (0..entries.len())
+        .filter(|&i| drawable.contains(&first_at[i]) && drawable.contains(&(first_at[i] + 1)))
+        .collect();
+    let hidden_above = shown.first().copied().unwrap_or(entries.len());
+    let hidden_below = shown.last().map_or(0, |&l| entries.len() - 1 - l);
     for (n, line) in lines.iter().enumerate().skip(off).take(height) {
         let y = top + (n - off) as u16;
-        if n == off && off > 0 {
-            cv.put(
-                4,
-                y,
-                &format!("↑ {} more", rows_in(0..off + 1)),
-                muted,
-                list_w,
-            );
+        if n == off && above == 1 {
+            cv.put(4, y, &format!("↑ {hidden_above} more"), muted, list_w);
             continue;
         }
-        if n + 1 == off + height && off + height < lines.len() {
-            cv.put(
-                4,
-                y,
-                &format!("↓ {} more", rows_in(n..lines.len())),
-                muted,
-                list_w,
-            );
+        if n + 1 == off + height && below == 1 {
+            cv.put(4, y, &format!("↓ {hidden_below} more"), muted, list_w);
             continue;
         }
         match *line {
+            // A heading shows only with its group's first row.
+            Line::Heading(..) if !matches!(lines.get(n + 1), Some(Line::First(i)) if shown.contains(i)) =>
+                {}
+            Line::First(i) | Line::Second(i) if !shown.contains(&i) => {}
             Line::Heading(g, count) => {
                 let x = cv.put(
                     2,
@@ -500,7 +508,7 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
                     cv.put(1, y, "▌", Style::fg(t.status_accent), list_w);
                 }
                 hits.push((y, i));
-                row_line(&mut cv, e, first, is_sel, y, list_w, loc_w, age_w, view);
+                row_line(&mut cv, e, first, is_sel, y, list_w, view);
             }
         }
     }
@@ -509,14 +517,21 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
             cv.put(list_w, y, "│", Style::fg(t.border_unfocused), w);
         }
         if let Some(i) = selected {
-            preview(&mut cv, &entries[i], view, list_w + 2, w - 1, top, bottom);
+            preview(
+                &mut cv,
+                &entries[i],
+                view,
+                list_w + 2,
+                w - 1,
+                top..bottom,
+                !screen.is_going(),
+            );
         }
     }
     footer(&mut cv, screen, t, narrow, false);
     (cv, hits, off)
 }
 
-#[expect(clippy::too_many_arguments, reason = "one row's columns")]
 fn row_line(
     cv: &mut Canvas,
     e: &Entry<'_>,
@@ -524,8 +539,6 @@ fn row_line(
     selected: bool,
     y: u16,
     list_w: u16,
-    loc_w: u16,
-    age_w: u16,
     view: &View<'_>,
 ) {
     let t = view.theme;
@@ -534,6 +547,13 @@ fn row_line(
     if first {
         let colour = group_colour(t, e.row.group);
         cv.put(2, y, glyph(e.row.group), Style::fg(colour), right);
+        let age_w = 4;
+        let loc = words::location(&e.daemon.label, e.row);
+        // Title and location share what the glyph, gaps and age leave: the
+        // location takes what it needs, cut only when the title needs the
+        // rest, and never below half.
+        let room = list_w.saturating_sub(8 + age_w);
+        let loc_w = plain_width(&loc).min(room.saturating_sub(plain_width(&one)).max(room / 2));
         let age_x = right - age_w;
         let loc_x = age_x - 1 - loc_w;
         let text_end = loc_x - 2;
@@ -541,7 +561,15 @@ fn row_line(
         style.bold = true;
         cv.put(4, y, &clip(&one, text_end - 4), style, text_end);
         let label = words::clean(&e.daemon.label);
-        let loc = clip(&words::location(&e.daemon.label, e.row), loc_w);
+        let prefix = format!("{label} › ");
+        let pw = plain_width(&prefix);
+        // A pane keeps its `.N` and its session's start; the label stays whole.
+        let loc = match loc.strip_prefix(&prefix) {
+            Some(rest) if e.row.panes_in_window > 1 && loc_w >= pw + 3 => {
+                prefix.clone() + &clip_middle(rest, loc_w - pw)
+            }
+            _ => clip(&loc, loc_w),
+        };
         let start = loc_x + loc_w - plain_width(&loc);
         // The daemon's label in its own colour, the rest muted.
         let split = loc.find(" › ").filter(|_| loc.starts_with(&label));
@@ -587,35 +615,90 @@ fn header(cv: &mut Canvas, screen: &Screen, t: &Theme) {
     let w = cv.w;
     let bg = Some(Paint::Rgb(t.status_bg));
     cv.band(0, 0, w, bg);
-    let mut x = cv.put(1, 0, "◆", Style::fg(t.status_attention), w);
-    x = cv.put(x + 1, 0, "attention", Style::fg(t.status_fg).bold(), w);
     let c = screen.counts();
-    for (n, label, colour) in [
-        (c.need, "need you", t.status_attention),
-        (c.fail, "failed", t.status_error),
-        (c.done, "done", t.status_ok),
-    ] {
-        let style = if n == 0 {
-            Style::fg(t.status_muted)
-        } else {
-            Style::fg(colour)
-        };
-        x = cv.put(x + 3, 0, &format!("{n} {label}"), style, w);
-    }
-    let n = screen.daemons.len();
-    let answered = screen
-        .daemons
-        .iter()
-        .filter(|d| d.reach != Reach::Checking)
-        .count();
-    let state = if screen.settled() {
-        format!("{n} daemon{} · live", if n == 1 { "" } else { "s" })
+    let parts = |labels: [&str; 3]| {
+        [
+            (c.need, t.status_attention),
+            (c.fail, t.status_error),
+            (c.done, t.status_ok),
+        ]
+        .into_iter()
+        .zip(labels)
+        .map(|((n, colour), label)| {
+            let colour = if n == 0 { t.status_muted } else { colour };
+            (format!("{n} {label}"), colour)
+        })
+        .collect::<Vec<_>>()
+    };
+    let (state, brief, colour) = health(screen, t);
+    let sw = plain_width(&state);
+    // The full title and labels when they fit (with a warning, if any), else
+    // the short ones.
+    let full = parts(["need you", "failed", "done"]);
+    let full_w =
+        1 + plain_width("◆ attention") + full.iter().map(|(s, _)| 3 + plain_width(s)).sum::<u16>();
+    let short = if brief.is_some() {
+        full_w + 4 + sw >= w
     } else {
-        format!("checking {answered} of {n} daemons")
+        full_w >= w
+    };
+    let mut parts = if short {
+        parts(["need", "fail", "done"])
+    } else {
+        full
+    };
+    // A warning outranks the last counts.
+    if let Some(brief) = &brief {
+        let end = |p: &[(String, Rgb)]| {
+            p.iter().map(|(s, _)| 3 + plain_width(s)).sum::<u16>() + if short { 0 } else { 12 }
+        };
+        while parts.len() > 1 && end(&parts) + 4 + plain_width(brief) >= w {
+            parts.pop();
+        }
+    }
+    let mut x = cv.put(1, 0, "◆", Style::fg(t.status_attention), w);
+    if !short {
+        x = cv.put(x + 1, 0, "attention", Style::fg(t.status_fg).bold(), w);
+    }
+    for (i, (text, colour)) in parts.iter().enumerate() {
+        let gap = if i == 0 && short { 1 } else { 3 };
+        x = cv.put(x + gap, 0, text, Style::fg(*colour), w);
+    }
+    let state = match brief {
+        Some(brief) if x + 4 + sw >= w => brief,
+        _ => state,
     };
     let sw = plain_width(&state);
     if x + 4 + sw < w {
-        cv.put(w - 1 - sw, 0, &state, Style::fg(t.status_muted), w);
+        cv.put(w - 1 - sw, 0, &state, Style::fg(colour), w);
+    }
+}
+
+/// The header's word on the daemons: live only when every one answers. A
+/// warning comes with a short form, for a header too narrow for the long one.
+fn health(screen: &Screen, t: &Theme) -> (String, Option<String>, Rgb) {
+    let n = screen.daemons.len();
+    let s = if n == 1 { "" } else { "s" };
+    let unread = screen
+        .daemons
+        .iter()
+        .filter(|d| matches!(d.reach, Reach::Silent | Reach::Refused(_)))
+        .count();
+    if n == 0 {
+        ("no daemons".into(), None, t.status_muted)
+    } else if !screen.settled() {
+        let answered = screen
+            .daemons
+            .iter()
+            .filter(|d| d.reach != Reach::Checking)
+            .count();
+        let state = format!("checking {answered} of {n} daemon{s}");
+        (state, None, t.status_muted)
+    } else if unread > 0 {
+        let state = format!("{unread} of {n} not answering");
+        (state, Some(format!("{unread} down")), t.status_error)
+    } else {
+        (format!("{n} daemon{s} · live"), None, t.status_muted)
     }
 }
 
@@ -634,7 +717,9 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, narrow: bool, preview_ope
         cv.put(x + 1, y, "clear", label, w);
         return;
     }
-    let hints: Vec<(&str, &str)> = if preview_open {
+    let hints: Vec<(&str, &str)> = if screen.is_going() {
+        Vec::new()
+    } else if preview_open {
         vec![("←", "back"), ("↵", "go"), ("d", "dismiss"), ("q", "close")]
     } else {
         let mut h = vec![("↑↓ j k", "move"), ("↵", "go")];
@@ -678,7 +763,7 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, narrow: bool, preview_ope
 
 /// The footer's right end: a passing message, else what is wrong, else the filter.
 fn tail(screen: &Screen, t: &Theme) -> Option<(String, Rgb)> {
-    if let Some(f) = &screen.flash {
+    if let Some(f) = screen.flash() {
         return Some((words::clean(f), t.status_attention));
     }
     let silent: Vec<String> = screen
@@ -714,21 +799,25 @@ fn preview(
     view: &View<'_>,
     x0: u16,
     x1: u16,
-    top: u16,
-    bottom: u16,
+    rows: std::ops::Range<u16>,
+    buttons: bool,
 ) {
+    let (top, bottom) = (rows.start, rows.end);
     let t = view.theme;
     let w = x1.saturating_sub(x0);
     let row = e.row;
     let colour = group_colour(t, row.group);
     let muted = Style::fg(t.status_muted);
     let mut y = top;
-    let place = format!(
+    let mut place = format!(
         "{} › session {} · window {}",
         words::clean(&e.daemon.label),
         words::clean(&row.session),
         words::clean(&row.window)
     );
+    if row.panes_in_window > 1 {
+        place.push_str(&format!(" · pane {}", row.pane_index));
+    }
     let tag = format!(
         "{} {}",
         glyph(row.group),
@@ -810,6 +899,9 @@ fn preview(
                 );
             }
         }
+    }
+    if !buttons {
+        return;
     }
     let x = cv.put(x0, button_y, "↵", Style::fg(t.status_accent).bold(), x1);
     let x = cv.put(
@@ -917,5 +1009,222 @@ mod tests {
             assert!(!text.contains("All clear"), "{text}");
             assert!(text.contains("1 of 1 daemon not answering"), "{text}");
         }
+    }
+
+    use crate::attention_screen::screen::tests::{daemon, row};
+    use crate::attention_screen::words::{Group, Row};
+
+    /// The frame's text lines, its hits and the scroll it chose.
+    fn frame(s: &Screen, w: u16, h: u16) -> (Vec<String>, Hits, usize) {
+        let view = View {
+            theme: &Theme::DEFAULT,
+            preview: &Preview::None,
+            now_ms: 0,
+        };
+        let (cv, hits, off) = draw(s, &view, w, h);
+        let mut vt = shux_vt::VirtualTerminal::new(usize::from(h), usize::from(w));
+        vt.process(&cv.to_ansi(false));
+        let lines = vt.capture_text(None).lines().map(str::to_owned).collect();
+        (lines, hits, off)
+    }
+
+    #[test]
+    fn the_header_never_calls_a_frozen_daemon_live() {
+        let mut frozen = daemon("i2", "hub", vec![row("h", Group::Need, 5, "agent")]);
+        frozen.reach = Reach::Silent;
+        let s = Screen::new(vec![
+            daemon("i1", "api", vec![row("a", Group::Need, 1, "build")]),
+            frozen,
+        ]);
+        let (lines, _, _) = frame(&s, 120, 34);
+        assert!(!lines[0].contains("live"), "{}", lines[0]);
+        assert!(lines[0].contains("1 of 2 not answering"), "{}", lines[0]);
+        // However narrow: the header is the one place that always shows.
+        for w in [MIN.0, 50, 60] {
+            let (lines, _, _) = frame(&s, w, MIN.1);
+            let said = lines[0].contains("1 of 2 not answering") || lines[0].contains("1 down");
+            assert!(said, "{w}: {}", lines[0]);
+        }
+        // Even when two-digit counts fill the narrowest header.
+        let many: Vec<Row> = [Group::Need, Group::Fail, Group::Done]
+            .into_iter()
+            .flat_map(|g| (0..10).map(move |i| row(&format!("{g:?}{i}"), g, i, "agent")))
+            .collect();
+        let mut frozen = daemon("i2", "hub", Vec::new());
+        frozen.reach = Reach::Silent;
+        let mut s = Screen::new(vec![daemon("i1", "api", Vec::new()), frozen]);
+        s.listing("i1", many, Default::default());
+        s.silent("i2");
+        let (lines, _, _) = frame(&s, MIN.0, MIN.1);
+        assert!(lines[0].contains("1 down"), "{}", lines[0]);
+
+        let (lines, _, _) = frame(&Screen::new(Vec::new()), 120, 34);
+        assert!(!lines[0].contains("live"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_jump_keeps_its_way_back_in_view_at_forty_columns() {
+        let mut r = row("r", Group::Need, 1, "agent");
+        r.session = "api".into();
+        let mut s = Screen::new(vec![daemon("i1", "api", Vec::new())]);
+        s.listing("i1", vec![r.clone()], Default::default());
+        s.going(crate::attention_screen::words::going("api", &r));
+        let (lines, _, _) = frame(&s, MIN.0, 24);
+        let foot = lines.last().expect("a footer");
+        assert!(foot.contains("Esc stays here"), "{foot}");
+        // q gives up the jump; it closes nothing while one is under way.
+        assert!(!foot.contains("close"), "{foot}");
+        // Nor does the preview offer keys that do something else now.
+        let (lines, _, _) = frame(&s, 120, 34);
+        assert!(
+            !lines.iter().any(|l| l.contains("go to this pane")),
+            "{lines:#?}"
+        );
+        s.say("Stayed here".into());
+        let (lines, _, _) = frame(&s, MIN.0, 24);
+        assert!(lines.last().expect("a footer").contains("q close"));
+    }
+
+    #[test]
+    fn the_preview_names_the_pane_the_row_names() {
+        let mut r = row("r", Group::Need, 1, "agent");
+        (r.panes_in_window, r.pane_index) = (2, 2);
+        let mut s = Screen::new(vec![daemon("i1", "hub", Vec::new())]);
+        s.listing("i1", vec![r], Default::default());
+        let (lines, _, _) = frame(&s, 120, 34);
+        assert!(lines.iter().any(|l| l.contains("· pane 2")), "{lines:#?}");
+    }
+
+    #[test]
+    fn two_panes_of_one_window_read_apart_with_room_to_spare() {
+        let panes = |session: &str| -> Vec<Row> {
+            let mut rows: Vec<Row> = (1..=2)
+                .map(|i| {
+                    let mut r = row(&format!("p{i}"), Group::Need, i as u64, "agent");
+                    r.session = session.into();
+                    (r.panes_in_window, r.pane_index) = (2, i);
+                    r
+                })
+                .collect();
+            let mut long = row("f", Group::Fail, 3, "deploy");
+            long.text = Some("q9-work.sh stopped with an error".into());
+            rows.push(long);
+            rows
+        };
+        let s = Screen::new(vec![daemon("i1", "hub", panes("frontend-app"))]);
+        for (w, h) in [(120, 34), (200, 50), (80, 24)] {
+            let (lines, _, _) = frame(&s, w, h);
+            for p in ["hub › frontend-app:agent.1", "hub › frontend-app:agent.2"] {
+                assert!(lines.iter().any(|l| l.contains(p)), "{w}: {p}\n{lines:#?}");
+            }
+        }
+        let long = "checkout-service-payments-reconciliation";
+        let s = Screen::new(vec![daemon("i1", "hub", panes(long))]);
+        for (w, h) in [(200, 50), (60, 24), (MIN.0, MIN.1)] {
+            let (lines, _, _) = frame(&s, w, h);
+            for p in ["t.1 ", "t.2 "] {
+                assert!(lines.iter().any(|l| l.contains(p)), "{w}: {p}\n{lines:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn panes_of_two_sessions_read_apart_at_forty_columns() {
+        let rows: Vec<Row> = ["frontend-app", "backend-api"]
+            .into_iter()
+            .flat_map(|session| {
+                (1..=2).map(move |i| {
+                    let mut r = row(&format!("{session}{i}"), Group::Need, 1, "agent");
+                    r.text = Some("Is waiting on you".into());
+                    r.session = session.into();
+                    (r.panes_in_window, r.pane_index) = (2, i);
+                    r
+                })
+            })
+            .collect();
+        let s = Screen::new(vec![daemon("i1", "hub", rows)]);
+        let (lines, _, _) = frame(&s, MIN.0, 24);
+        let firsts: std::collections::HashSet<String> = lines
+            .iter()
+            .filter(|l| l.contains("Is waiting"))
+            .map(|l| l.replace('▌', " "))
+            .collect();
+        assert_eq!(firsts.len(), 4, "{lines:#?}");
+    }
+
+    #[test]
+    fn a_row_names_its_whole_location_at_eighty_columns() {
+        let mut r = row("r", Group::Done, 1, "review");
+        r.session = "api".into();
+        let s = Screen::new(vec![daemon("i1", "hub", vec![r])]);
+        let (lines, _, _) = frame(&s, 80, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("hub › api:review")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn every_count_in_the_header_fits_at_forty_columns() {
+        let need = (0..12).map(|i| row(&format!("n{i}"), Group::Need, i, "agent"));
+        let done = (0..105).map(|i| row(&format!("d{i}"), Group::Done, i, "build"));
+        let s = Screen::new(vec![daemon("i1", "api", need.chain(done).collect())]);
+        let (lines, _, _) = frame(&s, MIN.0, MIN.1);
+        for count in ["12 need", "0 fail", "105 done"] {
+            assert!(lines[0].contains(count), "{count} in {:?}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn a_row_shows_both_its_lines_or_neither_and_the_more_counts_agree() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let rows: Vec<Row> = [Group::Need, Group::Fail, Group::Done]
+            .into_iter()
+            .flat_map(|g| (0..3).map(move |i| row(&format!("{g:?}{i}"), g, i, "agent")))
+            .collect();
+        let n = rows.len();
+        for h in MIN.1..MIN.1 + 8 {
+            let mut s = Screen::new(vec![daemon("i1", "api", Vec::new())]);
+            s.listing("i1", rows.clone(), Default::default());
+            let keys =
+                std::iter::repeat_n(KeyCode::Down, n).chain(std::iter::repeat_n(KeyCode::Up, n));
+            for (step, key) in keys.enumerate() {
+                s.scroll = whole_rows(&s, n, h, &format!("height {h}, step {step}"));
+                s.key(KeyEvent::from(key), 1, true);
+            }
+        }
+    }
+
+    /// Asserts that `s` at 40 × `h` draws each row whole or not at all, keeps
+    /// the selection in view and counts the hidden rows rightly; the scroll it drew.
+    fn whole_rows(s: &Screen, n: usize, h: u16, step: &str) -> usize {
+        let (lines, hits, off) = frame(s, MIN.0, h);
+        let shown: Vec<usize> = (0..n)
+            .filter(|i| {
+                let halves = hits.iter().filter(|(_, at)| at == i).count();
+                assert!(
+                    halves == 0 || halves == 2,
+                    "{step}: row {i} has {halves} line(s)\n{lines:#?}"
+                );
+                halves == 2
+            })
+            .collect();
+        let selected = s.selected_index(&s.entries()).expect("selected");
+        assert!(
+            shown.contains(&selected),
+            "{step}: selection hidden\n{lines:#?}"
+        );
+        let more = |arrow: &str| -> usize {
+            lines
+                .iter()
+                .filter_map(|l| l.trim().strip_prefix(arrow)?.strip_suffix(" more"))
+                .map(|k| k.trim().parse::<usize>().expect("a count"))
+                .sum()
+        };
+        let first = shown.first().copied().unwrap_or(0);
+        let last = shown.last().copied().unwrap_or(0);
+        assert_eq!(more("↑"), first, "{step}\n{lines:#?}");
+        assert_eq!(more("↓"), n - 1 - last, "{step}\n{lines:#?}");
+        off
     }
 }

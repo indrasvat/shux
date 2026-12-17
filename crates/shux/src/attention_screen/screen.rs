@@ -46,6 +46,9 @@ pub enum Effect {
 type RowId = (String, String);
 type Listed = Vec<(RowId, Group)>;
 
+/// How long a footer message stays without a key.
+const FLASH_MS: u64 = 5_000;
+
 #[derive(Debug, Default)]
 pub struct Screen {
     pub daemons: Vec<Daemon>,
@@ -63,8 +66,10 @@ pub struct Screen {
     undo: Vec<Dismissed>,
     /// Dismissals no listing has answered yet: a refused one puts its row back.
     unconfirmed: Vec<Dismissed>,
-    /// A short message in the footer, until the next key.
-    pub flash: Option<String>,
+    /// A short message in the footer, and when a frame first showed it.
+    flash: Option<(String, Option<u64>)>,
+    /// The flash is a jump's: the footer shows it alone.
+    going: bool,
     /// First list line shown; kept by the drawing.
     pub scroll: usize,
 }
@@ -122,7 +127,7 @@ impl Screen {
         // What is left are the daemons that stopped.
         if let Some(d) = self.daemons.iter().find(|d| !d.rows.is_empty()) {
             let n = d.rows.len();
-            self.flash = Some(format!(
+            self.say(format!(
                 "{} has stopped; its {n} {} went with it",
                 super::words::clean(&d.label),
                 if n == 1 { "row" } else { "rows" }
@@ -131,6 +136,36 @@ impl Screen {
         self.daemons = kept;
         self.sort_daemons();
         self.reselect_after_change();
+    }
+
+    pub fn say(&mut self, msg: String) {
+        self.flash = Some((msg, None));
+        self.going = false;
+    }
+
+    /// A jump is under way, saying `msg`; the next message ends it.
+    pub fn going(&mut self, msg: String) {
+        self.say(msg);
+        self.going = true;
+    }
+
+    pub fn is_going(&self) -> bool {
+        self.going
+    }
+
+    pub fn flash(&self) -> Option<&str> {
+        self.flash.as_ref().map(|(m, _)| m.as_str())
+    }
+
+    /// Clears a footer message that frames have shown for [`FLASH_MS`].
+    pub fn expire(&mut self, now_ms: u64) {
+        match &mut self.flash {
+            Some((_, seen @ None)) => *seen = Some(now_ms),
+            Some((_, Some(at))) if !self.going && now_ms.saturating_sub(*at) >= FLASH_MS => {
+                self.flash = None
+            }
+            _ => {}
+        }
     }
 
     pub fn listing(&mut self, instance: &str, rows: Vec<Row>, counts: Counts) {
@@ -293,20 +328,28 @@ impl Screen {
 
     fn go(&mut self) -> Effect {
         if std::mem::take(&mut self.replaced) {
-            self.flash = Some("The row you had has gone; Enter again goes to this one".into());
+            self.say("The row you had has gone; Enter again goes to this one".into());
             return Effect::None;
         }
-        match self.selected() {
-            Some(e) => Effect::Go {
-                instance: e.daemon.instance.clone(),
-                row: Box::new(e.row.clone()),
-            },
-            None => Effect::None,
+        let Some(e) = self.selected() else {
+            return Effect::None;
+        };
+        if e.daemon.reach == Reach::Silent {
+            let label = super::words::clean(&e.daemon.label);
+            self.say(format!(
+                "{label} is not answering; this row is the last it gave"
+            ));
+            return Effect::None;
+        }
+        Effect::Go {
+            instance: e.daemon.instance.clone(),
+            row: Box::new(e.row.clone()),
         }
     }
 
     pub fn key(&mut self, key: KeyEvent, page: usize, narrow: bool) -> Effect {
         self.flash = None;
+        self.going = false;
         if self.editing_filter {
             match key.code {
                 KeyCode::Enter => self.editing_filter = false,
@@ -368,11 +411,11 @@ impl Screen {
                 }
                 Some(u) => {
                     let label = super::words::clean(&u.label);
-                    self.flash = Some(format!(
+                    self.say(format!(
                         "{label} has restarted since; its dismissals are gone"
                     ));
                 }
-                None => self.flash = Some("Nothing to undo".into()),
+                None => self.say("Nothing to undo".into()),
             },
             KeyCode::Char('q') => return Effect::Close,
             // One level at a time: the preview, then the filter, then the screen.
@@ -393,14 +436,16 @@ impl Screen {
         self.undo.retain(|u| u.row.key != key);
         if let Some(i) = self.unconfirmed.iter().position(|u| u.row.key == key) {
             let u = self.unconfirmed.remove(i);
+            // A refused daemon has no rows, and gets none back.
             if let Some(d) = self.daemons.iter_mut().find(|d| d.instance == u.instance)
+                && !matches!(d.reach, Reach::Refused(_))
                 && !d.rows.iter().any(|r| r.key == key)
             {
                 d.rows.push(u.row);
             }
             self.reselect();
         }
-        self.flash = Some(why);
+        self.say(why);
     }
 
     /// Takes a dismissed row off the list before its daemon says so.
@@ -441,7 +486,7 @@ fn matches(e: &Entry<'_>, needle: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crossterm::event::KeyEventKind;
 
@@ -454,7 +499,7 @@ mod tests {
         }
     }
 
-    fn row(key: &str, group: Group, since: u64, window: &str) -> Row {
+    pub(crate) fn row(key: &str, group: Group, since: u64, window: &str) -> Row {
         Row {
             key: key.into(),
             group,
@@ -477,7 +522,7 @@ mod tests {
         }
     }
 
-    fn daemon(instance: &str, label: &str, rows: Vec<Row>) -> Daemon {
+    pub(crate) fn daemon(instance: &str, label: &str, rows: Vec<Row>) -> Daemon {
         Daemon {
             instance: instance.into(),
             label: label.into(),
@@ -627,7 +672,7 @@ mod tests {
             }
         );
         assert_eq!(s.key(press(KeyCode::Char('u')), 5, false), Effect::None);
-        assert_eq!(s.flash.as_deref(), Some("Nothing to undo"));
+        assert_eq!(s.flash(), Some("Nothing to undo"));
     }
 
     #[test]
@@ -635,9 +680,38 @@ mod tests {
         let mut s = two_daemons();
         let api = s.daemons.iter().find(|d| d.label == "hub").cloned();
         s.registry(api.into_iter().collect());
+        assert_eq!(s.flash(), Some("api has stopped; its 3 rows went with it"));
+    }
+
+    #[test]
+    fn a_footer_message_leaves_on_its_own_after_frames_have_shown_it() {
+        let mut s = two_daemons();
+        let hub = s.daemons.iter().find(|d| d.label == "hub").cloned();
+        s.registry(hub.into_iter().collect());
+        // The clock starts at the first frame that shows it, not before.
+        s.expire(50_000);
+        s.expire(50_000 + FLASH_MS - 1);
+        assert!(s.flash().is_some(), "gone before its time");
+        s.expire(50_000 + FLASH_MS);
+        assert_eq!(s.flash(), None);
+
+        // A newer message starts its own clock.
+        s.say("first".into());
+        s.expire(60_000);
+        s.say("second".into());
+        s.expire(60_000 + FLASH_MS);
+        assert_eq!(s.flash(), Some("second"));
+    }
+
+    #[test]
+    fn enter_on_a_daemon_that_is_not_answering_says_so_at_once() {
+        let mut s = two_daemons();
+        s.silent("i2");
+        assert_eq!(s.selected().map(|e| e.row.key.as_str()), Some("n-old"));
+        assert_eq!(s.key(press(KeyCode::Enter), 5, false), Effect::None);
         assert_eq!(
-            s.flash.as_deref(),
-            Some("api has stopped; its 3 rows went with it")
+            s.flash(),
+            Some("hub is not answering; this row is the last it gave")
         );
     }
 
@@ -663,7 +737,7 @@ mod tests {
         s.listing("i1", api.rows, Counts::default());
         assert_eq!(s.key(press(KeyCode::Enter), 5, false), Effect::None);
         assert_eq!(
-            s.flash.as_deref(),
+            s.flash(),
             Some("The row you had has gone; Enter again goes to this one")
         );
         assert!(matches!(
@@ -673,18 +747,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_dismissal_never_brings_a_row_back_to_a_refused_daemon() {
+        let mut s = two_daemons();
+        s.key(press(KeyCode::Char('d')), 5, false);
+        s.refused("i2", "its socket is served by uid 0".into());
+        s.not_dismissed("n-old", "Not dismissed: hub refused".into());
+        assert!(!keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
+    }
+
+    #[test]
     fn a_dismissal_the_daemon_refused_brings_the_row_back_with_nothing_to_undo() {
         let mut s = two_daemons();
         s.key(press(KeyCode::Char('d')), 5, false);
         assert!(!keys(&s).contains(&"n-old".to_string()));
         s.not_dismissed("n-old", "Not dismissed: hub is not answering".into());
         assert!(keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
-        assert_eq!(
-            s.flash.as_deref(),
-            Some("Not dismissed: hub is not answering")
-        );
+        assert_eq!(s.flash(), Some("Not dismissed: hub is not answering"));
         assert_eq!(s.key(press(KeyCode::Char('u')), 5, false), Effect::None);
-        assert_eq!(s.flash.as_deref(), Some("Nothing to undo"));
+        assert_eq!(s.flash(), Some("Nothing to undo"));
     }
 
     #[test]
@@ -728,7 +808,7 @@ mod tests {
         )]);
         assert_eq!(s.key(press(KeyCode::Char('u')), 5, false), Effect::None);
         assert_eq!(
-            s.flash.as_deref(),
+            s.flash(),
             Some("api has restarted since; its dismissals are gone")
         );
     }

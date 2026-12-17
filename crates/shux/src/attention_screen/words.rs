@@ -158,13 +158,24 @@ pub fn lines(row: &Row) -> (String, String) {
     }
 }
 
-/// `<daemon> › <window>`, plus `.<n>` when the window has more than one pane.
+/// `<daemon> › <session>:<window>`, plus `.<n>` when the window has more than
+/// one pane.
 pub fn location(label: &str, row: &Row) -> String {
-    let mut s = format!("{} › {}", clean(label), clean(&row.window));
+    let mut s = format!(
+        "{} › {}:{}",
+        clean(label),
+        clean(&row.session),
+        clean(&row.window)
+    );
     if row.panes_in_window > 1 {
         s.push_str(&format!(".{}", row.pane_index));
     }
     s
+}
+
+/// The footer while a jump is under way.
+pub fn going(label: &str, row: &Row) -> String {
+    format!("Esc stays here · going to {}", location(label, row))
 }
 
 /// `12s`, `4m`, `2h`, `3d`.
@@ -284,10 +295,19 @@ mod tests {
     #[test]
     fn a_window_with_several_panes_names_which() {
         let mut r = row(Group::Done, None);
-        assert_eq!(location("api", &r), "api › agent");
+        assert_eq!(location("hub", &r), "hub › api:agent");
         r.panes_in_window = 3;
         r.pane_index = 2;
-        assert_eq!(location("api", &r), "api › agent.2");
+        assert_eq!(location("hub", &r), "hub › api:agent.2");
+    }
+
+    #[test]
+    fn same_named_windows_in_two_sessions_read_apart() {
+        let api = row(Group::Need, None);
+        let mut web = row(Group::Need, None);
+        web.session = "web".into();
+        assert_ne!(location("hub", &api), location("hub", &web));
+        assert_eq!(location("hub", &web), "hub › web:agent");
     }
 
     #[test]

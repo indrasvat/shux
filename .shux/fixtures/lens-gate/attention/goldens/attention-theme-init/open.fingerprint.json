@@ -10,8 +10,8 @@
     "max_changed_frac": 0.0
   },
   "mask_hash": "b8d98af2c7b5a7d35d8e5e1851e87035826af6887bf3ec281b84d5e8b895d3f5",
-  "shux_version": "0.71.0",
-  "capture_sha256": "6f7d548baf4d93f9539daefca07afa9e755eaac8833ef14089bce85d819c2c2c",
+  "shux_version": "0.73.1",
+  "capture_sha256": "250a46cfc895442f69d5e26e11100a9c804ac4296d794e0337fc65c1937eadfc",
   "scenario_hash": "fb03cbc4107bd040830f7c8efc53eb030dc42df16a0122a963293ecee8ed837d",
   "cmd_env_hash": "17eedd998a589ac6dd030406224104637f168ce766f255077ddaa398fd232647"
 }

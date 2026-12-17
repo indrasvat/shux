@@ -62,6 +62,23 @@ pub enum Scanned {
     Refused { name: String, why: String },
 }
 
+/// The live entries whose daemon serves `socket` (the same file, however
+/// spelled); empty once it stops.
+pub fn serving(scanned: Vec<Scanned>, socket: &Path) -> Vec<Scanned> {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let wanted = id(socket);
+    scanned
+        .into_iter()
+        .filter(|s| matches!(s, Scanned::Live(e) if wanted.is_some() && id(&e.socket) == wanted))
+        .collect()
+}
+
+/// Why a reader named by `--socket` has nothing to read.
+pub fn none_serves(socket: &Path) -> String {
+    format!("no running daemon of yours serves {}", socket.display())
+}
+
 /// `$SHUX_REGISTRY_DIR` (absolute, or an error), else
 /// `$XDG_STATE_HOME/shux/daemons`, else `~/.local/state/shux/daemons`: one
 /// place per user, whatever runtime directory or `TMPDIR` a daemon has.

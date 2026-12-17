@@ -85,7 +85,7 @@ done
 [ "$rows" = 5 ] || fail "the fixture shows $rows rows, not 5"
 
 update=()
-[ "${UPDATE:-0}" = 1 ] && update=(--update --reason "attention screen goldens (issue 341)")
+[ "${UPDATE:-0}" = 1 ] && update=(--update --reason "${UPDATE_REASON:-attention screen goldens}")
 status=0
 for s in "$fixtures"/*.toml; do
   step "lens gate $(basename "$s")"

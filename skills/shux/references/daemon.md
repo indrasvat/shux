@@ -162,24 +162,34 @@ failed or finished. `shux daemon list` reads it; `--format json` gives
 - **Refused:** the directory must be yours and closed to others (mode `0700`), and an
   entry must be a regular file you own, naming a socket you own. Anything else is
   listed as `refused` with the reason and never connected to.
+- **One daemon:** `--socket <path>` typed on the command narrows `daemon list` and
+  `shux attention` to the daemon serving that socket, and fails with
+  `no running daemon of yours serves <path>` when none does. `SHUX_SOCKET` does not
+  narrow them: it only picks the daemon other commands talk to.
 
 ## Everything that needs you: `shux attention`
 
 One queue of every pane, on every daemon in the registry, that needs a person: an
 agent blocked on you (OSC 7501 `blocked`), a command or program that failed, an agent
 that finished. Needs first, oldest at the top; then failures and finishes, newest
-first. Each row says in plain words what happened and what to do.
+first. Each row says in plain words what happened and what to do, and where:
+`<daemon> › <session>:<window>`, plus `.<pane index>` when the window has several panes.
 
 - **Open it:** `Prefix a` in a writable attach, or `shux attention` in any terminal.
   It never starts a daemon, and a daemon that does not answer within a second never
-  holds it up: its rows stay, marked `not answering · last known`.
+  holds it up: its rows stay, marked `not answering · last known`, and the header says
+  `1 of 3 not answering` (`1 down` when narrow) instead of `live`. A daemon that
+  freezes later is noticed when its next reply is missed, within about 7 s. `Enter`
+  on such a row says so and stays.
 - **Keys:** `↑`/`↓` or `j`/`k` move, `Tab` jumps a group, `Enter` goes to the pane,
   `d` dismisses a row and `u` undoes it, `/` filters, `q` or `Esc` closes. The footer
   always lists them. Below 100 columns the preview opens with `→`.
 - **Going to a pane:** in an attach, `Enter` focuses the pane, and when the pane is in
   another session or another daemon the same terminal is attached there. From
   `shux attention` outside shux the terminal attaches; inside a shux pane it focuses a
-  pane of its own daemon and prints the attach command for another's.
+  pane of its own daemon and prints the attach command for another's. A jump that does
+  not end shows `Esc stays here · going to …`; `Esc` or `q` gives it up. Footer messages
+  leave on their own after 5 s.
 - **Dismiss** hides one episode in the owning daemon (`attention.dismiss`, undone by
   `attention.restore`); the pane's next episode shows again. A dismissal the daemon
   refuses puts the row back. Closing waits up to 3 s for dismissals still in flight.

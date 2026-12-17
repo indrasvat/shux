@@ -1,0 +1,145 @@
+# Generated with the fixture in scripts/attention-gate.sh; run it with
+# make test-attention-gate (UPDATE=1 blesses).
+
+name = "attention-40x24"
+description = "shux attention over two fixture daemons, 40x24, the narrowest it draws rows at, default config."
+command = ["/tmp/shux-attn-gate/bin/shux", "attention"]
+
+[env]
+PATH = "/tmp/shux-attn-gate/bin:/usr/bin:/bin"
+SHUX_REGISTRY_DIR = "/tmp/shux-attn-gate/registry"
+XDG_CONFIG_HOME = "/tmp/shux-attn-gate/config-default"
+
+[terminal]
+rows = 24
+cols = 40
+respond_to_queries = false
+
+[[mask]]
+row = 2
+col = 34
+width = 5
+
+[[mask]]
+row = 3
+col = 34
+width = 5
+
+[[mask]]
+row = 4
+col = 34
+width = 5
+
+[[mask]]
+row = 5
+col = 34
+width = 5
+
+[[mask]]
+row = 6
+col = 34
+width = 5
+
+[[mask]]
+row = 7
+col = 34
+width = 5
+
+[[mask]]
+row = 8
+col = 34
+width = 5
+
+[[mask]]
+row = 9
+col = 34
+width = 5
+
+[[mask]]
+row = 10
+col = 34
+width = 5
+
+[[mask]]
+row = 11
+col = 34
+width = 5
+
+[[mask]]
+row = 12
+col = 34
+width = 5
+
+[[mask]]
+row = 13
+col = 34
+width = 5
+
+[[mask]]
+row = 14
+col = 34
+width = 5
+
+[[mask]]
+row = 15
+col = 34
+width = 5
+
+[[mask]]
+row = 16
+col = 34
+width = 5
+
+[[mask]]
+row = 17
+col = 34
+width = 5
+
+[[mask]]
+row = 18
+col = 34
+width = 5
+
+[[mask]]
+row = 19
+col = 34
+width = 5
+
+[[mask]]
+row = 20
+col = 34
+width = 5
+
+[[mask]]
+row = 21
+col = 34
+width = 5
+
+[[mask]]
+row = 22
+col = 34
+width = 5
+
+# The header has no room for the daemon state at 40 columns: wait on a row
+# of each daemon (each lists all its rows at once).
+[[steps]]
+action = "wait_for_text"
+text = "api › "
+timeout_ms = 20000
+
+[[steps]]
+action = "wait_for_text"
+text = "hub › "
+timeout_ms = 20000
+
+[[steps]]
+action = "hold_settle"
+hold_ms = 300
+quiet_ms = 400
+timeout_ms = 10000
+
+[[steps]]
+action = "expect_golden"
+name = "open"
+tier = "cell"
+retries = 2

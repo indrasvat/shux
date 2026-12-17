@@ -87,8 +87,8 @@ JSON shapes are in [api.md](api.md).
 | Command | What it does |
 |---|---|
 | `shux daemon status` | Whether a daemon runs for this runtime dir, its pid, and how its workspace is saved |
-| `shux daemon list` | Every daemon of yours on this machine, whatever its runtime dir: label, pid, version, socket and how many panes need you, failed or finished; never starts one — [daemon.md](daemon.md#every-daemon-of-yours) |
-| `shux attention` | Every pane on every daemon of yours that needs you, failed or finished, in one queue; Enter goes to the pane. `--format json` / `plain` (or no terminal) prints the rows; never starts a daemon — [daemon.md](daemon.md#everything-that-needs-you-shux-attention) |
+| `shux daemon list` | Every daemon of yours on this machine, whatever its runtime dir: label, pid, version, socket and how many panes need you, failed or finished; `--socket <path>` reads only that daemon; never starts one — [daemon.md](daemon.md#every-daemon-of-yours) |
+| `shux attention` | Every pane on every daemon of yours that needs you, failed or finished, in one queue; Enter goes to the pane. `--format json` / `plain` (or no terminal) prints the rows; `--socket <path>` reads only that daemon; never starts a daemon — [daemon.md](daemon.md#everything-that-needs-you-shux-attention) |
 | `shux daemon stop` | Stop this runtime dir's daemon; `--discard` also forgets its saved workspace — [daemon.md](daemon.md) |
 | `shux daemon upgrade` | Switch the daemon to this build: now when idle, `--when-idle` once its sessions end, `--force` stops it now, ending its programs, and the next command starts this build — [daemon.md](daemon.md) |
 | `shux version` | This CLI's build and the running daemon's; never starts a daemon |

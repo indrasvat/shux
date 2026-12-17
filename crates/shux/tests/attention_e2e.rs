@@ -294,6 +294,105 @@ fn shux_attention_lists_every_daemon_in_one_queue() {
     assert!(warned[0].contains("not answering"), "stderr: {stderr}");
 }
 
+/// `--socket` narrows both readers to the one daemon serving it, and a socket
+/// no daemon of yours serves is an error, not an empty answer.
+#[test]
+fn socket_names_the_one_daemon_to_read() {
+    let mut a = Env::new(80, 24);
+    let mut b = Env::new(80, 24);
+    b.share_registry(&a);
+    b.pane_running("tests", FAILING);
+    a.pane_running("ask", ASKING);
+    let ib = instance_of(&b);
+    instance_of(&a);
+    shux_testkit::wait_until("both daemons listed", || listed(&a).len() == 2);
+    let b_socket = b.path("runtime/shux/shux.sock");
+    let b_socket = b_socket.to_str().expect("a UTF-8 path");
+
+    let out = a.ok(&["--format", "json", "--socket", b_socket, "daemon", "list"]);
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+    let only: Vec<_> = v["daemons"]
+        .as_array()
+        .expect("daemons")
+        .iter()
+        .map(|d| d["instance"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(only, [ib.as_str()], "{v}");
+
+    let v = shux_testkit::wait_for("b's row alone", || {
+        let out = a.ok(&["--format", "json", "--socket", b_socket, "attention"]);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        (v["rows"].as_array().map_or(0, Vec::len) == 1).then_some(v)
+    });
+    assert_eq!(v["rows"][0]["session"], "tests", "{v}");
+    assert_eq!(v["daemons"].as_array().map_or(0, Vec::len), 1, "{v}");
+
+    // SHUX_SOCKET picks a daemon to talk to; it never narrows these readers.
+    for command in [&["daemon", "list"][..], &["attention"]] {
+        let out = a
+            .shux()
+            .env("SHUX_SOCKET", b_socket)
+            .args([&["--format", "json"], command].concat())
+            .output()
+            .expect("spawn shux");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!("{command:?}: {e}: {}", String::from_utf8_lossy(&out.stderr))
+        });
+        assert_eq!(
+            v["daemons"].as_array().map_or(0, Vec::len),
+            2,
+            "{command:?}: {v}"
+        );
+    }
+
+    let nobody = a.path("nobody.sock");
+    let nobody = nobody.to_str().expect("a UTF-8 path");
+    // Through a directory that does not exist: the kernel's no, not a lexical yes.
+    let through_nothing = b.path("nothing/../runtime/shux/shux.sock");
+    let through_nothing = through_nothing.to_str().expect("a UTF-8 path");
+    for (command, path) in [
+        (&["daemon", "list"][..], nobody),
+        (&["attention"], nobody),
+        (&["daemon", "list"], through_nothing),
+        (&["attention"], through_nothing),
+    ] {
+        let out = a.run(&[&["--format", "json", "--socket", path], command].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{command:?} accepted {path}");
+        assert!(
+            stderr.contains("no running daemon of yours serves"),
+            "{command:?}: {stderr}"
+        );
+    }
+}
+
+/// A screen narrowed by `--socket` lets go of its daemon when it stops, as
+/// the unnarrowed screen does.
+#[test]
+fn a_narrowed_screen_lets_go_of_a_daemon_that_stops() {
+    let a = Env::new(80, 24);
+    let mut b = Env::new(80, 24);
+    b.share_registry(&a);
+    b.pane_running("ask", ASKING);
+    instance_of(&b);
+    let b_socket = b.path("runtime/shux/shux.sock");
+    let mut host = Env::new(100, 30);
+    let pane = run_in(
+        &mut host,
+        "term",
+        &a,
+        &format!("--socket '{}' attention", b_socket.display()),
+    );
+    host.wait_for("term", &pane, "WAITING ON");
+    b.ok(&["daemon", "stop"]);
+    host.wait_for("term", &pane, "has stopped");
+    assert!(
+        !host.capture("term", &pane).contains("WAITING ON"),
+        "{}",
+        host.capture("term", &pane)
+    );
+}
+
 /// The sessions `env`'s daemon has clients attached to.
 fn attached(env: &Env) -> Vec<String> {
     env.ok(&["--format", "plain", "client", "list"])
@@ -304,17 +403,70 @@ fn attached(env: &Env) -> Vec<String> {
 
 /// A real attach, in a pane of `host`'s daemon, to `session` on `target`'s.
 fn attach_in(host: &mut Env, target: &Env, session: &str, flags: &str) -> String {
+    run_in(
+        host,
+        "term",
+        target,
+        &format!("session attach {flags} {session}"),
+    )
+}
+
+/// `shux <args>` as `target`'s user, in a terminal: a pane of `host`'s daemon,
+/// in its session `term`.
+fn run_in(host: &mut Env, term: &str, target: &Env, args: &str) -> String {
     let script = format!(
         "unset SHUX SHUX_SOCKET SHUX_PANE_ID\n\
          export XDG_RUNTIME_DIR='{}' XDG_STATE_HOME='{}' XDG_CONFIG_HOME='{}' SHUX_REGISTRY_DIR='{}'\n\
-         exec '{}' session attach {flags} {session}",
+         exec '{}' {args}",
         target.path("runtime").display(),
         target.path("state").display(),
         target.path("config").display(),
         target.path("registry").display(),
         env!("CARGO_BIN_EXE_shux"),
     );
-    host.pane_running("term", &script)
+    host.pane_running(term, &script)
+}
+
+/// Enter on the standalone screen, on a row of another daemon: the terminal
+/// it ran in is now attached there.
+#[test]
+fn enter_on_shux_attention_attaches_to_a_pane_on_another_daemon() {
+    let mut a = Env::new(100, 30);
+    let mut b = Env::new(100, 30);
+    b.share_registry(&a);
+    a.pane_running("home", "echo home-pane");
+    b.pane_running("far", ASKING);
+    let mut host = Env::new(120, 34);
+    let pane = run_in(&mut host, "term", &a, "attention");
+    host.wait_for("term", &pane, "WAITING ON");
+    keys(&host, &pane, "--data", "DQ==");
+
+    let landed = shux_testkit::poll_until(shux_testkit::BUDGET, || attached(&b) == ["far"]);
+    assert!(
+        landed,
+        "Enter never attached to far; screen:\n{}",
+        host.capture("term", &pane)
+    );
+    assert!(attached(&a).is_empty(), "{:?}", attached(&a));
+}
+
+/// A writable attach counts the panes waiting on every daemon; a read-only
+/// one only its own session's.
+#[test]
+fn only_a_writable_attach_counts_waiting_panes_on_other_daemons() {
+    let mut a = Env::new(100, 30);
+    let mut b = Env::new(100, 30);
+    b.share_registry(&a);
+    a.pane_running("home", ASKING);
+    b.pane_running("far", ASKING);
+    let mut host = Env::new(120, 34);
+    let writer = attach_in(&mut host, &a, "home", "");
+    host.wait_for("term", &writer, "2 waiting (1 here)");
+    let watcher = run_in(&mut host, "watch", &a, "session attach --read-only home");
+    // Drawn after the writer saw both daemons' counts.
+    host.wait_for("watch", &watcher, " 1 waiting ");
+    let bar = host.capture("watch", &watcher);
+    assert!(!bar.contains("2 waiting"), "{bar}");
 }
 
 fn keys(host: &Env, pane: &str, how: &str, what: &str) {
@@ -374,6 +526,35 @@ fn a_jump_to_an_attach_socket_that_never_answers_gives_the_screen_back() {
     let _mute = std::os::unix::net::UnixListener::bind(&sock).expect("bind a mute socket");
     keys(&host, &pane, "--data", "DQ==");
     host.wait_for("term", &pane, "Stayed here");
+    assert_eq!(attached(&a), ["home"]);
+}
+
+/// Esc while the attach handshake hangs gives up at once and keeps the screen.
+#[test]
+fn esc_gives_up_on_an_attach_handshake_that_hangs() {
+    let mut a = Env::new(100, 30);
+    let mut b = Env::new(100, 30);
+    b.share_registry(&a);
+    a.pane_running("home", "echo home-pane");
+    b.pane_running("far", ASKING);
+    let mut host = Env::new(120, 34);
+    let pane = attach_in(&mut host, &a, "home", "");
+    host.wait_for("term", &pane, "home-pane");
+    keys(&host, &pane, "--data", "AA==");
+    keys(&host, &pane, "--text", "a");
+    host.wait_for("term", &pane, "WAITING ON");
+    let sock = b.path("runtime/shux/attach.sock");
+    std::fs::remove_file(&sock).expect("remove b's attach socket");
+    let _mute = std::os::unix::net::UnixListener::bind(&sock).expect("bind a mute socket");
+    keys(&host, &pane, "--data", "DQ==");
+    host.wait_for("term", &pane, "Esc stays here");
+    keys(&host, &pane, "--data", "Gw==");
+    host.wait_for("term", &pane, "Stayed here");
+    let screen = host.capture("term", &pane);
+    assert!(
+        screen.contains("WAITING ON") && !screen.contains("Stayed here:"),
+        "{screen}"
+    );
     assert_eq!(attached(&a), ["home"]);
 }
 
