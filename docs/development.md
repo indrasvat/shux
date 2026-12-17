@@ -92,13 +92,13 @@ historical; `docs/tasks/` is a frozen archive.
 
 ## Pre-commit / pre-push hooks
 
-`make hooks` installs lefthook. Two stages:
+`make hooks` installs lefthook.
 
 - **pre-commit**: `make fmt-check` and `make clippy`, both `glob: "*.rs"` — a
   docs-only or Makefile-only commit runs neither.
 - **commit-msg**: `make check-lens-frozen` (needs the message for its trailer).
-- **pre-push**, in order: `make check-vt-qa`, `make test`, `make test-doc`,
-  `make deny`.
+- **pre-push**: `make check-test-shortcuts`, `make check-vt-qa`, `make test`,
+  `make test-doc`, and `make deny`.
 
 Failures block the commit/push. The VT QA check reads the diff: it demands a
 `.shux/qa/<scope>/` report only when the change touches VT rendering, and costs

@@ -387,7 +387,7 @@ way, and only `make check-test-groups` caught it.
 - Branches: `feat/`, `fix/`, `refactor/`, `docs/`, `chore/`. **Branch before the first
   edit — never commit to `main`.**
 - Conventional commits. One feature/fix per PR; reference the issue it closes.
-- Hooks: pre-commit fmt+clippy; pre-push full suite + `check-vt-qa`.
+- [Git hooks](docs/development.md#pre-commit--pre-push-hooks).
 
 **No shared ledger.** There is no progress table, no session log, and no learnings file
 to append to. They were a guaranteed merge conflict the moment two branches were open at

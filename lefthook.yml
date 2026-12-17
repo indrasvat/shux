@@ -21,6 +21,7 @@ commit-msg:
       run: make check-lens-frozen MSG={1}
 
 # pre-push mirrors CI exactly so a clean local push survives CI:
+#   - `make check-test-shortcuts` → also runs in CI's test inventory check.
 #   - `make test`       → the CI Test job runs this exact target, not a
 #                         hand-written cargo line, so the two cannot drift
 #                         apart again (issue #130).
