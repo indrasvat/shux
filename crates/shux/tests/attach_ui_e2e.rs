@@ -79,11 +79,10 @@ impl Env {
     /// `ctrl-space`.
     #[track_caller]
     fn write_config(&self, config_toml: &str) {
-        std::fs::write(
-            self.root.path().join("config/shux/config.toml"),
-            config_toml,
-        )
-        .expect("write config.toml");
+        let config = self.root.path().join("config/shux/config.toml");
+        let pending = config.with_extension("toml.new");
+        std::fs::write(&pending, config_toml).expect("write config update");
+        std::fs::rename(pending, config).expect("publish config update");
         let out = self.run(&["config", "validate"]);
         assert!(
             out.status.success(),

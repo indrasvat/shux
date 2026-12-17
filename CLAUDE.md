@@ -127,7 +127,7 @@ Colour-probed `printf`/`cat` is the letter, not the spirit.
 
 ## Verification discipline
 
-- **Before writing or editing any test**, including `cfg(test)` in `src/`, read `.claude/rules/testing.md`.
+- **Before writing tests or capturing QA evidence**, read `.claude/rules/testing.md`. This includes `cfg(test)` in `src/`.
 - **Prove a check can FAIL before trusting it to pass.** Run every gate/guard/comparator
   against a reintroduced defect AND empty input.
 - **Anything that parses cargo output pins `--color never` at the call site.** CI
@@ -147,7 +147,7 @@ Colour-probed `printf`/`cat` is the letter, not the spirit.
 - **`make shellcheck` is a gate, and suppressions carry a reason.** The guards are shell,
   so a defect there stops a guard guarding instead of failing a test. Some patterns here
   are deliberate and shellcheck cannot know it — `ps | grep` over `pgrep` (SC2009) is
-  *required* by the process-hygiene rule above. Suppress with
+  required by the daemon fixture rule in `.claude/rules/testing.md`. Suppress with
   `# shellcheck disable=SCxxxx  # why`, never bare.
 - **Screenshot-diffing animated TUIs measures capture timing, not rendering.** For
   before/after proof, replay recorded PTY bytes through both versions and compare grids.

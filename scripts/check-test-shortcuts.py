@@ -25,8 +25,10 @@ CONFIG = ".config/nextest.toml"
 SHELL_DIRS = (".shux/scripts/", "scripts/", ".claude/automations/")
 IGNORE_GUARD = ["bash", str(ROOT / "scripts/check-test-ignores.sh")]
 UNITS = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9}
-RUST_UNITS = {"nanos": "ns", "micros": "us", "millis": "ms", "secs": "s"}
-TIMING_CALL = re.compile(r"(?:(?:std|core|tokio)::time::)?Duration::(?:new|from_(nanos|micros|millis|secs)(?:_f(?:32|64))?)")
+RUST_UNITS = {"nanos": "ns", "micros": "us", "millis": "ms", "secs": "s", "mins": "m", "hours": "h"}
+TIMING_CALL = re.compile(
+    r"(?:(?:std|core|tokio)::time::)?Duration::(?:new|from_(nanos|micros|millis|secs|mins|hours)(?:_f(?:32|64))?)"
+)
 TEST_ATTR = re.compile(
     r"^#\!?\[\s*(?:(?:\w+::)*(?:test|rstest)\s*[\](]"
     r"|cfg\s*\(\s*(?:test\s*\)|all\(\s*test\s*[,)]))"
@@ -177,7 +179,11 @@ def duration_calls(nodes: list[SgNode]) -> dict[tuple[str, str], list[tuple[Deci
             continue
         # Only pair values when the containing statement agrees after removing
         # the duration expression. Moving or adding a wait is ambiguous.
-        site = node.parent()
+        site = next(
+            (parent for parent in node.ancestors()
+             if parent.kind() in {"let_declaration", "expression_statement", "const_item", "static_item"}),
+            node.parent(),
+        )
         if site is None:
             continue
         left = site.text().replace(node.text(), "<duration>", 1)
@@ -248,8 +254,15 @@ def compare_rust(path: str, old: str, new: str, whole: bool) -> tuple[list[str],
         prior, current = old_d[key], new_d[key]
         if len(prior) == len(current) == 1 and prior[0][0] < current[0][0]:
             errors.append(f"line {current[0][1]}: {key[0]} lengthens a Duration from {prior[0][0]}ns to {current[0][0]}ns")
-        elif len(prior) != len(current) and max(value for value, _ in prior) < max(value for value, _ in current):
+        elif len(prior) == len(current) and any(
+            previous < changed for (previous, _), (changed, _) in zip(sorted(prior), sorted(current), strict=True)
+        ):
+            warnings.append(f"{key[0]} lengthens a Duration at a repeated call site")
+        elif len(prior) != len(current) and max(prior)[0] < max(current)[0]:
             warnings.append(f"{key[0]} gains a larger Duration at a repeated call site")
+    moved_from = {name for name, _ in old_d.keys() - new_d.keys()}
+    moved_to = {name for name, _ in new_d.keys() - old_d.keys()}
+    warnings.extend(f"{name}: compare Duration values at rewritten call sites" for name in moved_from & moved_to)
     return sorted(errors), sorted(warnings)
 
 
@@ -280,11 +293,25 @@ def check(base: str, head: str | None, file: str | None) -> bool:
     ):
         return True
     merge_base = git("merge-base", base, head or "HEAD").strip()
-    paths = set(git("diff", "--name-only", "-z", merge_base, *([head] if head else [])).split("\0"))
+    changes = iter(git("diff", "--name-status", "-z", "-M", merge_base, *([head] if head else [])).split("\0"))
+    paths = {}
+    for status in changes:
+        if not status:
+            break
+        old_path = next(changes)
+        if status.startswith("R"):
+            paths[next(changes)] = old_path
+        elif status.startswith("C"):
+            copied = next(changes)
+            paths[copied] = copied
+        else:
+            paths[old_path] = old_path
     if head is None:
-        paths.update(git("ls-files", "--others", "--exclude-standard", "-z").split("\0"))
+        for added in git("ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+            if added:
+                paths[added] = added
     if file:
-        paths &= {file}
+        paths = {file: paths[file]} if file in paths else {}
     test_only = set()
     if any(path.startswith("crates/") and path.endswith(".rs") for path in paths):
         result = subprocess.check_output(["bash", str(ROOT / "scripts/test-only-files.sh"), str(ROOT)], text=True)
@@ -293,22 +320,23 @@ def check(base: str, head: str | None, file: str | None) -> bool:
     def source(tree: str | None, path: str) -> str:
         if tree is None:
             target = ROOT / path
-            return target.read_text() if target.is_file() else ""
+            return target.read_text() if target.is_file() and not target.is_symlink() else ""
         result = git("ls-tree", "-z", tree, "--", path)
         return git("show", f"{tree}:{path}") if result else ""
 
     passed = True
     records = []
-    for path in sorted(paths):
+    for path, old_path in sorted(paths.items()):
         if path == CONFIG:
-            errors, warnings = config_changes(source(merge_base, path), source(head, path))
+            errors, warnings = config_changes(source(merge_base, old_path), source(head, path))
         elif path.startswith("crates/") and path.endswith(".rs"):
-            whole = path in test_only or path.startswith("crates/shux-testkit/") or PurePosixPath(path).parts[2] == "tests"
-            old, new = source(merge_base, path), source(head, path)
+            parts = PurePosixPath(path).parts
+            whole = path in test_only or path.startswith("crates/shux-testkit/") or (len(parts) > 3 and parts[2] == "tests")
+            old, new = source(merge_base, old_path), source(head, path)
             errors, warnings = compare_rust(path, old, new, whole)
             records.extend(new_ignores(path, old, new))
         elif path.endswith(".sh") and path.startswith(SHELL_DIRS):
-            matches = unsafe_commands(source(head, path)) - unsafe_commands(source(merge_base, path))
+            matches = unsafe_commands(source(head, path)) - unsafe_commands(source(merge_base, old_path))
             errors = [f"argv-wide process matching: {match}" for match in matches]
             warnings = []
         else:
@@ -367,8 +395,10 @@ def self_test() -> None:
 def main() -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="origin/main")
-    parser.add_argument("--head", help="check this commit instead of the working tree")
-    parser.add_argument("--hook", action="store_true", help="read a Claude PostToolUse payload from stdin")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--head", help="check this commit instead of the working tree")
+    mode.add_argument("--hook", action="store_true", help="read a Claude PostToolUse payload from stdin")
+    mode.add_argument("--pre-push", action="store_true", help="read Git's pushed refs from stdin")
     parser.add_argument("--self-test", action="store_true", help="exercise each rule before checking the diff")
     args = parser.parse_args()
     try:
@@ -380,7 +410,14 @@ def main() -> int:
             if not path or not Path(path).resolve().is_relative_to(ROOT):
                 return 0
             file = Path(path).resolve().relative_to(ROOT).as_posix()
-        if not check(args.base, args.head, file):
+        heads = [args.head]
+        if args.pre_push:
+            heads = []
+            for line in sys.stdin:
+                _, sha, _, _ = line.split()
+                if sha.strip("0"):
+                    heads.append(sha)
+        if not all(check(args.base, head, file) for head in heads):
             return 2 if args.hook else 1
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as err:
         diagnostics("cannot complete the check", [str(err)])

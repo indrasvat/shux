@@ -6,7 +6,7 @@ use crate::cell::{Cell, Color};
 
 #[cfg(test)]
 thread_local! {
-    static REGION_ROW_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REGION_ROW_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A half-open dirty cell range on one visible row.
@@ -1273,6 +1273,8 @@ impl Grid {
     /// `Cell::reset(Color::Default)` is exactly `Cell::default()`, and
     /// `Row::reset` clears `wrapped`.
     fn blank_row_at(&mut self, idx: usize) {
+        #[cfg(test)]
+        REGION_ROW_OPS.set(REGION_ROW_OPS.get() + 1);
         let cols = self.cols;
         let row = &mut self.raw[idx];
         if row.len() == cols {
@@ -1291,7 +1293,7 @@ impl Grid {
         while i < j {
             self.raw.swap(i, j);
             #[cfg(test)]
-            REGION_ROW_SWAPS.set(REGION_ROW_SWAPS.get() + 1);
+            REGION_ROW_OPS.set(REGION_ROW_OPS.get() + 1);
             i += 1;
             j -= 1;
         }
@@ -2085,12 +2087,12 @@ mod tests {
             let mut terminal = crate::VirtualTerminal::new(rows, 1);
             terminal.process(format!("\x1b[2;{}r", rows - 1).as_bytes());
             for direction in ['S', 'T'] {
-                REGION_ROW_SWAPS.set(0);
+                REGION_ROW_OPS.set(0);
                 terminal.process(format!("\x1b[{}{direction}", height - 1).as_bytes());
-                let swaps = REGION_ROW_SWAPS.get();
+                let ops = REGION_ROW_OPS.get();
                 assert!(
-                    (1..=height).contains(&swaps),
-                    "{direction}: {swaps} swaps for {height} rows"
+                    (1..=2 * height).contains(&ops),
+                    "{direction}: {ops} row swaps and clears for {height} rows"
                 );
             }
         }

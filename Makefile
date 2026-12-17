@@ -958,7 +958,7 @@ check-test-ignores: ## Every #[ignore] names an open issue ("see #N") or is a "g
 
 .PHONY: check-test-shortcuts
 check-test-shortcuts: ## Reject test shortcuts added since the merge base (BASE_REF, SHORTCUT_HEAD)
-	@uv run --script scripts/check-test-shortcuts.py --base "$(or $(BASE_REF),origin/main)" $(if $(SHORTCUT_HEAD),--head "$(SHORTCUT_HEAD)") $(if $(SHORTCUT_HOOK),--hook,--self-test)
+	@uv run --script scripts/check-test-shortcuts.py --base "$(or $(BASE_REF),origin/main)" $(if $(SHORTCUT_HEAD),--head "$(SHORTCUT_HEAD)") $(if $(SHORTCUT_PRE_PUSH),--pre-push) $(if $(SHORTCUT_HOOK),--hook,--self-test)
 
 .PHONY: flake-gate-selftest
 flake-gate-selftest: ## Prove the flake gate selects, tiers and counts what it says (stub cargo; no build)

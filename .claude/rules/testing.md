@@ -50,7 +50,7 @@ use the before/after de-flake procedure below.
 - Wait for the event under test. A held lock, a pidfile, a pending signal, or text midway through a frame does not prove the next operation happened. If the event has no observable acknowledgement, expose it through a `cfg(test)` latch.
 - Assert the kernel, protocol, or application guarantee. Allow a buffered write or an in-flight frame when the contract permits it. An exact count belongs where the contract promises one.
 - Keep fixture work small and fixed. Match input size to the invariant. Prepare large inputs before arming a deadline and avoid CPU-heavy shell transforms in the wait.
-- A test that cannot run yet may carry `#[ignore = "<why>: see #N"]` for an open issue. Fixture generators use `generator:`. Intermittent failures need a root-cause fix.
+- A test that cannot run yet may carry `#[ignore = "<why>: see #N"]` for an open issue. Existing fixture generators carry `generator:` reasons. Intermittent failures need a root-cause fix.
 
 ## Which wait to use
 

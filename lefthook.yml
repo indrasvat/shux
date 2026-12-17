@@ -36,7 +36,8 @@ commit-msg:
 pre-push:
   commands:
     test-shortcuts:
-      run: make check-test-shortcuts SHORTCUT_HEAD=HEAD
+      use_stdin: true
+      run: make check-test-shortcuts SHORTCUT_PRE_PUSH=1
     vt-qa:
       run: make check-vt-qa
     test:

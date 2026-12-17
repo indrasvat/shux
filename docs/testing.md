@@ -113,12 +113,13 @@ an ignore does not outlive its fix.
 `make check-test-shortcuts` compares the working tree, including new files,
 with its merge base against `origin/main`. Set `BASE_REF` to compare with
 another ref or `SHORTCUT_HEAD` to check a commit. The Claude hook checks just
-the edited file. Lefthook checks the committed tree before push.
+the edited file. Lefthook passes the commit IDs Git is about to push.
 `make check` and PR CI both reach it through `make check-test-inventory`.
 
 The check reads nextest's TOML, compares Rust duration literals at stable call
 sites, rejects recognized polling loops and argv-wide process matching, and
-checks new ignore reasons with the same validator as `make check-test-ignores`.
+requires an open issue for a new ignore using the validator from
+`make check-test-ignores`.
 It labels ambiguous shapes as warnings for review. Production Rust outside test
 scopes stays outside the wait and duration checks.
 

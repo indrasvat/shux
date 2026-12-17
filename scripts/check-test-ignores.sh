@@ -49,9 +49,10 @@ perl -0777 -ne '
 ' "$@"
 }
 
+validate_added=0
 case "${1:-}" in
 --scan) shift; scan "$@"; exit ;;
---validate) found="$(cat)" ;;
+--validate) validate_added=1; found="$(cat)" ;;
 "")
     mapfile -t sources < <(find crates -name '*.rs' -not -path '*/target/*' | sort)
     ((${#sources[@]} > 0)) || { echo "check-test-ignores: no Rust sources under crates/" >&2; exit 1; }
@@ -69,7 +70,9 @@ while IFS=$'\t' read -r where reason; do
         fail=1
         continue
     fi
-    [[ "$reason" == generator:* ]] && continue
+    if ((validate_added == 0)) && [[ "$reason" == generator:* ]]; then
+        continue
+    fi
     issues=()
     rest="$reason"
     while [[ "$rest" =~ see\ \#([1-9][0-9]*)([^0-9]|$) ]]; do
@@ -77,7 +80,7 @@ while IFS=$'\t' read -r where reason; do
         rest="${rest#*"see #${BASH_REMATCH[1]}"}"
     done
     if ((${#issues[@]} == 0)); then
-        echo "✗ $where: the reason \"$reason\" names no issue (\"see #N\") and is not a generator"
+        echo "✗ $where: the reason \"$reason\" needs an open issue (\"see #N\")"
         fail=1
         continue
     fi
