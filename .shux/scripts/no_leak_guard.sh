@@ -64,7 +64,9 @@ owned_by_foreign_daemon() {
   args="$(ps -ww -p "${pid}" -o args= 2>/dev/null)" || return 1
   binary="${args%% __daemon --socket *}"
   [ "${binary}" != "${args}" ] || return 1
-  case "${binary}" in /*/shux) ;; *) return 1 ;; esac
+  # A developer build may be installed under another name. Match the daemon
+  # entry point and its recorded socket rather than the executable basename.
+  case "${binary}" in /*) ;; *) return 1 ;; esac
   ! path_in_checkout "${binary}" || return 1
   endpoint="${args#"${binary} __daemon --socket "}"
   case "${endpoint}" in /*) ;; *) return 1 ;; esac

@@ -308,9 +308,9 @@ env -u SHUX_SOCKET XDG_RUNTIME_DIR="${baseline_runtime}" "${shux_bin}" --format 
 baseline_pid="$(cat "${baseline_runtime}/shux/shux.pid")"
 
 mkdir -p "${foreign_root}/bin" "${foreign_root}/run"
-cp "${shux_bin}" "${foreign_root}/bin/shux"
+cp "${shux_bin}" "${foreign_root}/bin/foreign-shux"
 (cd "${foreign_root}" && env -u SHUX_SOCKET XDG_RUNTIME_DIR="${foreign_root}/run" \
-  "${foreign_root}/bin/shux" --format json \
+  "${foreign_root}/bin/foreign-shux" --format json \
   session create leak-guard-foreign-$$ -d -- sh -lc 'sleep 60' >/dev/null)
 foreign_pid="$(cat "${foreign_root}/run/shux/shux.pid")"
 
