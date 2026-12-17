@@ -91,10 +91,7 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>) -> anyhow::Result<
         match exit {
             Exit::Closed => break None,
             Exit::Go { daemon, row } => {
-                ui.flash(format!(
-                    "Going to {}… Esc stays here",
-                    words::location(&daemon.label, &row)
-                ));
+                ui.flash(words::going(&daemon.label, &row));
                 ui.draw(&mut out).await;
                 match super::unless_given_up(go(&daemon, &row), &mut keys).await {
                     Some(Ok(after)) => break Some(after),

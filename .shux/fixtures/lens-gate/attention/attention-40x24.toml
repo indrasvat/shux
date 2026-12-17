@@ -120,10 +120,16 @@ row = 22
 col = 34
 width = 5
 
-# The header has no room for the daemon state at 40 columns: wait on a row.
+# The header has no room for the daemon state at 40 columns: wait on a row
+# of each daemon (each lists all its rows at once).
 [[steps]]
 action = "wait_for_text"
-text = "DONE"
+text = "api › "
+timeout_ms = 20000
+
+[[steps]]
+action = "wait_for_text"
+text = "hub › "
 timeout_ms = 20000
 
 [[steps]]

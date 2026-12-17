@@ -1000,6 +1000,17 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_keeps_its_way_back_in_view_at_forty_columns() {
+        let mut r = row("r", Group::Need, 1, "agent");
+        r.session = "api".into();
+        let mut s = Screen::new(vec![daemon("i1", "api", vec![r.clone()])]);
+        s.say(crate::attention_screen::words::going("api", &r));
+        let (lines, _, _) = frame(&s, MIN.0, 24);
+        let foot = lines.last().expect("a footer");
+        assert!(foot.contains("Esc stays here"), "{foot}");
+    }
+
+    #[test]
     fn the_preview_names_the_pane_the_row_names() {
         let mut r = row("r", Group::Need, 1, "agent");
         (r.panes_in_window, r.pane_index) = (2, 2);

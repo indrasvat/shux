@@ -173,6 +173,11 @@ pub fn location(label: &str, row: &Row) -> String {
     s
 }
 
+/// The footer while a jump is under way.
+pub fn going(label: &str, row: &Row) -> String {
+    format!("Esc stays here · going to {}", location(label, row))
+}
+
 /// `12s`, `4m`, `2h`, `3d`.
 pub fn age(since_ms: u64, now_ms: u64) -> String {
     let s = now_ms.saturating_sub(since_ms) / 1000;

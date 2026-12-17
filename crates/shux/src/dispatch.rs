@@ -157,7 +157,7 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         crate::daemon::remember_typed_socket(typed);
     }
     let socket_path = args.socket_path();
-    let named_socket = args.socket_typed.then(|| socket_path.clone());
+    let named_socket = args.socket.clone().filter(|_| args.socket_typed);
 
     // Decided before anything reads stdin or changes state. A command that
     // never reaches a daemon is this build's, whatever runs.

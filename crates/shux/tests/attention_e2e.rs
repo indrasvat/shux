@@ -347,10 +347,18 @@ fn socket_names_the_one_daemon_to_read() {
 
     let nobody = a.path("nobody.sock");
     let nobody = nobody.to_str().expect("a UTF-8 path");
-    for command in [&["daemon", "list"][..], &["attention"]] {
-        let out = a.run(&[&["--format", "json", "--socket", nobody], command].concat());
+    // Through a directory that does not exist: the kernel's no, not a lexical yes.
+    let through_nothing = b.path("nothing/../runtime/shux/shux.sock");
+    let through_nothing = through_nothing.to_str().expect("a UTF-8 path");
+    for (command, path) in [
+        (&["daemon", "list"][..], nobody),
+        (&["attention"], nobody),
+        (&["daemon", "list"], through_nothing),
+        (&["attention"], through_nothing),
+    ] {
+        let out = a.run(&[&["--format", "json", "--socket", path], command].concat());
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{command:?} accepted {nobody}");
+        assert!(!out.status.success(), "{command:?} accepted {path}");
         assert!(
             stderr.contains("no running daemon of yours serves"),
             "{command:?}: {stderr}"

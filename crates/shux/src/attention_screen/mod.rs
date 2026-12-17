@@ -51,6 +51,8 @@ pub struct Ui {
     last_click: Option<(usize, Instant)>,
     config: shux_core::config::ConfigHandle,
     colour: bool,
+    /// Footer messages expire by this clock, which never steps back.
+    opened: Instant,
 }
 
 /// `NO_COLOR` set to anything but empty turns colour off.
@@ -83,6 +85,7 @@ impl Ui {
             last_click: None,
             config,
             colour: colour_wanted(),
+            opened: Instant::now(),
         }
     }
 
@@ -95,7 +98,8 @@ impl Ui {
         let (w, h) = shux_ui::terminal::size().unwrap_or((80, 24));
         let theme = shux_core::theme::Theme::resolve(&self.config.current().theme);
         let now_ms = crate::attention::now_ms();
-        self.screen.expire(now_ms);
+        self.screen
+            .expire(u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX));
         let view = View {
             theme: &theme,
             preview: &self.preview,

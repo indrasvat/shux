@@ -188,7 +188,7 @@ first. Each row says in plain words what happened and what to do, and where:
   another session or another daemon the same terminal is attached there. From
   `shux attention` outside shux the terminal attaches; inside a shux pane it focuses a
   pane of its own daemon and prints the attach command for another's. A jump that does
-  not end shows `Going to … Esc stays here`; `Esc` or `q` gives it up. Footer messages
+  not end shows `Esc stays here · going to …`; `Esc` or `q` gives it up. Footer messages
   leave on their own after 5 s.
 - **Dismiss** hides one episode in the owning daemon (`attention.dismiss`, undone by
   `attention.restore`); the pane's next episode shows again. A dismissal the daemon
