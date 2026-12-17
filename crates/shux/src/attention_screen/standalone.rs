@@ -54,10 +54,11 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>, all: bool) -> anyh
     }
     let tty = std::io::stdout().is_terminal() && shux_ui::attach::terminal_available();
     if !matches!(format, OutputFormat::Text) || !tty {
-        let mut screen = read_all(found).await;
-        if all {
-            read_overviews(&mut screen).await;
-        }
+        let screen = if all {
+            read_everything(found).await
+        } else {
+            read_all(found).await
+        };
         match (format, all) {
             (OutputFormat::Plain, false) => style::print_attention_plain(&screen),
             (OutputFormat::Plain, true) => style::print_everything_plain(&screen),
@@ -223,11 +224,11 @@ async fn go(daemon: &Daemon, row: &Row) -> Result<After, String> {
     })
 }
 
-/// Every answering daemon's overview, read at once, each within its own
-/// deadline.
-pub async fn read_overviews(screen: &mut Screen) {
-    let reads = screen
-        .daemons
+/// Every daemon's overview, read at once, each within its own deadline.
+async fn read_overviews(
+    daemons: &[Daemon],
+) -> Vec<(String, Result<Box<crate::overview::Overview>, String>)> {
+    let reads = daemons
         .iter()
         .filter(|d| !matches!(d.reach, Reach::Refused(_)))
         .map(|d| async move {
@@ -240,9 +241,16 @@ pub async fn read_overviews(screen: &mut Screen) {
             }
             (d.instance.clone(), r)
         });
-    for (instance, result) in futures::future::join_all(reads).await {
+    futures::future::join_all(reads).await
+}
+
+/// Every daemon's rows and overview, the two read at once.
+pub async fn read_everything(found: Vec<Daemon>) -> Screen {
+    let (mut screen, overviews) = tokio::join!(read_all(found.clone()), read_overviews(&found));
+    for (instance, result) in overviews {
         screen.overview(&instance, result);
     }
+    screen
 }
 
 /// Every daemon's rows, read at once, each within its own deadline.
@@ -298,5 +306,45 @@ mod tests {
                 .is_err_and(|why| why.contains("api is not answering")),
             "{held:?}"
         );
+    }
+
+    /// A frozen daemon's rows and overview wait out their deadlines together.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_rows_and_the_overview_are_asked_for_at_once() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let socket = dir.path().join("shux.sock");
+        let mute = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        mute.set_nonblocking(true).expect("nonblocking");
+        let daemon = Daemon {
+            reach: super::super::screen::Reach::Live,
+            instance: "i".into(),
+            label: "api".into(),
+            socket,
+            runtime_dir: dir.path().into(),
+            counts: Default::default(),
+            rows: Vec::new(),
+            overview: None,
+            overview_fresh: false,
+            overview_why: None,
+        };
+        let reading = tokio::spawn(read_everything(vec![daemon]));
+        let both = tokio::task::spawn_blocking(move || {
+            let mut open = Vec::new();
+            shux_testkit::wait_for("two reads open on the daemon at once", || {
+                while let Ok((s, _)) = mute.accept() {
+                    s.set_nonblocking(true).ok()?;
+                    open.push(s);
+                }
+                open.retain_mut(|s| match s.read(&mut [0u8; 4096]) {
+                    Ok(n) => n > 0,
+                    Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+                });
+                (open.len() >= 2).then_some(())
+            });
+        })
+        .await;
+        reading.abort();
+        both.expect("both reads open at once");
     }
 }
