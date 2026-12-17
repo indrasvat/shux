@@ -364,6 +364,8 @@ mod tests {
         let window = std::time::Duration::from_secs(100);
         let mut s = Sampler {
             prev: Some((
+                // why: a previous-read instant handed in as data, 100 s back; only the child's own life is measured
+                // ast-grep-ignore: test-wall-clock-unit
                 Instant::now()
                     .checked_sub(window)
                     .expect("an instant 100s ago"),
