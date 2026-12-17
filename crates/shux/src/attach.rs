@@ -8898,8 +8898,14 @@ mod tests {
             WELCOME_TOAST_DWELL,
             shux_vt::monotonic_now_ns,
         ));
-        // The frame has read the session and holds io_state, waiting on the
-        // hold: a selection made now is after the one it found stale.
+        // Past the prelude, the frame has read the session and holds
+        // io_state, waiting on the hold: a selection made now is after the
+        // one it found stale. The loop's setup takes io_state too.
+        let deadline = shux_testkit::Deadline::start();
+        assert!(
+            matches!(deadline.run(rx.recv()).await, Some(Some(_))),
+            "no prelude"
+        );
         let io_state = fixture.io_state.clone();
         shux_testkit::wait_until_async("the frame to hold io_state", || {
             let io_state = io_state.clone();
@@ -14005,6 +14011,13 @@ mod tests {
             WELCOME_TOAST_DWELL,
             shux_vt::monotonic_now_ns,
         ));
+        // The loop's setup also takes io_state; past the prelude, only the
+        // frame, stuck reading `onboarding`, holds it.
+        let deadline = shux_testkit::Deadline::start();
+        assert!(
+            matches!(deadline.run(rx.recv()).await, Some(Some(_))),
+            "no prelude"
+        );
         let io_state = fixture.io_state.clone();
         shux_testkit::wait_until_async("the frame to hold io_state", || {
             let io_state = io_state.clone();
