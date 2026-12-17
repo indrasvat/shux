@@ -82,17 +82,19 @@ impl Ui {
     }
 
     pub fn flash(&mut self, msg: impl Into<String>) {
-        self.screen.flash = Some(msg.into());
+        self.screen.say(msg.into());
     }
 
     /// Draws the screen as it is now.
     pub async fn draw<W: AsyncWrite + Unpin>(&mut self, out: &mut W) {
         let (w, h) = shux_ui::terminal::size().unwrap_or((80, 24));
         let theme = shux_core::theme::Theme::resolve(&self.config.current().theme);
+        let now_ms = crate::attention::now_ms();
+        self.screen.expire(now_ms);
         let view = View {
             theme: &theme,
             preview: &self.preview,
-            now_ms: crate::attention::now_ms(),
+            now_ms,
         };
         let (canvas, hits, scroll) = draw::draw(&self.screen, &view, w, h);
         self.hits = hits;

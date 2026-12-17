@@ -398,6 +398,7 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
 
     // The list.
     let mut lines = Vec::new();
+    let mut first_at = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {
         if i == 0 || entries[i - 1].row.group != e.row.group {
             let n = entries
@@ -406,18 +407,13 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
                 .count();
             lines.push(Line::Heading(e.row.group, n));
         }
+        first_at.push(lines.len());
         lines.push(Line::First(i));
         lines.push(Line::Second(i));
         lines.push(Line::Blank);
     }
     let height = usize::from(bottom - top);
-    let sel_line = selected
-        .and_then(|s| {
-            lines
-                .iter()
-                .position(|l| matches!(l, Line::First(i) if *i == s))
-        })
-        .unwrap_or(0);
+    let sel_line = selected.map_or(0, |s| first_at[s]);
     let max_off = lines.len().saturating_sub(height);
     let mut off = screen.scroll.min(max_off);
     for _ in 0..2 {
@@ -434,12 +430,16 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
         off = off.min(max_off);
     }
 
-    let rows_in = |range: std::ops::Range<usize>| {
-        lines[range]
-            .iter()
-            .filter(|l| matches!(l, Line::First(_)))
-            .count()
-    };
+    // The markers take the edge lines; a row cut by them or by the edge is
+    // left out whole, and the markers count what is left out.
+    let above = usize::from(off > 0);
+    let below = usize::from(off + height < lines.len());
+    let drawable = off + above..(off + height).min(lines.len()) - below;
+    let shown: Vec<usize> = (0..entries.len())
+        .filter(|&i| drawable.contains(&first_at[i]) && drawable.contains(&(first_at[i] + 1)))
+        .collect();
+    let hidden_above = shown.first().copied().unwrap_or(entries.len());
+    let hidden_below = shown.last().map_or(0, |&l| entries.len() - 1 - l);
     let loc_w: u16 = if narrow {
         14
     } else {
@@ -453,27 +453,19 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
     let age_w = 4u16;
     for (n, line) in lines.iter().enumerate().skip(off).take(height) {
         let y = top + (n - off) as u16;
-        if n == off && off > 0 {
-            cv.put(
-                4,
-                y,
-                &format!("↑ {} more", rows_in(0..off + 1)),
-                muted,
-                list_w,
-            );
+        if n == off && above == 1 {
+            cv.put(4, y, &format!("↑ {hidden_above} more"), muted, list_w);
             continue;
         }
-        if n + 1 == off + height && off + height < lines.len() {
-            cv.put(
-                4,
-                y,
-                &format!("↓ {} more", rows_in(n..lines.len())),
-                muted,
-                list_w,
-            );
+        if n + 1 == off + height && below == 1 {
+            cv.put(4, y, &format!("↓ {hidden_below} more"), muted, list_w);
             continue;
         }
         match *line {
+            // A heading shows only with its group's first row.
+            Line::Heading(..) if !matches!(lines.get(n + 1), Some(Line::First(i)) if shown.contains(i)) =>
+                {}
+            Line::First(i) | Line::Second(i) if !shown.contains(&i) => {}
             Line::Heading(g, count) => {
                 let x = cv.put(
                     2,
@@ -587,35 +579,82 @@ fn header(cv: &mut Canvas, screen: &Screen, t: &Theme) {
     let w = cv.w;
     let bg = Some(Paint::Rgb(t.status_bg));
     cv.band(0, 0, w, bg);
-    let mut x = cv.put(1, 0, "◆", Style::fg(t.status_attention), w);
-    x = cv.put(x + 1, 0, "attention", Style::fg(t.status_fg).bold(), w);
     let c = screen.counts();
-    for (n, label, colour) in [
-        (c.need, "need you", t.status_attention),
-        (c.fail, "failed", t.status_error),
-        (c.done, "done", t.status_ok),
-    ] {
-        let style = if n == 0 {
-            Style::fg(t.status_muted)
-        } else {
-            Style::fg(colour)
-        };
-        x = cv.put(x + 3, 0, &format!("{n} {label}"), style, w);
-    }
-    let n = screen.daemons.len();
-    let answered = screen
-        .daemons
-        .iter()
-        .filter(|d| d.reach != Reach::Checking)
-        .count();
-    let state = if screen.settled() {
-        format!("{n} daemon{} · live", if n == 1 { "" } else { "s" })
-    } else {
-        format!("checking {answered} of {n} daemons")
+    let counts = |short: bool| {
+        [
+            (
+                c.need,
+                if short { "need" } else { "need you" },
+                t.status_attention,
+            ),
+            (
+                c.fail,
+                if short { "fail" } else { "failed" },
+                t.status_error,
+            ),
+            (c.done, "done", t.status_ok),
+        ]
+        .map(|(n, label, colour)| {
+            (
+                format!("{n} {label}"),
+                if n == 0 { t.status_muted } else { colour },
+            )
+        })
     };
+    // The full title and labels when they fit, else the short ones.
+    let full = counts(false);
+    let full_w =
+        1 + plain_width("◆ attention") + full.iter().map(|(s, _)| 3 + plain_width(s)).sum::<u16>();
+    let (title, parts) = if full_w < w {
+        ("attention", full)
+    } else {
+        ("", counts(true))
+    };
+    let mut x = cv.put(1, 0, "◆", Style::fg(t.status_attention), w);
+    if !title.is_empty() {
+        x = cv.put(x + 1, 0, title, Style::fg(t.status_fg).bold(), w);
+    }
+    for (i, (text, colour)) in parts.iter().enumerate() {
+        x = cv.put(
+            x + if i == 0 && title.is_empty() { 1 } else { 3 },
+            0,
+            text,
+            Style::fg(*colour),
+            w,
+        );
+    }
+    let (state, colour) = health(screen, t);
     let sw = plain_width(&state);
     if x + 4 + sw < w {
-        cv.put(w - 1 - sw, 0, &state, Style::fg(t.status_muted), w);
+        cv.put(w - 1 - sw, 0, &state, Style::fg(colour), w);
+    }
+}
+
+/// The header's word on the daemons: live only when every one answers.
+fn health(screen: &Screen, t: &Theme) -> (String, Rgb) {
+    let n = screen.daemons.len();
+    let s = if n == 1 { "" } else { "s" };
+    let unread = screen
+        .daemons
+        .iter()
+        .filter(|d| matches!(d.reach, Reach::Silent | Reach::Refused(_)))
+        .count();
+    if n == 0 {
+        ("no daemons".into(), t.status_muted)
+    } else if !screen.settled() {
+        let answered = screen
+            .daemons
+            .iter()
+            .filter(|d| d.reach != Reach::Checking)
+            .count();
+        (
+            format!("checking {answered} of {n} daemons"),
+            t.status_muted,
+        )
+    } else if unread > 0 {
+        (format!("{unread} of {n} not answering"), t.status_error)
+    } else {
+        (format!("{n} daemon{s} · live"), t.status_muted)
     }
 }
 
@@ -678,7 +717,7 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, narrow: bool, preview_ope
 
 /// The footer's right end: a passing message, else what is wrong, else the filter.
 fn tail(screen: &Screen, t: &Theme) -> Option<(String, Rgb)> {
-    if let Some(f) = &screen.flash {
+    if let Some(f) = screen.flash() {
         return Some((words::clean(f), t.status_attention));
     }
     let silent: Vec<String> = screen
@@ -917,5 +956,102 @@ mod tests {
             assert!(!text.contains("All clear"), "{text}");
             assert!(text.contains("1 of 1 daemon not answering"), "{text}");
         }
+    }
+
+    use crate::attention_screen::screen::tests::{daemon, row};
+    use crate::attention_screen::words::{Group, Row};
+
+    /// The frame's text lines, its hits and the scroll it chose.
+    fn frame(s: &Screen, w: u16, h: u16) -> (Vec<String>, Hits, usize) {
+        let view = View {
+            theme: &Theme::DEFAULT,
+            preview: &Preview::None,
+            now_ms: 0,
+        };
+        let (cv, hits, off) = draw(s, &view, w, h);
+        let mut vt = shux_vt::VirtualTerminal::new(usize::from(h), usize::from(w));
+        vt.process(&cv.to_ansi(false));
+        let lines = vt.capture_text(None).lines().map(str::to_owned).collect();
+        (lines, hits, off)
+    }
+
+    #[test]
+    fn the_header_never_calls_a_frozen_daemon_live() {
+        let mut frozen = daemon("i2", "hub", vec![row("h", Group::Need, 5, "agent")]);
+        frozen.reach = Reach::Silent;
+        let s = Screen::new(vec![
+            daemon("i1", "api", vec![row("a", Group::Need, 1, "build")]),
+            frozen,
+        ]);
+        let (lines, _, _) = frame(&s, 120, 34);
+        assert!(!lines[0].contains("live"), "{}", lines[0]);
+        assert!(lines[0].contains("1 of 2 not answering"), "{}", lines[0]);
+
+        let (lines, _, _) = frame(&Screen::new(Vec::new()), 120, 34);
+        assert!(!lines[0].contains("live"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn every_count_in_the_header_fits_at_forty_columns() {
+        let need = (0..12).map(|i| row(&format!("n{i}"), Group::Need, i, "agent"));
+        let done = (0..105).map(|i| row(&format!("d{i}"), Group::Done, i, "build"));
+        let s = Screen::new(vec![daemon("i1", "api", need.chain(done).collect())]);
+        let (lines, _, _) = frame(&s, MIN.0, MIN.1);
+        for count in ["12 need", "0 fail", "105 done"] {
+            assert!(lines[0].contains(count), "{count} in {:?}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn a_row_shows_both_its_lines_or_neither_and_the_more_counts_agree() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let rows: Vec<Row> = [Group::Need, Group::Fail, Group::Done]
+            .into_iter()
+            .flat_map(|g| (0..3).map(move |i| row(&format!("{g:?}{i}"), g, i, "agent")))
+            .collect();
+        let n = rows.len();
+        for h in MIN.1..MIN.1 + 8 {
+            let mut s = Screen::new(vec![daemon("i1", "api", Vec::new())]);
+            s.listing("i1", rows.clone(), Default::default());
+            let keys =
+                std::iter::repeat_n(KeyCode::Down, n).chain(std::iter::repeat_n(KeyCode::Up, n));
+            for (step, key) in keys.enumerate() {
+                s.scroll = whole_rows(&s, n, h, &format!("height {h}, step {step}"));
+                s.key(KeyEvent::from(key), 1, true);
+            }
+        }
+    }
+
+    /// Asserts that `s` at 40 × `h` draws each row whole or not at all, keeps
+    /// the selection in view and counts the hidden rows rightly; the scroll it drew.
+    fn whole_rows(s: &Screen, n: usize, h: u16, step: &str) -> usize {
+        let (lines, hits, off) = frame(s, MIN.0, h);
+        let shown: Vec<usize> = (0..n)
+            .filter(|i| {
+                let halves = hits.iter().filter(|(_, at)| at == i).count();
+                assert!(
+                    halves == 0 || halves == 2,
+                    "{step}: row {i} has {halves} line(s)\n{lines:#?}"
+                );
+                halves == 2
+            })
+            .collect();
+        let selected = s.selected_index(&s.entries()).expect("selected");
+        assert!(
+            shown.contains(&selected),
+            "{step}: selection hidden\n{lines:#?}"
+        );
+        let more = |arrow: &str| -> usize {
+            lines
+                .iter()
+                .filter_map(|l| l.trim().strip_prefix(arrow)?.strip_suffix(" more"))
+                .map(|k| k.trim().parse::<usize>().expect("a count"))
+                .sum()
+        };
+        let first = shown.first().copied().unwrap_or(0);
+        let last = shown.last().copied().unwrap_or(0);
+        assert_eq!(more("↑"), first, "{step}\n{lines:#?}");
+        assert_eq!(more("↓"), n - 1 - last, "{step}\n{lines:#?}");
+        off
     }
 }
