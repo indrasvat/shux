@@ -11,3 +11,9 @@ Reason: attention screen goldens (issue 341)
 Reason: attention screen rough edges (issue 348)
 
 - `open` (cell) — 6f7d548baf4d → 5bda397adeaa
+
+## 2026-12-17T04:00:52Z — attention-theme-init (indrasvat <koffee2kode@gmail.com>)
+
+Reason: attention rows size their own location (issue 348)
+
+- `open` (cell) — 5bda397adeaa → 250a46cfc895

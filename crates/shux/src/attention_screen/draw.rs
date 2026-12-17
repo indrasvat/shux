@@ -259,6 +259,25 @@ fn clip(s: &str, w: u16) -> String {
     out
 }
 
+/// `s` cut to `w` columns in the middle, so its end (a pane's `.N`) stays.
+fn clip_middle(s: &str, w: u16) -> String {
+    if plain_width(s) <= w || w < 3 {
+        return clip(s, w);
+    }
+    let head = clip(s, (w - 1) / 2 + 1);
+    let mut tail = Vec::new();
+    let mut room = w - plain_width(&head);
+    for c in s.chars().rev() {
+        let cw = c.width().unwrap_or(0) as u16;
+        if cw > room {
+            break;
+        }
+        tail.push(c);
+        room -= cw;
+    }
+    head + &tail.iter().rev().collect::<String>()
+}
+
 /// Words wrapped to `w` columns, at most `max` lines; the last says `…` when cut.
 fn wrap(s: &str, w: u16, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -448,15 +467,6 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
         .collect();
     let hidden_above = shown.first().copied().unwrap_or(entries.len());
     let hidden_below = shown.last().map_or(0, |&l| entries.len() - 1 - l);
-    let age_w = 4u16;
-    let widest = |width: &dyn Fn(&Entry<'_>) -> u16| entries.iter().map(width).max().unwrap_or(0);
-    let loc_need = widest(&|e| plain_width(&words::location(&e.daemon.label, e.row)));
-    let title_need = widest(&|e| plain_width(&words::lines(e.row).0));
-    // Title and location share what the glyph, gaps and age leave: the
-    // location takes what it needs, cut only when the titles need the rest,
-    // and never below half.
-    let room = list_w.saturating_sub(8 + age_w);
-    let loc_w = loc_need.min(room.saturating_sub(title_need).max(room / 2));
     for (n, line) in lines.iter().enumerate().skip(off).take(height) {
         let y = top + (n - off) as u16;
         if n == off && above == 1 {
@@ -498,7 +508,7 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
                     cv.put(1, y, "▌", Style::fg(t.status_accent), list_w);
                 }
                 hits.push((y, i));
-                row_line(&mut cv, e, first, is_sel, y, list_w, loc_w, age_w, view);
+                row_line(&mut cv, e, first, is_sel, y, list_w, view);
             }
         }
     }
@@ -522,7 +532,6 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
     (cv, hits, off)
 }
 
-#[expect(clippy::too_many_arguments, reason = "one row's columns")]
 fn row_line(
     cv: &mut Canvas,
     e: &Entry<'_>,
@@ -530,8 +539,6 @@ fn row_line(
     selected: bool,
     y: u16,
     list_w: u16,
-    loc_w: u16,
-    age_w: u16,
     view: &View<'_>,
 ) {
     let t = view.theme;
@@ -540,6 +547,13 @@ fn row_line(
     if first {
         let colour = group_colour(t, e.row.group);
         cv.put(2, y, glyph(e.row.group), Style::fg(colour), right);
+        let age_w = 4;
+        let loc = words::location(&e.daemon.label, e.row);
+        // Title and location share what the glyph, gaps and age leave: the
+        // location takes what it needs, cut only when the title needs the
+        // rest, and never below half.
+        let room = list_w.saturating_sub(8 + age_w);
+        let loc_w = plain_width(&loc).min(room.saturating_sub(plain_width(&one)).max(room / 2));
         let age_x = right - age_w;
         let loc_x = age_x - 1 - loc_w;
         let text_end = loc_x - 2;
@@ -547,7 +561,11 @@ fn row_line(
         style.bold = true;
         cv.put(4, y, &clip(&one, text_end - 4), style, text_end);
         let label = words::clean(&e.daemon.label);
-        let loc = clip(&words::location(&e.daemon.label, e.row), loc_w);
+        let loc = if e.row.panes_in_window > 1 {
+            clip_middle(&loc, loc_w)
+        } else {
+            clip(&loc, loc_w)
+        };
         let start = loc_x + loc_w - plain_width(&loc);
         // The daemon's label in its own colour, the rest muted.
         let split = loc.find(" › ").filter(|_| loc.starts_with(&label));
@@ -1075,18 +1093,32 @@ mod tests {
 
     #[test]
     fn two_panes_of_one_window_read_apart_with_room_to_spare() {
-        let panes: Vec<Row> = (1..=2)
-            .map(|i| {
-                let mut r = row(&format!("p{i}"), Group::Need, i as u64, "agent");
-                r.session = "frontend-app".into();
-                (r.panes_in_window, r.pane_index) = (2, i);
-                r
-            })
-            .collect();
-        let s = Screen::new(vec![daemon("i1", "hub", panes)]);
+        let panes = |session: &str| -> Vec<Row> {
+            let mut rows: Vec<Row> = (1..=2)
+                .map(|i| {
+                    let mut r = row(&format!("p{i}"), Group::Need, i as u64, "agent");
+                    r.session = session.into();
+                    (r.panes_in_window, r.pane_index) = (2, i);
+                    r
+                })
+                .collect();
+            let mut long = row("f", Group::Fail, 3, "deploy");
+            long.text = Some("q9-work.sh stopped with an error".into());
+            rows.push(long);
+            rows
+        };
+        let s = Screen::new(vec![daemon("i1", "hub", panes("frontend-app"))]);
         for (w, h) in [(120, 34), (200, 50), (80, 24)] {
             let (lines, _, _) = frame(&s, w, h);
             for p in ["hub › frontend-app:agent.1", "hub › frontend-app:agent.2"] {
+                assert!(lines.iter().any(|l| l.contains(p)), "{w}: {p}\n{lines:#?}");
+            }
+        }
+        let long = "checkout-service-payments-reconciliation";
+        let s = Screen::new(vec![daemon("i1", "hub", panes(long))]);
+        for (w, h) in [(200, 50), (60, 24), (MIN.0, MIN.1)] {
+            let (lines, _, _) = frame(&s, w, h);
+            for p in ["t.1 ", "t.2 "] {
                 assert!(lines.iter().any(|l| l.contains(p)), "{w}: {p}\n{lines:#?}");
             }
         }

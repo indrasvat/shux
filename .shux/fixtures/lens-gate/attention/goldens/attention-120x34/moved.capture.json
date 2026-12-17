@@ -332,7 +332,7 @@
         ],
         [
           4,
-          "Approve Bash: make release …",
+          "Approve Bash: make release 2…",
           {
             "fg": {
               "rgb": [
@@ -556,7 +556,7 @@
         ],
         [
           4,
-          "Should greeting() say \"hell…",
+          "Should greeting() say \"hello…",
           {
             "fg": {
               "rgb": [
@@ -576,8 +576,8 @@
           }
         ],
         [
-          32,
-          "   ",
+          33,
+          "  ",
           {
             "bg": {
               "rgb": [
