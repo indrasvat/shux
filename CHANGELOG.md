@@ -1,3 +1,10 @@
+## [0.73.2](https://github.com/indrasvat/shux/compare/v0.73.1...v0.73.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* **attach:** size the client by the terminal it draws on ([#365](https://github.com/indrasvat/shux/issues/365)) ([3791152](https://github.com/indrasvat/shux/commit/379115281ddff276facc7aeb7d27c84c24d573a9)), closes [#354](https://github.com/indrasvat/shux/issues/354) [#354](https://github.com/indrasvat/shux/issues/354)
+
 ## [0.73.1](https://github.com/indrasvat/shux/compare/v0.73.0...v0.73.1) (2026-12-16)
 
 
