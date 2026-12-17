@@ -7,7 +7,7 @@
 # Exit codes:
 #   0 = every tracked script is clean
 #   1 = shellcheck reported findings
-#   2 = shellcheck is not installed
+#   2 = uvx is not installed
 #
 # ── Why this is a gate and not a habit ──────────────────────────────────────
 #
@@ -32,11 +32,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-if ! command -v shellcheck >/dev/null 2>&1; then
-    # Loud, not skipped. A guard that silently passes when its tool is missing
-    # is worse than no guard: it reports success for work it never did.
-    echo "✗ shellcheck is not installed, so no shell script was checked." >&2
-    echo "  Install it:  apt-get install shellcheck  |  brew install shellcheck" >&2
+if ! command -v uvx >/dev/null 2>&1; then
+    echo "✗ uvx is not installed, so no shell script was checked." >&2
     exit 2
 fi
 
@@ -73,9 +70,9 @@ if [[ "$count" -eq 0 ]]; then
     exit 1
 fi
 
-# `-f gcc` for a stable, parseable, colour-free format regardless of TTY or of
-# any environment that might otherwise tint the output.
-if xargs -0 shellcheck -f gcc <"${list_file}"; then
+# Use the same ShellCheck version in hooks and CI. Newer versions can stop
+# reporting a diagnostic that the Ubuntu runner's version catches.
+if xargs -0 uvx --from shellcheck-py==0.11.0.1 shellcheck -f gcc <"${list_file}"; then
     echo "✓ shellcheck: ${count} tracked shell script(s) clean"
 else
     echo >&2

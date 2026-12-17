@@ -11,6 +11,9 @@ pre-commit:
     clippy:
       glob: "*.rs"
       run: make clippy
+    shellcheck:
+      glob: "*.sh"
+      run: make shellcheck
 
 # The lens frozen-path guard (PRD §16.2) runs at commit-msg time because it must
 # read the commit message for a `LENS-TEST-CHANGE:` trailer — pre-commit hooks
@@ -20,7 +23,7 @@ commit-msg:
     lens-frozen:
       run: make check-lens-frozen MSG={1}
 
-# pre-push mirrors CI exactly so a clean local push survives CI:
+# Pre-push runs CI's Check job and the following test and evidence gates:
 #   - `make check-test-shortcuts` → also runs in CI's test inventory check.
 #   - `make test`       → the CI Test job runs this exact target, not a
 #                         hand-written cargo line, so the two cannot drift
@@ -36,6 +39,8 @@ commit-msg:
 #                         rendering path costs nothing (issue #123).
 pre-push:
   commands:
+    ci-check:
+      run: make check-ci-job
     test-shortcuts:
       use_stdin: true
       run: make check-test-shortcuts SHORTCUT_PRE_PUSH=1

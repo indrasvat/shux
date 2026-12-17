@@ -317,13 +317,13 @@ foreign_pid="$(cat "${foreign_root}/run/shux/shux.pid")"
 # A concurrent daemon may save a workspace during the guarded command. Use the
 # actual socket and owner of the isolated foreign daemon in the fixture home.
 foreign_socket="$(cd "${foreign_root}/run/shux" && pwd -P)/shux.sock"
-if ! env HOME="${fake_home}" .shux/scripts/no_leak_guard.sh bash -c '
+if ! env HOME="${fake_home}" .shux/scripts/no_leak_guard.sh bash -s -- "${foreign_pid}" "${foreign_socket}" <<'FIXTURE'; then
   set -eu
   dir="$HOME/.local/state/shux/servers/fedcba9876543210"
   mkdir -p "$dir"
   printf "%s\n" "$1" >"$dir/owner"
-  jq -n --arg socket "$2" '\''{socket: $socket}'\'' >"$dir/workspace.json"
-' _ "${foreign_pid}" "${foreign_socket}"; then
+  jq -n --arg socket "$2" '{socket: $socket}' >"$dir/workspace.json"
+FIXTURE
   describe_pid "${foreign_pid}" >&2
   exit 1
 fi

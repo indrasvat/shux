@@ -22,7 +22,7 @@ need? Add one first. Hooks invoke `make`. `make help` for the full list.
 make build / release    # debug / optimized binary
 make test               # nextest across workspace
 make lint               # clippy -D warnings + fmt-check
-make check              # lint + test (pre-commit)
+make check              # lint, tests and local guards
 make deny               # license + advisory audit
 make check-vt-qa        # VT-touching diffs carry tracked QA evidence
 make vt-neutrality BASE=<sha> SCOPE=<scope>  # the scripted half of the VT gate: 0/0 or it fails

@@ -149,9 +149,14 @@ check-target-hygiene: ## Fail fast on build dirs that grow without bound (stale 
 	@bash scripts/run-bounded-selftest.sh
 	@bash scripts/check-target-hygiene.sh
 
+CI_CHECK_TARGETS := fmt-check clippy check-test-sleeps check-test-timing check-test-ignores check-action-pins shellcheck check-prune check-attention-gate check-installer
+
 .PHONY: check-ci-parity
-check-ci-parity: nextest-ready ## Run the cargo-output parsers under CI's environment (colour on)
-	@bash scripts/check-ci-parity.sh
+check-ci-parity: nextest-ready ## Compare local checks with CI's Check job and run cargo-output parsers with CI colours
+	@bash scripts/check-ci-parity.sh $(CI_CHECK_TARGETS)
+
+.PHONY: check-ci-job
+check-ci-job: check-ci-parity $(CI_CHECK_TARGETS) ## Run the same checks as CI's Check job
 
 .PHONY: check-darwin
 check-darwin: ## Clippy the workspace for macOS — catches cfg-gated code a Linux build never sees
@@ -864,10 +869,10 @@ fmt: ## Format all code
 	@echo "$(COLOR_GREEN)✓ Formatting complete$(COLOR_RESET)"
 
 .PHONY: check-after-hygiene
-check-after-hygiene: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory check-ci-parity test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate check-installer
+check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock
 
 .PHONY: check
-check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards (what pre-commit runs)
+check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards locally
 	@# A sub-make, not more prerequisites: under -j siblings start together, and
 	@# nothing may build before the hygiene guard has passed.
 	@$(MAKE) --no-print-directory check-after-hygiene
@@ -876,7 +881,7 @@ check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards (
 	@echo ""
 
 .PHONY: ci
-ci: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-test-groups check-test-inventory check-ci-parity test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate check-installer ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
+ci: check-ci-job $(MACOS_CLIPPY) test check-test-groups check-test-inventory test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
 	@echo ""
 	@echo "$(COLOR_GREEN)$(COLOR_BOLD)✓ CI pipeline passed!$(COLOR_RESET)"
 	@echo ""

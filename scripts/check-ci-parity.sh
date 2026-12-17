@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the checks that PARSE cargo output under CI's environment, locally.
+# Check pre-push parity with CI's Check job and exercise cargo parsers with CI colours.
 #
 # Why this exists, precisely:
 #
@@ -34,6 +34,26 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
+
+# Match the Check job's `run` steps. Every command must have a Make target
+# locally, except for installing the tools supplied by the runner.
+ci_checks="$(awk '
+  /^  check:$/ { check = 1; next }
+  check && /^  [^ ]/ { exit }
+  check && /^        run: / {
+    sub(/^        run: /, "")
+    if ($0 == "cargo fmt --all -- --check") print "fmt-check"
+    else if ($0 == "sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends shellcheck") next
+    else if (/^make [a-z0-9-]+$/) print $2
+    else { print "No local Make equivalent for CI Check command: " $0 > "/dev/stderr"; exit 1 }
+  }
+' .github/workflows/ci.yml)"
+if [[ -z "${ci_checks}" || "$(sort <<<"${ci_checks}")" != "$(printf '%s\n' "$@" | sort)" ]]; then
+  echo '✗ CI Check commands and the CI_CHECK_TARGETS Makefile list differ.' >&2
+  diff -u <(sort <<<"${ci_checks}") <(printf '%s\n' "$@" | sort) >&2 || true
+  exit 1
+fi
+echo "✓ make check-ci-job matches CI's Check commands"
 
 # Exactly what .github/workflows/ci.yml sets at workflow level.
 export CARGO_TERM_COLOR=always
