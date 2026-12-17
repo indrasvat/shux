@@ -87,14 +87,14 @@ impl Sampler {
 }
 
 /// Which processes are in which group.
-struct Members {
+pub(crate) struct Members {
     #[cfg(target_os = "linux")]
     by_group: HashMap<i32, Vec<i32>>,
 }
 
 impl Members {
     #[cfg(target_os = "linux")]
-    fn read() -> Self {
+    pub(crate) fn read() -> Self {
         let mut by_group: HashMap<i32, Vec<i32>> = HashMap::new();
         if let Ok(dir) = std::fs::read_dir("/proc") {
             for entry in dir.flatten() {
@@ -110,34 +110,29 @@ impl Members {
     }
 
     #[cfg(target_os = "linux")]
-    fn of(&self, group: i32) -> Vec<i32> {
+    pub(crate) fn of(&self, group: i32) -> Vec<i32> {
         self.by_group.get(&group).cloned().unwrap_or_default()
     }
 
     #[cfg(target_os = "macos")]
-    fn read() -> Self {
+    pub(crate) fn read() -> Self {
         Self {}
     }
 
     #[cfg(target_os = "macos")]
-    fn of(&self, group: i32) -> Vec<i32> {
+    pub(crate) fn of(&self, group: i32) -> Vec<i32> {
         macos::group(group)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn read() -> Self {
+    pub(crate) fn read() -> Self {
         Self {}
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn of(&self, _group: i32) -> Vec<i32> {
+    pub(crate) fn of(&self, _group: i32) -> Vec<i32> {
         Vec::new()
     }
-}
-
-/// The live members of process group `group`.
-pub(crate) fn members(group: i32) -> Vec<i32> {
-    Members::read().of(group)
 }
 
 #[cfg(target_os = "macos")]

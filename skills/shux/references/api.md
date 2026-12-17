@@ -909,8 +909,9 @@ daemon.overview {} → { "instance": "uuid", "label": "api", "version": "0.74.0"
   can be read (from a live member when the job's leader has exited).
 - `foreground_job`: `true` when a process group other than the pane's own
   program holds its terminal, even one whose command line cannot be read (a
-  root `su`); `false` when the pane's own program does; `null` when shux cannot
-  tell. Only `false` is evidence a shell is idle.
+  root `su`), or when another process shares the program's own group (a
+  command under `set +m`); `false` when the pane's own program holds it alone;
+  `null` when shux cannot tell. Only `false` is evidence a shell is idle.
 - `running`: a command the shell reported (OSC 133) started and has not ended.
 - `quiet_ms`: since the pane's screen last changed. Quiet is not idle.
 - `exited`: `{ "code", "signal" }` once the pane's program has ended.
@@ -932,10 +933,11 @@ daemon.overview {} → { "instance": "uuid", "label": "api", "version": "0.74.0"
 `shux daemon stop`'s shutdown (programs end, the workspace is saved), begun
 only while this is `instance` and it holds exactly these sessions (scratch
 included, each at its version) and panes. The check, the refusal of every
-later session and the start of the shutdown are one graph step; any
-difference is `version_conflict` (-32002) and nothing changes. All three
-params are required: read them from one `daemon.overview` (`sessions` plus
-`scratch`). The daemon closes the connection as it exits.
+later session, window and pane (`state.apply` included) and the start of the
+shutdown are one graph step; any difference is `version_conflict` (-32002) and
+nothing changes. All three params are required: read them from one
+`daemon.overview` (`sessions` plus `scratch`). The daemon closes the
+connection before its teardown ends: it has stopped once `pid` is gone.
 
 ### `system.version`
 

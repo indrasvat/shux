@@ -248,6 +248,8 @@ fn finish(overview: &mut Overview, held: &[Held], sampler: &std::sync::Mutex<Sam
         .chain(overview.scratch.iter_mut())
         .flat_map(|s| s.windows.iter_mut())
         .flat_map(|w| w.panes.iter_mut());
+    // The process table, read once and only if a pane needs it.
+    let table = std::cell::OnceCell::new();
     for ((pane, h), load) in panes.zip(held).zip(loads) {
         pane.cpu_pct = load.cpu_pct.map(|p| (p * 10.0).round() / 10.0);
         pane.rss_bytes = load.rss_bytes;
@@ -261,12 +263,30 @@ fn finish(overview: &mut Overview, held: &[Held], sampler: &std::sync::Mutex<Sam
         {
             pane.program.clone_from(now);
         }
+        // Without job control a command runs in the shell's own group.
+        let own_job = match (h.asked, h.foreground, h.leader) {
+            (true, None, Some(leader)) => {
+                let mut members = table
+                    .get_or_init(crate::proc_usage::Members::read)
+                    .of(leader);
+                members.retain(|&m| m != leader);
+                members.sort_unstable();
+                members.into_iter().find_map(command_line)
+            }
+            _ => None,
+        };
         if let Some(group) = h.foreground {
             pane.foreground = command_line(group).or_else(|| {
-                let mut members = crate::proc_usage::members(group);
+                let mut members = table
+                    .get_or_init(crate::proc_usage::Members::read)
+                    .of(group);
                 members.sort_unstable();
                 members.into_iter().find_map(command_line)
             });
+        } else if own_job.is_some() {
+            pane.foreground = own_job;
+            pane.foreground_job = Some(true);
+            continue;
         }
         pane.foreground_job = match (h.asked, h.foreground, &program) {
             (true, Some(_), _) => Some(true),
@@ -377,6 +397,24 @@ mod tests {
         assert!(pane.runs_command(), "{pane:?}");
         assert_eq!(pane.foreground.as_deref(), Some("sleep 602"));
         assert_eq!(pane.foreground_job, Some(true));
+    }
+
+    /// Without job control (`set +m`) a command runs in the shell's own
+    /// group: the shell holding the terminal is then not proof of idle.
+    #[test]
+    fn a_command_in_the_shells_own_group_is_running() {
+        let shell = Child::spawn(&["sh"], 0);
+        let _job = Child::spawn(&["sleep", "603"], shell.pid());
+        let pane = finished(
+            "",
+            Held {
+                leader: Some(shell.pid()),
+                asked: true,
+                foreground: None,
+            },
+        );
+        assert_eq!(pane.foreground_job, Some(true), "{pane:?}");
+        assert_eq!(pane.foreground.as_deref(), Some("sleep 603"));
     }
 
     /// A terminal that cannot be asked leaves the pane unknown, never idle.

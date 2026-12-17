@@ -114,7 +114,7 @@ pub enum GraphError {
     NotDurable(String),
 
     /// Refused before anything changed: the daemon is retiring.
-    #[error("this daemon is retiring and takes no new session")]
+    #[error("this daemon is retiring and takes no new session, window or pane")]
     Retired,
 
     /// Refused before anything changed: the panes it would end are not the
@@ -729,6 +729,8 @@ impl SessionGraph {
                     cwd,
                     initial_command,
                 } => {
+                    self.refuse_if_retiring()
+                        .map_err(|source| BatchError::OpFailed { op_index, source })?;
                     let session_id = resolve_session_ref(session, &outputs, op_index)?;
                     let cwd_resolved = cwd
                         .clone()
@@ -768,6 +770,8 @@ impl SessionGraph {
                     command,
                     cwd,
                 } => {
+                    self.refuse_if_retiring()
+                        .map_err(|source| BatchError::OpFailed { op_index, source })?;
                     let target_pane = resolve_pane_ref(target, &outputs, op_index)?;
                     let (new_pid, wid, sid, mut new_events) = stage_split_pane(
                         &mut snapshot,
@@ -1153,6 +1157,7 @@ impl SessionGraph {
         cwd: std::path::PathBuf,
         command: Vec<String>,
     ) -> Result<WindowId, GraphError> {
+        self.refuse_if_retiring()?;
         let title = Self::validate_window_title(&title)?;
 
         let current = self.current();
@@ -1489,6 +1494,7 @@ impl SessionGraph {
         cwd: std::path::PathBuf,
         command: Vec<String>,
     ) -> Result<PaneId, GraphError> {
+        self.refuse_if_retiring()?;
         let current = self.current();
 
         if !current.windows.contains_key(&window_id) {
@@ -2019,6 +2025,7 @@ impl SessionGraph {
         ratio: f32,
         command: Vec<String>,
     ) -> Result<PaneId, GraphError> {
+        self.refuse_if_retiring()?;
         let (current, window_id) = self.find_pane_window(target_pane)?;
 
         let target = current
@@ -3728,6 +3735,63 @@ mod tests {
             "state.apply after retiring: {applied:?}"
         );
         assert!(graph.current().sessions.is_empty());
+    }
+
+    /// A daemon told to stop adds no pane to a session it already holds, by
+    /// any path: the stop's confirm listed every pane that ends.
+    #[test]
+    fn a_stopping_graph_adds_no_window_or_pane() {
+        use crate::apply::{BatchError, Op, PaneRef, SessionRef};
+        let (graph, _state) = SessionGraph::new();
+        let sid = graph.create_session("work".into(), home()).unwrap();
+        let snap = graph.current();
+        let wid = snap.sessions[&sid].windows[0];
+        let pid = *snap.panes.keys().next().unwrap();
+        graph.refuse_new_sessions();
+
+        let refused = |r: Result<(), GraphError>, what: &str| {
+            assert!(matches!(r, Err(GraphError::Retired)), "{what}: {r:?}");
+        };
+        refused(
+            graph.create_window(sid, "w".into(), home()).map(drop),
+            "window.create",
+        );
+        refused(
+            graph.create_pane(wid, home(), vec![]).map(drop),
+            "pane.create",
+        );
+        refused(
+            graph.split_pane(pid, Direction::Horizontal, 0.5).map(drop),
+            "pane.split",
+        );
+        for op in [
+            Op::SplitPane {
+                target: PaneRef::Id(pid),
+                direction: Direction::Horizontal,
+                ratio: 0.5,
+                command: vec![],
+                cwd: None,
+            },
+            Op::CreateWindow {
+                session: SessionRef::Id(sid),
+                title: "w".into(),
+                cwd: None,
+                initial_command: vec![],
+            },
+        ] {
+            let applied = graph.apply_batch(vec![op]);
+            assert!(
+                matches!(
+                    applied,
+                    Err(BatchError::OpFailed {
+                        source: GraphError::Retired,
+                        ..
+                    })
+                ),
+                "state.apply: {applied:?}"
+            );
+        }
+        assert_eq!(graph.current().panes.len(), 1);
     }
 
     #[test]

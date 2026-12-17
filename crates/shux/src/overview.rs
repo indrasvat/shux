@@ -147,8 +147,9 @@ impl Pane {
     /// What must not change between a confirmation and its act.
     pub fn fingerprint(&self) -> String {
         format!(
-            "{}|{}|{:?}|{}|{}|{}|{}",
+            "{}|{}|{}|{:?}|{}|{}|{}|{}",
             self.version,
+            self.program,
             self.foreground.as_deref().unwrap_or(""),
             self.foreground_job,
             self.running,
@@ -250,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn starting_a_recording_or_a_command_changes_the_fingerprint() {
+    fn starting_a_recording_a_command_or_an_exec_changes_the_fingerprint() {
         let pane: Pane = serde_json::from_value(serde_json::json!({
             "id": "p", "version": 1, "index": 1, "active": true, "cols": 80,
             "rows": 24, "program": "", "foreground": null, "foreground_job": false,
@@ -271,6 +272,11 @@ mod tests {
             },
             Pane {
                 foreground_job: Some(true),
+                ..pane.clone()
+            },
+            // `exec make` keeps the pid, group and version.
+            Pane {
+                program: "make".into(),
                 ..pane.clone()
             },
         ] {
