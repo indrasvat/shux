@@ -1,7 +1,10 @@
 //! The attention screen: every pane, in every daemon of this user, that
 //! needs a person. Opened by `Prefix a` in an attach and by `shux attention`.
 
+pub mod act;
 pub mod draw;
+pub mod everything;
+pub mod everything_draw;
 pub mod feed;
 pub mod host;
 pub mod screen;
@@ -15,6 +18,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use draw::{Hits, Preview, View};
+use everything::View as Showing;
 use feed::{Ask, Feed, Update};
 use screen::{Daemon, Effect, Screen};
 use words::Row;
@@ -67,10 +71,14 @@ impl Ui {
         found: Vec<Daemon>,
         only: Option<std::path::PathBuf>,
         config: shux_core::config::ConfigHandle,
+        here: everything::Here,
+        showing: Showing,
     ) -> Self {
         let (tx, updates) = mpsc::unbounded_channel();
         let mut feed = Feed::start(tx, only);
-        let screen = Screen::new(found);
+        let mut screen = Screen::new(found);
+        screen.view = showing;
+        screen.all.here = here;
         feed.follow(&screen.daemons);
         Self {
             screen,
@@ -110,9 +118,22 @@ impl Ui {
             preview: &self.preview,
             now_ms,
         };
-        let (canvas, hits, scroll) = draw::draw(&self.screen, &view, w, h);
+        let (canvas, hits) = match self.screen.view {
+            Showing::Need => {
+                let (canvas, hits, scroll) = draw::draw(&self.screen, &view, w, h);
+                self.screen.scroll = scroll;
+                (canvas, hits)
+            }
+            Showing::All => {
+                if let Some(d) = self.screen.all.dialog.as_mut() {
+                    d.room = everything_draw::dialog_room(d, w, h);
+                }
+                let (canvas, hits, scroll) = everything_draw::draw(&self.screen, &view, w, h);
+                self.screen.all.scroll = scroll;
+                (canvas, hits)
+            }
+        };
         self.hits = hits;
-        self.screen.scroll = scroll;
         let _ = out.write_all(&canvas.to_ansi(self.colour)).await;
         let _ = out.flush().await;
     }
@@ -124,6 +145,7 @@ impl Ui {
         let mut refresh = tokio::time::interval(PREVIEW_EVERY);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            self.feed.everything(self.screen.view == Showing::All);
             self.follow_selection();
             self.draw(out).await;
             tokio::select! {
@@ -166,14 +188,24 @@ impl Ui {
         let effect = match event {
             Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 let size = shux_ui::terminal::size().unwrap_or((80, 24));
-                if admits(&k, size) {
+                if !admits(&k, size) {
+                    Effect::None
+                } else if self.screen.view == Showing::All {
+                    let page = usize::from(size.1.saturating_sub(4));
+                    self.screen.all_key(k, page)
+                } else {
                     let (page, narrow) = (self.page(), self.narrow());
                     self.screen.key(k, page, narrow)
-                } else {
-                    Effect::None
                 }
             }
+            Event::Mouse(_) if self.screen.all.dialog.is_some() => Effect::None,
             Event::Mouse(m) => match m.kind {
+                MouseEventKind::ScrollUp if self.screen.view == Showing::All => {
+                    self.screen.all_key(arrow(true), 1)
+                }
+                MouseEventKind::ScrollDown if self.screen.view == Showing::All => {
+                    self.screen.all_key(arrow(false), 1)
+                }
                 MouseEventKind::ScrollUp => self.screen.key(arrow(true), 1, false),
                 MouseEventKind::ScrollDown => self.screen.key(arrow(false), 1, false),
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -184,7 +216,11 @@ impl Ui {
                                 .last_click
                                 .is_some_and(|(j, at)| j == i && at.elapsed() < DOUBLE_CLICK);
                             self.last_click = Some((i, Instant::now()));
-                            self.screen.click(i, again)
+                            if self.screen.view == Showing::All {
+                                self.screen.all_click(i, again)
+                            } else {
+                                self.screen.click(i, again)
+                            }
                         }
                         None => Effect::None,
                     }
@@ -207,6 +243,10 @@ impl Ui {
                     daemon: Box::new(daemon),
                     row,
                 })
+            }
+            Effect::Act(plans) => {
+                self.feed.act(plans);
+                None
             }
             Effect::Dismiss { instance, key } => {
                 self.feed.ask(&instance, Ask::Dismiss { key });
@@ -243,6 +283,8 @@ impl Ui {
             Update::Preview { .. } => {}
             Update::Flash(msg) => self.flash(msg),
             Update::NotDismissed { key, why } => self.screen.not_dismissed(&key, why),
+            Update::Overview { instance, result } => self.screen.overview(&instance, result),
+            Update::Acted(Ok(what) | Err(what)) => self.flash(what),
         }
     }
 
@@ -402,7 +444,13 @@ mod tests {
         let config = shux_core::config::ConfigHandle::load_or_default(std::path::Path::new(
             "/nonexistent/shux.toml",
         ));
-        let mut ui = Ui::open(Vec::new(), None, config);
+        let mut ui = Ui::open(
+            Vec::new(),
+            None,
+            config,
+            Default::default(),
+            Default::default(),
+        );
         // Asked for this selection (1), then refreshed (2) before 1 answered.
         (ui.req, ui.since) = (2, 1);
         let late = Update::Preview {
@@ -427,7 +475,13 @@ mod tests {
         let config = shux_core::config::ConfigHandle::load_or_default(std::path::Path::new(
             "/nonexistent/shux.toml",
         ));
-        let mut ui = Ui::open(Vec::new(), None, config);
+        let mut ui = Ui::open(
+            Vec::new(),
+            None,
+            config,
+            Default::default(),
+            Default::default(),
+        );
         let row: Row = serde_json::from_value(serde_json::json!({
             "key": "k", "group": "need", "pane_id": "p", "window_id": "w",
             "session_id": "s", "session": "s", "window": "agent", "window_index": 1,
@@ -442,6 +496,9 @@ mod tests {
             runtime_dir: "/nonexistent".into(),
             counts: Default::default(),
             rows: Vec::new(),
+            overview: None,
+            overview_fresh: false,
+            overview_why: None,
         }]);
         ui.screen.listing("i", vec![row], Default::default());
         ui.follow(false);

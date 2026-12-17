@@ -867,6 +867,44 @@ attention.restore { "key": "…" } → { "restored": true | false }
 - `attention.changed { need, fail, done }` is published whenever the rows change.
 - `text` and `command` are program-authored display text.
 
+### `daemon.overview`
+
+This daemon's whole tree in one read, for `shux attention --all`: sessions
+(scratch excluded), windows and panes in order, with what each pane runs and
+uses. Read under one graph snapshot and one hold of the pane I/O lock. Times
+are Unix milliseconds. For plugins it is `ContentRead`.
+
+```json
+daemon.overview {} → { "instance": "uuid", "label": "api", "version": "0.74.0",
+  "pid": 51203, "started_at_ms": 1797533071270, "now_ms": 1797533999000,
+  "restores": true,
+  "shares": { "tunnel": "up", "links": [{ "session_id": "uuid",
+    "expires_in_ms": 3000000, "viewers": 1 }] },
+  "sessions": [{ "id": "uuid", "version": 7, "name": "ops", "created_at_ms": 1797533071270,
+    "clients": [{ "id": "uuid", "cols": 120, "rows": 34, "read_only": false,
+      "share": false, "attached_at_ms": 1797533076000 }],
+    "windows": [{ "id": "uuid", "version": 3, "index": 1, "name": "agents", "active": true,
+      "panes": [{ "id": "uuid", "version": 2, "index": 1, "active": true,
+        "cols": 118, "rows": 30, "program": "bash -l", "foreground": "claude",
+        "cwd": "/Users/me/w/api", "running": false, "quiet_ms": 4021,
+        "last_command": { "text": "make test", "exit_code": 2 }, "exited": null,
+        "agent": { "app": "claude-code", "state": "blocked" }, "resumes": "claude",
+        "recording": false, "cpu_pct": 12.5, "rss_bytes": 429916160 }] }] }] }
+```
+
+- `restores`: a stop brings the sessions back (`[restore] workspace` is on).
+- `program` is the pane's own command line (empty for the default shell);
+  `foreground` the foreground job's, when it is not the pane's own process.
+- `running`: a command the shell reported (OSC 133) started and has not ended.
+- `quiet_ms`: since the pane's screen last changed. Quiet is not idle.
+- `exited`: `{ "code", "signal" }` once the pane's program has ended.
+- `cpu_pct`: share of one core used by the pane's shell and foreground process
+  group since this daemon's previous `daemon.overview` (it can pass 100); `null`
+  on a first read. `rss_bytes`: their resident memory.
+- Share links are described by session; their ids and URLs are never here.
+- `version`s are the ones `expected_version` takes on `session.kill`,
+  `window.kill` and `pane.kill`.
+
 ### `system.version`
 
 ```json

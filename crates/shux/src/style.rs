@@ -1718,6 +1718,95 @@ pub fn attention_json(screen: &crate::attention_screen::screen::Screen) -> serde
     serde_json::json!({ "daemons": daemons, "rows": rows })
 }
 
+/// A daemon's state in `attention --all`: `live` only when its overview was
+/// read.
+fn everything_state(d: &crate::attention_screen::screen::Daemon) -> &'static str {
+    use crate::attention_screen::screen::Reach;
+    match (&d.reach, d.overview_fresh, d.overview_why.as_deref()) {
+        (Reach::Refused(_), ..) => "refused",
+        (_, true, _) => "live",
+        (_, false, Some(crate::attention_screen::feed::TOO_OLD)) => "too_old",
+        _ => "not_answering",
+    }
+}
+
+/// `attention --all --format json`: every daemon with its overview, and the
+/// attention rows, which name their panes by `pane_id`.
+pub fn everything_json(screen: &crate::attention_screen::screen::Screen) -> serde_json::Value {
+    use crate::attention_screen::screen::Reach;
+    let daemons: Vec<_> = screen
+        .daemons
+        .iter()
+        .map(|d| {
+            let state = everything_state(d);
+            let mut v = match (state, d.overview.as_deref()) {
+                ("live", Some(ov)) => serde_json::to_value(ov).unwrap_or_default(),
+                _ => serde_json::json!({ "instance": d.instance }),
+            };
+            v["label"] = d.label.clone().into();
+            v["socket"] = serde_json::json!(d.socket);
+            v["state"] = state.into();
+            let why = match &d.reach {
+                Reach::Refused(why) => Some(why.clone()),
+                _ => d.overview_why.clone(),
+            };
+            if state != "live" {
+                v["why"] = why.into();
+            }
+            v
+        })
+        .collect();
+    let rows = attention_json(screen)["rows"].take();
+    serde_json::json!({ "view": "all", "daemons": daemons, "rows": rows })
+}
+
+pub fn print_everything_json(screen: &crate::attention_screen::screen::Screen) {
+    println!("{}", everything_json(screen));
+}
+
+/// `attention --all --format plain`: one tab-separated line per pane:
+/// daemon, instance, session, session id, window.pane, pane id, state,
+/// program, quiet seconds, CPU %, resident bytes, cwd. Daemons not read go
+/// to stderr.
+pub fn print_everything_plain(screen: &crate::attention_screen::screen::Screen) {
+    use crate::attention_screen::{everything, words};
+    for d in &screen.daemons {
+        let state = everything_state(d);
+        let Some(ov) = d.overview.as_deref().filter(|_| state == "live") else {
+            let why = d.overview_why.as_deref().unwrap_or(state);
+            eprintln!(
+                "{} {}: {}",
+                warning("!"),
+                words::clean(&d.label),
+                words::clean(why)
+            );
+            continue;
+        };
+        for s in &ov.sessions {
+            for w in &s.windows {
+                for p in &w.panes {
+                    let state = everything::pane_state_word(p);
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}.{}\t{}\t{state}\t{}\t{}\t{}\t{}\t{}",
+                        words::clean(&d.label),
+                        d.instance,
+                        words::clean(&s.name),
+                        s.id,
+                        w.index,
+                        p.index,
+                        p.id,
+                        everything::pane_text(p),
+                        p.quiet_ms / 1000,
+                        p.cpu_pct.map_or_else(|| "-".into(), |c| format!("{c:.1}")),
+                        p.rss_bytes,
+                        words::clean(&p.cwd),
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub fn print_attention_json(screen: &crate::attention_screen::screen::Screen) {
     println!("{}", attention_json(screen));
 }

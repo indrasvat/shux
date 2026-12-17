@@ -26,7 +26,10 @@ enum After {
 
 /// `shux` reaching the daemon on `socket` whose runtime directory is `dir`,
 /// from any environment: its argv after the program, and the variables.
-fn reach(socket: &Path, dir: &Path) -> (Vec<std::ffi::OsString>, Option<(&'static str, PathBuf)>) {
+pub(super) fn reach(
+    socket: &Path,
+    dir: &Path,
+) -> (Vec<std::ffi::OsString>, Option<(&'static str, PathBuf)>) {
     let args = vec!["--socket".into(), socket.as_os_str().to_owned()];
     let env = crate::daemon::runtime_dir_env(dir).map(|(k, v)| (k, v.to_owned()));
     (args, env)
@@ -44,17 +47,22 @@ fn word(s: &std::ffi::OsStr) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-pub async fn run(format: OutputFormat, only: Option<PathBuf>) -> anyhow::Result<()> {
+pub async fn run(format: OutputFormat, only: Option<PathBuf>, all: bool) -> anyhow::Result<()> {
     let found = feed::scan(only.as_deref()).map_err(anyhow::Error::msg)?;
     if let (Some(socket), true) = (&only, found.is_empty()) {
         anyhow::bail!(crate::registry::none_serves(socket));
     }
     let tty = std::io::stdout().is_terminal() && shux_ui::attach::terminal_available();
     if !matches!(format, OutputFormat::Text) || !tty {
-        let screen = read_all(found).await;
-        match format {
-            OutputFormat::Plain => style::print_attention_plain(&screen),
-            _ => style::print_attention_json(&screen),
+        let mut screen = read_all(found).await;
+        if all {
+            read_overviews(&mut screen).await;
+        }
+        match (format, all) {
+            (OutputFormat::Plain, false) => style::print_attention_plain(&screen),
+            (OutputFormat::Plain, true) => style::print_everything_plain(&screen),
+            (_, false) => style::print_attention_json(&screen),
+            (_, true) => style::print_everything_json(&screen),
         }
         return Ok(());
     }
@@ -67,7 +75,16 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>) -> anyhow::Result<
     }
     let _stop_reload = stop_reload.drop_guard();
 
-    let mut ui = Ui::open(found, only, live);
+    let here = super::everything::Here {
+        session: None,
+        pane: std::env::var("SHUX_PANE_ID").ok().filter(|p| !p.is_empty()),
+    };
+    let showing = if all {
+        super::everything::View::All
+    } else {
+        super::everything::View::Need
+    };
+    let mut ui = Ui::open(found, only, live, here, showing);
     // Installed before the terminal changes, so a kill always restores it.
     let mut signals = shux_ui::terminal::ShutdownSignals::install()?;
     shux_ui::terminal::install_panic_hook();
@@ -206,6 +223,28 @@ async fn go(daemon: &Daemon, row: &Row) -> Result<After, String> {
     })
 }
 
+/// Every answering daemon's overview, read at once, each within its own
+/// deadline.
+pub async fn read_overviews(screen: &mut Screen) {
+    let reads = screen
+        .daemons
+        .iter()
+        .filter(|d| !matches!(d.reach, Reach::Refused(_)))
+        .map(|d| async move {
+            let mut stream = None;
+            let mut r = feed::overview_once(&d.socket, &mut stream, &d.instance).await;
+            // A first read has no CPU yet; a second, shortly after, does.
+            if r.as_ref().is_ok_and(|ov| ov.unsampled()) {
+                feed::paced(feed::CPU_SOON).await;
+                r = feed::overview_once(&d.socket, &mut stream, &d.instance).await;
+            }
+            (d.instance.clone(), r)
+        });
+    for (instance, result) in futures::future::join_all(reads).await {
+        screen.overview(&instance, result);
+    }
+}
+
 /// Every daemon's rows, read at once, each within its own deadline.
 pub async fn read_all(found: Vec<Daemon>) -> Screen {
     let reads = found.iter().map(|d| async move {
@@ -249,6 +288,9 @@ mod tests {
             runtime_dir: dir.path().into(),
             counts: Default::default(),
             rows: Vec::new(),
+            overview: None,
+            overview_fresh: false,
+            overview_why: None,
         };
         let held = holds_pane(&daemon, "p").await;
         assert!(

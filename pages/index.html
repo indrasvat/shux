@@ -1310,6 +1310,8 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
       waiting on you, failed or finished: the agent's own question, the
       command that broke and its exit code, the pane's screen beside it.
       <b>Enter</b> takes you there, even when it lives in another daemon.
+      Press <b>a</b> and it shows everything else too: every daemon, session
+      and pane, what each runs, its CPU and memory, who is attached.
     </p>
 
     <div class="share-grid">
@@ -1325,6 +1327,7 @@ done  hub › review  Refactor finished: 4 files changed, 212 tests pass  Claude
           <li><span class="glyph">◆</span><span><b>Nothing to set up.</b> Agents that report over OSC 7501 and shells with shux's integration show up on their own.</span></li>
           <li><span class="glyph">↵</span><span><b>One action per row,</b> in plain words: approve, answer, read the output. <code>d</code> dismisses, <code>u</code> undoes.</span></li>
           <li><span class="glyph">◌</span><span><b>A slow daemon never blocks it.</b> Its rows stay, marked <i>not answering</i>, while the rest stay live.</span></li>
+          <li><span class="glyph">▾</span><span><b>Detach, stop or kill, safely.</b> Every confirmation lists each pane that ends; one with an agent in it, or your own session, asks you to type its name. A stop is not a kill: sessions come back.</span></li>
         </ul>
       </div>
 

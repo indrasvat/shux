@@ -19,6 +19,7 @@ pub(crate) const ACCEPTS: &[(&str, shux_rpc::Accepts)] = &[
     ("attention.restore", &["key"]),
     ("client.detach", &["id"]),
     ("client.list", &[]),
+    ("daemon.overview", &[]),
     ("daemon.workspace", &[]),
     (shux_rpc::RETIRE_IF_IDLE, &["client"]),
     (shux_rpc::UPGRADE, &["client", "when"]),

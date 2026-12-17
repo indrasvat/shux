@@ -196,6 +196,7 @@ pub(crate) const WIRE_1: &[(&str, shux_rpc::Accepts)] = &[
     ("attention.dismiss", &["key"]),
     ("attention.list", &[]),
     ("attention.restore", &["key"]),
+    ("daemon.overview", &[]),
 ];
 
 /// Each `state.apply` op kind → the fields it takes.

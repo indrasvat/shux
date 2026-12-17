@@ -32,13 +32,13 @@ pub struct Style {
 }
 
 impl Style {
-    fn fg(c: Rgb) -> Self {
+    pub(super) fn fg(c: Rgb) -> Self {
         Self {
             fg: Some(Paint::Rgb(c)),
             ..Self::default()
         }
     }
-    fn bold(mut self) -> Self {
+    pub(super) fn bold(mut self) -> Self {
         self.bold = true;
         self
     }
@@ -78,7 +78,7 @@ impl Canvas {
     }
 
     /// Paints `bg` across `x0..x1` of row `y`.
-    fn band(&mut self, y: u16, x0: u16, x1: u16, bg: Option<Paint>) {
+    pub(super) fn band(&mut self, y: u16, x0: u16, x1: u16, bg: Option<Paint>) {
         for x in x0..x1.min(self.w) {
             if let Some(c) = self.at(x, y) {
                 c.style.bg = bg;
@@ -234,12 +234,12 @@ fn heading(g: Group) -> &'static str {
     }
 }
 
-fn plain_width(s: &str) -> u16 {
+pub(super) fn plain_width(s: &str) -> u16 {
     s.chars().map(|c| c.width().unwrap_or(0) as u16).sum()
 }
 
 /// `s` cut to `w` columns, with `…` when cut.
-fn clip(s: &str, w: u16) -> String {
+pub(super) fn clip(s: &str, w: u16) -> String {
     if plain_width(s) <= w {
         return s.to_string();
     }
@@ -260,7 +260,7 @@ fn clip(s: &str, w: u16) -> String {
 }
 
 /// `s` cut to `w` columns in the middle, so its end (a pane's `.N`) stays.
-fn clip_middle(s: &str, w: u16) -> String {
+pub(super) fn clip_middle(s: &str, w: u16) -> String {
     if plain_width(s) <= w || w < 3 {
         return clip(s, w);
     }
@@ -279,7 +279,7 @@ fn clip_middle(s: &str, w: u16) -> String {
 }
 
 /// Words wrapped to `w` columns, at most `max` lines; the last says `…` when cut.
-fn wrap(s: &str, w: u16, max: usize) -> Vec<String> {
+pub(super) fn wrap(s: &str, w: u16, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
     for word in s.split(' ') {
@@ -726,6 +726,7 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, narrow: bool, preview_ope
         if narrow {
             h.push(("→", "preview"));
         }
+        h.push(("a", "everything"));
         h.extend([
             ("d", "dismiss"),
             ("u", "undo"),
@@ -916,7 +917,14 @@ fn preview(
 }
 
 /// The pane's last non-blank rows that fit, in their own colours, clipped.
-fn screen_rows(cv: &mut Canvas, frame: &FrameEnvelope, x0: u16, x1: u16, y: u16, room: usize) {
+pub(super) fn screen_rows(
+    cv: &mut Canvas,
+    frame: &FrameEnvelope,
+    x0: u16,
+    x1: u16,
+    y: u16,
+    room: usize,
+) {
     let text_of = |r: &shux_vt::RowRepr| -> bool {
         r.runs.iter().any(|run| match run {
             Run::Cells {
@@ -996,6 +1004,9 @@ mod tests {
                 counts: Default::default(),
                 reach,
                 rows: Vec::new(),
+                overview: None,
+                overview_fresh: false,
+                overview_why: None,
             };
             let view = View {
                 theme: &Theme::DEFAULT,

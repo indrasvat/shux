@@ -50,6 +50,12 @@ pub enum Update {
         key: String,
         why: String,
     },
+    Overview {
+        instance: String,
+        result: Result<Box<crate::overview::Overview>, String>,
+    },
+    /// A confirmed action ended: what happened, or why nothing (more) did.
+    Acted(Result<String, String>),
 }
 
 #[derive(Debug)]
@@ -84,6 +90,9 @@ fn daemon(s: Scanned) -> Option<Daemon> {
             counts: e.counts,
             reach: Reach::Checking,
             rows: Vec::new(),
+            overview: None,
+            overview_fresh: false,
+            overview_why: None,
         }),
         Scanned::Gone(_) => None,
         Scanned::Refused { name, why } => Some(Daemon {
@@ -94,6 +103,9 @@ fn daemon(s: Scanned) -> Option<Daemon> {
             counts: Counts::default(),
             reach: Reach::Refused(why),
             rows: Vec::new(),
+            overview: None,
+            overview_fresh: false,
+            overview_why: None,
         }),
     }
 }
@@ -136,6 +148,8 @@ pub struct Feed {
     daemons: HashMap<String, (mpsc::UnboundedSender<Ask>, CancellationToken)>,
     answering: Vec<tokio::task::JoinHandle<()>>,
     cancel: CancellationToken,
+    /// The everything view is showing: overviews are read only then.
+    everything: tokio::sync::watch::Sender<bool>,
 }
 
 /// How long closing the screen waits for dismissals and undos already made.
@@ -152,6 +166,7 @@ impl Feed {
             daemons: HashMap::new(),
             answering: Vec::new(),
             cancel,
+            everything: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -177,7 +192,14 @@ impl Feed {
                 d.instance.clone(),
                 d.socket.clone(),
                 self.tx.clone(),
+                watching.clone(),
+            ));
+            tokio::spawn(overviews(
+                d.instance.clone(),
+                d.socket.clone(),
+                self.tx.clone(),
                 watching,
+                self.everything.subscribe(),
             ));
             self.answering.push(tokio::spawn(answer(
                 d.socket.clone(),
@@ -186,6 +208,21 @@ impl Feed {
                 self.cancel.clone(),
             )));
         }
+    }
+
+    /// Reads every daemon's overview while `on`, and none while not.
+    pub fn everything(&self, on: bool) {
+        self.everything
+            .send_if_modified(|was| std::mem::replace(was, on) != on);
+    }
+
+    /// Carries out confirmed plans in order, on a task of their own; each
+    /// result reaches the screen. A plan that fails stops the rest.
+    pub fn act(&mut self, plans: Vec<super::everything::Plan>) {
+        let tx = self.tx.clone();
+        self.answering.push(tokio::spawn(async move {
+            let _ = tx.send(Update::Acted(super::act::run_all(&plans).await));
+        }));
     }
 
     pub fn ask(&self, instance: &str, ask: Ask) {
@@ -220,7 +257,7 @@ async fn pause(cancel: &CancellationToken, d: Duration) -> bool {
     clippy::disallowed_methods,
     reason = "the registry is re-read, and a daemon retried, on a fixed period"
 )]
-async fn paced(d: Duration) {
+pub(super) async fn paced(d: Duration) {
     tokio::time::sleep(d).await;
 }
 
@@ -348,6 +385,84 @@ async fn follow_one(instance: &str, socket: &Path, tx: &mpsc::UnboundedSender<Up
         }
     }
 }
+
+pub const OVERVIEW_EVERY: Duration = Duration::from_secs(1);
+/// After a read with no CPU yet: long enough to measure, short to wait.
+pub const CPU_SOON: Duration = Duration::from_millis(250);
+
+/// One daemon's overview, read every [`OVERVIEW_EVERY`] while the
+/// everything view shows.
+async fn overviews(
+    instance: String,
+    socket: PathBuf,
+    tx: mpsc::UnboundedSender<Update>,
+    cancel: CancellationToken,
+    mut showing: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut stream: Option<UnixStream> = None;
+    let mut sampled = false;
+    loop {
+        while !*showing.borrow_and_update() {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                changed = showing.changed() => if changed.is_err() { return },
+            }
+        }
+        let result = tokio::select! {
+            () = cancel.cancelled() => return,
+            r = overview_once(&socket, &mut stream, &instance) => r,
+        };
+        // CPU needs a previous read: take the second one soon.
+        let unsampled = !sampled && result.as_ref().is_ok_and(|ov| ov.unsampled());
+        sampled |= result.is_ok();
+        if tx
+            .send(Update::Overview {
+                instance: instance.clone(),
+                result,
+            })
+            .is_err()
+        {
+            return;
+        }
+        let next = if unsampled { CPU_SOON } else { OVERVIEW_EVERY };
+        if !pause(&cancel, next).await {
+            return;
+        }
+    }
+}
+
+pub async fn overview_once(
+    socket: &Path,
+    stream: &mut Option<UnixStream>,
+    instance: &str,
+) -> Result<Box<crate::overview::Overview>, String> {
+    if stream.is_none() {
+        *stream = Some(connect(socket).await.map_err(Lost::why)?);
+    }
+    let s = stream.as_mut().ok_or("no connection")?;
+    let reply = match call(s, "daemon.overview", json!({}), REQUEST).await {
+        Ok(v) => v,
+        Err(why) => {
+            *stream = None;
+            return Err(
+                if why.contains("Method not found") || why.contains("method_not_found") {
+                    TOO_OLD.into()
+                } else {
+                    why
+                },
+            );
+        }
+    };
+    let ov: crate::overview::Overview = serde_json::from_value(reply).map_err(|e| e.to_string())?;
+    if ov.instance != instance {
+        *stream = None;
+        return Err("another daemon now answers on its socket".into());
+    }
+    Ok(Box::new(ov))
+}
+
+/// What a daemon from before `daemon.overview` says.
+pub const TOO_OLD: &str = "too old for this view: run shux daemon upgrade --when-idle";
 
 /// Reads the rows and sends them to the screen; the `seq` to watch from.
 async fn list(

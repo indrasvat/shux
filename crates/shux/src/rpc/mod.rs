@@ -18,6 +18,7 @@ pub(crate) mod convert;
 pub(crate) mod daemon;
 pub(crate) mod events;
 pub(crate) mod legacy_0_64;
+pub(crate) mod overview;
 pub(crate) mod pane;
 pub(crate) mod pane_io;
 pub(crate) mod params;
@@ -76,12 +77,17 @@ pub(crate) fn build_router(
                                         crate::rpc::client::register_client_methods(
                                             crate::rpc::session::register_session_methods(
                                                 crate::rpc::daemon::register_daemon_methods(
-                                                    crate::rpc::attention::register_attention_methods(
-                                                        shux_rpc::server::register_builtin_methods(
-                                                            shux_rpc::Router::builder(),
+                                                    crate::rpc::overview::register_overview_methods(
+                                                        crate::rpc::attention::register_attention_methods(
+                                                            shux_rpc::server::register_builtin_methods(
+                                                                shux_rpc::Router::builder(),
+                                                            ),
+                                                            attention,
+                                                            attention_bus,
                                                         ),
-                                                        attention,
-                                                        attention_bus,
+                                                        graph.clone(),
+                                                        io_state.clone(),
+                                                        share.clone(),
                                                     ),
                                                     graph.clone(),
                                                     io_state.clone(),

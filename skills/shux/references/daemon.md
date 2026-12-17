@@ -7,6 +7,7 @@
 - [Stopping cleanly](#stopping-cleanly)
 - [Every daemon of yours](#every-daemon-of-yours)
 - [Everything that needs you: `shux attention`](#everything-that-needs-you-shux-attention)
+  - [Everything that runs: `a`, or `shux attention --all`](#everything-that-runs-a-or-shux-attention---all)
 - [After an upgrade: keep working](#after-an-upgrade-keep-working)
 
 ## The workspace survives the daemon
@@ -182,7 +183,7 @@ first. Each row says in plain words what happened and what to do, and where:
   freezes later is noticed when its next reply is missed, within about 7 s. `Enter`
   on such a row says so and stays.
 - **Keys:** `↑`/`↓` or `j`/`k` move, `Tab` jumps a group, `Enter` goes to the pane,
-  `d` dismisses a row and `u` undoes it, `/` filters, `q` or `Esc` closes. The footer
+  `d` dismisses a row and `u` undoes it, `/` filters, `a` shows everything (below), `q` or `Esc` closes. The footer
   always lists them. Below 100 columns the preview opens with `→`.
 - **Going to a pane:** in an attach, `Enter` focuses the pane, and when the pane is in
   another session or another daemon the same terminal is attached there. From
@@ -203,6 +204,42 @@ first. Each row says in plain words what happened and what to do, and where:
   `command` or `exit_code` where they apply. `--format plain` prints
   `group  location  title  detail`, tab-separated, and names on stderr each daemon it
   could not read (its rows are missing). Without a terminal it prints JSON.
+
+### Everything that runs: `a`, or `shux attention --all`
+
+`a` in the attention screen (so `Prefix a a` from an attach) switches to a tree of
+**every** daemon, session, window and pane, and `a` switches back; `shux attention
+--all` opens on it. Each pane shows what it runs, a state (`◆` needs you, `✕` failed,
+`●` running, `✓` done, `○` at its prompt), how long its screen has been quiet, its last
+command and exit, CPU and memory (its shell and foreground job), and `⏺ rec`; sessions
+show who is attached, share links and `you are here`. The selected pane's live screen
+is on the right.
+
+- **Keys:** `←`/`→` fold, `Enter` goes there, `Space` marks a session, `i` marks every
+  session quiet at least a typed duration that runs nothing, `/` filters, `D` detaches,
+  `S` stops a daemon (daemon rows only), `K` kills the selected pane, window or session,
+  every session of a selected daemon, or the marked sessions.
+- **Detach, stop and kill differ.** Detach lets terminals go and keeps every program.
+  Stop ends a daemon's programs; its saved sessions come back on the next shux command
+  (fresh shells, old scrollback; only agents with a resume hook resume). Kill is gone
+  for good; `K` on a daemon leaves the daemon running, empty.
+- **Confirmations** list every window and pane that ends, and cannot be confirmed until
+  the whole list has been on screen. A kill that reaches an agent pane, an attached
+  session or your own session needs the session name typed; `S` and `K` on a daemon,
+  its label; a bulk kill, `kill N`, and it keeps (and lists) protected sessions.
+- **Nothing is done on a daemon that is not answering, refused or too old.** Before
+  acting, each daemon is read again; if what would end differs from what was listed,
+  nothing is done. Kills carry `expected_version`.
+- **For scripts and agents:** `shux --format json attention --all` prints `{"view":
+  "all", "daemons": [...], "rows": [...]}`: each daemon's `label`, `socket`, `state`
+  (`live`, `not_answering`, `refused`, `too_old`), `why`, and, when live, its
+  [`daemon.overview`](api.md#daemonoverview) tree. `--format plain` prints one line per
+  pane: `daemon instance session session_id window.pane pane_id state program quiet_s
+  cpu_pct rss_bytes cwd`, with `state` one of `needs_you`, `error`, `working`, `done`,
+  `running`, `idle`, `exited`. The JSON and plain forms only read; detach, stop and
+  kill are on the screen, for a person, or the `client`/`daemon`/`session`/`window`/
+  `pane` commands for a script.
+- A daemon older than this view lists as `too_old` (`shux daemon upgrade --when-idle`).
 
 ## After an upgrade: keep working
 

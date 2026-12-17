@@ -19,6 +19,12 @@ pub struct Daemon {
     pub counts: Counts,
     pub reach: Reach,
     pub rows: Vec<Row>,
+    /// The last `daemon.overview` it gave, kept while it is not answering.
+    pub overview: Option<Box<crate::overview::Overview>>,
+    /// The overview was read on the latest try.
+    pub overview_fresh: bool,
+    /// Why the latest try gave nothing.
+    pub overview_why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,9 +43,20 @@ pub enum Reach {
 pub enum Effect {
     None,
     Close,
-    Go { instance: String, row: Box<Row> },
-    Dismiss { instance: String, key: String },
-    Restore { instance: String, key: String },
+    Go {
+        instance: String,
+        row: Box<Row>,
+    },
+    Dismiss {
+        instance: String,
+        key: String,
+    },
+    Restore {
+        instance: String,
+        key: String,
+    },
+    /// Confirmed in a dialog: act on each, in order.
+    Act(Vec<super::everything::Plan>),
 }
 
 /// A row by its daemon instance and key.
@@ -72,6 +89,8 @@ pub struct Screen {
     going: bool,
     /// First list line shown; kept by the drawing.
     pub scroll: usize,
+    pub view: super::everything::View,
+    pub all: super::everything::All,
 }
 
 /// A dismissal `u` can take back.
@@ -417,6 +436,10 @@ impl Screen {
                 }
                 None => self.say("Nothing to undo".into()),
             },
+            KeyCode::Char('a') => {
+                self.view = super::everything::View::All;
+                self.all_reselect();
+            }
             KeyCode::Char('q') => return Effect::Close,
             // One level at a time: the preview, then the filter, then the screen.
             KeyCode::Esc if self.preview_open => self.preview_open = false,
@@ -531,6 +554,9 @@ pub(crate) mod tests {
             counts: Counts::default(),
             reach: Reach::Live,
             rows,
+            overview: None,
+            overview_fresh: false,
+            overview_why: None,
         }
     }
 
