@@ -4,6 +4,11 @@ use std::sync::Arc;
 
 use crate::cell::{Cell, Color};
 
+#[cfg(test)]
+thread_local! {
+    static REGION_ROW_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A half-open dirty cell range on one visible row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyRegion {
@@ -1285,6 +1290,8 @@ impl Grid {
         let (mut i, mut j) = (start, end - 1);
         while i < j {
             self.raw.swap(i, j);
+            #[cfg(test)]
+            REGION_ROW_SWAPS.set(REGION_ROW_SWAPS.get() + 1);
             i += 1;
             j -= 1;
         }
@@ -2070,6 +2077,24 @@ mod tests {
 
     use super::*;
     use crate::cell::{CellFlags, CellStyle, ExtendedAttrs, UnderlineStyle};
+
+    #[test]
+    fn region_scroll_cost_is_linear_in_pane_height() {
+        for rows in [128, 1024] {
+            let height = rows - 2;
+            let mut terminal = crate::VirtualTerminal::new(rows, 1);
+            terminal.process(format!("\x1b[2;{}r", rows - 1).as_bytes());
+            for direction in ['S', 'T'] {
+                REGION_ROW_SWAPS.set(0);
+                terminal.process(format!("\x1b[{}{direction}", height - 1).as_bytes());
+                let swaps = REGION_ROW_SWAPS.get();
+                assert!(
+                    (1..=height).contains(&swaps),
+                    "{direction}: {swaps} swaps for {height} rows"
+                );
+            }
+        }
+    }
 
     fn write_text(mut row: impl std::ops::DerefMut<Target = Row>, text: &str) {
         for (idx, ch) in text.chars().enumerate() {
