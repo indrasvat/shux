@@ -194,21 +194,38 @@ def duration_calls(nodes: list[SgNode]) -> dict[tuple[str, str], list[tuple[Deci
     return durations
 
 
-def as_shell_command(node: SgNode) -> str | None:
-    words = [child.text().strip("'\"") for child in node.named_children() if child.kind() in
-             {"command_name", "word", "string", "raw_string", "concatenation"}]
+def shell_shortcut(node: SgNode) -> str | None:
+    words = [child.text().strip("'\"") for child in node.named_children() if child.kind() != "variable_assignment"]
     while words and words[0] in {"sudo", "command", "env", "exec", "rtk", "proxy"}:
         words.pop(0)
     end = words.index("--") if "--" in words else len(words)
-    if words and PurePosixPath(words[0]).name in {"pgrep", "pkill"} and any(
+    if not words:
+        return None
+    command = PurePosixPath(words[0]).name
+    if command in {"pgrep", "pkill"} and any(
         re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*|--full", arg) for arg in words[1:end]
     ):
-        return " ".join(words)
+        return f"argv-wide process matching: {' '.join(words)}"
+    start = 2 if len(words) > 1 and words[1].startswith("+") else 1
+    if command == "cargo" and words[start:start + 2] == ["nextest", "run"]:
+        args = words[start + 2:end]
+        if any(re.fullmatch(r"--retries=0*[1-9][0-9]*", arg) for arg in args) or any(
+            flag == "--retries" and re.fullmatch(r"0*[1-9][0-9]*", count)
+            for flag, count in zip(args, args[1:])
+        ):
+            return f"nextest enables command-line retries: {' '.join(words)}"
     return None
 
 
-def unsafe_commands(source: str) -> Counter[str]:
-    return Counter(match for node in find(parse(source, "bash"), "command") if (match := as_shell_command(node)))
+def unsafe_commands(path: str, source: str) -> Counter[str]:
+    if path == "Makefile":
+        source = re.sub(r"\\\n[\t ]*", " ", source)
+        source = "\n".join(
+            line.lstrip("\t").lstrip("@+-") if line.startswith("\t") else line.split("=", 1)[1]
+            for line in source.splitlines()
+            if line.startswith("\t") or re.match(r"^NEXTEST_RUN\s*[:?+]?=", line)
+        )
+    return Counter(match for node in find(parse(source, "bash"), "command") if (match := shell_shortcut(node)))
 
 
 def rust_scans(source: str, whole: bool, kit: bool) -> tuple[dict, Counter[str], Counter[str]]:
@@ -307,7 +324,7 @@ def test_only_files(head: str | None) -> set[str]:
 
 
 def check(base: str, head: str | None, file: str | None) -> bool:
-    if file and file != CONFIG and not (file.startswith("crates/") and file.endswith(".rs")) and not (
+    if file and file not in {CONFIG, "Makefile"} and not (file.startswith("crates/") and file.endswith(".rs")) and not (
         file.startswith(SHELL_DIRS) and file.endswith(".sh")
     ):
         return True
@@ -349,9 +366,8 @@ def check(base: str, head: str | None, file: str | None) -> bool:
             old, new = source(merge_base, old_path), source(head, path)
             errors, warnings = compare_rust(path, old, new, whole)
             records.extend(new_ignores(path, old, new))
-        elif path.endswith(".sh") and path.startswith(SHELL_DIRS):
-            matches = unsafe_commands(source(head, path)) - unsafe_commands(source(merge_base, old_path))
-            errors = [f"argv-wide process matching: {match}" for match in matches]
+        elif path == "Makefile" or (path.endswith(".sh") and path.startswith(SHELL_DIRS)):
+            errors = sorted(unsafe_commands(path, source(head, path)) - unsafe_commands(path, source(merge_base, old_path)))
             warnings = []
         else:
             continue
@@ -405,8 +421,13 @@ def self_test() -> None:
     assert compare_rust("crates/shux/src/lib.rs", "",
                         "mod tests { #![cfg(test)] } fn t() { while rx.try_recv().is_err() {} }", False) == ([], [])
     assert compare_rust("crates/shux/tests/test.rs", "", "", True) == ([], [])
-    assert not unsafe_commands("# pkill -f shux\necho pkill -f\npgrep -- -f\n")
-    assert unsafe_commands("if command pgrep -if shux; then sudo /usr/bin/pkill --full shux; fi")
+    assert not unsafe_commands("scripts/test.sh", "# pkill -f shux\necho pkill -f\npgrep -- -f\n")
+    assert unsafe_commands("scripts/test.sh", "if command pgrep -if shux; then sudo /usr/bin/pkill --full shux; fi")
+    assert unsafe_commands("Makefile", "NEXTEST_RUN = cargo +stable nextest run --retries=1")
+    assert unsafe_commands("Makefile", "test:\n\t@cargo nextest run --retries \\\n\t 1")
+    assert not unsafe_commands("scripts/test.sh", 'cargo nextest run --retries 0 -- --retries 1\necho "cargo nextest run --retries 1"')
+    assert not unsafe_commands("scripts/test.sh", 'cargo nextest run --retries $N 1\ncargo nextest run "--retries 1"')
+    print("  ✓ rejects a positive nextest --retries flag")
     assert not new_ignores("test.rs", '#[ignore = "see #1"]\nfn t() {}', '\n#[ignore = "see #1"]\nfn t() {}')
     records = new_ignores("test.rs", "", "#[test]\n#[ignore]\nfn t() {}")
     result = subprocess.run([*IGNORE_GUARD, "--validate"], input="".join(records), text=True, capture_output=True)

@@ -116,7 +116,8 @@ another ref or `SHORTCUT_HEAD` to check a commit. The Claude hook checks just
 the edited file. Lefthook passes the commit IDs Git is about to push.
 `make check` and PR CI both reach it through `make check-test-inventory`.
 
-The check reads nextest's TOML, compares Rust duration literals at stable call
+The check reads nextest's TOML and literal retry flags in shell commands and the
+Makefile, compares Rust duration literals at stable call
 sites, rejects recognized polling loops and argv-wide process matching, and
 requires an open issue for a new ignore using the validator from
 `make check-test-ignores`. In CI, the history-aware job checks new reasons
