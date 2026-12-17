@@ -606,11 +606,20 @@ fn header(cv: &mut Canvas, screen: &Screen, t: &Theme) {
     } else {
         full_w >= w
     };
-    let parts = if short {
+    let mut parts = if short {
         parts(["need", "fail", "done"])
     } else {
         full
     };
+    // A warning outranks the last counts.
+    if let Some(brief) = &brief {
+        let end = |p: &[(String, Rgb)]| {
+            p.iter().map(|(s, _)| 3 + plain_width(s)).sum::<u16>() + if short { 0 } else { 12 }
+        };
+        while parts.len() > 1 && end(&parts) + 4 + plain_width(brief) >= w {
+            parts.pop();
+        }
+    }
     let mut x = cv.put(1, 0, "◆", Style::fg(t.status_attention), w);
     if !short {
         x = cv.put(x + 1, 0, "attention", Style::fg(t.status_fg).bold(), w);
@@ -672,7 +681,9 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, narrow: bool, preview_ope
         cv.put(x + 1, y, "clear", label, w);
         return;
     }
-    let hints: Vec<(&str, &str)> = if preview_open {
+    let hints: Vec<(&str, &str)> = if screen.is_going() {
+        Vec::new()
+    } else if preview_open {
         vec![("←", "back"), ("↵", "go"), ("d", "dismiss"), ("q", "close")]
     } else {
         let mut h = vec![("↑↓ j k", "move"), ("↵", "go")];
@@ -994,6 +1005,18 @@ mod tests {
             let said = lines[0].contains("1 of 2 not answering") || lines[0].contains("1 down");
             assert!(said, "{w}: {}", lines[0]);
         }
+        // Even when two-digit counts fill the narrowest header.
+        let many: Vec<Row> = [Group::Need, Group::Fail, Group::Done]
+            .into_iter()
+            .flat_map(|g| (0..10).map(move |i| row(&format!("{g:?}{i}"), g, i, "agent")))
+            .collect();
+        let mut frozen = daemon("i2", "hub", Vec::new());
+        frozen.reach = Reach::Silent;
+        let mut s = Screen::new(vec![daemon("i1", "api", Vec::new()), frozen]);
+        s.listing("i1", many, Default::default());
+        s.silent("i2");
+        let (lines, _, _) = frame(&s, MIN.0, MIN.1);
+        assert!(lines[0].contains("1 down"), "{}", lines[0]);
 
         let (lines, _, _) = frame(&Screen::new(Vec::new()), 120, 34);
         assert!(!lines[0].contains("live"), "{}", lines[0]);
@@ -1004,10 +1027,15 @@ mod tests {
         let mut r = row("r", Group::Need, 1, "agent");
         r.session = "api".into();
         let mut s = Screen::new(vec![daemon("i1", "api", vec![r.clone()])]);
-        s.say(crate::attention_screen::words::going("api", &r));
+        s.going(crate::attention_screen::words::going("api", &r));
         let (lines, _, _) = frame(&s, MIN.0, 24);
         let foot = lines.last().expect("a footer");
         assert!(foot.contains("Esc stays here"), "{foot}");
+        // q gives up the jump; it closes nothing while one is under way.
+        assert!(!foot.contains("close"), "{foot}");
+        s.say("Stayed here".into());
+        let (lines, _, _) = frame(&s, MIN.0, 24);
+        assert!(lines.last().expect("a footer").contains("q close"));
     }
 
     #[test]

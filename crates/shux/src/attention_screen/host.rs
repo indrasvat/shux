@@ -34,7 +34,7 @@ impl AttentionHost for Host {
                     Exit::Closed => break Outcome::Close,
                     Exit::Go { daemon, row } => (daemon, row),
                 };
-                ui.flash(words::going(&daemon.label, &row));
+                ui.going(words::going(&daemon.label, &row));
                 ui.draw(&mut out).await;
                 match super::unless_given_up(super::focus(&daemon, &row), keys).await {
                     Some(Ok(())) => {}

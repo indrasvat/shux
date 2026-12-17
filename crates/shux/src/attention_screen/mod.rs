@@ -93,6 +93,11 @@ impl Ui {
         self.screen.say(msg.into());
     }
 
+    /// Footer for a jump under way: its message alone, until the next one.
+    pub fn going(&mut self, msg: String) {
+        self.screen.going(msg);
+    }
+
     /// Draws the screen as it is now.
     pub async fn draw<W: AsyncWrite + Unpin>(&mut self, out: &mut W) {
         let (w, h) = shux_ui::terminal::size().unwrap_or((80, 24));

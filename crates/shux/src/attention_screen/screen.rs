@@ -68,6 +68,8 @@ pub struct Screen {
     unconfirmed: Vec<Dismissed>,
     /// A short message in the footer, and when a frame first showed it.
     flash: Option<(String, Option<u64>)>,
+    /// The flash is a jump's: the footer shows it alone.
+    going: bool,
     /// First list line shown; kept by the drawing.
     pub scroll: usize,
 }
@@ -138,6 +140,17 @@ impl Screen {
 
     pub fn say(&mut self, msg: String) {
         self.flash = Some((msg, None));
+        self.going = false;
+    }
+
+    /// A jump is under way, saying `msg`; the next message ends it.
+    pub fn going(&mut self, msg: String) {
+        self.say(msg);
+        self.going = true;
+    }
+
+    pub fn is_going(&self) -> bool {
+        self.going
     }
 
     pub fn flash(&self) -> Option<&str> {
@@ -148,7 +161,9 @@ impl Screen {
     pub fn expire(&mut self, now_ms: u64) {
         match &mut self.flash {
             Some((_, seen @ None)) => *seen = Some(now_ms),
-            Some((_, Some(at))) if now_ms.saturating_sub(*at) >= FLASH_MS => self.flash = None,
+            Some((_, Some(at))) if !self.going && now_ms.saturating_sub(*at) >= FLASH_MS => {
+                self.flash = None
+            }
             _ => {}
         }
     }
@@ -334,6 +349,7 @@ impl Screen {
 
     pub fn key(&mut self, key: KeyEvent, page: usize, narrow: bool) -> Effect {
         self.flash = None;
+        self.going = false;
         if self.editing_filter {
             match key.code {
                 KeyCode::Enter => self.editing_filter = false,
@@ -420,7 +436,9 @@ impl Screen {
         self.undo.retain(|u| u.row.key != key);
         if let Some(i) = self.unconfirmed.iter().position(|u| u.row.key == key) {
             let u = self.unconfirmed.remove(i);
+            // A refused daemon has no rows, and gets none back.
             if let Some(d) = self.daemons.iter_mut().find(|d| d.instance == u.instance)
+                && !matches!(d.reach, Reach::Refused(_))
                 && !d.rows.iter().any(|r| r.key == key)
             {
                 d.rows.push(u.row);
@@ -726,6 +744,15 @@ pub(crate) mod tests {
             s.key(press(KeyCode::Enter), 5, false),
             Effect::Go { .. }
         ));
+    }
+
+    #[test]
+    fn a_failed_dismissal_never_brings_a_row_back_to_a_refused_daemon() {
+        let mut s = two_daemons();
+        s.key(press(KeyCode::Char('d')), 5, false);
+        s.refused("i2", "its socket is served by uid 0".into());
+        s.not_dismissed("n-old", "Not dismissed: hub refused".into());
+        assert!(!keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
     }
 
     #[test]
