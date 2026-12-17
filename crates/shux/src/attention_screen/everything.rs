@@ -1024,6 +1024,7 @@ pub fn ends(action: Action, scope: &Scope, sessions: &[Session]) -> Ends {
             }
             continue;
         }
+        let mut touched = false;
         for w in &s.windows {
             for p in &w.panes {
                 let dies = whole
@@ -1031,8 +1032,14 @@ pub fn ends(action: Action, scope: &Scope, sessions: &[Session]) -> Ends {
                     || matches!(scope, Scope::Pane(id, _) if *id == p.id);
                 if dies {
                     e.panes.insert(p.id.clone(), p.fingerprint());
+                    touched = true;
                 }
             }
+        }
+        // Who watches what ends: someone attaching after the confirm is a
+        // change, and the act is refused.
+        if touched {
+            e.clients.extend(s.clients.iter().map(|c| c.id.clone()));
         }
     }
     e
@@ -1879,5 +1886,24 @@ pub(super) mod tests {
         assert_eq!(parse_duration("3"), Some(10_800_000));
         assert_eq!(parse_duration("2x"), None);
         assert_eq!(parse_duration(""), None);
+    }
+
+    /// Someone attaching after the confirm changes what a kill or stop ends,
+    /// so the re-read before acting refuses it.
+    #[test]
+    fn a_watcher_who_arrives_after_the_confirm_is_a_change() {
+        let alone = vec![session("s", vec![pane("p", false, 0)], 0)];
+        let watched = vec![session("s", vec![pane("p", false, 0)], 1)];
+        for (action, scope) in [
+            (Action::Kill, Scope::Sessions(vec![("s".into(), 1)])),
+            (Action::Kill, Scope::Pane("p".into(), 1)),
+            (Action::Stop, Scope::Daemon),
+        ] {
+            assert_ne!(
+                ends(action, &scope, &alone),
+                ends(action, &scope, &watched),
+                "{action:?} {scope:?}"
+            );
+        }
     }
 }

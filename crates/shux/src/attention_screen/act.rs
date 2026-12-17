@@ -70,12 +70,14 @@ async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
     };
     let n = |k: usize, one: &str| format!("{k} {one}{}", if k == 1 { "" } else { "s" });
     match (plan.action, &plan.scope) {
-        (Action::Stop, _) | (_, Scope::Daemon) => {
+        (Action::Stop, Scope::Daemon) => {
             stop(plan).await?;
             Ok(if ov.restores {
+                let k = ov.sessions.len();
                 format!(
-                    "Stopped {label}; its {} come back when a shux command next reaches it",
-                    n(ov.sessions.len(), "session")
+                    "Stopped {label}; its {} {} back when a shux command next reaches it",
+                    n(k, "session"),
+                    if k == 1 { "comes" } else { "come" }
                 )
             } else {
                 format!("Stopped {label}; it saves nothing, so nothing comes back")
@@ -145,6 +147,10 @@ async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
             .await?;
             Ok("Killed the pane".into())
         }
+        (Action::Stop, _) | (Action::Kill, Scope::Daemon) => Err(format!(
+            "Nothing was done: {:?} cannot act on that row",
+            plan.action
+        )),
     }
 }
 

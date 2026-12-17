@@ -186,7 +186,7 @@ async fn read(
                 .collect(),
         })
         .collect();
-    let restores = state.persist.status().state != "disabled";
+    let restores = state.persist.status().state == "ok";
     drop(state);
     let links = share
         .list()
