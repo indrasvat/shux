@@ -481,7 +481,7 @@ impl Screen {
         };
         let Some(p) = p else { return Effect::None };
         if let Some(why) = cannot_act(d) {
-            self.say(why);
+            self.say(format!("{why}; nothing was done"));
             return Effect::None;
         }
         Effect::Go {
@@ -726,7 +726,7 @@ impl Screen {
         let node = self.all_selected().ok_or("Nothing is selected")?;
         let d = node.daemon();
         if let Some(why) = cannot_act(d) {
-            return Err(why);
+            return Err(format!("{why}; nothing was done"));
         }
         let ov = d
             .overview
@@ -771,7 +771,7 @@ impl Screen {
                 (Scope::Pane(p.id.clone(), p.version), vec![s])
             }
         };
-        if sessions.is_empty() {
+        if sessions.is_empty() && action != Action::Stop {
             return Err(format!("{label} has no sessions"));
         }
         let ends = ends(action, &scope, &ov.sessions);
@@ -782,7 +782,14 @@ impl Screen {
             });
         }
         let here = sessions.iter().any(|s| self.all.here.is(s));
-        let items = items(action, &scope, &sessions, &self.all.here);
+        let mut items = items(action, &scope, &sessions, &self.all.here);
+        if items.is_empty() {
+            items.push(Item {
+                depth: 0,
+                text: "no sessions: only the daemon itself".into(),
+                warn: false,
+            });
+        }
         let on_daemon = matches!(node, Node::Daemon(_));
         let protected = sessions.iter().any(|s| {
             protects(s, &self.all.here) && s.panes().any(|p| ends.panes.contains_key(&p.id))
@@ -867,7 +874,7 @@ impl Screen {
                 continue;
             }
             if let Some(why) = cannot_act(d) {
-                return Err(format!("{why}; Esc clears the marks"));
+                return Err(format!("{why}; nothing was done, Esc clears the marks"));
             }
             let Some(ov) = d.overview.as_deref() else {
                 continue;
@@ -996,18 +1003,14 @@ pub fn cannot_act(d: &Daemon) -> Option<String> {
     let label = words::clean(&d.label);
     match (&d.reach, d.overview_fresh, d.overview_why.as_deref()) {
         (Reach::Live, true, _) => None,
-        (Reach::Refused(why), ..) => Some(format!(
-            "{label} cannot be trusted ({}); nothing was done",
-            words::clean(why)
-        )),
-        (_, _, Some(super::feed::TOO_OLD)) => Some(format!(
-            "{label} is {}; nothing was done",
-            super::feed::TOO_OLD
-        )),
-        (Reach::Checking, false, None) | (Reach::Live, false, None) => {
-            Some(format!("{label} has not been read yet; nothing was done"))
+        (Reach::Refused(why), ..) => {
+            Some(format!("{label} cannot be trusted ({})", words::clean(why)))
         }
-        _ => Some(format!("{label} is not answering; nothing was done")),
+        (_, _, Some(super::feed::TOO_OLD)) => Some(format!("{label} is {}", super::feed::TOO_OLD)),
+        (Reach::Checking, false, None) | (Reach::Live, false, None) => {
+            Some(format!("{label} has not been read yet"))
+        }
+        _ => Some(format!("{label} is not answering")),
     }
 }
 
@@ -1943,5 +1946,50 @@ pub(super) mod tests {
             screen.all_key(press(KeyCode::Enter), 10),
             Effect::Act(_)
         ));
+    }
+
+    /// A daemon this screen stopped leaves with the result, and a registry
+    /// that still lists it for a moment does not bring it back.
+    #[test]
+    fn a_stopped_daemon_leaves_at_once_and_stays_gone() {
+        let mut screen = all(vec![
+            daemon("i", vec![session("s", vec![pane("p", false, 0)], 0)]),
+            daemon("j", Vec::new()),
+        ]);
+        select(&mut screen, NodeId::Daemon("i".into()));
+        open(&mut screen, 'S');
+        type_in(&mut screen, "d-i");
+        assert!(matches!(
+            screen.all_key(press(KeyCode::Enter), 10),
+            Effect::Act(_)
+        ));
+        screen.stopped("i");
+        let ids = |s: &Screen| {
+            s.daemons
+                .iter()
+                .map(|d| d.instance.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&screen), ["j"]);
+        screen.registry(vec![daemon("i", Vec::new()), daemon("j", Vec::new())]);
+        assert_eq!(ids(&screen), ["j"], "the registry brought it back");
+        screen.registry(vec![daemon("j", Vec::new())]);
+        assert!(screen.all.stopping.is_empty());
+    }
+
+    /// A daemon with no sessions can still be stopped; there is nothing on
+    /// it to kill.
+    #[test]
+    fn an_empty_daemon_can_be_stopped() {
+        let mut screen = all(vec![daemon("j", Vec::new())]);
+        select(&mut screen, NodeId::Daemon("j".into()));
+        open(&mut screen, 'S');
+        let d = screen.all.dialog.as_ref().expect("a stop dialog");
+        assert_eq!(d.needs.as_deref(), Some("d-j"));
+        assert_eq!(d.items.len(), 1);
+        screen.all.dialog = None;
+        open(&mut screen, 'K');
+        assert!(screen.all.dialog.is_none());
+        assert_eq!(screen.flash(), Some("d-j has no sessions"));
     }
 }

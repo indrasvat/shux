@@ -54,6 +54,8 @@ pub enum Update {
         instance: String,
         result: Result<Box<crate::overview::Overview>, String>,
     },
+    /// A daemon this screen stopped is gone.
+    Stopped(String),
     /// A confirmed action ended: what happened, or why nothing (more) did.
     Acted(Result<String, String>),
 }
@@ -224,7 +226,13 @@ impl Feed {
             let done = super::act::run_all(&plans).await;
             // The list shows what is left in the same frame as the result.
             for p in &plans {
-                if let Ok(ov) = super::act::read_overview(&p.socket, &p.instance, &p.label).await {
+                if p.action == super::everything::Action::Stop {
+                    if done.is_ok() {
+                        let _ = tx.send(Update::Stopped(p.instance.clone()));
+                    }
+                } else if let Ok(ov) =
+                    super::act::read_overview(&p.socket, &p.instance, &p.label).await
+                {
                     let _ = tx.send(Update::Overview {
                         instance: p.instance.clone(),
                         result: Ok(Box::new(ov)),

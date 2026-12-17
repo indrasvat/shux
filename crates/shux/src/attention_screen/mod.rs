@@ -290,6 +290,7 @@ impl Ui {
             Update::Flash(msg) => self.flash(msg),
             Update::NotDismissed { key, why } => self.screen.not_dismissed(&key, why),
             Update::Overview { instance, result } => self.screen.overview(&instance, result),
+            Update::Stopped(instance) => self.screen.stopped(&instance),
             Update::Acted(Ok(what) | Err(what)) => self.flash(what),
         }
     }

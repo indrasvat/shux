@@ -126,8 +126,16 @@ impl Screen {
     /// Takes the registry's latest view: new daemons join as `Checking`,
     /// daemons it no longer lists leave with their rows.
     pub fn registry(&mut self, found: Vec<Daemon>) {
+        let listed: std::collections::HashSet<String> =
+            found.iter().map(|d| d.instance.clone()).collect();
         let mut kept = Vec::with_capacity(found.len());
         for d in found {
+            // One this screen stopped stays gone while the registry lags.
+            if self.all.stopping.contains(&d.instance)
+                && !self.daemons.iter().any(|o| o.instance == d.instance)
+            {
+                continue;
+            }
             match self.daemons.iter().position(|o| o.instance == d.instance) {
                 Some(i) => {
                     let mut old = self.daemons.swap_remove(i);
@@ -148,7 +156,7 @@ impl Screen {
         let ours = std::mem::take(&mut self.all.stopping);
         self.all.stopping = ours
             .iter()
-            .filter(|i| kept.iter().any(|d| d.instance == **i))
+            .filter(|i| listed.contains(*i))
             .cloned()
             .collect();
         let all = self.view == super::everything::View::All;
@@ -179,6 +187,13 @@ impl Screen {
         self.daemons = kept;
         self.sort_daemons();
         self.reselect_after_change();
+    }
+
+    /// A daemon this screen stopped leaves the list with the result.
+    pub fn stopped(&mut self, instance: &str) {
+        self.daemons.retain(|d| d.instance != instance);
+        self.reselect_after_change();
+        self.all_reselect();
     }
 
     pub fn say(&mut self, msg: String) {
