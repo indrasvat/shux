@@ -299,7 +299,10 @@ impl Ui {
             Update::NotDismissed { key, why } => self.screen.not_dismissed(&key, why),
             Update::Overview { instance, result } => self.screen.overview(&instance, result),
             Update::Stopped(instance) => self.screen.stopped(&instance),
-            Update::Acted(Ok(what) | Err(what)) => self.flash(what),
+            Update::Acted(Ok(what) | Err(what)) => {
+                self.screen.all.acting = false;
+                self.flash(what);
+            }
         }
     }
 

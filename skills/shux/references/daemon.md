@@ -223,7 +223,7 @@ is on the right.
 - **Detach, stop and kill differ.** Detach lets terminals go and keeps every program.
   Stop ends a daemon's programs; its saved sessions come back on the next shux command
   (fresh shells, old scrollback; only agents with a resume hook resume). Kill is gone
-  for good; `K` on a daemon leaves the daemon running, empty.
+  for good; `K` on a daemon kills every session it lists and leaves the daemon running.
 - **Confirmations** list every window and pane that ends, and cannot be confirmed until
   the whole list has been on screen. A kill that reaches an agent pane, an attached
   session or your own session needs the session name typed; `S` and `K` on a daemon,

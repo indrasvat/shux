@@ -153,19 +153,35 @@ fn header(cv: &mut Canvas, screen: &Screen, t: &Theme) {
         s(sessions),
         s(panes)
     );
+    // What says why the list looks as it does, most needed first: the
+    // summary gives way to it, and the last of it to the rest.
+    let mut right: Vec<(String, Rgb)> = Vec::new();
+    let k = down(screen);
+    if k > 0 {
+        right.push((format!("{k} not answering"), t.status_error));
+    }
+    let m = screen.all.marks.len();
+    if m > 0 {
+        let hidden = hidden_marks(screen);
+        let text = if hidden > 0 {
+            format!("{m} marked, {hidden} hidden by the filter")
+        } else {
+            format!("{m} marked")
+        };
+        right.push((text, t.status_accent));
+    }
     let filter = &screen.all.filter;
-    let right = match (screen.all.marks.len(), down(screen)) {
-        _ if !filter.is_empty() => Some((
+    if !filter.is_empty() {
+        right.push((
             format!("filter: {}", clip_middle(&words::clean(filter), 24)),
             t.status_accent,
-        )),
-        (0, 0) => None,
-        (0, k) => Some((format!("{k} not answering"), t.status_error)),
-        (m, _) => Some((format!("{m} marked"), t.status_accent)),
-    };
-    // The summary gives way to what is on the right: it says why the list
-    // looks the way it does.
-    let rw = right.as_ref().map_or(0, |(r, _)| plain_width(r) + 3);
+        ));
+    }
+    let wide = |r: &[(String, Rgb)]| r.iter().map(|(s, _)| plain_width(s) + 3).sum::<u16>();
+    while right.len() > 1 && x + 3 + wide(&right) >= w {
+        right.pop();
+    }
+    let rw = wide(&right);
     cv.put(
         x + 2,
         0,
@@ -173,12 +189,36 @@ fn header(cv: &mut Canvas, screen: &Screen, t: &Theme) {
         Style::fg(t.status_muted),
         w,
     );
-    if let Some((text, colour)) = right {
-        let tw = plain_width(&text);
-        if x + 3 + tw < w {
-            cv.put(w - 1 - tw, 0, &text, Style::fg(colour).bold(), w);
+    if x + 3 + rw < w {
+        let mut at = w - rw + 2;
+        for (i, (text, colour)) in right.iter().enumerate() {
+            if i > 0 {
+                cv.put(at - 2, 0, "·", Style::fg(t.status_muted), w);
+            }
+            at = cv.put(at, 0, text, Style::fg(*colour).bold(), w) + 3;
         }
     }
+}
+
+/// Marks on sessions the filter does not show.
+fn hidden_marks(screen: &Screen) -> usize {
+    if screen.all.filter.is_empty() {
+        return 0;
+    }
+    let shown: std::collections::HashSet<(&str, &str)> = screen
+        .nodes()
+        .iter()
+        .filter_map(|n| match n {
+            Node::Session(d, s) => Some((d.instance.as_str(), s.id.as_str())),
+            _ => None,
+        })
+        .collect();
+    screen
+        .all
+        .marks
+        .iter()
+        .filter(|(i, s)| !shown.contains(&(i.as_str(), s.as_str())))
+        .count()
 }
 
 fn down(screen: &Screen) -> usize {
@@ -814,7 +854,7 @@ fn detail(
                 window_lines(cv, d, w, x0, x1, &mut y, bottom - 5, t);
             }
             y = y.max(bottom.saturating_sub(5));
-            session_keys(cv, d, s, x0, x1, &mut y, bottom, t);
+            session_keys(cv, screen.all.marks.len(), d, s, x0, x1, &mut y, bottom, t);
         }
         Node::Window(d, s, w) => {
             title(cv, &mut y, "window", &format!("{} {}", w.index, w.name));
@@ -833,7 +873,7 @@ fn detail(
             y += 1;
             window_lines(cv, d, w, x0, x1, &mut y, bottom - 5, t);
             y = y.max(bottom.saturating_sub(5));
-            session_keys(cv, d, s, x0, x1, &mut y, bottom, t);
+            session_keys(cv, screen.all.marks.len(), d, s, x0, x1, &mut y, bottom, t);
         }
         Node::Pane(d, _, w, p) => {
             title(
@@ -938,6 +978,7 @@ fn detail(
 #[expect(clippy::too_many_arguments, reason = "one block's inputs")]
 fn session_keys(
     cv: &mut Canvas,
+    marked: usize,
     d: &Daemon,
     s: &Session,
     x0: u16,
@@ -948,6 +989,18 @@ fn session_keys(
 ) {
     heading(cv, "WHAT THE KEYS DO HERE", x0, x1, *y, t);
     *y += 1;
+    if marked > 0 {
+        let why = format!("D and K act on the {marked} marked, not on this row");
+        cv.put(
+            x0,
+            *y,
+            &clip(&why, x1 - x0),
+            Style::fg(t.status_attention),
+            x1,
+        );
+        *y += 1;
+        return;
+    }
     if cannot_act(d).is_some() {
         let why = "none: its daemon cannot be acted on now";
         cv.put(x0, *y, &clip(why, x1 - x0), Style::fg(t.status_muted), x1);
@@ -1098,37 +1151,32 @@ fn footer_keys<'a>(screen: &Screen, detach: &'a str, kill: &'a str) -> Vec<(&'a 
     if foldable {
         keys.push(("←→", "fold", 6));
     }
+    // A key shows exactly when pressing it opens its dialog.
+    let can = |a: Action| screen.build_dialog(a).is_ok();
     if !screen.all.marks.is_empty() {
-        keys.extend([
-            ("␣", "mark", 3),
-            ("esc", "clear marks", 0),
-            ("D", detach, 0),
-            ("K", kill, 0),
-        ]);
+        keys.extend([("␣", "mark", 3), ("esc", "clear marks", 0)]);
+        if can(Action::Detach) {
+            keys.push(("D", detach, 0));
+        }
+        if can(Action::Kill) {
+            keys.push(("K", kill, 0));
+        }
     } else if let Some(node) = node {
-        let d = node.daemon();
-        let live = cannot_act(d).is_none();
-        let attached = match node {
-            Node::Daemon(_) => d
-                .overview
-                .as_deref()
-                .is_some_and(|ov| ov.sessions.iter().any(|s| !s.clients.is_empty())),
-            n => n.session().is_some_and(|s| !s.clients.is_empty()),
-        };
+        let live = cannot_act(node.daemon()).is_none();
         if live && !matches!(node, Node::Daemon(_)) {
             keys.push(("↵", "go", 0));
         }
         if matches!(node, Node::Session(..)) {
             keys.push(("␣", "mark", 3));
         }
-        if live && attached {
-            keys.push(("D", "detach", 0));
-        }
-        if live && matches!(node, Node::Daemon(_)) {
-            keys.push(("S", "stop", 0));
-        }
-        if live {
-            keys.push(("K", "kill", 0));
+        for (a, k, l) in [
+            (Action::Detach, "D", "detach"),
+            (Action::Stop, "S", "stop"),
+            (Action::Kill, "K", "kill"),
+        ] {
+            if can(a) {
+                keys.push((k, l, 0));
+            }
         }
     }
     if screen.all.marks.is_empty() {
@@ -1144,7 +1192,7 @@ fn footer_keys<'a>(screen: &Screen, detach: &'a str, kill: &'a str) -> Vec<(&'a 
 /// The dialog's size: width, consequence lines, list lines, height.
 fn dialog_size(d: &Dialog, w: u16, h: u16) -> (u16, Vec<String>, usize, u16) {
     let bw = w.saturating_sub(4).min(84);
-    let consequence = wrap(&d.consequence, bw.saturating_sub(4), 4);
+    let consequence = wrap(&d.consequence, bw.saturating_sub(4), 6);
     let kept_lines = if d.kept.is_empty() {
         0
     } else {
@@ -1567,5 +1615,49 @@ mod tests {
             crate::attention_screen::screen::Effect::None
         );
         assert!(screen.all.dialog.is_some());
+    }
+
+    /// The footer offers D and K for marks only when pressing them would
+    /// open a dialog: a marked agent session nobody watches has neither.
+    #[test]
+    fn the_footer_offers_only_what_the_marks_allow() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", true, 0)], 0)],
+        )]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        screen.all.marks.insert(("i".into(), "s".into()));
+        let lines = lines(&screen, 120, 34);
+        let footer = lines.last().expect("a footer");
+        assert!(footer.contains("clear marks"), "{footer}");
+        assert!(!footer.contains("detach 1 marked"), "{footer}");
+        assert!(!footer.contains("kill 1 marked"), "{footer}");
+    }
+
+    /// Under a filter the header still says who is not answering, and how
+    /// many marks the filter hides.
+    #[test]
+    fn the_header_keeps_outages_and_hidden_marks_under_a_filter() {
+        let mut down = daemon("j", Vec::new());
+        down.reach = Reach::Silent;
+        let mut screen = all(vec![
+            daemon(
+                "i",
+                vec![
+                    session("a", vec![pane("ap", false, 0)], 0),
+                    session("b", vec![pane("bp", false, 0)], 0),
+                ],
+            ),
+            down,
+        ]);
+        screen.all.marks.insert(("i".into(), "b".into()));
+        screen.all.filter = "name-a".into();
+        let header = lines(&screen, 160, 34).remove(0);
+        assert!(header.contains("1 not answering"), "{header}");
+        assert!(
+            header.contains("1 marked, 1 hidden by the filter"),
+            "{header}"
+        );
+        assert!(header.contains("filter: name-a"), "{header}");
     }
 }

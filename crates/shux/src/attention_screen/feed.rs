@@ -139,7 +139,7 @@ pub async fn call(
 ) -> Result<Value, String> {
     tokio::time::timeout(within, crate::cli::rpc::call_once(stream, method, &params))
         .await
-        .map_err(|_| format!("{method} did not answer within {}s", within.as_secs()))?
+        .map_err(|_| format!("no answer within {}s", within.as_secs()))?
         .map_err(|e| e.to_string())
 }
 
@@ -149,6 +149,8 @@ pub struct Feed {
     /// Per daemon: where its asks go, and what stops its watch.
     daemons: HashMap<String, (mpsc::UnboundedSender<Ask>, CancellationToken)>,
     answering: Vec<tokio::task::JoinHandle<()>>,
+    /// Confirmed actions: closing waits for them, each bounded by its own calls.
+    acting: Vec<tokio::task::JoinHandle<()>>,
     cancel: CancellationToken,
     /// The everything view is showing: overviews are read only then.
     everything: tokio::sync::watch::Sender<bool>,
@@ -167,6 +169,7 @@ impl Feed {
             tx,
             daemons: HashMap::new(),
             answering: Vec::new(),
+            acting: Vec::new(),
             cancel,
             everything: tokio::sync::watch::channel(false).0,
         }
@@ -222,7 +225,7 @@ impl Feed {
     /// result reaches the screen. A plan that fails stops the rest.
     pub fn act(&mut self, plans: Vec<super::everything::Plan>) {
         let tx = self.tx.clone();
-        self.answering.push(tokio::spawn(async move {
+        self.acting.push(tokio::spawn(async move {
             let done = super::act::run_all(&plans).await;
             // The list shows what is left in the same frame as the result.
             for p in &plans {
@@ -249,12 +252,14 @@ impl Feed {
         }
     }
 
-    /// Stops reading, and waits (within `FINISH`) for the asks already made.
+    /// Stops reading, waits (within `FINISH`) for the asks already made, and
+    /// lets every confirmed action finish.
     pub async fn finish(mut self) {
         self.cancel.cancel();
         self.daemons.clear();
         let answering = std::mem::take(&mut self.answering);
         let _ = tokio::time::timeout(FINISH, futures::future::join_all(answering)).await;
+        futures::future::join_all(std::mem::take(&mut self.acting)).await;
     }
 }
 
@@ -687,5 +692,16 @@ mod tests {
         // Not a retried preview first: that would spend the time closing has.
         assert_eq!(seen.recv().await.as_deref(), Some("attention.dismiss"));
         answering.await.expect("answer ends");
+    }
+
+    /// A call that gets no answer says so in plain words, never with the
+    /// method's name.
+    #[tokio::test]
+    async fn no_answer_is_said_without_the_method_name() {
+        let (mut ours, _silent) = UnixStream::pair().expect("a pair");
+        let why = call(&mut ours, "daemon.overview", json!({}), Duration::ZERO)
+            .await
+            .expect_err("nothing answers");
+        assert_eq!(why, "no answer within 0s");
     }
 }

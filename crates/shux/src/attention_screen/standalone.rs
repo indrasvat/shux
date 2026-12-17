@@ -180,7 +180,7 @@ async fn holds_pane(daemon: &Daemon, id: &str) -> Result<bool, String> {
         Ok(Ok(_)) => Ok(true),
         Ok(Err(crate::cli::rpc::RpcClientError::Rpc { .. })) => Ok(false),
         Ok(Err(e)) => Err(silent(e.to_string())),
-        Err(_) => Err(silent("pane.status did not answer within 2s".into())),
+        Err(_) => Err(silent("no answer within 2s".into())),
     }
 }
 

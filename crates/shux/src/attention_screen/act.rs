@@ -161,7 +161,7 @@ async fn kill(
     params: Value,
 ) -> Result<Value, String> {
     feed::call(s, method, params, CALL).await.map_err(|why| {
-        if why.contains("did not answer") {
+        if why.contains("no answer within") {
             format!("{why}; it may still have happened, look again")
         } else if why.contains("version") {
             "it changed since you confirmed, so it was left alone".into()

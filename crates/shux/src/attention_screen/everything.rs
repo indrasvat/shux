@@ -218,6 +218,8 @@ pub struct All {
     pub from_need: bool,
     /// Daemons a confirmed stop is ending: their leaving is no news.
     pub stopping: HashSet<String>,
+    /// A confirmed action is under way: q and Esc wait for it.
+    pub acting: bool,
     pub marks: BTreeSet<(String, String)>,
     pub dialog: Option<Dialog>,
     pub prompt: Option<Prompt>,
@@ -589,7 +591,7 @@ impl Screen {
             KeyCode::Char('D') => self.open_dialog(Action::Detach),
             KeyCode::Char('S') => self.open_dialog(Action::Stop),
             KeyCode::Char('K') => self.open_dialog(Action::Kill),
-            KeyCode::Char('q') => return Effect::Close,
+            KeyCode::Char('q') => return self.all_close(),
             KeyCode::Esc if !self.all.marks.is_empty() => {
                 self.all.marks.clear();
                 self.say("Marks cleared".into());
@@ -602,10 +604,19 @@ impl Screen {
                 self.all.from_need = false;
                 self.view = View::Need;
             }
-            KeyCode::Esc => return Effect::Close,
+            KeyCode::Esc => return self.all_close(),
             _ => {}
         }
         Effect::None
+    }
+
+    /// Closes, unless a confirmed action has not said how it ended yet.
+    fn all_close(&mut self) -> Effect {
+        if self.all.acting {
+            self.say("Still carrying out what you confirmed; q closes once it ends".into());
+            return Effect::None;
+        }
+        Effect::Close
     }
 
     fn toggle_mark(&mut self) {
@@ -749,6 +760,7 @@ impl Screen {
                 .filter(|p| p.action == Action::Stop)
                 .map(|p| p.instance.clone()),
         );
+        self.all.acting = true;
         Effect::Act(d.plans)
     }
 
@@ -811,7 +823,9 @@ impl Screen {
         let ends = ends(action, &scope, &ov.sessions);
         if action == Action::Detach && ends.clients.is_empty() {
             return Err(match &scope {
-                Scope::Sessions(s) if s.len() == 1 => "Nobody is attached to that session".into(),
+                Scope::Sessions(s) if s.len() == 1 && !matches!(node, Node::Daemon(_)) => {
+                    "Nobody is attached to that session".into()
+                }
                 _ => format!("Nobody is attached to any session on {label}"),
             });
         }
@@ -833,18 +847,20 @@ impl Screen {
             _ if on_daemon => Some(self.daemon_word(d)),
             _ if protected => sessions.first().map(|s| s.name.clone()),
             _ => None,
-        };
+        }
+        // What must be typed is what the screen shows, in full.
+        .map(|w| words::clean(&w));
         let title = title(action, &scope, &label, &sessions, &ends, on_daemon);
-        let typed = match (needs.is_some(), sessions.first()) {
-            (false, _) => "",
-            _ if on_daemon => " It is a whole daemon, so type its name.",
-            (true, Some(s)) if self.all.here.is(s) => {
-                " It is the session you are in, so type its name."
+        let typed = match (needs.as_deref(), sessions.first()) {
+            (None, _) => String::new(),
+            (Some(w), _) if on_daemon => format!(" It is a whole daemon, so type its name: {w}"),
+            (Some(w), Some(s)) if self.all.here.is(s) => {
+                format!(" It is the session you are in, so type its name: {w}")
             }
-            (true, Some(s)) if s.panes().any(Pane::has_agent) => {
-                " An agent runs in it, so type its name."
+            (Some(w), Some(s)) if s.panes().any(Pane::has_agent) => {
+                format!(" An agent runs in it, so type its name: {w}")
             }
-            _ => " Someone is attached to it, so type its name.",
+            (Some(w), _) => format!(" Someone is attached to it, so type its name: {w}"),
         };
         let grew = match (node, &scope) {
             _ if action != Action::Kill => "",
@@ -1318,7 +1334,7 @@ fn consequence(
             )
         }
         (Action::Kill, _) if on_daemon => format!(
-            "Gone for good: every session on {label} ends and is never restored. {label} keeps running, empty; S stops it."
+            "Gone for good: every session listed ends and is never restored. {label} keeps running; S stops it."
         ),
         (Action::Kill, _) => "Gone for good: it is not saved and never comes back.".into(),
     }
@@ -1497,7 +1513,7 @@ pub(super) mod tests {
         );
         assert!(
             d.consequence
-                .ends_with("An agent runs in it, so type its name."),
+                .ends_with("An agent runs in it, so type its name: name-s"),
             "{}",
             d.consequence
         );
@@ -1779,7 +1795,19 @@ pub(super) mod tests {
             Scope::Sessions(vec![("a".into(), 1), ("b".into(), 1)])
         );
         assert_eq!(d.needs.as_deref(), Some("d-i"));
+        // Only what was listed: a session made meanwhile is not in the kill.
+        assert!(
+            d.consequence.contains("every session listed ends"),
+            "{}",
+            d.consequence
+        );
         assert!(d.consequence.contains("keeps running"), "{}", d.consequence);
+        screen.all.dialog = None;
+        open(&mut screen, 'D');
+        assert_eq!(
+            screen.flash(),
+            Some("Nobody is attached to any session on d-i")
+        );
     }
 
     #[test]
@@ -2077,5 +2105,29 @@ pub(super) mod tests {
         screen.all_key(press(KeyCode::Enter), 10);
         let marks: Vec<_> = screen.all.marks.iter().cloned().collect();
         assert_eq!(marks, [("i".to_owned(), "a".to_owned())]);
+    }
+
+    /// q while a confirmed kill is under way says so instead of closing on
+    /// it; once it has ended, q closes.
+    #[test]
+    fn q_waits_for_a_confirmed_action_to_end() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 0)],
+        )]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        open(&mut screen, 'K');
+        assert!(matches!(
+            screen.all_key(press(KeyCode::Char('y')), 10),
+            Effect::Act(_)
+        ));
+        assert_eq!(screen.all_key(press(KeyCode::Char('q')), 10), Effect::None);
+        assert!(
+            screen
+                .flash()
+                .is_some_and(|f| f.contains("Still carrying out"))
+        );
+        screen.all.acting = false;
+        assert_eq!(screen.all_key(press(KeyCode::Char('q')), 10), Effect::Close);
     }
 }

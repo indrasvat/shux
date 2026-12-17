@@ -109,7 +109,7 @@ Three actions, three keys, three words, and none is one keystroke from happening
 |---|---|---|---|
 | **Detach** | `D` | Disconnects the terminals attached to a session (or to every session of a daemon). Every program keeps running. | Attach again any time. |
 | **Stop** | `S`, daemon rows only | Stops one daemon: every program in every one of its sessions ends. | **The sessions do, the programs do not.** The next shux command that reaches it brings every saved session back: same names and layout, a fresh shell in each pane's last directory, the old scrollback above it. Only agents with a resume hook come back where they were; unsaved editor work is lost. With `[restore] workspace` off, nothing comes back, and the dialog says so. A stop is not a kill. |
-| **Kill** | `K` | Ends the selected pane, window or session and removes it; on a daemon row, every session in it (the daemon keeps running, empty). | **No.** Gone for good. |
+| **Kill** | `K` | Ends the selected pane, window or session and removes it; on a daemon row, every session the dialog lists (the daemon keeps running, and a session made after the dialog opened is kept). | **No.** Gone for good. |
 
 Killing a window's last pane kills the window; killing a session's last window kills
 the session. The dialog's title and list say which.
