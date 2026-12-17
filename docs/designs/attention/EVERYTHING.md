@@ -28,7 +28,8 @@ registry `shux daemon list` already reads.
 | Stop a daemon | `S` on a daemon row |
 | Kill | `K`: the selected pane, window or session; on a daemon row, every session in it; or the marked sessions |
 | Filter | `/` then text (daemon, session, window or program); the cursor lands on the first row whose own name matches; `^U` clears |
-| Close | `q`, or `Esc` when nothing is open or marked |
+| Back out | `Esc` clears marks, then the filter, then returns to needs-you if you came from there, then closes |
+| Close | `q` |
 
 Scripts: `shux attention --all --format json` prints every daemon's tree (shape below);
 `--format plain` prints one tab-separated line per pane. Neither starts a daemon.
@@ -123,7 +124,8 @@ window and every pane's program, marking agents (`agent: Claude Code`), running 
 share guest, size). Then the consequence in plain words, then the keys.
 
 - Lists longer than the dialog scroll inside it (`↑↓`, `PgUp`/`PgDn`; nothing jumps past the middle). **It cannot be
-  confirmed until every line has been drawn in full**: until then its last line says
+  confirmed until every line has been drawn in full**; a line too long for the dialog
+  goes on below it, indented, never cut. Until then its last line says
   "read the whole list before confirming". The "more below" marker has a row of its
   own, and pages turned while the terminal is too short to show a line count for
   nothing.
@@ -147,8 +149,9 @@ own, however long, asks for it to be typed exactly, and only `↵` after it conf
 The session the screen was opened from (`Prefix a`), or that holds the pane
 `shux attention` runs in (`SHUX_PANE_ID`), is marked `you are here` and starts selected.
 A dialog touching it says so on its first line: "This is the session you are in: this
-screen and your terminal close" (a detach: "you are detached too"). It always needs its
-name typed. In a bulk action, the screen's own daemon acts last.
+screen and your terminal close" (a detach: "you are detached too"). A stop or kill of it
+needs its name typed; a detach confirms with `y`. In a bulk action, the screen's own
+daemon acts last.
 
 ### Bulk
 

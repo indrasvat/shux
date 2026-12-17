@@ -126,8 +126,7 @@ impl Ui {
             }
             Showing::All => {
                 if let Some(d) = self.screen.all.dialog.as_mut() {
-                    let room = everything_draw::dialog_room(d, w, h);
-                    d.fit(room);
+                    everything_draw::fit_to(d, w, h);
                 }
                 let (canvas, hits, scroll) = everything_draw::draw(&self.screen, &view, w, h);
                 self.screen.all.scroll = scroll;

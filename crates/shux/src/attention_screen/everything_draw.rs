@@ -1243,7 +1243,8 @@ fn dialog_size(d: &Dialog, w: u16, h: u16) -> (u16, Vec<String>, Vec<String>, us
         2 + usize::from(d.here) + 2 + kept_lines + 1 + consequence.len() + 2 + need.len() + 1;
     let max_h = usize::from(h.saturating_sub(2));
     // No room for a line of the list: nothing can be read, so nothing confirms.
-    let list_room = max_h.saturating_sub(fixed).min(d.items.len().max(1));
+    let rows = d.rows_at(bw.saturating_sub(4)).len();
+    let list_room = max_h.saturating_sub(fixed).min(rows.max(1));
     let bh = (fixed + list_room).min(max_h) as u16;
     (bw, consequence, need, list_room, bh)
 }
@@ -1251,6 +1252,13 @@ fn dialog_size(d: &Dialog, w: u16, h: u16) -> (u16, Vec<String>, Vec<String>, us
 /// How many list rows `d` has at once in a `w`×`h` screen.
 pub fn dialog_room(d: &Dialog, w: u16, h: u16) -> usize {
     dialog_size(d, w, h).3
+}
+
+/// Gives `d` the room and line width a `w`×`h` screen draws it with.
+pub fn fit_to(d: &mut Dialog, w: u16, h: u16) {
+    let (bw, .., room, _) = dialog_size(d, w, h);
+    d.width = bw.saturating_sub(4);
+    d.fit(room);
 }
 
 fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
@@ -1323,22 +1331,23 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
     };
     cv.put(lx, y, what, Style::fg(t.status_muted).bold(), rx);
     y += 1;
-    let scroll = d.scroll.min(d.items.len().saturating_sub(list_room));
-    // While lines remain below, the last row is the marker's alone.
-    let shown = if scroll + list_room >= d.items.len() {
+    let rows = d.rows_at(inner);
+    let scroll = d.scroll.min(rows.len().saturating_sub(list_room));
+    // While rows remain below, the last row is the marker's alone.
+    let shown = if scroll + list_room >= rows.len() {
         list_room
     } else {
         list_room.saturating_sub(1)
     };
-    let below = d.items.len().saturating_sub(scroll + shown);
-    for item in d.items.iter().skip(scroll).take(shown) {
+    let below = rows.len().saturating_sub(scroll + shown);
+    for item in rows.iter().skip(scroll).take(shown) {
         let x = lx + item.depth * 2;
         let style = if item.warn {
             Style::fg(t.status_attention)
         } else {
             Style::fg(t.status_fg)
         };
-        cv.put(x, y, &clip(&item.text, rx.saturating_sub(x)), style, rx);
+        cv.put(x, y, &item.text, style, rx);
         y += 1;
     }
     if below > 0 && list_room > 0 {
@@ -1440,7 +1449,7 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
             );
             let x = cv.put(x + 3, by, "n/↵", key, rx);
             let x = cv.put(x + 1, by, "cancel", label, rx);
-            if d.items.len() > list_room {
+            if rows.len() > list_room {
                 let x = cv.put(x + 3, by, "↑↓", key, rx);
                 cv.put(x + 1, by, "scroll", label, rx);
             }
@@ -1564,8 +1573,7 @@ mod tests {
                 10,
             );
             if let Some(d) = screen.all.dialog.as_mut() {
-                let room = dialog_room(d, 120, 34);
-                d.fit(room);
+                fit_to(d, 120, 34);
             }
             let lines = lines(&screen, 120, 34);
             let row = |needle: &str| {
@@ -1660,8 +1668,7 @@ mod tests {
         let key = |c| crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char(c));
         screen.all_key(key('K'), 10);
         let d = screen.all.dialog.as_mut().expect("a dialog");
-        let room = dialog_room(d, 80, 10);
-        d.fit(room);
+        fit_to(d, 80, 10);
         assert_eq!(d.room, 0);
         let text = lines(&screen, 80, 10).join("\n");
         assert!(text.contains("taller"), "{text}");
@@ -1693,13 +1700,35 @@ mod tests {
         screen.all_key(KeyEvent::from(KeyCode::Char('K')), 10);
         let d = screen.all.dialog.as_mut().expect("a dialog");
         assert_eq!(d.needs.as_deref(), Some(name.as_str()));
-        let room = dialog_room(d, 80, 30);
-        d.fit(room);
+        fit_to(d, 80, 30);
         let joined: String = lines(&screen, 80, 30)
             .iter()
             .map(|l| l.replace(['│', ' '], ""))
             .collect();
         assert!(joined.contains(&name), "{joined}");
+    }
+
+    /// A line of the list too long for the dialog goes on below, whole: two
+    /// sessions whose names differ only at the end must not read the same.
+    #[test]
+    fn a_long_line_of_what_ends_is_drawn_whole() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let name: String = (0..68).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let mut s = session("s", vec![pane("p", false, 0)], 0);
+        s.name = name.clone();
+        let mut screen = all(vec![daemon("i", vec![s])]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        screen.all_key(KeyEvent::from(KeyCode::Char('K')), 10);
+        let d = screen.all.dialog.as_mut().expect("a dialog");
+        assert_eq!(d.needs, None);
+        fit_to(d, 80, 24);
+        let joined: String = lines(&screen, 80, 24)
+            .iter()
+            .map(|l| l.replace(['│', ' '], ""))
+            .collect();
+        let list = joined.split_once("WHATENDS").map_or("", |(_, l)| l);
+        assert!(list.contains(&name), "{joined}");
+        assert!(screen.all.dialog.as_ref().is_some_and(Dialog::seen_all));
     }
 
     /// A kill confirms only once every line of its list was drawn in full:
@@ -1722,9 +1751,8 @@ mod tests {
         screen.all_key(KeyEvent::from(KeyCode::Char('K')), 10);
         let fit = |screen: &mut Screen, h: u16| {
             let d = screen.all.dialog.as_mut().expect("a dialog");
-            let room = dialog_room(d, 40, h);
-            d.fit(room);
-            room
+            fit_to(d, 40, h);
+            d.room
         };
         assert_eq!(fit(&mut screen, 10), 0);
         for _ in 0..jobs.len() {

@@ -187,16 +187,50 @@ pub struct Dialog {
     pub scroll: usize,
     /// List rows the dialog has room for; set by [`Dialog::fit`].
     pub room: usize,
-    /// List lines from the top drawn in full so far.
+    /// Columns a list line at depth 0 has; 0 leaves lines whole.
+    pub width: u16,
+    /// List rows from the top drawn so far.
     pub seen: usize,
     pub plans: Vec<Plan>,
 }
 
 impl Dialog {
-    /// List lines drawn in full at `scroll`: while lines remain below, the
-    /// last row holds the "more below" marker instead.
+    /// The list as rows `width` wide: a longer line goes on below, indented,
+    /// every character kept.
+    pub fn rows_at(&self, width: u16) -> Vec<Item> {
+        let mut rows = Vec::new();
+        for item in &self.items {
+            let (mut line, mut used, mut depth) = (String::new(), 0, item.depth);
+            for c in item.text.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16;
+                if width > 0 && !line.is_empty() && used + cw > width.saturating_sub(depth * 2) {
+                    rows.push(Item {
+                        depth,
+                        text: std::mem::take(&mut line),
+                        warn: item.warn,
+                    });
+                    (used, depth) = (0, item.depth + 1);
+                }
+                line.push(c);
+                used += cw;
+            }
+            rows.push(Item {
+                depth,
+                text: line,
+                warn: item.warn,
+            });
+        }
+        rows
+    }
+
+    fn rows(&self) -> usize {
+        self.rows_at(self.width).len()
+    }
+
+    /// List rows drawn at `scroll`: while rows remain below, the last row
+    /// holds the "more below" marker instead.
     pub fn visible(&self) -> usize {
-        if self.scroll + self.room >= self.items.len() {
+        if self.scroll + self.room >= self.rows() {
             self.room
         } else {
             self.room.saturating_sub(1)
@@ -206,15 +240,15 @@ impl Dialog {
     /// Takes the room the drawing has, and counts what it shows as read.
     pub fn fit(&mut self, room: usize) {
         self.room = room;
-        self.scroll = self.scroll.min(self.items.len().saturating_sub(room));
+        self.scroll = self.scroll.min(self.rows().saturating_sub(room));
         if self.scroll <= self.seen {
             self.seen = self.seen.max(self.scroll + self.visible());
         }
     }
 
-    /// Every line of the list has been on screen in full.
+    /// Every row of the list has been on screen.
     pub fn seen_all(&self) -> bool {
-        self.seen >= self.items.len()
+        self.seen >= self.rows()
     }
 }
 
@@ -744,7 +778,7 @@ impl Screen {
             return Effect::None;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let last = d.items.len().saturating_sub(d.room);
+        let last = d.rows().saturating_sub(d.room);
         // With no line of the list drawn, nothing scrolls: reading stays honest.
         let step = d.visible();
         let to = match key.code {
@@ -802,7 +836,7 @@ impl Screen {
             return Effect::None;
         }
         if !d.seen_all() {
-            let left = d.items.len().saturating_sub(d.seen);
+            let left = d.rows().saturating_sub(d.seen);
             self.say(format!("Read the whole list first: {left} more below (↓)"));
             return Effect::None;
         }
@@ -963,6 +997,7 @@ impl Screen {
             typed: String::new(),
             scroll: 0,
             room: 0,
+            width: 0,
             seen: 0,
             plans: vec![plan(action, d, scope, ends)],
         })
@@ -1094,6 +1129,7 @@ impl Screen {
             typed: String::new(),
             scroll: 0,
             room: 0,
+            width: 0,
             seen: 0,
             // The screen's own daemon goes last, so the others are done first.
             plans: {
