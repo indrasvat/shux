@@ -172,3 +172,40 @@ fn the_screen_hears_what_a_kill_left_before_its_result() {
             feed.finish().await;
         });
 }
+
+/// A stop of the daemon as the dialog would confirm it now.
+fn stop_plan(env: &Env, sessions: impl Fn(&Overview) -> Vec<shux::overview::Session>) -> Plan {
+    let ov = overview(env);
+    Plan {
+        action: Action::Stop,
+        instance: ov.instance.clone(),
+        label: ov.label.clone(),
+        socket: env.path("runtime/shux/shux.sock"),
+        runtime_dir: env.path("runtime"),
+        ends: ends(Action::Stop, &Scope::Daemon, &sessions(&ov)),
+        scope: Scope::Daemon,
+    }
+}
+
+/// A stop ends `lens run` sessions too: the overview reports them apart
+/// from the tree, a stop confirmed without them is refused, and one
+/// confirmed with them stops the daemon.
+#[test]
+fn a_stop_counts_the_scratch_sessions_it_ends() {
+    let mut env = Env::new(80, 24);
+    env.pane_running("s", "printf 'one\\n'");
+    env.ok(&["lens", "run", "--", "sleep", "900"]);
+    let ov = overview(&env);
+    assert_eq!(sessions(&env), ["s"]);
+    assert_eq!(ov.scratch.len(), 1, "{ov:?}");
+    assert!(ov.scratch[0].scratch, "{ov:?}");
+
+    let blind = stop_plan(&env, |ov| ov.sessions.clone());
+    let refused = run(&[blind]).expect_err("stopped with an unlisted lens run");
+    assert!(refused.contains("changed since you confirmed"), "{refused}");
+    assert_eq!(sessions(&env), ["s"]);
+
+    let seen = stop_plan(&env, |ov| act::reached(Action::Stop, ov));
+    let done = run(&[seen]).expect("the stop");
+    assert!(done.starts_with("Stopped "), "{done}");
+}

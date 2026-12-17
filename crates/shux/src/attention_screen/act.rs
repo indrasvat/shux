@@ -1,17 +1,22 @@
 //! Carrying out a confirmed detach, stop or kill. Every plan's daemon is
 //! read again before any of them acts: a different instance, or anything
 //! that would end beyond (or short of) what the dialog listed, and nothing
-//! is done. Kills also carry each entity's version, which the daemon checks.
+//! is done. Each plan acts on the connection it was read on, so a daemon
+//! that restarted in between is never the one acted on. Kills carry each
+//! entity's version and the panes they may end; a stop carries every
+//! session, version and pane; the daemon checks them as it acts.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::net::UnixStream;
 
 use super::everything::{Action, Plan, Scope, ends};
 use super::{feed, words};
-use crate::overview::Overview;
+use crate::cli::rpc::RpcClientError;
+use crate::overview::{Overview, Session};
 
-/// How long `daemon stop` may take before the screen says so.
+/// How long a stopping daemon may take to exit before the screen says so.
 const STOP_WITHIN: Duration = Duration::from_secs(20);
 const CALL: Duration = Duration::from_secs(5);
 
@@ -21,18 +26,36 @@ pub async fn read_overview(
     instance: &str,
     label: &str,
 ) -> Result<Overview, String> {
-    let silent = |why: String| format!("{label} is not answering ({why}); nothing was done");
+    let label = words::clean(label);
     let mut s = feed::connect(socket)
         .await
-        .map_err(|lost| silent(lost.why()))?;
-    let v = feed::call(&mut s, "daemon.overview", json!({}), CALL)
+        .map_err(|lost| silent(&label, &lost.why()))?;
+    read_on(&mut s, instance, &label).await
+}
+
+fn silent(label: &str, why: &str) -> String {
+    format!("{label} is not answering ({why}); nothing was done")
+}
+
+async fn read_on(s: &mut UnixStream, instance: &str, label: &str) -> Result<Overview, String> {
+    let v = feed::call(s, "daemon.overview", json!({}), CALL)
         .await
-        .map_err(silent)?;
-    let ov: Overview = serde_json::from_value(v).map_err(|e| silent(e.to_string()))?;
+        .map_err(|why| silent(label, &why))?;
+    let ov: Overview = serde_json::from_value(v).map_err(|e| silent(label, &e.to_string()))?;
     if ov.instance != instance {
         return Err(format!("{label} has restarted since; nothing was done"));
     }
     Ok(ov)
+}
+
+/// Every session `action` can end: a stop ends scratch sessions too.
+pub fn reached(action: Action, ov: &Overview) -> Vec<Session> {
+    let scratch = if action == Action::Stop {
+        &ov.scratch[..]
+    } else {
+        &[]
+    };
+    ov.sessions.iter().chain(scratch).cloned().collect()
 }
 
 /// Checks every plan, then does them in order, stopping at the first
@@ -41,17 +64,20 @@ pub async fn run_all(plans: &[Plan]) -> Result<String, String> {
     let mut read = Vec::with_capacity(plans.len());
     for plan in plans {
         let label = words::clean(&plan.label);
-        let ov = read_overview(&plan.socket, &plan.instance, &label).await?;
-        if ends(plan.action, &plan.scope, &ov.sessions) != plan.ends {
+        let mut s = feed::connect(&plan.socket)
+            .await
+            .map_err(|lost| silent(&label, &lost.why()))?;
+        let ov = read_on(&mut s, &plan.instance, &label).await?;
+        if ends(plan.action, &plan.scope, &reached(plan.action, &ov)) != plan.ends {
             return Err(format!(
                 "{label} changed since you confirmed; nothing was done, look again"
             ));
         }
-        read.push(ov);
+        read.push((s, ov));
     }
     let mut said = Vec::new();
-    for (plan, ov) in plans.iter().zip(&read) {
-        match run(plan, ov).await {
+    for (plan, (s, ov)) in plans.iter().zip(&mut read) {
+        match run(plan, s, ov).await {
             Ok(words) => said.push(words),
             Err(why) if said.is_empty() => return Err(why),
             Err(why) => return Err(format!("{}; then: {why}", said.join("; "))),
@@ -60,7 +86,47 @@ pub async fn run_all(plans: &[Plan]) -> Result<String, String> {
     Ok(said.join("; "))
 }
 
-async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
+/// Why a call has no answer to act on.
+enum Failed {
+    /// The daemon answered no: nothing was done.
+    Refused { code: i64, why: String },
+    /// It never reached the daemon.
+    NotSent(String),
+    /// Sent, and no answer came: it may have been done.
+    Unknown(String),
+}
+
+async fn ask(s: &mut UnixStream, method: &str, params: Value) -> Result<Value, Failed> {
+    match tokio::time::timeout(CALL, crate::cli::rpc::call_once(s, method, &params)).await {
+        Err(_) => Err(Failed::Unknown(format!(
+            "no answer within {}s",
+            CALL.as_secs()
+        ))),
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e @ RpcClientError::Rpc { code, .. })) => Err(Failed::Refused {
+            code,
+            why: e.to_string(),
+        }),
+        Ok(Err(RpcClientError::NotSent(e))) => Err(Failed::NotSent(e.to_string())),
+        Ok(Err(e)) => Err(Failed::Unknown(e.to_string())),
+    }
+}
+
+/// The pane ids of `sessions` that `keep` selects, as `expected_panes`.
+fn pane_ids<'a>(
+    sessions: impl IntoIterator<Item = &'a Session>,
+    keep: impl Fn(&crate::overview::Window) -> bool,
+) -> Value {
+    sessions
+        .into_iter()
+        .flat_map(|s| &s.windows)
+        .filter(|w| keep(w))
+        .flat_map(|w| &w.panes)
+        .map(|p| p.id.clone())
+        .collect()
+}
+
+async fn run(plan: &Plan, s: &mut UnixStream, ov: &Overview) -> Result<String, String> {
     let label = words::clean(&plan.label);
     let name_of = |id: &str| {
         ov.sessions
@@ -71,8 +137,12 @@ async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
     let n = |k: usize, one: &str| format!("{k} {one}{}", if k == 1 { "" } else { "s" });
     match (plan.action, &plan.scope) {
         (Action::Stop, Scope::Daemon) => {
-            stop(plan).await?;
-            Ok(if ov.restores {
+            if !stop(s, plan, ov, &label).await? {
+                return Ok(format!("{label} had already stopped"));
+            }
+            Ok(if ov.sessions.is_empty() {
+                format!("Stopped {label}")
+            } else if ov.restores {
                 let k = ov.sessions.len();
                 format!(
                     "Stopped {label}; its {} {} back when a shux command next reaches it",
@@ -84,29 +154,34 @@ async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
             })
         }
         (Action::Detach, _) => {
-            let mut s = connect(plan, &label).await?;
             let mut done = 0;
             for id in &plan.ends.clients {
-                match feed::call(&mut s, "client.detach", json!({ "id": id }), CALL).await {
+                match ask(s, "client.detach", json!({ "id": id })).await {
                     Ok(_) => done += 1,
                     // Gone on its own meanwhile: what was asked holds.
-                    Err(why) if why.contains("not found") || why.contains("not_found") => {}
-                    Err(why) => {
+                    Err(Failed::Refused { code, .. })
+                        if code == shux_rpc::ErrorCode::NotFound.code() => {}
+                    Err(Failed::Refused { why, .. } | Failed::NotSent(why)) => {
                         return Err(format!("Detached {done}, then stopped: {why}"));
+                    }
+                    Err(Failed::Unknown(why)) => {
+                        return Err(format!(
+                            "Detached {done}, and one more may have been detached ({why}); look again"
+                        ));
                     }
                 }
             }
             Ok(format!("Detached {} on {label}", n(done, "client")))
         }
         (Action::Kill, Scope::Sessions(ids)) => {
-            let mut s = connect(plan, &label).await?;
             let mut done = Vec::new();
             for (id, version) in ids {
                 let name = name_of(id);
+                let panes = pane_ids(ov.sessions.iter().filter(|s| s.id == *id), |_| true);
                 kill(
-                    &mut s,
+                    s,
                     "session.kill",
-                    json!({ "id": id, "expected_version": version }),
+                    json!({ "id": id, "expected_version": version, "expected_panes": panes }),
                 )
                 .await
                 .map_err(|why| killed_then(&done, &name, &why))?;
@@ -125,11 +200,11 @@ async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
             })
         }
         (Action::Kill, Scope::Window(id, version)) => {
-            let mut s = connect(plan, &label).await?;
+            let panes = pane_ids(&ov.sessions, |w| w.id == *id);
             kill(
-                &mut s,
+                s,
                 "window.kill",
-                json!({ "id": id, "expected_version": version }),
+                json!({ "id": id, "expected_version": version, "expected_panes": panes }),
             )
             .await?;
             Ok(format!(
@@ -138,9 +213,8 @@ async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
             ))
         }
         (Action::Kill, Scope::Pane(id, version)) => {
-            let mut s = connect(plan, &label).await?;
             kill(
-                &mut s,
+                s,
                 "pane.kill",
                 json!({ "pane_id": id, "expected_version": version }),
             )
@@ -154,20 +228,14 @@ async fn run(plan: &Plan, ov: &Overview) -> Result<String, String> {
     }
 }
 
-/// One kill call. A timeout is not a refusal: the kill may have happened.
-async fn kill(
-    s: &mut tokio::net::UnixStream,
-    method: &str,
-    params: Value,
-) -> Result<Value, String> {
-    feed::call(s, method, params, CALL).await.map_err(|why| {
-        if why.contains("no answer within") {
-            format!("{why}; it may still have happened, look again")
-        } else if why.contains("version") {
+/// One kill call. No answer is not a refusal: the kill may have happened.
+async fn kill(s: &mut UnixStream, method: &str, params: Value) -> Result<Value, String> {
+    ask(s, method, params).await.map_err(|failed| match failed {
+        Failed::Refused { code, .. } if code == shux_rpc::ErrorCode::VersionConflict.code() => {
             "it changed since you confirmed, so it was left alone".into()
-        } else {
-            why
         }
+        Failed::Refused { why, .. } | Failed::NotSent(why) => why,
+        Failed::Unknown(why) => format!("{why}; it may still have happened, look again"),
     })
 }
 
@@ -181,49 +249,251 @@ fn killed_then(done: &[String], name: &str, why: &str) -> String {
     }
 }
 
-async fn connect(plan: &Plan, label: &str) -> Result<tokio::net::UnixStream, String> {
-    feed::connect(&plan.socket).await.map_err(|lost| {
-        format!(
-            "{label} stopped answering ({}); nothing more was done",
-            lost.why()
-        )
-    })
+/// `daemon.stop` on the connection the plan was read on, naming every
+/// session and pane it ends; then waits for the daemon to close it.
+/// `Ok(false)`: it had already gone, so this stop did nothing.
+async fn stop(s: &mut UnixStream, plan: &Plan, ov: &Overview, label: &str) -> Result<bool, String> {
+    use tokio::io::AsyncReadExt;
+    let all = reached(Action::Stop, ov);
+    let sessions: Vec<Value> = all
+        .iter()
+        .map(|s| json!({ "id": s.id, "version": s.version }))
+        .collect();
+    let params = json!({
+        "instance": plan.instance,
+        "sessions": sessions,
+        "expected_panes": pane_ids(&all, |_| true),
+    });
+    match ask(s, "daemon.stop", params).await {
+        Ok(_) => {}
+        Err(Failed::Refused { code, .. })
+            if code == shux_rpc::ErrorCode::VersionConflict.code() =>
+        {
+            return Err(format!(
+                "{label} changed since you confirmed; nothing was done, look again"
+            ));
+        }
+        Err(Failed::Refused { why, .. }) => return Err(format!("{label} did not stop: {why}")),
+        Err(Failed::NotSent(_)) => return Ok(false),
+        Err(Failed::Unknown(why)) => {
+            return Err(format!(
+                "{label} did not answer the stop ({why}); it may have stopped, look again"
+            ));
+        }
+    }
+    // The daemon closes every connection as it exits.
+    let mut rest = Vec::new();
+    match tokio::time::timeout(STOP_WITHIN, s.read_to_end(&mut rest)).await {
+        Ok(_) => Ok(true),
+        Err(_) => Err(format!(
+            "{label} did not stop within {}s; it may still be stopping, look again",
+            STOP_WITHIN.as_secs()
+        )),
+    }
 }
 
-/// `shux daemon stop` against the plan's daemon, as typed in a terminal.
-async fn stop(plan: &Plan) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find shux itself: {e}"))?;
-    let (args, env) = super::standalone::reach(&plan.socket, &plan.runtime_dir);
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.args(args).args(["daemon", "stop"]);
-    cmd.env_remove("SHUX_SOCKET");
-    if let Some((var, value)) = env {
-        if var == "TMPDIR" {
-            cmd.env_remove("XDG_RUNTIME_DIR");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention_screen::everything::tests::{pane, session};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+    use tokio::sync::mpsc;
+
+    /// One request a fake daemon read: on which connection, what, with what.
+    #[derive(Debug)]
+    struct Seen {
+        conn: usize,
+        method: String,
+        params: Value,
+    }
+
+    /// How a fake daemon answers, and whether it then hangs up; `None`
+    /// hangs up unanswered.
+    type Answer = fn(conn: usize, method: &str) -> Option<(Value, bool)>;
+
+    /// A daemon on a socket of its own; every request it reads is sent on.
+    fn fake(
+        answer: Answer,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        mpsc::UnboundedReceiver<Seen>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut conn = 0;
+            while let Ok((mut s, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut len = [0u8; 4];
+                        if s.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                        if s.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let req: Value = serde_json::from_slice(&body).expect("JSON");
+                        let method = req["method"].as_str().unwrap_or_default().to_owned();
+                        let _ = tx.send(Seen {
+                            conn,
+                            method: method.clone(),
+                            params: req["params"].clone(),
+                        });
+                        let Some((result, hang_up)) = answer(conn, &method) else {
+                            return;
+                        };
+                        let reply = serde_json::to_vec(
+                            &json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }),
+                        )
+                        .expect("reply");
+                        if s.write_all(&(reply.len() as u32).to_be_bytes())
+                            .await
+                            .is_err()
+                            || s.write_all(&reply).await.is_err()
+                            || hang_up
+                        {
+                            return;
+                        }
+                    }
+                });
+                conn += 1;
+            }
+        });
+        (dir, socket, rx)
+    }
+
+    /// Instance `A`, holding session `s` (two panes, two clients).
+    fn overview_a() -> Overview {
+        Overview {
+            instance: "A".into(),
+            label: "d".into(),
+            sessions: vec![session(
+                "s",
+                vec![pane("p1", false, 0), pane("p2", false, 0)],
+                2,
+            )],
+            ..Overview::default()
         }
-        cmd.env(var, value);
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let label = words::clean(&plan.label);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("could not run shux daemon stop: {e}"))?;
-    let out = tokio::time::timeout(STOP_WITHIN, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            format!(
-                "{label} did not stop within {}s; it may still be stopping, look again",
-                STOP_WITHIN.as_secs()
-            )
-        })?
-        .map_err(|e| format!("shux daemon stop: {e}"))?;
-    if out.status.success() {
-        return Ok(());
+
+    fn plan(action: Action, scope: Scope, socket: std::path::PathBuf) -> Plan {
+        let ov = overview_a();
+        Plan {
+            action,
+            instance: ov.instance.clone(),
+            label: ov.label.clone(),
+            socket,
+            runtime_dir: "/nonexistent".into(),
+            ends: ends(action, &scope, &reached(action, &ov)),
+            scope,
+        }
     }
-    let why = String::from_utf8_lossy(&out.stderr);
-    let why = words::clean(why.lines().last().unwrap_or("it failed"));
-    Err(format!("{label} did not stop: {why}"))
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<Seen>) -> Vec<Seen> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// Every connection after the first reaches a daemon that restarted
+    /// (same socket, same session ids): nothing may be acted on there.
+    fn restarted_after_the_first(conn: usize, method: &str) -> Option<(Value, bool)> {
+        let answer = match method {
+            "daemon.overview" => {
+                let mut ov = overview_a();
+                if conn > 0 {
+                    ov.instance = "B".into();
+                }
+                serde_json::to_value(ov).expect("overview")
+            }
+            _ => json!({}),
+        };
+        Some((answer, false))
+    }
+
+    /// A kill or a detach acts only on the connection that proved, by its
+    /// overview, that it is the instance confirmed; and a session kill names
+    /// the panes it may end.
+    #[tokio::test]
+    async fn an_act_reaches_only_the_daemon_instance_it_read() {
+        for (action, method) in [
+            (Action::Kill, "session.kill"),
+            (Action::Detach, "client.detach"),
+        ] {
+            let (_dir, socket, mut seen) = fake(restarted_after_the_first);
+            let scope = Scope::Sessions(vec![("s".into(), 1)]);
+            run_all(&[plan(action, scope, socket)])
+                .await
+                .unwrap_or_else(|e| panic!("{method}: {e}"));
+            let seen = drain(&mut seen);
+            let proved: Vec<usize> = seen
+                .iter()
+                .filter(|s| s.method == "daemon.overview" && s.conn == 0)
+                .map(|s| s.conn)
+                .collect();
+            let acts: Vec<&Seen> = seen.iter().filter(|s| s.method == method).collect();
+            assert!(!acts.is_empty(), "{method} never sent: {seen:?}");
+            for a in &acts {
+                assert!(
+                    proved.contains(&a.conn),
+                    "{method} reached connection {}, which never proved it was instance A: {seen:?}",
+                    a.conn
+                );
+            }
+            if action == Action::Kill {
+                assert_eq!(
+                    acts[0].params["expected_panes"],
+                    json!(["p1", "p2"]),
+                    "{seen:?}"
+                );
+            }
+        }
+    }
+
+    fn hangs_up_on_detach(_: usize, method: &str) -> Option<(Value, bool)> {
+        (method == "daemon.overview")
+            .then(|| (serde_json::to_value(overview_a()).expect("overview"), false))
+    }
+
+    /// A detach sent and never answered may have happened: the words do not
+    /// count it as not done.
+    #[tokio::test]
+    async fn a_detach_without_an_answer_may_have_happened() {
+        let (_dir, socket, _seen) = fake(hangs_up_on_detach);
+        let scope = Scope::Sessions(vec![("s".into(), 1)]);
+        let why = run_all(&[plan(Action::Detach, scope, socket)])
+            .await
+            .expect_err("the detach was never answered");
+        assert!(why.contains("may have"), "{why}");
+    }
+
+    /// Answers the overview, then exits.
+    fn overview_then_gone(_: usize, method: &str) -> Option<(Value, bool)> {
+        (method == "daemon.overview")
+            .then(|| (serde_json::to_value(overview_a()).expect("overview"), true))
+    }
+
+    /// A daemon gone by the time the stop is sent was not stopped by it,
+    /// and the words say so.
+    #[tokio::test]
+    async fn a_stop_that_finds_the_daemon_gone_says_so() {
+        let (_dir, socket, _seen) = fake(overview_then_gone);
+        let plan = plan(Action::Stop, Scope::Daemon, socket);
+        let mut s = feed::connect(&plan.socket)
+            .await
+            .map_err(feed::Lost::why)
+            .expect("connect");
+        let ov = read_on(&mut s, "A", "d").await.expect("the overview");
+        // Its end of the connection is closed: it has gone.
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.expect("the hang-up");
+        let said = run(&plan, &mut s, &ov)
+            .await
+            .expect("a daemon already gone is stopped");
+        assert_eq!(said, "d had already stopped");
+    }
 }

@@ -16,6 +16,9 @@ pub struct Overview {
     pub restores: bool,
     pub shares: Shares,
     pub sessions: Vec<Session>,
+    /// `lens run` sessions: never in the tree, but a stop ends them too.
+    #[serde(default)]
+    pub scratch: Vec<Session>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -41,6 +44,8 @@ pub struct Session {
     pub created_at_ms: u64,
     pub clients: Vec<Client>,
     pub windows: Vec<Window>,
+    #[serde(default)]
+    pub scratch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

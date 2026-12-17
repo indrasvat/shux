@@ -20,6 +20,7 @@ pub(crate) const ACCEPTS: &[(&str, shux_rpc::Accepts)] = &[
     ("client.detach", &["id"]),
     ("client.list", &[]),
     ("daemon.overview", &[]),
+    ("daemon.stop", &["expected_panes", "instance", "sessions"]),
     ("daemon.workspace", &[]),
     (shux_rpc::RETIRE_IF_IDLE, &["client"]),
     (shux_rpc::UPGRADE, &["client", "when"]),
@@ -161,7 +162,10 @@ pub(crate) const ACCEPTS: &[(&str, shux_rpc::Accepts)] = &[
     ("session.create", &["command", "cwd", "name", "pane_title"]),
     ("session.ensure", &["command", "cwd", "name", "pane_title"]),
     ("session.export_template", &["id", "name"]),
-    ("session.kill", &["expected_version", "id", "name"]),
+    (
+        "session.kill",
+        &["expected_panes", "expected_version", "id", "name"],
+    ),
     ("session.list", &["include_scratch"]),
     (
         "session.rename",
@@ -192,7 +196,7 @@ pub(crate) const ACCEPTS: &[(&str, shux_rpc::Accepts)] = &[
     ("window.create", &["command", "cwd", "name", "session_id"]),
     ("window.ensure", &["command", "cwd", "name", "session_id"]),
     ("window.focus", &["expected_version", "id"]),
-    ("window.kill", &["expected_version", "id"]),
+    ("window.kill", &["expected_panes", "expected_version", "id"]),
     ("window.layout", &["cols", "id", "rows"]),
     ("window.list", &["session_id"]),
     ("window.rename", &["expected_version", "id", "name"]),

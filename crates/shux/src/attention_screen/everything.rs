@@ -793,7 +793,10 @@ impl Screen {
         let label = words::clean(&d.label);
         let whole = |s: &Session| (s.id.clone(), s.version);
         let (scope, sessions): (Scope, Vec<&Session>) = match (action, node) {
-            (Action::Stop, Node::Daemon(_)) => (Scope::Daemon, ov.sessions.iter().collect()),
+            (Action::Stop, Node::Daemon(_)) => (
+                Scope::Daemon,
+                ov.sessions.iter().chain(&ov.scratch).collect(),
+            ),
             (Action::Stop, _) => {
                 return Err(format!(
                     "S stops a whole daemon; move to {label}'s row to stop it"
@@ -832,7 +835,7 @@ impl Screen {
         if sessions.is_empty() && action != Action::Stop {
             return Err(format!("{label} has no sessions"));
         }
-        let ends = ends(action, &scope, &ov.sessions);
+        let ends = ends(action, &scope, &super::act::reached(action, ov));
         if action == Action::Detach && ends.clients.is_empty() {
             return Err(match &scope {
                 Scope::Sessions(s) if s.len() == 1 && !matches!(node, Node::Daemon(_)) => {
@@ -874,6 +877,14 @@ impl Screen {
             }
             (Some(w), _) => format!(" Someone is attached to it, so type its name: {w}"),
         };
+        let lens = match ov.scratch.len() {
+            0 => String::new(),
+            _ if action != Action::Stop => String::new(),
+            k => format!(
+                " {k} lens run{} end too, for good: they are never saved.",
+                if k == 1 { "" } else { "s" }
+            ),
+        };
         let grew = match (node, &scope) {
             _ if action != Action::Kill => "",
             (Node::Window(..), Scope::Sessions(_)) => {
@@ -894,7 +905,7 @@ impl Screen {
             items,
             kept: Vec::new(),
             consequence: format!(
-                "{grew}{}{typed}",
+                "{grew}{}{lens}{typed}",
                 consequence(action, &scope, &label, ov, &ends, on_daemon)
             ),
             needs,
@@ -1209,7 +1220,8 @@ fn pane_tags(p: &Pane) -> (String, bool) {
 fn items(action: Action, scope: &Scope, sessions: &[&Session], here: &Here) -> Vec<Item> {
     let mut out = Vec::new();
     for s in sessions {
-        let mut head = format!("session {}", words::clean(&s.name));
+        let kind = if s.scratch { "lens run" } else { "session" };
+        let mut head = format!("{kind} {}", words::clean(&s.name));
         if here.is(s) {
             head.push_str("  · you are here");
         }
@@ -1456,6 +1468,7 @@ pub(super) mod tests {
                 active: true,
                 panes,
             }],
+            scratch: false,
         }
     }
 

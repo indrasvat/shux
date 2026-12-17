@@ -10,8 +10,8 @@ use crate::pane_io::PaneIoState;
 use crate::pane_spawn::{spawn_failure, spawn_pane_pty};
 use crate::rpc::convert::{graph_error_to_rpc, session_to_json};
 use crate::rpc::params::{
-    optional_ref_param, parse_expected_version, parse_initial_pane_title, resolve_session_ref,
-    set_initial_pane_title,
+    optional_ref_param, parse_expected_panes, parse_expected_version, parse_initial_pane_title,
+    resolve_session_ref, set_initial_pane_title,
 };
 use crate::{lens_scratch, pane_command, session_meta, session_persist};
 
@@ -269,13 +269,14 @@ pub(crate) fn register_session_methods(
                     drop(pre_snap);
 
                     let expected_version = parse_expected_version(&params)?;
+                    let expected_panes = parse_expected_panes(&params)?;
 
                     // Mutate the graph FIRST. If destroy_session errors, we
                     // leave PTY/VT state untouched (otherwise we'd kill PTYs
                     // for a session that's still in the graph). Same applies
                     // to a stale `expected_version` — the check inside
                     // destroy_session rejects the request before IO teardown.
-                    gh.destroy_session(session_id, expected_version)
+                    gh.destroy_session_exactly(session_id, expected_version, expected_panes)
                         .await
                         .map_err(graph_error_to_rpc)?;
 
@@ -527,6 +528,55 @@ mod tests {
 
     use crate::rpc::test_harness::{RpcHarness, dispatch_err, dispatch_ok};
     use shux_core::layout::Direction;
+
+    /// A split leaves the session's version as it was; the panes a kill
+    /// names still refuse it, and nothing is killed.
+    #[tokio::test]
+    async fn a_session_kill_refuses_a_pane_its_caller_never_listed() {
+        let h = RpcHarness::new();
+        let (session, _, listed) = h.seed_session("s").await;
+        let version = h.graph.snapshot().sessions[&session].version;
+        let split = h
+            .graph
+            .split_pane(listed, Direction::Vertical, 0.5)
+            .await
+            .unwrap();
+        assert_eq!(h.graph.snapshot().sessions[&session].version, version);
+
+        let err = dispatch_err(
+            &h.router,
+            "session.kill",
+            serde_json::json!({
+                "id": session.to_string(),
+                "expected_version": version,
+                "expected_panes": [listed.to_string()],
+            }),
+        )
+        .await;
+        assert_eq!(
+            err.code,
+            shux_rpc::ErrorCode::VersionConflict.code(),
+            "{err:?}"
+        );
+        let snap = h.graph.snapshot();
+        assert!(
+            snap.panes.contains_key(&split) && snap.sessions.contains_key(&session),
+            "killed a pane it was never told about"
+        );
+
+        dispatch_ok(
+            &h.router,
+            "session.kill",
+            serde_json::json!({
+                "id": session.to_string(),
+                "expected_version": version,
+                "expected_panes": [listed.to_string(), split.to_string()],
+            }),
+        )
+        .await;
+        assert!(h.graph.snapshot().sessions.is_empty());
+        h.stop().await;
+    }
 
     /// A caller that hangs up mid-retire does not leave a daemon that refuses
     /// every new session and never exits: the retire runs to its end.

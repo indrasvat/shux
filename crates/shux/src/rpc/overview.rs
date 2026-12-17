@@ -81,10 +81,10 @@ async fn read(
     let recorded = state.recordings.recorded_panes();
     let now_ns = shux_vt::monotonic_now_ns();
     let mut held = Vec::new();
-    let mut sessions: Vec<&shux_core::model::Session> =
-        snap.sessions.values().filter(|s| !s.scratch).collect();
-    sessions.sort_by_key(|s| s.created_seq);
-    let sessions = sessions
+    // Scratch sessions last: `held` is in the order `finish` walks.
+    let mut sessions: Vec<&shux_core::model::Session> = snap.sessions.values().collect();
+    sessions.sort_by_key(|s| (s.scratch, s.created_seq));
+    let (scratch, sessions): (Vec<Session>, Vec<Session>) = sessions
         .into_iter()
         .map(|s| Session {
             id: s.id.to_string(),
@@ -188,8 +188,9 @@ async fn read(
                     })
                 })
                 .collect(),
+            scratch: s.scratch,
         })
-        .collect();
+        .partition(|s| s.scratch);
     let restores = state.persist.status().state == "ok";
     drop(state);
     let links = share
@@ -214,6 +215,7 @@ async fn read(
             links,
         },
         sessions,
+        scratch,
     };
     (overview, held)
 }
@@ -243,6 +245,7 @@ fn finish(overview: &mut Overview, held: &[Held], sampler: &std::sync::Mutex<Sam
     let panes = overview
         .sessions
         .iter_mut()
+        .chain(overview.scratch.iter_mut())
         .flat_map(|s| s.windows.iter_mut())
         .flat_map(|w| w.panes.iter_mut());
     for ((pane, h), load) in panes.zip(held).zip(loads) {

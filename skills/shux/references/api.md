@@ -76,6 +76,11 @@ Spawn a new session with an initial window + pane.
 // field. Pass exactly one of the two. expected_version optional.
 { "id": "<uuid>", "expected_version": 5 }
 { "name": "<name>", "expected_version": 5 }
+// expected_panes (optional): exactly the pane ids the kill may end. A split
+// does not change the session's version; this does catch it. Checked in the
+// same graph step as the kill; any difference is version_conflict (-32002)
+// and nothing is killed.
+{ "id": "<uuid>", "expected_version": 5, "expected_panes": ["<pane-uuid>", ...] }
 
 // session.rename — same strict id-or-name split as session.kill
 { "id": "<uuid>", "new_name": "demo2", "expected_version": 5 }
@@ -179,8 +184,9 @@ owner-local, closed to plugins. Shapes, delivery rules, events and errors:
 // counted from 1 like `index` below; window names are never numbers), not RPC.
 { "id": "<window-uuid>", "expected_version": N }
 
-// window.kill — window id only (no session_id param)
-{ "id": "<window-uuid>", "expected_version": N }
+// window.kill — window id only (no session_id param); expected_panes as
+// session.kill's
+{ "id": "<window-uuid>", "expected_version": N, "expected_panes": ["<pane-uuid>"] }
 
 // window.rename
 { "id": "<window-uuid>", "name": "new-name", "expected_version": N }
@@ -870,7 +876,7 @@ attention.restore { "key": "…" } → { "restored": true | false }
 ### `daemon.overview`
 
 This daemon's whole tree in one read, for `shux attention --all`: sessions
-(scratch excluded), windows and panes in order, with what each pane runs and
+(`lens run` scratch sessions apart, in `scratch`), windows and panes in order, with what each pane runs and
 uses. Read under one graph snapshot and one hold of the pane I/O lock. Times
 are Unix milliseconds. For plugins it is `ContentRead`.
 
@@ -889,8 +895,12 @@ daemon.overview {} → { "instance": "uuid", "label": "api", "version": "0.74.0"
         "foreground_job": true, "cwd": "/Users/me/w/api", "running": false, "quiet_ms": 4021,
         "last_command": { "text": "make test", "exit_code": 2 }, "exited": null,
         "agent": { "app": "claude-code", "state": "blocked" }, "resumes": "claude",
-        "recording": false, "cpu_pct": 12.5, "rss_bytes": 429916160 }] }] }] }
+        "recording": false, "cpu_pct": 12.5, "rss_bytes": 429916160 }] }] }],
+    "scratch": false }],
+  "scratch": [ /* lens run sessions, same shape, "scratch": true */ ] }
 ```
+
+- `scratch`: never in the tree and never saved, but a stop ends them too.
 
 - `restores`: a stop brings the sessions back (`[restore] workspace` is on).
 - `program` is the pane's own process's command line now, so a shell that
@@ -910,7 +920,22 @@ daemon.overview {} → { "instance": "uuid", "label": "api", "version": "0.74.0"
   `fg`) counts from this read on. `rss_bytes`: their resident memory.
 - Share links are described by session; their ids and URLs are never here.
 - `version`s are the ones `expected_version` takes on `session.kill`,
-  `window.kill` and `pane.kill`.
+  `window.kill` and `pane.kill`; pane ids the ones `expected_panes` takes.
+
+### `daemon.stop` — owner-local
+
+```json
+{ "instance": "uuid", "sessions": [{ "id": "uuid", "version": 7 }, ...],
+  "expected_panes": ["uuid", ...] } → { "stopping": true, "pid": 51203 }
+```
+
+`shux daemon stop`'s shutdown (programs end, the workspace is saved), begun
+only while this is `instance` and it holds exactly these sessions (scratch
+included, each at its version) and panes. The check, the refusal of every
+later session and the start of the shutdown are one graph step; any
+difference is `version_conflict` (-32002) and nothing changes. All three
+params are required: read them from one `daemon.overview` (`sessions` plus
+`scratch`). The daemon closes the connection as it exits.
 
 ### `system.version`
 

@@ -63,6 +63,7 @@ pub(crate) fn register_daemon_methods(
 ) -> shux_rpc::RouterBuilder {
     let g_version = graph.clone();
     let g_workspace = graph.clone();
+    let (g_stop, cancel_stop) = (graph.clone(), cancel.clone());
     builder
         // How the workspace is being saved (#329): `durable_version` is the
         // graph version the saved file holds, `graph_version` the live one.
@@ -165,6 +166,92 @@ pub(crate) fn register_daemon_methods(
             },
         )
         .owner_local(shux_rpc::UPGRADE)
+        .register_to_completion(
+            "daemon.stop",
+            Policy::fixed(Sensitivity::PluginsForbidden),
+            move |params: Option<Value>| {
+                let gh = g_stop.clone();
+                let cancel = cancel_stop.clone();
+                async move { stop(&gh, cancel, &params.unwrap_or_default()).await }
+            },
+        )
+        .owner_local("daemon.stop")
+}
+
+/// `daemon.stop`: as `shux daemon stop` does, but only while this is the
+/// instance named and it holds exactly the sessions (ids and versions,
+/// scratch included) and panes named. The check, the refusal of every later
+/// session and the start of the shutdown are one graph step.
+async fn stop(
+    graph: &shux_core::graph::GraphHandle,
+    cancel: tokio_util::sync::CancellationToken,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    use shux_core::model::SessionId;
+    use std::collections::{HashMap, HashSet};
+    let changed = |what: &str| {
+        RpcError::with_data(
+            shux_rpc::ErrorCode::VersionConflict,
+            json!({
+                "resource": "daemon",
+                "id": crate::registry::instance(),
+                "detail": format!("its {what} changed since they were listed"),
+                "hint": "Re-read daemon.overview and confirm again",
+            }),
+        )
+    };
+    let instance = params
+        .get("instance")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("missing 'instance'"))?;
+    if instance != crate::registry::instance() {
+        return Err(RpcError::with_data(
+            shux_rpc::ErrorCode::VersionConflict,
+            json!({
+                "resource": "daemon",
+                "id": instance,
+                "detail": "another instance of the daemon serves this socket",
+            }),
+        ));
+    }
+    let bad = || RpcError::invalid_params("'sessions' must be an array of {id, version}");
+    let sessions: HashMap<SessionId, u64> = params
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|s| {
+            let id = s
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|i| i.parse().ok());
+            Some((id?, s.get("version")?.as_u64()?))
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(bad)?;
+    let panes = crate::rpc::params::parse_expected_panes(params)?
+        .ok_or_else(|| RpcError::invalid_params("missing 'expected_panes'"))?;
+    let refused = graph
+        .atomically(move |g| {
+            let now = g.current();
+            let now_sessions: HashMap<SessionId, u64> =
+                now.sessions.values().map(|s| (s.id, s.version)).collect();
+            if now_sessions != sessions {
+                return Some("sessions");
+            }
+            if now.panes.keys().copied().collect::<HashSet<_>>() != panes {
+                return Some("panes");
+            }
+            g.refuse_new_sessions();
+            cancel.cancel();
+            None
+        })
+        .await
+        .map_err(graph_error_to_rpc)?;
+    match refused {
+        Some(what) => Err(changed(what)),
+        None => Ok(json!({ "stopping": true, "pid": std::process::id() })),
+    }
 }
 
 /// Ends the daemon once a pending upgrade has retired the graph: the step
@@ -191,5 +278,65 @@ pub(crate) async fn retire_when_idle(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rpc::test_harness::RpcHarness;
+    use serde_json::{Value, json};
+    use shux_core::layout::Direction;
+
+    async fn stop_with(h: &RpcHarness, params: Value) -> Result<Value, shux_rpc::RpcError> {
+        let call = h.router.dispatch("daemon.stop", Some(params));
+        shux_rpc::with_transport(shux_rpc::Transport::Uds, call).await
+    }
+
+    /// What the caller saw: the instance, every session with its version,
+    /// every pane.
+    fn listed(h: &RpcHarness) -> Value {
+        let snap = h.graph.snapshot();
+        let sessions: Vec<Value> = snap
+            .sessions
+            .values()
+            .map(|s| json!({ "id": s.id.to_string(), "version": s.version }))
+            .collect();
+        let panes: Vec<String> = snap.panes.keys().map(ToString::to_string).collect();
+        json!({
+            "instance": crate::registry::instance(),
+            "sessions": sessions,
+            "expected_panes": panes,
+        })
+    }
+
+    /// A stop begins only for the instance, sessions and panes it names; a
+    /// refusal changes nothing, and one that begins takes no new session.
+    #[tokio::test]
+    async fn a_stop_ends_only_what_was_listed() {
+        let h = RpcHarness::new();
+        let (_, _, pane) = h.seed_session("a").await;
+        let seen = listed(&h);
+
+        let mut other = seen.clone();
+        other["instance"] = json!("another");
+        let refused = stop_with(&h, other).await.expect_err("another instance");
+        assert_eq!(refused.code, shux_rpc::ErrorCode::VersionConflict.code());
+
+        h.graph
+            .split_pane(pane, Direction::Vertical, 0.5)
+            .await
+            .unwrap();
+        let refused = stop_with(&h, seen).await.expect_err("an unlisted pane");
+        assert_eq!(refused.code, shux_rpc::ErrorCode::VersionConflict.code());
+
+        let seen = listed(&h);
+        h.seed_session("b").await;
+        let refused = stop_with(&h, seen).await.expect_err("an unlisted session");
+        assert_eq!(refused.code, shux_rpc::ErrorCode::VersionConflict.code());
+        assert!(!h.cancel.is_cancelled(), "a refused stop began a shutdown");
+
+        let answer = stop_with(&h, listed(&h)).await.expect("the stop");
+        assert_eq!(answer["stopping"], true, "{answer}");
+        assert!(h.cancel.is_cancelled());
     }
 }

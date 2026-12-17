@@ -4,7 +4,7 @@
 //! - Writers send `GraphCommand` through mpsc to the graph owner task
 //! - Readers load snapshots via `ArcSwap::load()` (lock-free)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -116,6 +116,11 @@ pub enum GraphError {
     /// Refused before anything changed: the daemon is retiring.
     #[error("this daemon is retiring and takes no new session")]
     Retired,
+
+    /// Refused before anything changed: the panes it would end are not the
+    /// ones the caller listed.
+    #[error("the panes of {resource} {id} changed since they were listed")]
+    PanesChanged { resource: &'static str, id: String },
 }
 
 /// The immutable snapshot of all session state.
@@ -266,6 +271,8 @@ pub enum GraphCommand {
     DestroySession {
         id: SessionId,
         expected_version: Option<Version>,
+        /// Exactly the panes the close may end; `None` checks nothing.
+        expected_panes: Option<HashSet<PaneId>>,
         reply: tokio::sync::oneshot::Sender<Result<(), GraphError>>,
     },
     RenameSession {
@@ -288,6 +295,8 @@ pub enum GraphCommand {
     DestroyWindow {
         id: WindowId,
         expected_version: Option<Version>,
+        /// Exactly the panes the close may end; `None` checks nothing.
+        expected_panes: Option<HashSet<PaneId>>,
         reply: tokio::sync::oneshot::Sender<Result<(), GraphError>>,
     },
     RenameWindow {
@@ -575,6 +584,35 @@ impl SessionGraph {
             let mut snapshot = (*current).clone();
             snapshot.retired = true;
             self.commit_snapshot(snapshot);
+        }
+    }
+
+    /// Refuse every session created from now on, as a retirement does,
+    /// without marking the graph retired.
+    pub fn refuse_new_sessions(&self) {
+        self.retiring
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `Ok` when the panes `of` selects are exactly `expected`.
+    pub fn panes_are(
+        &self,
+        resource: &'static str,
+        id: String,
+        expected: &HashSet<PaneId>,
+        of: impl Fn(&Pane, &SessionGraphSnapshot) -> bool,
+    ) -> Result<(), GraphError> {
+        let current = self.current();
+        let now: HashSet<PaneId> = current
+            .panes
+            .values()
+            .filter(|p| of(p, &current))
+            .map(|p| p.id)
+            .collect();
+        if now == *expected {
+            Ok(())
+        } else {
+            Err(GraphError::PanesChanged { resource, id })
         }
     }
 
@@ -2742,10 +2780,17 @@ pub async fn run_graph_loop_durable(
                     Some(GraphCommand::CreateSession { name, cwd, initial_command, scratch, reply }) => {
                         let _ = reply.send(graph.create_session_flagged(name, cwd, initial_command, scratch));
                     }
-                    Some(GraphCommand::DestroySession { id, expected_version, reply }) => {
+                    Some(GraphCommand::DestroySession { id, expected_version, expected_panes, reply }) => {
                         let scratch = graph.current().sessions.get(&id).is_some_and(|s| s.scratch);
                         let durability = durability.filter(|_| !scratch);
-                        let out = durable_close(&graph, durability, |g| g.destroy_session(id, expected_version)).await;
+                        let out = durable_close(&graph, durability, |g| {
+                            if let Some(panes) = &expected_panes {
+                                g.panes_are("session", id.to_string(), panes, |p, s| {
+                                    s.windows.get(&p.window_id).is_some_and(|w| w.session_id == id)
+                                })?;
+                            }
+                            g.destroy_session(id, expected_version)
+                        }).await;
                         let _ = reply.send(out);
                     }
                     Some(GraphCommand::RenameSession { id, new_name, expected_version, reply }) => {
@@ -2754,8 +2799,13 @@ pub async fn run_graph_loop_durable(
                     Some(GraphCommand::CreateWindow { session_id, title, cwd, initial_command, reply }) => {
                         let _ = reply.send(graph.create_window_with_command(session_id, title, cwd, initial_command));
                     }
-                    Some(GraphCommand::DestroyWindow { id, expected_version, reply }) => {
-                        let out = durable_close(&graph, durability, |g| g.destroy_window(id, expected_version)).await;
+                    Some(GraphCommand::DestroyWindow { id, expected_version, expected_panes, reply }) => {
+                        let out = durable_close(&graph, durability, |g| {
+                            if let Some(panes) = &expected_panes {
+                                g.panes_are("window", id.to_string(), panes, |p, _| p.window_id == id)?;
+                            }
+                            g.destroy_window(id, expected_version)
+                        }).await;
                         let _ = reply.send(out);
                     }
                     Some(GraphCommand::RenameWindow { id, new_title, expected_version, reply }) => {
@@ -2962,12 +3012,25 @@ impl GraphHandle {
         id: SessionId,
         expected_version: Option<Version>,
     ) -> Result<(), GraphError> {
+        self.destroy_session_exactly(id, expected_version, None)
+            .await
+    }
+
+    /// [`Self::destroy_session`], refused unless it would end exactly
+    /// `expected_panes`, checked in the same step as the close.
+    pub async fn destroy_session_exactly(
+        &self,
+        id: SessionId,
+        expected_version: Option<Version>,
+        expected_panes: Option<HashSet<PaneId>>,
+    ) -> Result<(), GraphError> {
         (async {
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.cmd_tx
                 .send(GraphCommand::DestroySession {
                     id,
                     expected_version,
+                    expected_panes,
                     reply: tx,
                 })
                 .await
@@ -3035,12 +3098,25 @@ impl GraphHandle {
         id: WindowId,
         expected_version: Option<Version>,
     ) -> Result<(), GraphError> {
+        self.destroy_window_exactly(id, expected_version, None)
+            .await
+    }
+
+    /// [`Self::destroy_window`], refused unless it would end exactly
+    /// `expected_panes`, checked in the same step as the close.
+    pub async fn destroy_window_exactly(
+        &self,
+        id: WindowId,
+        expected_version: Option<Version>,
+        expected_panes: Option<HashSet<PaneId>>,
+    ) -> Result<(), GraphError> {
         (async {
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.cmd_tx
                 .send(GraphCommand::DestroyWindow {
                     id,
                     expected_version,
+                    expected_panes,
                     reply: tx,
                 })
                 .await

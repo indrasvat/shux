@@ -29,6 +29,7 @@ const EXPECTED_SURFACE: &[&str] = &[
     "client.list => Public",
     "daemon.overview => ContentRead",
     "daemon.retire_if_idle => PluginsForbidden",
+    "daemon.stop => PluginsForbidden, owner-local",
     "daemon.upgrade => PluginsForbidden, owner-local",
     "daemon.workspace => Public",
     "events.history => ContentRead",
