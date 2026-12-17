@@ -57,14 +57,20 @@ fi
 real_servers="${HOME:-/nonexistent}/.local/state/shux/servers"
 list_servers() { find "${real_servers}" -mindepth 1 -maxdepth 1 2>/dev/null | sort || true; }
 owned_by_foreign_daemon() {
-  local dir="$1" pid socket args binary
+  local dir="$1" pid socket args binary endpoint parent
   pid="$(cat "${dir}/owner" 2>/dev/null)" || return 1
   case "${pid}" in ''|*[!0-9]*) return 1 ;; esac
   socket="$(jq -er '.socket | strings | select(startswith("/"))' "${dir}/workspace.json" 2>/dev/null)" || return 1
   args="$(ps -ww -p "${pid}" -o args= 2>/dev/null)" || return 1
-  binary="${args%" __daemon --socket ${socket}"}"
+  binary="${args%% __daemon --socket *}"
   [ "${binary}" != "${args}" ] || return 1
-  case "${binary}" in /*/shux) ! path_in_checkout "${binary}" ;; *) return 1 ;; esac
+  case "${binary}" in /*/shux) ;; *) return 1 ;; esac
+  ! path_in_checkout "${binary}" || return 1
+  endpoint="${args#"${binary} __daemon --socket "}"
+  case "${endpoint}" in /*) ;; *) return 1 ;; esac
+  # The Unix socket length limit can force argv to use a shorter symlink spelling.
+  parent="$(cd -- "${endpoint%/*}/" 2>/dev/null && pwd -P)" || return 1
+  [ "${parent%/}/${endpoint##*/}" = "${socket}" ]
 }
 servers_before="$(list_servers)"
 private_state=""

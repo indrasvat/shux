@@ -277,7 +277,7 @@ fi
 # a self-test must never be able to kill a process it did not create — so this also has
 # to prove `--dry-run` kills nothing, which nothing downstream would notice.
 baseline_runtime="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak-guard-baseline.XXXXXX")"
-foreign_root="$(mktemp -d /tmp/shux-leak-foreign.XXXXXX)"
+foreign_root="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak-guard-foreign.XXXXXX")"
 
 stop_daemon_at() {
   local runtime="$1" pid
