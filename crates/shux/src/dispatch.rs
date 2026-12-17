@@ -157,8 +157,9 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         crate::daemon::remember_typed_socket(typed);
     }
     let socket_path = args.socket_path();
-    // Only what `--socket` or `SHUX_SOCKET` named, not the default.
-    let named_socket = args.socket.as_ref().map(|_| socket_path.clone());
+    // Only a `--socket` typed for this command: SHUX_SOCKET picks the daemon to
+    // talk to, and must not narrow a reader of every daemon.
+    let named_socket = args.socket_typed.then(|| socket_path.clone());
 
     // Decided before anything reads stdin or changes state. A command that
     // never reaches a daemon is this build's, whatever runs.

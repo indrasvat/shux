@@ -41,9 +41,15 @@ pub struct Cli {
     pub format: OutputFormat,
 
     /// Path to the daemon's Unix domain socket.
-    /// Default: $XDG_RUNTIME_DIR/shux/shux.sock or /tmp/shux-$UID/shux.sock
+    /// Default: $XDG_RUNTIME_DIR/shux/shux.sock or /tmp/shux-$UID/shux.sock.
+    /// `attention` and `daemon list` read every daemon of yours; typed here
+    /// (not from SHUX_SOCKET), it narrows them to the one serving it.
     #[arg(long, global = true, env = "SHUX_SOCKET")]
     pub socket: Option<PathBuf>,
+
+    /// `--socket` was typed on the command line, not taken from SHUX_SOCKET.
+    #[arg(skip)]
+    pub socket_typed: bool,
 
     /// Enable verbose logging (sets RUST_LOG=debug for this invocation)
     #[arg(short, long, global = true)]
@@ -2341,6 +2347,7 @@ mod tests {
             command: None,
             format: OutputFormat::Text,
             socket: Some(PathBuf::from("/custom/path.sock")),
+            socket_typed: true,
             verbose: false,
         };
         assert_eq!(cli.socket_path(), PathBuf::from("/custom/path.sock"));
@@ -2352,6 +2359,7 @@ mod tests {
             command: None,
             format: OutputFormat::Text,
             socket: None,
+            socket_typed: false,
             verbose: false,
         };
         let path = cli.socket_path();

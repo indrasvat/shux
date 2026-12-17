@@ -440,15 +440,15 @@ pub fn draw(screen: &Screen, view: &View<'_>, w: u16, h: u16) -> (Canvas, Hits, 
         .collect();
     let hidden_above = shown.first().copied().unwrap_or(entries.len());
     let hidden_below = shown.last().map_or(0, |&l| entries.len() - 1 - l);
+    let widest = entries
+        .iter()
+        .map(|e| plain_width(&words::location(&e.daemon.label, e.row)))
+        .max()
+        .unwrap_or(0);
     let loc_w: u16 = if narrow {
-        14
+        widest.min((w / 4).max(14))
     } else {
-        entries
-            .iter()
-            .map(|e| plain_width(&words::location(&e.daemon.label, e.row)))
-            .max()
-            .unwrap_or(0)
-            .min(24)
+        widest.min(24)
     };
     let age_w = 4u16;
     for (n, line) in lines.iter().enumerate().skip(off).take(height) {
@@ -989,6 +989,18 @@ mod tests {
 
         let (lines, _, _) = frame(&Screen::new(Vec::new()), 120, 34);
         assert!(!lines[0].contains("live"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_row_names_its_whole_location_at_eighty_columns() {
+        let mut r = row("r", Group::Done, 1, "review");
+        r.session = "api".into();
+        let s = Screen::new(vec![daemon("i1", "hub", vec![r])]);
+        let (lines, _, _) = frame(&s, 80, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("hub › api:review")),
+            "{lines:#?}"
+        );
     }
 
     #[test]

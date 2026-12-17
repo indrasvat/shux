@@ -1,0 +1,17 @@
+{
+  "fp_schema": 1,
+  "schema": 1,
+  "renderer_format_version": 1,
+  "raster_font_fingerprint": "8c70ab6cb7a1c46c6eb1e7d03504e492ffb0cd0a2b549855e6517f4e62f8a3aa",
+  "unicode_width_ver": "17.0.0",
+  "tol": "cell",
+  "tol_params": {
+    "max_channel_delta": 0,
+    "max_changed_frac": 0.0
+  },
+  "mask_hash": "6d3df9b219f24fc04e113942ae9fc94ad5677391dbf464125cca004631989efd",
+  "shux_version": "0.73.1",
+  "capture_sha256": "7f0bd7c7c412cf39735054f3e84cf1b10c34f4e888ab0c920b150497662973ae",
+  "scenario_hash": "9337122b9d7bc73f0855ca2789d0aa0b9c6ee6cbd1c062276526099351678db3",
+  "cmd_env_hash": "e71708b0a16744fafe79e55b52fe8613cb505022ee5a6343ede3b547049a94cd"
+}

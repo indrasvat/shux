@@ -21,7 +21,9 @@ fn main() {
         .long_about(cli::long_about())
         .after_long_help(cli::agent_help());
     let matches = cmd.try_get_matches().unwrap_or_else(|e| exit_from_clap(&e));
-    let args = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut args = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    args.socket_typed =
+        matches.value_source("socket") == Some(clap::parser::ValueSource::CommandLine);
     let format = args.format;
 
     let result = if let Err(e) = shux::patience::init() {

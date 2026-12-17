@@ -12,3 +12,9 @@ Reason: attention screen goldens (issue 341)
 Reason: attention screen goldens (issue 341)
 
 - `preview` (cell) — af9d4465b79d → 72bb5808cef1
+
+## 2026-12-17T01:41:05Z — attention-80x24 (indrasvat <koffee2kode@gmail.com>)
+
+Reason: attention screen rough edges (issue 348)
+
+- `open` (cell) — 2947905e561b → 8b9b61230fae

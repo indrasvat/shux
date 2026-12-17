@@ -327,6 +327,24 @@ fn socket_names_the_one_daemon_to_read() {
     assert_eq!(v["rows"][0]["session"], "tests", "{v}");
     assert_eq!(v["daemons"].as_array().map_or(0, Vec::len), 1, "{v}");
 
+    // SHUX_SOCKET picks a daemon to talk to; it never narrows these readers.
+    for command in [&["daemon", "list"][..], &["attention"]] {
+        let out = a
+            .shux()
+            .env("SHUX_SOCKET", b_socket)
+            .args([&["--format", "json"], command].concat())
+            .output()
+            .expect("spawn shux");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!("{command:?}: {e}: {}", String::from_utf8_lossy(&out.stderr))
+        });
+        assert_eq!(
+            v["daemons"].as_array().map_or(0, Vec::len),
+            2,
+            "{command:?}: {v}"
+        );
+    }
+
     let nobody = a.path("nobody.sock");
     let nobody = nobody.to_str().expect("a UTF-8 path");
     for command in [&["daemon", "list"][..], &["attention"]] {
