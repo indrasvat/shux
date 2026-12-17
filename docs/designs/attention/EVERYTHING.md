@@ -123,16 +123,18 @@ window and every pane's program, marking agents (`agent: Claude Code`), running 
 share guest, size). Then the consequence in plain words, then the keys.
 
 - Lists longer than the dialog scroll inside it (`↑↓`, `PgUp`/`PgDn`; nothing jumps past the middle). **It cannot be
-  confirmed until every line has been on screen**: until then its last line says
-  "read the whole list before confirming".
+  confirmed until every line has been drawn in full**: until then its last line says
+  "read the whole list before confirming". The "more below" marker has a row of its
+  own, and pages turned while the terminal is too short to show a line count for
+  nothing.
 - `y` confirms a plain one; `n`, `Esc` or a bare `↵` cancels. `↵` confirms only a typed
   name, and a mistyped one stays in the field to be fixed.
 - While a dialog is open, every other key and the mouse go nowhere else.
 
 ### Typing the name
 
-These cannot be confirmed with `y`; the dialog asks for a word to be typed exactly, and
-only `↵` after it confirms:
+These cannot be confirmed with `y`; the dialog shows the word whole on a line of its
+own, however long, asks for it to be typed exactly, and only `↵` after it confirms:
 
 | Action | Type |
 |---|---|

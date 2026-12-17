@@ -185,15 +185,36 @@ pub struct Dialog {
     pub needs: Option<String>,
     pub typed: String,
     pub scroll: usize,
-    /// List lines the dialog has room for; set by the drawing.
+    /// List rows the dialog has room for; set by [`Dialog::fit`].
     pub room: usize,
+    /// List lines from the top drawn in full so far.
+    pub seen: usize,
     pub plans: Vec<Plan>,
 }
 
 impl Dialog {
-    /// Every line of the list has been on screen.
+    /// List lines drawn in full at `scroll`: while lines remain below, the
+    /// last row holds the "more below" marker instead.
+    pub fn visible(&self) -> usize {
+        if self.scroll + self.room >= self.items.len() {
+            self.room
+        } else {
+            self.room.saturating_sub(1)
+        }
+    }
+
+    /// Takes the room the drawing has, and counts what it shows as read.
+    pub fn fit(&mut self, room: usize) {
+        self.room = room;
+        self.scroll = self.scroll.min(self.items.len().saturating_sub(room));
+        if self.scroll <= self.seen {
+            self.seen = self.seen.max(self.scroll + self.visible());
+        }
+    }
+
+    /// Every line of the list has been on screen in full.
     pub fn seen_all(&self) -> bool {
-        self.room > 0 && self.scroll + self.room >= self.items.len()
+        self.seen >= self.items.len()
     }
 }
 
@@ -218,8 +239,10 @@ pub struct All {
     pub from_need: bool,
     /// Daemons a confirmed stop is ending: their leaving is no news.
     pub stopping: HashSet<String>,
-    /// A confirmed action is under way: q and Esc wait for it.
-    pub acting: bool,
+    /// Confirmed actions not yet ended: q and Esc wait for them.
+    pub acting: usize,
+    /// Per daemon, the newest overview read shown (see [`Screen::overview`]).
+    pub reads: std::collections::HashMap<String, u64>,
     pub marks: BTreeSet<(String, String)>,
     pub dialog: Option<Dialog>,
     pub prompt: Option<Prompt>,
@@ -242,11 +265,19 @@ impl All {
 impl Screen {
     /// A daemon's overview, or why its latest read gave none: the last one
     /// read stays, marked stale.
+    /// `read` orders the reads by when they began: an older one than shown
+    /// is dropped, so it cannot bring back what an act ended.
     pub fn overview(
         &mut self,
         instance: &str,
         result: Result<Box<crate::overview::Overview>, String>,
+        read: u64,
     ) {
+        let last = self.all.reads.entry(instance.to_owned()).or_default();
+        if read < *last {
+            return;
+        }
+        *last = read;
         if let Some(d) = self.daemons.iter_mut().find(|d| d.instance == instance) {
             match result {
                 Ok(ov) => {
@@ -624,7 +655,7 @@ impl Screen {
 
     /// Closes, unless a confirmed action has not said how it ended yet.
     fn all_close(&mut self) -> Effect {
-        if self.all.acting {
+        if self.all.acting > 0 {
             self.say("Still carrying out what you confirmed; q closes once it ends".into());
             return Effect::None;
         }
@@ -713,14 +744,27 @@ impl Screen {
             return Effect::None;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let last = d.items.len().saturating_sub(d.room.max(1));
+        let last = d.items.len().saturating_sub(d.room);
+        // With no line of the list drawn, nothing scrolls: reading stays honest.
+        let step = d.visible();
+        let to = match key.code {
+            KeyCode::Up => Some(d.scroll.saturating_sub(1)),
+            KeyCode::Down => Some(d.scroll + 1),
+            KeyCode::PageUp => Some(d.scroll.saturating_sub(step)),
+            KeyCode::PageDown => Some(d.scroll + step),
+            _ => None,
+        };
+        if let Some(to) = to {
+            if step > 0 {
+                d.scroll = to.min(last);
+                let room = d.room;
+                d.fit(room);
+            }
+            return Effect::None;
+        }
         match key.code {
             KeyCode::Esc => self.all.dialog = None,
             KeyCode::Char('c') if ctrl => self.all.dialog = None,
-            KeyCode::Up => d.scroll = d.scroll.saturating_sub(1),
-            KeyCode::Down => d.scroll = (d.scroll + 1).min(last),
-            KeyCode::PageUp => d.scroll = d.scroll.saturating_sub(d.room.max(1)),
-            KeyCode::PageDown => d.scroll = (d.scroll + d.room.max(1)).min(last),
             KeyCode::Backspace if d.needs.is_some() => {
                 d.typed.pop();
             }
@@ -737,7 +781,8 @@ impl Screen {
                 self.say("That is not it: fix it with ⌫, or Esc".into());
             }
             KeyCode::Char(c) if d.needs.is_some() && !ctrl => {
-                if d.typed.chars().count() < 128 {
+                let room = d.needs.as_deref().map_or(0, |n| n.chars().count()) + 16;
+                if d.typed.chars().count() < room {
                     d.typed.push(c);
                 }
             }
@@ -752,12 +797,12 @@ impl Screen {
         let Some(d) = &self.all.dialog else {
             return Effect::None;
         };
-        if d.room == 0 {
+        if d.visible() == 0 && !d.seen_all() {
             self.say("Make the terminal taller: what ends does not fit to be read".into());
             return Effect::None;
         }
         if !d.seen_all() {
-            let left = d.items.len().saturating_sub(d.scroll + d.room);
+            let left = d.items.len().saturating_sub(d.seen);
             self.say(format!("Read the whole list first: {left} more below (↓)"));
             return Effect::None;
         }
@@ -772,8 +817,13 @@ impl Screen {
                 .filter(|p| p.action == Action::Stop)
                 .map(|p| p.instance.clone()),
         );
-        self.all.acting = true;
+        self.all.acting += 1;
         Effect::Act(d.plans)
+    }
+
+    /// One confirmed action has ended.
+    pub fn acted(&mut self) {
+        self.all.acting = self.all.acting.saturating_sub(1);
     }
 
     /// The dialog for `action` on the marked sessions, else the selected row.
@@ -866,16 +916,17 @@ impl Screen {
         // What must be typed is what the screen shows, in full.
         .map(|w| words::clean(&w));
         let title = title(action, &scope, &label, &sessions, &ends, on_daemon);
+        // The name itself is drawn whole below the sentence.
         let typed = match (needs.as_deref(), sessions.first()) {
-            (None, _) => String::new(),
-            (Some(w), _) if on_daemon => format!(" It is a whole daemon, so type its name: {w}"),
-            (Some(w), Some(s)) if self.all.here.is(s) => {
-                format!(" It is the session you are in, so type its name: {w}")
+            (None, _) => "",
+            (Some(_), _) if on_daemon => " It is a whole daemon, so type its name:",
+            (Some(_), Some(s)) if self.all.here.is(s) => {
+                " It is the session you are in, so type its name:"
             }
-            (Some(w), Some(s)) if s.panes().any(Pane::has_agent) => {
-                format!(" An agent runs in it, so type its name: {w}")
+            (Some(_), Some(s)) if s.panes().any(Pane::has_agent) => {
+                " An agent runs in it, so type its name:"
             }
-            (Some(w), _) => format!(" Someone is attached to it, so type its name: {w}"),
+            (Some(_), _) => " Someone is attached to it, so type its name:",
         };
         let lens = match ov.scratch.len() {
             0 => String::new(),
@@ -912,6 +963,7 @@ impl Screen {
             typed: String::new(),
             scroll: 0,
             room: 0,
+            seen: 0,
             plans: vec![plan(action, d, scope, ends)],
         })
     }
@@ -1036,12 +1088,13 @@ impl Screen {
             kept,
             consequence: match action {
                 Action::Detach => "Every program keeps running. Attach again any time.".into(),
-                _ => "Gone for good: killed sessions are not saved and never come back.".into(),
+                _ => "Gone for good: killed sessions are not saved and never come back. To confirm, type:".into(),
             },
             needs,
             typed: String::new(),
             scroll: 0,
             room: 0,
+            seen: 0,
             // The screen's own daemon goes last, so the others are done first.
             plans: {
                 let mut plans = plans;
@@ -1512,9 +1565,15 @@ pub(super) mod tests {
     /// Presses `key` and, if a dialog opens, draws it with room for its
     /// whole list.
     fn open(screen: &mut Screen, key: char) {
+        open_with_room(screen, key, None);
+    }
+
+    /// Presses `key` and draws the dialog it opens with `room` list rows.
+    fn open_with_room(screen: &mut Screen, key: char, room: Option<usize>) {
         screen.all_key(press(KeyCode::Char(key)), 10);
         if let Some(d) = screen.all.dialog.as_mut() {
-            d.room = d.items.len();
+            let room = room.unwrap_or(d.items.len());
+            d.fit(room);
         }
     }
 
@@ -1545,7 +1604,7 @@ pub(super) mod tests {
         );
         assert!(
             d.consequence
-                .ends_with("An agent runs in it, so type its name: name-s"),
+                .ends_with("An agent runs in it, so type its name:"),
             "{}",
             d.consequence
         );
@@ -1596,15 +1655,18 @@ pub(super) mod tests {
         let panes = (0..6).map(|i| pane(&format!("p{i}"), false, 0)).collect();
         let mut screen = all(vec![daemon("i", vec![session("s", panes, 0)])]);
         select(&mut screen, NodeId::Session("i".into(), "s".into()));
-        open(&mut screen, 'K');
-        screen.all.dialog.as_mut().expect("a dialog").room = 3;
+        open_with_room(&mut screen, 'K', Some(3));
         assert_eq!(screen.all_key(press(KeyCode::Char('y')), 10), Effect::None);
         assert!(screen.flash().is_some_and(|f| f.contains("more below")));
         assert!(screen.all.dialog.is_some());
         // End would skip the middle: only paging through counts as read.
         screen.all_key(press(KeyCode::End), 10);
         assert_eq!(screen.all_key(press(KeyCode::Char('y')), 10), Effect::None);
-        screen.all_key(press(KeyCode::PageDown), 10);
+        // Eight lines, two read a page: the marker holds each page's third row.
+        for _ in 0..2 {
+            screen.all_key(press(KeyCode::PageDown), 10);
+        }
+        assert_eq!(screen.all_key(press(KeyCode::Char('y')), 10), Effect::None);
         screen.all_key(press(KeyCode::PageDown), 10);
         assert!(matches!(
             screen.all_key(press(KeyCode::Char('y')), 10),
@@ -1729,12 +1791,11 @@ pub(super) mod tests {
         for s in &ids {
             screen.all.marks.insert(("i".into(), s.clone()));
         }
-        open(&mut screen, 'K');
-        let d = screen.all.dialog.as_mut().expect("a dialog");
+        open_with_room(&mut screen, 'K', Some(4));
+        let d = screen.all.dialog.as_ref().expect("a dialog");
         // A daemon line, then each session with what runs in it.
         assert_eq!(d.items.len(), 1 + ids.len(), "{:?}", d.items);
         assert_eq!(d.items[1].text, "session name-s0  ·  bash -l");
-        d.room = 4;
         type_in(&mut screen, "kill 12");
         let d = screen.all.dialog.as_ref().expect("still open");
         assert_eq!(d.typed, "", "typed before the list was read");
@@ -1920,7 +1981,7 @@ pub(super) mod tests {
         let mut screen = all(vec![daemon("i", sessions(&["a", "b", "c"]))]);
         select(&mut screen, NodeId::Session("i".into(), "b".into()));
         let after = daemon("i", sessions(&["a", "c"]));
-        screen.overview("i", Ok(after.overview.expect("an overview")));
+        screen.overview("i", Ok(after.overview.expect("an overview")), 1);
         assert_eq!(
             screen.all.selected,
             Some(NodeId::Session("i".into(), "c".into()))
@@ -2165,27 +2226,57 @@ pub(super) mod tests {
         assert_eq!(marks, [("i".to_owned(), "a".to_owned())]);
     }
 
-    /// q while a confirmed kill is under way says so instead of closing on
-    /// it; once it has ended, q closes.
+    /// A read begun before a kill and answered after the read begun since
+    /// does not bring the killed session back.
     #[test]
-    fn q_waits_for_a_confirmed_action_to_end() {
+    fn an_overview_read_before_a_kill_does_not_undo_it() {
+        let before = daemon(
+            "i",
+            vec![
+                session("s", vec![pane("p", false, 0)], 0),
+                session("t", vec![pane("q", false, 0)], 0),
+            ],
+        );
+        let after = daemon("i", vec![session("t", vec![pane("q", false, 0)], 0)]);
+        let mut screen = all(vec![before.clone()]);
+        screen.overview("i", Ok(after.overview.expect("an overview")), 2);
+        screen.overview("i", Ok(before.overview.expect("an overview")), 1);
+        screen.overview("i", Err("no answer within 5s".into()), 1);
+        let killed = screen
+            .nodes()
+            .iter()
+            .any(|n| matches!(n, Node::Session(_, s) if s.id == "s"));
+        assert!(!killed, "the killed session is listed again");
+        assert!(screen.daemons[0].overview_fresh);
+    }
+
+    /// q while confirmed kills are under way says so instead of closing on
+    /// them; only once the last has ended does q close.
+    #[test]
+    fn q_waits_for_every_confirmed_action_to_end() {
         let mut screen = all(vec![daemon(
             "i",
-            vec![session("s", vec![pane("p", false, 0)], 0)],
+            vec![
+                session("s", vec![pane("p", false, 0)], 0),
+                session("t", vec![pane("r", false, 0)], 0),
+            ],
         )]);
-        select(&mut screen, NodeId::Session("i".into(), "s".into()));
-        open(&mut screen, 'K');
-        assert!(matches!(
-            screen.all_key(press(KeyCode::Char('y')), 10),
-            Effect::Act(_)
-        ));
+        for s in ["s", "t"] {
+            select(&mut screen, NodeId::Session("i".into(), s.into()));
+            open(&mut screen, 'K');
+            assert!(matches!(
+                screen.all_key(press(KeyCode::Char('y')), 10),
+                Effect::Act(_)
+            ));
+        }
+        screen.acted();
         assert_eq!(screen.all_key(press(KeyCode::Char('q')), 10), Effect::None);
         assert!(
             screen
                 .flash()
                 .is_some_and(|f| f.contains("Still carrying out"))
         );
-        screen.all.acting = false;
+        screen.acted();
         assert_eq!(screen.all_key(press(KeyCode::Char('q')), 10), Effect::Close);
     }
 
@@ -2207,7 +2298,7 @@ pub(super) mod tests {
             NodeId::Pane("i".into(), "s".into(), "s-w".into(), "p2".into()),
         );
         let after = two(&["p1"]);
-        screen.overview("i", Ok(after.overview.expect("an overview")));
+        screen.overview("i", Ok(after.overview.expect("an overview")), 1);
         assert_eq!(
             screen.all.selected,
             Some(NodeId::Pane(

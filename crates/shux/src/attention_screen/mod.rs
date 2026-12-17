@@ -126,7 +126,8 @@ impl Ui {
             }
             Showing::All => {
                 if let Some(d) = self.screen.all.dialog.as_mut() {
-                    d.room = everything_draw::dialog_room(d, w, h);
+                    let room = everything_draw::dialog_room(d, w, h);
+                    d.fit(room);
                 }
                 let (canvas, hits, scroll) = everything_draw::draw(&self.screen, &view, w, h);
                 self.screen.all.scroll = scroll;
@@ -297,10 +298,14 @@ impl Ui {
             Update::Preview { .. } => {}
             Update::Flash(msg) => self.flash(msg),
             Update::NotDismissed { key, why } => self.screen.not_dismissed(&key, why),
-            Update::Overview { instance, result } => self.screen.overview(&instance, result),
+            Update::Overview {
+                instance,
+                result,
+                read,
+            } => self.screen.overview(&instance, result, read),
             Update::Stopped(instance) => self.screen.stopped(&instance),
             Update::Acted(Ok(what) | Err(what)) => {
-                self.screen.all.acting = false;
+                self.screen.acted();
                 self.flash(what);
             }
         }

@@ -1203,28 +1203,54 @@ fn footer_keys<'a>(screen: &Screen, detach: &'a str, kill: &'a str) -> Vec<(&'a 
     keys
 }
 
-/// The dialog's size: width, consequence lines, list lines, height.
-fn dialog_size(d: &Dialog, w: u16, h: u16) -> (u16, Vec<String>, usize, u16) {
+/// `s` cut into lines `w` wide, every character kept.
+fn hard_wrap(s: &str, w: u16) -> Vec<String> {
+    let mut lines = Vec::new();
+    let (mut line, mut width) = (String::new(), 0u16);
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16;
+        if width + cw > w && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            width = 0;
+        }
+        line.push(c);
+        width += cw;
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// The dialog's size: width, consequence lines, the text to type, list
+/// lines, height.
+fn dialog_size(d: &Dialog, w: u16, h: u16) -> (u16, Vec<String>, Vec<String>, usize, u16) {
     let bw = w.saturating_sub(4).min(84);
     let consequence = wrap(&d.consequence, bw.saturating_sub(4), 6);
+    let need = d
+        .needs
+        .as_deref()
+        .map(|n| hard_wrap(n, bw.saturating_sub(6)))
+        .unwrap_or_default();
     let kept_lines = if d.kept.is_empty() {
         0
     } else {
         d.kept.len().min(5) + 2
     };
     // Frame 2, title and gap 2, the here warning 1, heading 1, gaps around the
-    // consequence 2, keys 1.
-    let fixed = 2 + usize::from(d.here) + 2 + kept_lines + 1 + consequence.len() + 2 + 1;
+    // consequence 2, the text to type, keys 1.
+    let fixed =
+        2 + usize::from(d.here) + 2 + kept_lines + 1 + consequence.len() + 2 + need.len() + 1;
     let max_h = usize::from(h.saturating_sub(2));
     // No room for a line of the list: nothing can be read, so nothing confirms.
     let list_room = max_h.saturating_sub(fixed).min(d.items.len().max(1));
     let bh = (fixed + list_room).min(max_h) as u16;
-    (bw, consequence, list_room, bh)
+    (bw, consequence, need, list_room, bh)
 }
 
-/// How many list lines `d` shows at once in a `w`×`h` screen.
+/// How many list rows `d` has at once in a `w`×`h` screen.
 pub fn dialog_room(d: &Dialog, w: u16, h: u16) -> usize {
-    dialog_size(d, w, h).2
+    dialog_size(d, w, h).3
 }
 
 fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
@@ -1233,7 +1259,7 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
         Action::Stop => t.status_attention,
         Action::Kill => t.status_error,
     };
-    let (bw, consequence, list_room, bh) = dialog_size(d, w, h);
+    let (bw, consequence, need, list_room, bh) = dialog_size(d, w, h);
     let inner = bw - 4;
     let (x0, y0) = ((w - bw) / 2, (h.saturating_sub(bh)) / 2);
     let bg = Some(Paint::Rgb(t.status_bg));
@@ -1298,32 +1324,33 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
     cv.put(lx, y, what, Style::fg(t.status_muted).bold(), rx);
     y += 1;
     let scroll = d.scroll.min(d.items.len().saturating_sub(list_room));
-    let below = d.items.len().saturating_sub(scroll + list_room);
-    let more = format!("↓ {below} more below (↓ PgDn)");
-    for (i, item) in d.items.iter().skip(scroll).take(list_room).enumerate() {
+    // While lines remain below, the last row is the marker's alone.
+    let shown = if scroll + list_room >= d.items.len() {
+        list_room
+    } else {
+        list_room.saturating_sub(1)
+    };
+    let below = d.items.len().saturating_sub(scroll + shown);
+    for item in d.items.iter().skip(scroll).take(shown) {
         let x = lx + item.depth * 2;
         let style = if item.warn {
             Style::fg(t.status_attention)
         } else {
             Style::fg(t.status_fg)
         };
-        // The last row shares its line with the "more below" marker.
-        let end = if below > 0 && i + 1 == list_room {
-            rx.saturating_sub(plain_width(&more) + 2)
-        } else {
-            rx
-        };
-        cv.put(x, y, &clip(&item.text, end.saturating_sub(x)), style, end);
+        cv.put(x, y, &clip(&item.text, rx.saturating_sub(x)), style, rx);
         y += 1;
     }
-    if below > 0 {
+    if below > 0 && list_room > 0 {
+        let more = clip(&format!("↓ {below} more below (↓ PgDn)"), inner);
         cv.put(
             rx - plain_width(&more),
-            y - 1,
+            y,
             &more,
             Style::fg(t.status_muted),
             rx,
         );
+        y += 1;
     }
     if !d.kept.is_empty() {
         y += 1;
@@ -1350,14 +1377,18 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
     let by = y0 + bh - 2;
     for line in consequence
         .iter()
-        .take(usize::from(by.saturating_sub(y + 1)))
+        .take(usize::from(by.saturating_sub(y + 1)).saturating_sub(need.len()))
     {
         cv.put(lx, y, line, Style::fg(t.status_fg), rx);
         y += 1;
     }
+    for line in &need {
+        cv.put(lx + 2, y, line, Style::fg(colour).bold(), rx);
+        y += 1;
+    }
     let key = Style::fg(t.status_accent).bold();
     let label = Style::fg(t.status_muted);
-    if list_room == 0 {
+    if shown == 0 && !d.seen_all() {
         let x = cv.put(
             lx,
             by,
@@ -1383,9 +1414,8 @@ fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
         return;
     }
     match &d.needs {
-        Some(name) => {
-            let ask = format!("Type {} to confirm: ", words::clean(name));
-            let x = cv.put(lx, by, &clip(&ask, inner / 2 + 8), Style::fg(colour), rx);
+        Some(_) => {
+            let x = cv.put(lx, by, "Type it here: ", Style::fg(colour), rx);
             let x = cv.put(
                 x,
                 by,
@@ -1534,7 +1564,8 @@ mod tests {
                 10,
             );
             if let Some(d) = screen.all.dialog.as_mut() {
-                d.room = dialog_room(d, 120, 34);
+                let room = dialog_room(d, 120, 34);
+                d.fit(room);
             }
             let lines = lines(&screen, 120, 34);
             let row = |needle: &str| {
@@ -1544,12 +1575,14 @@ mod tests {
                     .unwrap_or_else(|| panic!("{needle:?} in:\n{}", lines.join("\n")))
             };
             let keys = if here {
-                row("to confirm")
+                row("Type it here")
             } else {
                 row("y kill")
             };
+            // With a name to type, the name itself is the last line above.
             let last = if here {
-                row("type its name")
+                assert_eq!(row("type its name:") + 1, row("name-s"));
+                row("name-s")
             } else {
                 row("never comes back")
             };
@@ -1627,7 +1660,8 @@ mod tests {
         let key = |c| crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char(c));
         screen.all_key(key('K'), 10);
         let d = screen.all.dialog.as_mut().expect("a dialog");
-        d.room = dialog_room(d, 80, 10);
+        let room = dialog_room(d, 80, 10);
+        d.fit(room);
         assert_eq!(d.room, 0);
         let text = lines(&screen, 80, 10).join("\n");
         assert!(text.contains("taller"), "{text}");
@@ -1642,6 +1676,85 @@ mod tests {
             crate::attention_screen::screen::Effect::None
         );
         assert!(screen.all.dialog.is_some());
+    }
+
+    /// A name that must be typed is drawn whole, however long: it cannot be
+    /// typed from a clipped copy.
+    #[test]
+    fn a_long_name_to_type_is_drawn_whole() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let name: String = (0..100)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let mut s = session("s", vec![pane("p", true, 0)], 0);
+        s.name = name.clone();
+        let mut screen = all(vec![daemon("i", vec![s])]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        screen.all_key(KeyEvent::from(KeyCode::Char('K')), 10);
+        let d = screen.all.dialog.as_mut().expect("a dialog");
+        assert_eq!(d.needs.as_deref(), Some(name.as_str()));
+        let room = dialog_room(d, 80, 30);
+        d.fit(room);
+        let joined: String = lines(&screen, 80, 30)
+            .iter()
+            .map(|l| l.replace(['│', ' '], ""))
+            .collect();
+        assert!(joined.contains(&name), "{joined}");
+    }
+
+    /// A kill confirms only once every line of its list was drawn in full:
+    /// pages turned while no line fit, and the row the "more below" marker
+    /// shares, are not read.
+    #[test]
+    fn every_line_is_drawn_in_full_before_a_kill_confirms() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let jobs: Vec<String> = (0..7).map(|i| format!("job-{i}")).collect();
+        let panes = jobs
+            .iter()
+            .enumerate()
+            .map(|(i, j)| Pane {
+                program: j.clone(),
+                ..pane(&format!("p{i}"), false, 0)
+            })
+            .collect();
+        let mut screen = all(vec![daemon("i", vec![session("s", panes, 0)])]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        screen.all_key(KeyEvent::from(KeyCode::Char('K')), 10);
+        let fit = |screen: &mut Screen, h: u16| {
+            let d = screen.all.dialog.as_mut().expect("a dialog");
+            let room = dialog_room(d, 40, h);
+            d.fit(room);
+            room
+        };
+        assert_eq!(fit(&mut screen, 10), 0);
+        for _ in 0..jobs.len() {
+            screen.all_key(KeyEvent::from(KeyCode::PageDown), 10);
+            fit(&mut screen, 10);
+        }
+        let h = (11..60)
+            .find(|&h| dialog_room(screen.all.dialog.as_ref().expect("a dialog"), 40, h) == 3)
+            .expect("a height with three list rows");
+        let mut drawn = std::collections::HashSet::new();
+        let mut confirmed = false;
+        for _ in 0..2 * jobs.len() {
+            fit(&mut screen, h);
+            for line in lines(&screen, 40, h) {
+                drawn.extend(jobs.iter().filter(|j| line.contains(j.as_str())).cloned());
+            }
+            if screen.all_key(KeyEvent::from(KeyCode::Char('y')), 10)
+                != crate::attention_screen::screen::Effect::None
+            {
+                confirmed = true;
+                break;
+            }
+            screen.all_key(KeyEvent::from(KeyCode::PageDown), 10);
+        }
+        assert!(confirmed, "paging through never confirmed");
+        let unread: Vec<_> = jobs.iter().filter(|j| !drawn.contains(*j)).collect();
+        assert!(
+            unread.is_empty(),
+            "confirmed with {unread:?} never drawn in full"
+        );
     }
 
     /// The footer offers D and K for marks only when pressing them would

@@ -281,10 +281,27 @@ async fn stop(s: &mut UnixStream, plan: &Plan, ov: &Overview, label: &str) -> Re
             ));
         }
     }
-    // The daemon closes every connection as it exits.
-    let mut rest = Vec::new();
-    match tokio::time::timeout(STOP_WITHIN, s.read_to_end(&mut rest)).await {
-        Ok(_) => Ok(true),
+    // It hangs up before its teardown ends: stopped is its process gone.
+    let gone = async {
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest).await;
+        while ov.pid != 0 && {
+            let (pid, socket) = (ov.pid, plan.socket.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::daemon_boot::is_live_shux_daemon(pid, &socket)
+            })
+            .await
+            .unwrap_or(false)
+        } {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "another process's exit has no event to wait on; poll its identity"
+            )]
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    match tokio::time::timeout(STOP_WITHIN, gone).await {
+        Ok(()) => Ok(true),
         Err(_) => Err(format!(
             "{label} did not stop within {}s; it may still be stopping, look again",
             STOP_WITHIN.as_secs()
@@ -475,6 +492,72 @@ mod tests {
     fn overview_then_gone(_: usize, method: &str) -> Option<(Value, bool)> {
         (method == "daemon.overview")
             .then(|| (serde_json::to_value(overview_a()).expect("overview"), true))
+    }
+
+    /// A daemon hangs up before its teardown ends: the stop is done only
+    /// once the daemon's process is gone.
+    #[tokio::test]
+    async fn a_stop_ends_with_the_daemon_process_not_its_hang_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        // A process that is the daemon for `socket` by its argv, and lives
+        // until its stdin closes.
+        std::fs::write(dir.path().join("__daemon"), "read -r _\n").expect("script");
+        let mut daemon = tokio::process::Command::new("sh")
+            .arg("__daemon")
+            .arg("--socket")
+            .arg(&socket)
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("a daemon");
+        let pid = daemon.id().expect("a pid");
+        assert!(crate::daemon_boot::is_live_shux_daemon(pid, &socket));
+
+        let plan = plan(Action::Stop, Scope::Daemon, socket.clone());
+        let ov = Overview {
+            pid,
+            ..overview_a()
+        };
+        let mut s = feed::connect(&socket)
+            .await
+            .map_err(feed::Lost::why)
+            .expect("connect");
+        let (log, mut order) = mpsc::unbounded_channel();
+        let said = log.clone();
+        let stopping = tokio::spawn(async move {
+            let r = stop(&mut s, &plan, &ov, "d").await;
+            let _ = said.send("stop ended");
+            r
+        });
+        let (mut conn, _) = listener.accept().await.expect("the stop's connection");
+        let mut len = [0u8; 4];
+        conn.read_exact(&mut len).await.expect("a request");
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        conn.read_exact(&mut body).await.expect("its body");
+        let req: Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(req["method"], "daemon.stop");
+        let reply = serde_json::to_vec(
+            &json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "stopping": true } }),
+        )
+        .expect("reply");
+        conn.write_all(&(reply.len() as u32).to_be_bytes())
+            .await
+            .expect("write");
+        conn.write_all(&reply).await.expect("write");
+        drop(conn);
+        // The stop sees the hang-up (yield_now lets the I/O driver run);
+        // only then does the process end.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        log.send("daemon ends").expect("log");
+        drop(daemon.stdin.take());
+        daemon.wait().await.expect("the daemon exits");
+        assert_eq!(stopping.await.expect("joined"), Ok(true));
+        let seen: Vec<_> = std::iter::from_fn(|| order.try_recv().ok()).collect();
+        assert_eq!(seen, ["daemon ends", "stop ended"]);
     }
 
     /// A daemon gone by the time the stop is sent was not stopped by it,

@@ -53,6 +53,8 @@ pub enum Update {
     Overview {
         instance: String,
         result: Result<Box<crate::overview::Overview>, String>,
+        /// From [`begin_read`], taken as the read began.
+        read: u64,
     },
     /// A daemon this screen stopped is gone.
     Stopped(String),
@@ -233,13 +235,17 @@ impl Feed {
                     if done.is_ok() {
                         let _ = tx.send(Update::Stopped(p.instance.clone()));
                     }
-                } else if let Ok(ov) =
-                    super::act::read_overview(&p.socket, &p.instance, &p.label).await
-                {
-                    let _ = tx.send(Update::Overview {
-                        instance: p.instance.clone(),
-                        result: Ok(Box::new(ov)),
-                    });
+                } else {
+                    let read = begin_read();
+                    if let Ok(ov) =
+                        super::act::read_overview(&p.socket, &p.instance, &p.label).await
+                    {
+                        let _ = tx.send(Update::Overview {
+                            instance: p.instance.clone(),
+                            result: Ok(Box::new(ov)),
+                            read,
+                        });
+                    }
                 }
             }
             let _ = tx.send(Update::Acted(done));
@@ -409,6 +415,12 @@ async fn follow_one(instance: &str, socket: &Path, tx: &mpsc::UnboundedSender<Up
     }
 }
 
+/// Numbers overview reads in the order they begin.
+pub fn begin_read() -> u64 {
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub const OVERVIEW_EVERY: Duration = Duration::from_secs(1);
 /// After a read with no CPU yet: long enough to measure, short to wait.
 pub const CPU_SOON: Duration = Duration::from_millis(250);
@@ -431,6 +443,7 @@ async fn overviews(
                 changed = showing.changed() => if changed.is_err() { return },
             }
         }
+        let read = begin_read();
         let result = tokio::select! {
             () = cancel.cancelled() => return,
             r = overview_once(&socket, &mut stream, &instance) => r,
@@ -442,6 +455,7 @@ async fn overviews(
             .send(Update::Overview {
                 instance: instance.clone(),
                 result,
+                read,
             })
             .is_err()
         {

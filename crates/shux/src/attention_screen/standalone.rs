@@ -248,7 +248,7 @@ async fn read_overviews(
 pub async fn read_everything(found: Vec<Daemon>) -> Screen {
     let (mut screen, overviews) = tokio::join!(read_all(found.clone()), read_overviews(&found));
     for (instance, result) in overviews {
-        screen.overview(&instance, result);
+        screen.overview(&instance, result, 0);
     }
     screen
 }
