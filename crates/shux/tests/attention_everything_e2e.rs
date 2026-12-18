@@ -22,9 +22,23 @@ fn overview(env: &Env) -> Overview {
     serde_json::from_value(v["result"].clone()).unwrap_or_else(|e| panic!("{e}: {v}"))
 }
 
+/// The overview once every pane's script has exec'd its last program: a plan
+/// read earlier lists a program about to change, and is rightly refused.
+fn steady(env: &Env) -> Overview {
+    shux_testkit::wait_for("every pane at its last program", || {
+        let ov = overview(env);
+        let settled = ov
+            .sessions
+            .iter()
+            .flat_map(|s| s.panes())
+            .all(|p| p.program.starts_with("sleep"));
+        settled.then_some(ov)
+    })
+}
+
 /// A kill of session `name` as the dialog would confirm it now.
 fn kill_plan(env: &Env, name: &str) -> Plan {
-    let ov = overview(env);
+    let ov = steady(env);
     let s = ov
         .sessions
         .iter()
@@ -175,7 +189,7 @@ fn the_screen_hears_what_a_kill_left_before_its_result() {
 
 /// A stop of the daemon as the dialog would confirm it now.
 fn stop_plan(env: &Env, sessions: impl Fn(&Overview) -> Vec<shux::overview::Session>) -> Plan {
-    let ov = overview(env);
+    let ov = steady(env);
     Plan {
         action: Action::Stop,
         instance: ov.instance.clone(),
