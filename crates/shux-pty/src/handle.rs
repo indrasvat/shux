@@ -380,8 +380,38 @@ fn has_output(fd: BorrowedFd<'_>) -> std::io::Result<bool> {
         .is_some_and(|r| r.contains(PollFlags::POLLIN)))
 }
 
-/// SIGKILL sweeps of a pinned group after the first, at most.
-const GROUP_SWEEPS: usize = 10;
+/// How long a pinned group is swept with SIGKILL while members remain.
+const GROUP_SWEEP_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Some process other than the leader `pgid` is alive in its group. Linux
+/// keeps zombies in a group, so a signal reaching it proves nothing there.
+#[cfg(target_os = "linux")]
+fn group_has_live_member(pgid: u32) -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    dir.flatten().any(|e| {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            return false;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        let pgrp = fields.nth(1).and_then(|p| p.parse::<u32>().ok());
+        pid != pgid && pgrp == Some(pgid) && state != Some("Z")
+    })
+}
+
+/// Elsewhere a group whose only member is a zombie refuses the signal.
+#[cfg(not(target_os = "linux"))]
+fn group_has_live_member(_pgid: u32) -> bool {
+    true
+}
 
 /// How [`PtyHandle::end_group`] left the leader.
 #[derive(Debug)]
@@ -982,15 +1012,25 @@ impl PtyHandle {
             sent.push(nix::libc::SIGKILL);
         }
         let _ = self.kill();
-        // A member mid-fork can hand its child past one SIGKILL; the group is
-        // pinned, so sweep again until it is empty or the sweeps run out.
-        for _ in 0..GROUP_SWEEPS {
+        // A member mid-fork can hand its child past one SIGKILL, and a killed
+        // member stays in the group until it is scheduled to die: the group is
+        // pinned, so sweep until no live member is left.
+        let sweep_until = tokio::time::Instant::now() + GROUP_SWEEP_FOR;
+        loop {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             if self.leader() == Leader::Gone
                 || self
                     .signal_process_group(nix::sys::signal::Signal::SIGKILL)
                     .is_err()
+                || !group_has_live_member(self.pid)
             {
+                break;
+            }
+            if tokio::time::Instant::now() >= sweep_until {
+                warn!(
+                    pid = self.pid,
+                    "PTY process group still has members after its SIGKILL sweeps"
+                );
                 break;
             }
         }
