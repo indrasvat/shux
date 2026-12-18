@@ -1,3 +1,10 @@
+## [0.74.2](https://github.com/indrasvat/shux/compare/v0.74.1...v0.74.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **snapshot:** release idle renderers and defer output allocation ([#377](https://github.com/indrasvat/shux/issues/377)) ([e0cca8e](https://github.com/indrasvat/shux/commit/e0cca8eeaf0f9dc4a49f8f3281c252e0a92a824a))
+
 ## [0.74.1](https://github.com/indrasvat/shux/compare/v0.74.0...v0.74.1) (2026-12-18)
 
 
