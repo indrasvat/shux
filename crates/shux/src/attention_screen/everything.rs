@@ -2006,6 +2006,79 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn i_marks_neither_a_shared_session_nor_the_one_you_are_in() {
+        let mut d = daemon(
+            "i",
+            vec![
+                session("old", vec![pane("a", false, 9_000_000)], 0),
+                session("shared", vec![pane("b", false, 9_000_000)], 0),
+                session("mine", vec![pane("c", false, 9_000_000)], 0),
+            ],
+        );
+        if let Some(ov) = d.overview.as_mut() {
+            ov.shares.links.push(crate::overview::Link {
+                session_id: "shared".into(),
+                expires_in_ms: 60_000,
+                viewers: 0,
+            });
+        }
+        let mut screen = all(vec![d]);
+        screen.all.here.session = Some("mine".into());
+        screen.all_key(press(KeyCode::Char('i')), 10);
+        screen.all_key(press(KeyCode::Enter), 10);
+        let marked: Vec<&str> = screen.all.marks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(marked, ["old"]);
+    }
+
+    #[test]
+    fn killing_a_session_someone_is_attached_to_needs_its_name_typed() {
+        let mut screen = all(vec![daemon(
+            "i",
+            vec![session("s", vec![pane("p", false, 0)], 1)],
+        )]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        open(&mut screen, 'K');
+        let d = screen.all.dialog.as_ref().expect("a dialog");
+        assert_eq!(d.needs.as_deref(), Some("name-s"));
+        assert!(
+            d.consequence.contains("Someone is attached"),
+            "{}",
+            d.consequence
+        );
+        assert_eq!(screen.all_key(press(KeyCode::Char('y')), 10), Effect::None);
+        assert!(screen.all.dialog.is_some(), "y alone confirmed");
+    }
+
+    /// A refused daemon keeps its last overview, of an older build here, and
+    /// still nothing is done on it.
+    #[test]
+    fn nothing_is_done_on_a_refused_daemon() {
+        let mut d = other_build(
+            daemon("i", vec![session("s", vec![pane("p", false, 0)], 0)]),
+            "0.73.2",
+            &["session.kill", "client.list"],
+        );
+        d.reach = Reach::Refused("its socket is not a socket of ours".into());
+        let mut screen = all(vec![d]);
+        for (node, k) in [
+            (NodeId::Session("i".into(), "s".into()), 'K'),
+            (NodeId::Daemon("i".into()), 'S'),
+            (NodeId::Daemon("i".into()), 'K'),
+        ] {
+            select(&mut screen, node);
+            screen.all_key(press(KeyCode::Char(k)), 10);
+            assert!(screen.all.dialog.is_none(), "{k} opened a dialog");
+            assert!(
+                screen
+                    .flash()
+                    .is_some_and(|f| f.contains("cannot be trusted")),
+                "{k}: {:?}",
+                screen.flash()
+            );
+        }
+    }
+
+    #[test]
     fn i_marks_no_session_whose_panes_it_cannot_vouch_for() {
         let mut gone = pane("a", false, 9_000_000);
         gone.exited = Some(crate::overview::Exited {
