@@ -74,6 +74,8 @@ struct Shared {
     history: Option<Arc<crate::pane_history::Files>>,
     /// Restored panes' saved scrollback, read at boot, taken by their restore.
     restored_histories: Mutex<HashMap<PaneId, Result<Vec<u8>, String>>>,
+    #[cfg(test)]
+    capture_thread: Mutex<Option<oneshot::Sender<std::thread::ThreadId>>>,
 }
 
 /// A handle on a daemon's workspace persistence. Cheap to clone; a disabled
@@ -155,6 +157,8 @@ impl Persist {
             extras_changed: tokio::sync::Notify::new(),
             history: None,
             restored_histories: Mutex::default(),
+            #[cfg(test)]
+            capture_thread: Mutex::default(),
         }))
     }
 
@@ -361,14 +365,22 @@ impl Writer {
     /// failed spawn is never on disk to come back. Shells stay recorded even
     /// in the final save: a daemon killed before it ends them leaves them to
     /// be reaped.
-    fn bytes_for(&self, snapshot: &SessionGraphSnapshot) -> Vec<u8> {
-        let shared = &self.shared;
+    fn bytes_for(
+        snapshot: &SessionGraphSnapshot,
+        socket: &str,
+        shared: &Shared,
+        state: &arc_swap::ArcSwap<SessionGraphSnapshot>,
+    ) -> Vec<u8> {
+        #[cfg(test)]
+        if let Some(probe) = lock(&shared.capture_thread).take() {
+            let _ = probe.send(std::thread::current().id());
+        }
         let extras = |p: PaneId| lock(&shared.extras).get(&p).cloned().unwrap_or_default();
         let provisional: Vec<PaneId> = {
             let mut admitted = lock(&shared.admitted);
             // Read under the lock: a pane is in the graph before it is
             // admitted, so none admitted by now is missing from `live`.
-            let live = self.state.load();
+            let live = state.load();
             admitted.retain(|p| live.panes.contains_key(p) || snapshot.panes.contains_key(p));
             snapshot
                 .panes
@@ -378,20 +390,20 @@ impl Writer {
                 .collect()
         };
         let ws = if provisional.is_empty() {
-            persist::capture(snapshot, &self.socket, &extras)
+            persist::capture(snapshot, socket, &extras)
         } else {
             let (g, _) = SessionGraph::from_snapshot(snapshot.clone(), None);
             for p in provisional {
                 let _ = g.destroy_pane_and_empty_parents(p);
             }
-            persist::capture(&g.current(), &self.socket, &extras)
+            persist::capture(&g.current(), socket, &extras)
         };
         persist::encode(&ws)
     }
 
     /// Save `snapshot`; `Err` leaves the previous file in place. A finished
     /// restore is recorded whether or not the save works.
-    async fn save(&mut self, snapshot: &SessionGraphSnapshot) -> std::io::Result<()> {
+    async fn save(&mut self, snapshot: &Arc<SessionGraphSnapshot>) -> std::io::Result<()> {
         let saved = self.write(snapshot).await;
         if self.clear_marker && blocking(&self.store, Store::clear_restoring).await.is_ok() {
             self.clear_marker = false;
@@ -399,7 +411,7 @@ impl Writer {
         saved
     }
 
-    async fn write(&mut self, snapshot: &SessionGraphSnapshot) -> std::io::Result<()> {
+    async fn write(&mut self, snapshot: &Arc<SessionGraphSnapshot>) -> std::io::Result<()> {
         if snapshot.version < self.floor {
             // A close is durable that this graph has not committed yet.
             return Ok(());
@@ -412,7 +424,17 @@ impl Writer {
             .await?;
             self.poisoned = false;
         }
-        let bytes = self.bytes_for(snapshot);
+        // Pruning a deep layout clones and rewrites the graph for each unstarted
+        // pane. Keep that work off the executor alongside the disk write.
+        let captured = Arc::clone(snapshot);
+        let socket = self.socket.clone();
+        let shared = Arc::clone(&self.shared);
+        let state = Arc::clone(&self.state);
+        let bytes = tokio::task::spawn_blocking(move || {
+            Self::bytes_for(&captured, &socket, &shared, &state)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
         if bytes.len() > self.max_bytes {
             return Err(std::io::Error::other(format!(
                 "the workspace is {} bytes, over the {} a restore reads",
@@ -892,6 +914,8 @@ impl Boot {
             extras_changed: tokio::sync::Notify::new(),
             history: Some(Arc::new(crate::pane_history::Files::new(&store))),
             restored_histories: Mutex::new(self.histories),
+            #[cfg(test)]
+            capture_thread: Mutex::default(),
         });
         let writer = Writer {
             store,
@@ -1418,6 +1442,20 @@ mod tests {
 
     fn session(r: &Rig, name: &str) -> SessionId {
         r.graph.snapshot().find_session_by_name(name).unwrap().id
+    }
+
+    #[tokio::test]
+    async fn workspace_capture_does_not_occupy_the_rpc_executor() {
+        let r = rig(&["workspace"], NEVER, ANY_SIZE).await;
+        let (probe, captured_on) = oneshot::channel();
+        *lock(&r.persist.0.capture_thread) = Some(probe);
+        r.persist.flush().await.unwrap();
+        assert_ne!(
+            captured_on.await.expect("workspace capture ran"),
+            std::thread::current().id(),
+            "workspace capture occupied the only async worker that could answer RPCs",
+        );
+        assert!(saved(&r).contains("workspace"));
     }
 
     /// A close the graph refuses (a stale version) is never saved: the

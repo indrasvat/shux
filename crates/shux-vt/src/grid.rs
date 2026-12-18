@@ -4,6 +4,12 @@ use std::sync::Arc;
 
 use crate::cell::{Cell, Color};
 
+#[cfg(test)]
+thread_local! {
+    static REGION_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REGION_CLEARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A half-open dirty cell range on one visible row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyRegion {
@@ -1268,6 +1274,8 @@ impl Grid {
     /// `Cell::reset(Color::Default)` is exactly `Cell::default()`, and
     /// `Row::reset` clears `wrapped`.
     fn blank_row_at(&mut self, idx: usize) {
+        #[cfg(test)]
+        REGION_CLEARS.set(REGION_CLEARS.get() + 1);
         let cols = self.cols;
         let row = &mut self.raw[idx];
         if row.len() == cols {
@@ -1285,6 +1293,8 @@ impl Grid {
         let (mut i, mut j) = (start, end - 1);
         while i < j {
             self.raw.swap(i, j);
+            #[cfg(test)]
+            REGION_SWAPS.set(REGION_SWAPS.get() + 1);
             i += 1;
             j -= 1;
         }
@@ -2070,6 +2080,31 @@ mod tests {
 
     use super::*;
     use crate::cell::{CellFlags, CellStyle, ExtendedAttrs, UnderlineStyle};
+
+    #[test]
+    fn region_scroll_cost_is_linear_in_pane_height() {
+        for rows in [128, 1024] {
+            let height = rows - 2;
+            let mut terminal = crate::VirtualTerminal::new(rows, 1);
+            terminal.process(&b"x\r\n".repeat(2 * rows));
+            terminal.process(format!("\x1b[2;{}r", rows - 1).as_bytes());
+            for direction in ['S', 'T'] {
+                REGION_SWAPS.set(0);
+                REGION_CLEARS.set(0);
+                terminal.process(format!("\x1b[{}{direction}", height - 1).as_bytes());
+                assert_eq!(
+                    REGION_SWAPS.get(),
+                    height - 1,
+                    "{direction}: swaps in one rotation"
+                );
+                assert_eq!(
+                    REGION_CLEARS.get(),
+                    height - 1,
+                    "{direction}: clears per displaced row"
+                );
+            }
+        }
+    }
 
     fn write_text(mut row: impl std::ops::DerefMut<Target = Row>, text: &str) {
         for (idx, ch) in text.chars().enumerate() {

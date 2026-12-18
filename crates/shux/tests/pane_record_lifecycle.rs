@@ -513,13 +513,6 @@ fn seeded_schedules_end_command_and_recording_together() {
                 rec.stderr()
             ),
         }
-        let file = String::from_utf8_lossy(&std::fs::read(&to).expect("recording")).into_owned();
-        for i in 0..lines {
-            assert!(
-                file.contains(&format!("L{round}x{i}")),
-                "round {round} {ending:?}: line {i} is missing from the file"
-            );
-        }
         if !matches!(ending, Ending::DaemonStop | Ending::PaneExit) {
             let again = rig.path("again.raw");
             let accepted = shux_testkit::poll_until(BUDGET, || {
@@ -542,6 +535,17 @@ fn seeded_schedules_end_command_and_recording_together() {
             assert!(
                 accepted,
                 "round {round} {ending:?}: the pane could not be recorded again"
+            );
+        }
+
+        // Admission is released only after the old writer has finalized,
+        // including when SIGKILL prevents the CLI waiting for that event.
+        let bytes = std::fs::read(&to).expect("recording");
+        let file = String::from_utf8_lossy(&bytes);
+        for i in 0..lines {
+            assert!(
+                file.contains(&format!("L{round}x{i}")),
+                "round {round} {ending:?}: line {i} is missing from the file"
             );
         }
     }

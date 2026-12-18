@@ -149,9 +149,14 @@ check-target-hygiene: ## Fail fast on build dirs that grow without bound (stale 
 	@bash scripts/run-bounded-selftest.sh
 	@bash scripts/check-target-hygiene.sh
 
+CI_CHECK_TARGETS := fmt-check clippy check-test-sleeps check-test-timing check-test-ignores check-action-pins shellcheck check-prune check-attention-gate check-installer
+
 .PHONY: check-ci-parity
-check-ci-parity: nextest-ready ## Run the cargo-output parsers under CI's environment (colour on)
-	@bash scripts/check-ci-parity.sh
+check-ci-parity: nextest-ready ## Compare local checks with CI's Check job and run cargo-output parsers with CI colours
+	@bash scripts/check-ci-parity.sh $(CI_CHECK_TARGETS)
+
+.PHONY: check-ci-job
+check-ci-job: check-ci-parity $(CI_CHECK_TARGETS) ## Run the same checks as CI's Check job
 
 .PHONY: check-darwin
 check-darwin: ## Clippy the workspace for macOS — catches cfg-gated code a Linux build never sees
@@ -196,7 +201,7 @@ check-test-opt-out: ## Assert no integration test declares test = false (so make
 	@bash scripts/check-test-opt-out.sh
 
 .PHONY: check-test-inventory
-check-test-inventory: nextest-ready ## Assert no test stopped being compiled since BASE_REF, unless a TEST-MOVE:/TEST-RETIRE: trailer names it
+check-test-inventory: nextest-ready check-test-shortcuts ## Check shortcuts and assert tests still compile since BASE_REF, unless named in a TEST-MOVE:/TEST-RETIRE: trailer
 	@bash scripts/check-test-inventory-selftest.sh
 	@bash scripts/check-test-inventory.sh
 
@@ -250,7 +255,7 @@ test-focus: nextest-ready ## Run one crate's tests matching a filter: PKG=<crate
 	@.shux/scripts/no_leak_guard.sh $(NEXTEST_RUN) -p $(PKG) $(FILTER)
 
 .PHONY: mutants
-mutants: nextest-ready ## Mutants of one file the suite lets survive: PKG=<crate> FILE=<path> (docs/testing.md#adding-a-test)
+mutants: nextest-ready ## Mutants of one file the suite lets survive: PKG=<crate> FILE=<path>
 	@test -n "$(PKG)" && test -n "$(FILE)" || { echo "mutants: PKG=<crate> FILE=<path> are required" >&2; exit 2; }
 	@command -v cargo-mutants >/dev/null || { echo "mutants: cargo-mutants is not installed (make install-tools)" >&2; exit 2; }
 	@.shux/scripts/no_leak_guard.sh cargo mutants --colors always --test-tool nextest -p $(PKG) -f $(FILE) --output .shux/out/mutants
@@ -864,10 +869,10 @@ fmt: ## Format all code
 	@echo "$(COLOR_GREEN)✓ Formatting complete$(COLOR_RESET)"
 
 .PHONY: check-after-hygiene
-check-after-hygiene: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory check-ci-parity test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate check-installer
+check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock
 
 .PHONY: check
-check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards (what pre-commit runs)
+check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards locally
 	@# A sub-make, not more prerequisites: under -j siblings start together, and
 	@# nothing may build before the hygiene guard has passed.
 	@$(MAKE) --no-print-directory check-after-hygiene
@@ -876,7 +881,7 @@ check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards (
 	@echo ""
 
 .PHONY: ci
-ci: lint shellcheck check-test-sleeps check-test-timing check-test-ignores $(MACOS_CLIPPY) test check-test-groups check-test-inventory check-ci-parity test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-action-pins check-vt-corpus-scratch check-fuzz-lock check-prune check-attention-gate check-installer ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
+ci: check-ci-job $(MACOS_CLIPPY) test check-test-groups check-test-inventory test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
 	@echo ""
 	@echo "$(COLOR_GREEN)$(COLOR_BOLD)✓ CI pipeline passed!$(COLOR_RESET)"
 	@echo ""
@@ -955,6 +960,10 @@ check-test-timing: ## No timing in disguise in test code: the ast-grep rules in 
 check-test-ignores: ## Every #[ignore] names an open issue ("see #N") or is a "generator:"; issue state read with gh
 	@bash scripts/check-test-ignores-selftest.sh
 	@bash scripts/check-test-ignores.sh
+
+.PHONY: check-test-shortcuts
+check-test-shortcuts: ## Reject test shortcuts added since the merge base (BASE_REF, SHORTCUT_HEAD)
+	@uv run --script scripts/check-test-shortcuts.py --base "$(or $(BASE_REF),origin/main)" $(if $(SHORTCUT_HEAD),--head "$(SHORTCUT_HEAD)") $(if $(SHORTCUT_PRE_PUSH),--pre-push) $(if $(SHORTCUT_HOOK),--hook,--self-test)
 
 .PHONY: flake-gate-selftest
 flake-gate-selftest: ## Prove the flake gate selects, tiers and counts what it says (stub cargo; no build)

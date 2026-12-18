@@ -11,7 +11,6 @@ shux: terminal multiplexer in Rust. Tiny core, plugin system, typed API, pixel-p
 | API + crate notes | `docs/agents/api-notes.md` |
 | Releases | `docs/agents/releases.md` |
 | Visual testing | `docs/agents/visual-testing.md` |
-| Tests that wait | `docs/testing.md` |
 | Agent skill (ships to users) | `skills/shux/`; see *The skill ships with the change* |
 
 ## Commands
@@ -23,7 +22,7 @@ need? Add one first. Hooks invoke `make`. `make help` for the full list.
 make build / release    # debug / optimized binary
 make test               # nextest across workspace
 make lint               # clippy -D warnings + fmt-check
-make check              # lint + test (pre-commit)
+make check              # lint, tests and local guards
 make deny               # license + advisory audit
 make check-vt-qa        # VT-touching diffs carry tracked QA evidence
 make vt-neutrality BASE=<sha> SCOPE=<scope>  # the scripted half of the VT gate: 0/0 or it fails
@@ -99,15 +98,6 @@ changes none of the things listed above may skip the skill, and it says
 hypothesis: review agent, QA gate, dogfood, council, or you. A/B against a worktree of
 the base commit before attributing a regression.
 
-**Every fix ships with a test seen failing first — failing for the RIGHT reason.** A
-test never observed red asserts only that the code does what it does. Run the
-UNCHANGED test against the unfixed tree and read the failure message — that is the
-only thing proving it catches THIS defect. Sabotaging the assertion proves only
-that the assertion is wired; it manufactures a red on any tree. Reach for that
-solely when there is no unfixed tree to run against, e.g. when the test itself was
-the defect. On #167 a capture test passed because the PTY echoed the marker before
-the shell had exited — stable, green, and testing nothing.
-
 **Process hygiene.** Zero leaked daemons or child processes. Use
 `.shux/scripts/no_leak_guard.sh` + isolated short `XDG_RUNTIME_DIR`.
 
@@ -124,10 +114,7 @@ nextest's process-per-test model does not already protect. If a test genuinely n
 machine-global resource, put it in a group in `.config/nextest.toml` — prefer a pattern
 over naming the binary, and exclude it from any looser group that would claim it first.
 
-Identify processes by **pidfile**; never `pgrep -f`/`pkill -f` on a substring (your own
-argv matches it → phantom leaks). Never `pkill -f shux`. A test that counts processes
-with `ps` MUST use a per-run unique needle — `ps` is a machine-wide view, and a shared
-needle silently reads other suites' processes.
+Identify daemons by **pidfile** before acting on them.
 
 **Rich TUIs must not regress.** `vim`/`nvim`, `lazygit`, `btop`/`htop`, `vicaya`,
 `vivecaka` must render correctly in panes. Required pass for any change to PTY spawn,
@@ -135,29 +122,12 @@ pane env (`TERM`, `COLORTERM`, `NO_COLOR`, locale), VT parsing, input/mouse enco
 resize, render composition, rasterization, attach output. `TERM` changes are never "just
 environment".
 
-**Colour probes mandatory.** Any daemon-backed test capturing pane output includes
-truecolor + indexed + basic colour, so monochrome/`NO_COLOR` regressions can't pass.
-
 **Real workloads over fixtures.** Real panes, real commands, real installed TUIs.
 Colour-probed `printf`/`cat` is the letter, not the spirit.
 
 ## Verification discipline
 
-- **No timing-based tests: wait for a condition, never for time.** Deadlines bound
-  failure, never success. Use `shux-testkit`; clippy bans raw sleeps, and
-  `make check-test-timing` bans the shapes that hide one (wall-clock bounds, absence
-  by timeout, timed waits, sleep-then-act fixtures). A flaky test is fixed by its
-  shape, never retried, never given a longer timeout, never `#[ignore]`d without an
-  open issue. New and edited tests run 20x under load in CI's flake gate, tests a
-  change reaches through a helper 5x. Patterns, the escape form and how to prove a
-  de-flake: `docs/testing.md`.
-- **A new test must earn its place.** Name the defect it catches that no existing
-  test does, then add it only if it runs production code (never a copy of a handler
-  or helper), was seen red for that defect (a fix: the unfixed tree; a feature: the
-  behaviour broken, or a surviving `cargo mutants` mutant killed), sits at the
-  cheapest layer that can see the defect, and repeats no existing assertion. A
-  deletion names each test in a `TEST-RETIRE:` trailer. What to add per kind of
-  change, and what review rejects: `docs/testing.md#adding-a-test`.
+- **Before writing tests or capturing QA evidence**, read `.claude/rules/testing.md`. This includes `cfg(test)` in `src/`.
 - **Prove a check can FAIL before trusting it to pass.** Run every gate/guard/comparator
   against a reintroduced defect AND empty input.
 - **Anything that parses cargo output pins `--color never` at the call site.** CI
@@ -177,13 +147,8 @@ Colour-probed `printf`/`cat` is the letter, not the spirit.
 - **`make shellcheck` is a gate, and suppressions carry a reason.** The guards are shell,
   so a defect there stops a guard guarding instead of failing a test. Some patterns here
   are deliberate and shellcheck cannot know it — `ps | grep` over `pgrep` (SC2009) is
-  *required* by the process-hygiene rule above. Suppress with
+  required by the daemon fixture rule in `.claude/rules/testing.md`. Suppress with
   `# shellcheck disable=SCxxxx  # why`, never bare.
-- **A not-yet-started app is quiet.** `wait-settled` alone races slow starters and
-  captures blanks. Require content, then settle. Two needles look like content and are
-  not: one that lands mid-output (a table header, before the rows you assert on) and one
-  the shell ECHOES back from the line you typed. Wait on a marker the command emits only
-  after it exits, spelled so the echo cannot contain it (#167, #174).
 - **Screenshot-diffing animated TUIs measures capture timing, not rendering.** For
   before/after proof, replay recorded PTY bytes through both versions and compare grids.
 - **Open the artifact.** A valid PNG of the right size can be blank. Assert on content,
@@ -208,7 +173,6 @@ Colour-probed `printf`/`cat` is the letter, not the spirit.
 - No `panic!` outside tests. `unwrap()` only with a comment proving it safe.
 - No `unsafe` unless necessary, documented, justified.
 - I/O via `tokio`; no blocking in async — `spawn_blocking` for CPU work.
-- Tests: `#[cfg(test)]` per file, integration in `tests/`, `proptest` where it fits.
 - **All CLI output via `crates/shux/src/style.rs`** — never raw `println!`. Use
   `accent`/`success`/`warning`/`error`/`muted`/`bold` + `print_*` helpers; add a `print_*`
   per new command.
@@ -423,7 +387,7 @@ way, and only `make check-test-groups` caught it.
 - Branches: `feat/`, `fix/`, `refactor/`, `docs/`, `chore/`. **Branch before the first
   edit — never commit to `main`.**
 - Conventional commits. One feature/fix per PR; reference the issue it closes.
-- Hooks: pre-commit fmt+clippy; pre-push full suite + `check-vt-qa`.
+- [Git hooks](docs/development.md#pre-commit--pre-push-hooks).
 
 **No shared ledger.** There is no progress table, no session log, and no learnings file
 to append to. They were a guaranteed merge conflict the moment two branches were open at

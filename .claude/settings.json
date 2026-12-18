@@ -19,6 +19,8 @@
     "",
     "PostToolUse also runs scripts/check-test-timing.sh on every edited Rust file: the ast-grep rules in lint/ast-grep/ ban timing in disguise in test code (wall-clock deadlines and bounds, timed waits, absence by timeout, fixtures that sleep then act). An escape is `// why: …` directly above `// ast-grep-ignore: <rule>`. `make check-test-timing` is the gate.",
     "",
+    "PostToolUse runs the merge-base shortcut guard on the edited file. See docs/testing.md.",
+    "",
     "SessionStart and Stop run `make disk-check`, never failing the session: docs/agents/disk.md."
   ],
   "hooks": {
@@ -78,6 +80,12 @@
             "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/check-test-timing.sh\" --hook",
             "timeout": 10,
             "statusMessage": "Checking test code for timing in disguise..."
+          },
+          {
+            "type": "command",
+            "command": "make --no-print-directory -C \"$CLAUDE_PROJECT_DIR\" check-test-shortcuts SHORTCUT_HOOK=1",
+            "timeout": 15,
+            "statusMessage": "Checking the edit for test shortcuts..."
           }
         ]
       }

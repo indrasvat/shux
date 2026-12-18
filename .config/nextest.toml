@@ -10,8 +10,7 @@
 # PTY pool, wall-clock headroom — is bounded explicitly by the groups below.
 
 [profile.default]
-# No retries anywhere: a flake is a timing-based test to fix (docs/testing.md),
-# never one to retry.
+# See .claude/rules/testing.md and make check-test-shortcuts.
 retries = 0
 # Repeat every failure at the END of the run, not only inline where it happened.
 # GitHub's log API returns the TAIL of a job log, so an inline failure at test
@@ -191,10 +190,7 @@ test-group = 'daemon-pty'
 # `threads-required = "num-test-threads"` reserves the whole run's budget, so
 # it is the only thing on the machine while it measures.
 [[profile.default.overrides]]
-filter = '''
-  binary_id(=shux-vt::scroll_region_bounds) & test(=region_scroll_cost_is_linear_in_pane_height)
-  + binary_id(=shux-vt::program_status) & test(=osc_dense_output_scans_in_linear_time)
-'''
+filter = 'binary_id(=shux-vt::program_status) & test(=osc_dense_output_scans_in_linear_time)'
 test-group = 'wall-clock'
 threads-required = "num-test-threads"
 

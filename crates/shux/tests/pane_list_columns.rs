@@ -120,7 +120,7 @@ impl Env {
             .as_str()
             .expect("pane id")
             .to_string();
-        self.run_line_and_wait(name, "1", &format!("printf '{COLOUR_PROBE}\\n'"));
+        self.run_line_and_wait(name, "1", &format!("set +m; printf '{COLOUR_PROBE}\\n'"));
         pane
     }
 

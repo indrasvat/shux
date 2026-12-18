@@ -120,6 +120,12 @@ start_fake() {
   exit 1
 }
 
+start_build() {
+  local f="$1"
+  start_fake "${f}/bin/cargo" "${f}/bin/cargo" "$2" "$3"
+  printf '%s\n' "${FAKE}" >>"${PRUNE_TEST_BUILD_PIDS:-${f}/build-pids}"
+}
+
 # zombie_cargo <fixture>: a perl parent that forks a `cargo` child and leaves it a
 # zombie until TERM, when it reaps it and exits; returned once the child is a zombie.
 zombie_cargo() {
@@ -133,6 +139,7 @@ zombie_cargo() {
     z="$(ps -axo pid=,ppid=,stat= | awk -v p="${parent}" '$2 == p && $3 ~ /^Z/ { print $1 }')"
     if [[ -n "${z}" ]]; then
       echo "${z}" >>"${work}/pids"
+      printf '%s\n' "${z}" >>"$1/build-pids"
       return 0
     fi
     sleep 0.1
@@ -148,7 +155,7 @@ commit_push() { git -C "$1" add -f -- "${@:3}"; git -C "$1" commit -qm "$2"; git
 fixture() {
   local f="$1" script="$2" repo dead wt nl
   repo="${f}/repo"
-  mkdir -p "${f}/bin"
+  mkdir -p "${f}/bin" "${f}/scratch"
   ln -s "$(command -v perl)" "${f}/bin/cargo"
   git init -q --bare "${f}/origin.git"
   git init -q "${repo}"
@@ -254,8 +261,8 @@ fixture() {
   backdate "${OLD}" "${repo}/.shux/out/test-inventory" "${repo}/.shux/out/tracked"
 
   # Running "cargo"s: in a worktree nested in wt-pushed, and in wt-sub's submodule.
-  start_fake "${f}/bin/cargo" "${f}/bin/cargo" "${f}/wt-pushed/.claude/worktrees/busy" "${f}/busy.pl"
-  start_fake "${f}/bin/cargo" "${f}/bin/cargo" "${f}/wt-sub/vendor/sub" "${f}/sub.pl"
+  start_build "${f}" "${f}/wt-pushed/.claude/worktrees/busy" "${f}/busy.pl"
+  start_build "${f}" "${f}/wt-sub/vendor/sub" "${f}/sub.pl"
   # A live shux daemon (a session) running repo's own build: args `<repo>/target/debug/shux __daemon`.
   mkdir -p "${f}/daemon"
   start_fake "$(command -v perl)" "${repo}/target/debug/shux" "${f}/daemon" __daemon
@@ -264,12 +271,12 @@ fixture() {
   # Builds on the machine that are none of the repo's, as another suite's are: a cargo
   # whose scratch cwd was deleted, and a zombie cargo (exited, never reaped).
   mkdir -p "${f}/foreign"
-  start_fake "${f}/bin/cargo" "${f}/bin/cargo" "${f}/foreign" "${f}/foreign.pl"
+  start_build "${f}" "${f}/foreign" "${f}/foreign.pl"
   find "${f}/foreign" -delete
   zombie_cargo "${f}"
   # The other half: a cargo whose deleted cwd was inside clean, pushed wt-gone still holds it.
   mkdir -p "${f}/wt-gone/scratch"
-  start_fake "${f}/bin/cargo" "${f}/bin/cargo" "${f}/wt-gone/scratch" "${f}/gone.pl"
+  start_build "${f}" "${f}/wt-gone/scratch" "${f}/gone.pl"
   find "${f}/wt-gone/scratch" -delete
 
   blob "${f}/neutral/bin/oldsha-tc/shux"
@@ -334,7 +341,18 @@ kept() { [[ -e "$1" || -L "$1" ]] || fail "$1 was removed"; }
 prune_env() {
   local f="$1"
   export PRUNE_TMP_ROOTS="${f}/tmp1:${f}/tmp2:${f}/tmp 3 [x]*:${f}/repo/rtroot" PRUNE_SCRATCH_DAYS="${DAYS}" \
-    PRUNE_CACHE_DAYS="${DAYS}" PRUNE_CACHE_MIB="${CACHE_MIB:-5120}" SHUX_NEUTRALITY_CACHE="${NEUTRAL:-${f}/neutral}"
+    PRUNE_CACHE_DAYS="${DAYS}" PRUNE_CACHE_MIB="${CACHE_MIB:-5120}" SHUX_NEUTRALITY_CACHE="${NEUTRAL:-${f}/neutral}" \
+    PRUNE_TEST_BUILD_PIDS="${f}/build-pids" TMPDIR="${f}/scratch"
+  # Only the build scan is scoped. PID status and CWD checks still use the OS,
+  # including for the deleted and unreadable CWD cases in this fixture.
+  ps() {
+    if [[ "$#" -eq 2 && "$1" == -axo && "$2" == pid=,comm= ]]; then
+      command ps -p "$(paste -sd , "${PRUNE_TEST_BUILD_PIDS}")" -o pid=,comm=
+    else
+      command ps "$@"
+    fi
+  }
+  export -f ps
 }
 
 prune() {
@@ -379,13 +397,15 @@ late_apply() (
   trap reap_mine EXIT
   prune_env "$1"
   late="$1"
+  cp "${PRUNE_TEST_BUILD_PIDS}" "${late}/late-build-pids"
+  PRUNE_TEST_BUILD_PIDS="${late}/late-build-pids"
   # shellcheck source=scripts/prune.sh
   . "${late}/repo/scripts/prune.sh"
   prune_setup
   prune_plan >/dev/null
   planned "${late}/wt-pushed/target" || { echo "late target not planned"; exit 3; }
   planned "${late}/wt-merged/target" || { echo "late lock target not planned"; exit 3; }
-  start_fake "${late}/bin/cargo" "${late}/bin/cargo" "${late}/wt-pushed" "${late}/late.pl"
+  start_build "${late}" "${late}/wt-pushed" "${late}/late.pl"
   cat "${late}/daemon.pid" >"${late}/tmp1/shuxlate/shux/shux.pid"
   git -C "${late}/repo" worktree lock "${late}/wt-merged"
   prune_apply
@@ -752,7 +772,7 @@ for i in "${!M_NAME[@]}"; do
     bad=1
   elif ! grep -qF -- "${M_WANT[${i}]}" "${work}/m${i}.log"; then
     printf '✗ prune self-test: mutant %s failed for the wrong reason (wanted "%s"):\n%s\n' "${M_NAME[${i}]}" \
-      "${M_WANT[${i}]}" "$(head -3 "${work}/m${i}.log")" >&2
+      "${M_WANT[${i}]}" "$(cat "${work}/m${i}.log")" >&2
     bad=1
   fi
 done

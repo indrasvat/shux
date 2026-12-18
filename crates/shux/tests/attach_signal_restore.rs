@@ -1,5 +1,5 @@
 //! A signal that ends `shux session attach` must hand the user back the
-//! terminal it found: cooked mode, echo, the normal screen.
+//! terminal modes it found. A normal detach also delivers the screen restore.
 //!
 //! Drives the real binary on a PTY that is the client's CONTROLLING terminal.
 //! That part is load-bearing: crossterm enters raw mode through `/dev/tty`, not
@@ -46,16 +46,40 @@ impl Harness {
         self.runtime.path()
     }
 
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.bin);
+        command
+            .env("XDG_RUNTIME_DIR", self.runtime_dir())
+            .env("XDG_CONFIG_HOME", self.runtime_dir().join("config"))
+            .env("XDG_STATE_HOME", self.runtime_dir().join("state"))
+            .env_remove("SHUX")
+            .env_remove("SHUX_SOCKET");
+        command
+    }
+
     fn create_session(&self, name: &str) {
         self.create_session_running(name, &workload());
     }
 
+    async fn stand_in_attach(&self, name: &str) -> tokio::net::UnixListener {
+        self.create_session(name);
+        let socket = self.runtime_dir().join("shux/attach.sock");
+        shux_testkit::wait_until_async("the daemon's attach socket", || {
+            std::future::ready(socket.exists())
+        })
+        .await;
+        let pending = socket.with_extension("new");
+        let listener = tokio::net::UnixListener::bind(&pending).expect("bind stand-in");
+        // A gap between unlink and bind lets the daemon reclaim its socket.
+        std::fs::rename(pending, socket).expect("publish stand-in attach socket");
+        listener
+    }
+
     fn create_session_running(&self, name: &str, command: &str) {
         let params = serde_json::json!({ "name": name, "command": command });
-        let out = Command::new(&self.bin)
-            .env("XDG_RUNTIME_DIR", self.runtime_dir())
+        let out = self
+            .command()
             .env("SHELL", "/bin/sh")
-            .env_remove("SHUX")
             .args(["--format", "json", "rpc", "call", "session.create"])
             .args(["--params", &params.to_string()])
             .output()
@@ -70,9 +94,8 @@ impl Harness {
     }
 
     fn kill_session(&self, name: &str) {
-        let out = Command::new(&self.bin)
-            .env("XDG_RUNTIME_DIR", self.runtime_dir())
-            .env_remove("SHUX")
+        let out = self
+            .command()
             .args(["session", "kill", name])
             .output()
             .expect("spawn shux session kill");
@@ -219,12 +242,10 @@ impl AttachedClient {
         };
         let pty = nix::pty::openpty(Some(&size), None).expect("openpty");
         let dup = |fd: &OwnedFd| Stdio::from(fd.try_clone().expect("dup slave"));
-        let mut cmd = Command::new(&h.bin);
-        cmd.env("XDG_RUNTIME_DIR", h.runtime_dir())
-            .env("TERM", "xterm-256color")
+        let mut cmd = h.command();
+        cmd.env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env_remove("NO_COLOR")
-            .env_remove("SHUX")
             .args(args)
             .stdin(dup(&pty.slave))
             .stdout(dup(&pty.slave))
@@ -316,17 +337,17 @@ impl AttachedClient {
 
     /// Wait for exit while reading the PTY, then take whatever it still holds.
     fn wait_for_exit(&mut self) -> std::process::ExitStatus {
-        let status = self.exit_status();
-        self.stop_reading();
-        drain(&self.master, &self.seen);
-        status.unwrap_or_else(|| {
+        let status = self.exit_status().unwrap_or_else(|| {
             let seen = self.seen();
             let tail = &seen[seen.len().saturating_sub(400)..];
             panic!(
                 "attach client still running after {BUDGET:?}; last output: {:?}",
                 String::from_utf8_lossy(tail)
             )
-        })
+        });
+        self.stop_reading();
+        drain(&self.master, &self.seen);
+        status
     }
 }
 
@@ -401,8 +422,6 @@ fn assert_signal_restores_terminal(sig: Signal) {
         "precondition: the client is not in raw mode, so this test proves nothing: {:?}",
         raw.local_flags
     );
-    let drawn = client.seen().len();
-
     kill(Pid::from_raw(client.child.id() as i32), sig).expect("signal attach");
     let status = client.wait_for_exit();
 
@@ -421,30 +440,38 @@ fn assert_signal_restores_terminal(sig: Signal) {
         "{sig}: control flags"
     );
 
-    let seen = client.seen();
-    let tail = &seen[drawn..];
-    for (what, seq) in [
-        ("left the alternate screen", &b"\x1b[?1049l"[..]),
-        ("popped the kitty keyboard flags", b"\x1b[<1u"),
-        ("turned mouse tracking off", b"\x1b[?1000l"),
-        ("turned bracketed paste off", b"\x1b[?2004l"),
-        ("showed the cursor", b"\x1b[?25h"),
-    ] {
-        // The end only: CI logs cut a long line, and the end is what matters.
-        assert!(
-            find(tail, seq),
-            "{sig}: never {what} after the signal; {} bytes after it, ending {:?}",
-            tail.len(),
-            String::from_utf8_lossy(&tail[tail.len().saturating_sub(600)..])
-        );
-    }
-
-    // The signal is re-raised once the terminal is restored, so a parent shell
-    // sees the death it caused rather than a clean exit.
+    // Signal shutdown guarantees termios and exit status even if the terminal
+    // cannot drain the restore bytes inside the client's shutdown budget.
     assert_eq!(
         status.signal(),
         Some(sig as i32),
         "{sig}: attach should die by the signal it was sent, got {status}"
+    );
+}
+
+fn assert_screen_restored(tail: &[u8]) {
+    let left_screen = b"\x1b[?1049l";
+    for (what, seq) in [
+        ("left the alternate screen", &left_screen[..]),
+        ("popped the kitty keyboard flags", b"\x1b[<1u"),
+        ("turned mouse tracking off", b"\x1b[?1000l"),
+        ("turned bracketed paste off", b"\x1b[?2004l"),
+    ] {
+        // The end only: CI logs cut a long line, and the end is what matters.
+        assert!(
+            find(tail, seq),
+            "never {what} after session end; {} bytes after it, ending {:?}",
+            tail.len(),
+            String::from_utf8_lossy(&tail[tail.len().saturating_sub(600)..])
+        );
+    }
+    let screen_exit = tail
+        .windows(left_screen.len())
+        .position(|bytes| bytes == left_screen)
+        .expect("left alternate screen");
+    assert!(
+        find(&tail[screen_exit + left_screen.len()..], b"\x1b[?25h"),
+        "the cursor was not shown after leaving the alternate screen"
     );
 }
 
@@ -476,7 +503,7 @@ fn a_killed_session_ends_the_client_and_restores_the_terminal() {
     let mut client = AttachedClient::spawn(&h, "sig-session-kill");
     let before = client.initial.clone();
     client.wait_until_drawing();
-
+    let drawn = client.seen().len();
     h.kill_session("sig-session-kill");
     let status = client.wait_for_exit();
 
@@ -490,6 +517,7 @@ fn a_killed_session_ends_the_client_and_restores_the_terminal() {
         "local flags not restored"
     );
     let seen = client.seen();
+    assert_screen_restored(&seen[drawn..]);
     let text = String::from_utf8_lossy(&seen);
     assert!(
         text.contains("[session 'sig-session-kill' ended]"),
@@ -665,10 +693,7 @@ fn unread_output(slave: &OwnedFd) -> usize {
 #[tokio::test]
 async fn a_signal_during_the_restore_ends_a_client_whose_terminal_stopped_reading() {
     let h = Harness::new();
-    h.create_session("sig-restoring");
-    let sock = h.runtime_dir().join("shux").join("attach.sock");
-    std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+    let listener = h.stand_in_attach("sig-restoring").await;
 
     let mut client = AttachedClient::spawn(&h, "sig-restoring");
     let before = client.initial.clone();
@@ -698,10 +723,10 @@ async fn a_signal_during_the_restore_ends_a_client_whose_terminal_stopped_readin
         .expect("send ready");
     // A frame the client draws once it is in its loop, past everything it
     // writes on the way in.
-    let marker = format!("RESTORE-{}", std::process::id());
+    let marker = format!("RESTORE-{}\x1b[0m", std::process::id());
     framed
         .send(send(&AttachServerFrame::Render {
-            data: BASE64.encode(format!("\x1b[38;2;1;2;3m{marker}\x1b[0m")),
+            data: BASE64.encode(format!("\x1b[38;2;1;2;3m{marker}")),
             frame: None,
         }))
         .await
@@ -751,10 +776,7 @@ async fn a_signal_during_the_restore_ends_a_client_whose_terminal_stopped_readin
 #[tokio::test]
 async fn a_resize_during_the_handshake_reaches_the_daemon() {
     let h = Harness::new();
-    h.create_session("resize-handshake");
-    let sock = h.runtime_dir().join("shux").join("attach.sock");
-    std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+    let listener = h.stand_in_attach("resize-handshake").await;
 
     let client = AttachedClient::spawn(&h, "resize-handshake");
     let (stream, _) = tokio::time::timeout(BUDGET, listener.accept())
@@ -844,10 +866,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
 #[tokio::test]
 async fn a_connection_cut_mid_frame_is_reported_as_lost() {
     let h = Harness::new();
-    h.create_session("cut-mid-frame");
-    let sock = h.runtime_dir().join("shux").join("attach.sock");
-    std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+    let listener = h.stand_in_attach("cut-mid-frame").await;
 
     let mut client = AttachedClient::spawn(&h, "cut-mid-frame");
     let (stream, _) = tokio::time::timeout(BUDGET, listener.accept())
@@ -893,10 +912,7 @@ async fn a_connection_cut_mid_frame_is_reported_as_lost() {
 #[tokio::test]
 async fn plain_unconfirmed_by_the_daemon_fails_without_touching_the_terminal() {
     let h = Harness::new();
-    h.create_session("plain-refused");
-    let sock = h.runtime_dir().join("shux").join("attach.sock");
-    std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-    let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+    let listener = h.stand_in_attach("plain-refused").await;
 
     let mut client =
         AttachedClient::spawn_args(&h, &["session", "attach", "--plain", "plain-refused"]);
@@ -967,10 +983,7 @@ async fn read_only_unconfirmed_by_the_daemon_fails_without_touching_the_terminal
         ("read_only false", ok(Some(false))),
     ] {
         let h = Harness::new();
-        h.create_session("ro-refused");
-        let sock = h.runtime_dir().join("shux").join("attach.sock");
-        std::fs::rename(&sock, sock.with_extension("real")).expect("move the real attach socket");
-        let listener = tokio::net::UnixListener::bind(&sock).expect("bind stand-in");
+        let listener = h.stand_in_attach("ro-refused").await;
 
         let mut client =
             AttachedClient::spawn_args(&h, &["session", "attach", "--read-only", "ro-refused"]);

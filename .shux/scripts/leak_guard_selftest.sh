@@ -94,6 +94,7 @@ on_exit() {
   (assert_no_new_orphan_automation_processes "${orphan_baseline}") || rc=1
   rm -f "${orphan_baseline}"
   rm -rf "${selftest_runtime}" "${selftest_state}"
+  [ -z "${fake_home:-}" ] || rm -rf "${fake_home}"
   [ -z "${baseline_runtime:-}" ] || rm -rf "${baseline_runtime}"
   [ -z "${foreign_root:-}" ] || rm -rf "${foreign_root}"
   [ "${rc}" -eq 0 ] || exit 1
@@ -142,7 +143,6 @@ env -u XDG_STATE_HOME HOME="${fake_home}" .shux/scripts/no_leak_guard.sh \
   bash -c 'mkdir -p "$HOME/.local/state/shux/servers/0123456789abcdef"' 2>/dev/null
 real_state_status=$?
 set -e
-rm -rf "${fake_home}"
 if [ "${real_state_status}" -eq 0 ]; then
   echo "no_leak_guard did not fail a run that wrote into the real state directory" >&2
   exit 1
@@ -308,11 +308,25 @@ env -u SHUX_SOCKET XDG_RUNTIME_DIR="${baseline_runtime}" "${shux_bin}" --format 
 baseline_pid="$(cat "${baseline_runtime}/shux/shux.pid")"
 
 mkdir -p "${foreign_root}/bin" "${foreign_root}/run"
-cp "${shux_bin}" "${foreign_root}/bin/shux"
+cp "${shux_bin}" "${foreign_root}/bin/foreign-shux"
 (cd "${foreign_root}" && env -u SHUX_SOCKET XDG_RUNTIME_DIR="${foreign_root}/run" \
-  "${foreign_root}/bin/shux" --format json \
+  "${foreign_root}/bin/foreign-shux" --format json \
   session create leak-guard-foreign-$$ -d -- sh -lc 'sleep 60' >/dev/null)
 foreign_pid="$(cat "${foreign_root}/run/shux/shux.pid")"
+
+# A concurrent daemon may save a workspace during the guarded command. Use the
+# actual socket and owner of the isolated foreign daemon in the fixture home.
+foreign_socket="$(cd "${foreign_root}/run/shux" && pwd -P)/shux.sock"
+if ! env HOME="${fake_home}" .shux/scripts/no_leak_guard.sh bash -s -- "${foreign_pid}" "${foreign_socket}" <<'FIXTURE'; then
+  set -eu
+  dir="$HOME/.local/state/shux/servers/fedcba9876543210"
+  mkdir -p "$dir"
+  printf "%s\n" "$1" >"$dir/owner"
+  jq -n --arg socket "$2" '{socket: $socket}' >"$dir/workspace.json"
+FIXTURE
+  describe_pid "${foreign_pid}" >&2
+  exit 1
+fi
 
 set +e
 baseline_warning="$(.shux/scripts/no_leak_guard.sh true 2>&1 >/dev/null)"

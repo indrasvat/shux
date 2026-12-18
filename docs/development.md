@@ -21,7 +21,7 @@ Requires Rust 1.93+ (stable). Pinned via `rust-toolchain.toml`.
 | `make test` | Run tests with cargo-nextest |
 | `make test-verbose` | Tests with output visible |
 | `make lint` | clippy + fmt-check |
-| `make check` | lint + test (what pre-commit runs) |
+| `make check` | Lint, tests, and process and QA guards |
 | `make ci` | CI pipeline (lint + test-lib + test-doc) |
 | `make fmt` | Format all code |
 | `make fmt-check` | Check formatting (no changes) |
@@ -92,13 +92,15 @@ historical; `docs/tasks/` is a frozen archive.
 
 ## Pre-commit / pre-push hooks
 
-`make hooks` installs lefthook. Two stages:
+`make hooks` installs lefthook.
 
-- **pre-commit**: `make fmt-check` and `make clippy`, both `glob: "*.rs"` — a
-  docs-only or Makefile-only commit runs neither.
+- **pre-commit**: `make fmt-check` and `make clippy` for staged Rust files, and
+  `make shellcheck` for staged `*.sh` files. The hook and CI use the same
+  pinned ShellCheck version.
 - **commit-msg**: `make check-lens-frozen` (needs the message for its trailer).
-- **pre-push**, in order: `make check-vt-qa`, `make test`, `make test-doc`,
-  `make deny`.
+- **pre-push**: `make check-ci-job`, `make check-test-shortcuts`,
+  `make check-vt-qa`, `make test`, `make test-doc`, and `make deny`.
+  `make check-ci-parity` verifies that `check-ci-job` covers CI's Check job.
 
 Failures block the commit/push. The VT QA check reads the diff: it demands a
 `.shux/qa/<scope>/` report only when the change touches VT rendering, and costs
