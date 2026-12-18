@@ -1,3 +1,10 @@
+## [0.73.5](https://github.com/indrasvat/shux/compare/v0.73.4...v0.73.5) (2026-12-18)
+
+
+### Bug Fixes
+
+* **test:** serialize loaded runs across worktrees ([#374](https://github.com/indrasvat/shux/issues/374)) ([6e61b89](https://github.com/indrasvat/shux/commit/6e61b89c81a2b4688fa88df949d8e91ceb67bd41)), closes [#372](https://github.com/indrasvat/shux/issues/372)
+
 ## [0.73.4](https://github.com/indrasvat/shux/compare/v0.73.3...v0.73.4) (2026-12-18)
 
 
