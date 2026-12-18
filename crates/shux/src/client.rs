@@ -1227,10 +1227,15 @@ fn start_daemon_process(socket_path: &Path) -> Result<std::process::Child, Clien
     cmd.arg("--socket")
         .arg(daemon::socket_endpoint(socket_path));
 
-    // Detach: don't inherit stdin/stdout/stderr
+    // An explicit daemon log can fail to open before daemonization redirects
+    // stderr. Let the launcher report that error to its caller.
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::null());
+    cmd.stderr(if std::env::var_os("SHUX_DAEMON_LOG").is_some() {
+        std::process::Stdio::inherit()
+    } else {
+        std::process::Stdio::null()
+    });
 
     cmd.spawn().map_err(ClientError::Io)
 }
