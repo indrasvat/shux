@@ -656,6 +656,16 @@ impl Recordings {
             .collect()
     }
 
+    /// Panes being recorded now.
+    pub(crate) fn recorded_panes(&self) -> std::collections::HashSet<PaneId> {
+        self.lock()
+            .entries
+            .values()
+            .filter(|e| e.live())
+            .filter_map(|e| e.pane)
+            .collect()
+    }
+
     /// Id, pane and path of every live recording.
     #[cfg(any(test, fuzzing))]
     pub(crate) fn live(&self) -> Vec<(uuid::Uuid, Option<PaneId>, PathBuf)> {

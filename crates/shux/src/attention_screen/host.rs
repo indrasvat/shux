@@ -25,7 +25,11 @@ impl AttentionHost for Host {
                 Ok(Err(why)) => (Vec::new(), Some(why)),
                 Err(e) => (Vec::new(), Some(e.to_string())),
             };
-            let mut ui = Ui::open(found, None, self.config.clone());
+            let me = super::everything::Here {
+                session: Some(here.session_id.clone()),
+                pane: None,
+            };
+            let mut ui = Ui::open(found, None, self.config.clone(), me, Default::default());
             if let Some(why) = unread {
                 ui.flash(why);
             }

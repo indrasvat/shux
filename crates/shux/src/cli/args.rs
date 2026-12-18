@@ -179,8 +179,17 @@ pub enum Command {
     /// own daemon focuses it and another daemon's is named. `d` dismisses a
     /// row, `u` brings it back, `/` filters, `q` closes. With `--format
     /// json` or `plain`, or no terminal, prints every daemon's rows instead.
+    /// `a` switches to everything running in every daemon (`--all` opens
+    /// there): go to, detach, stop (they come back) or kill (gone for good)
+    /// any session, window or pane, each confirmed with the list of what ends.
     /// Never starts a daemon.
-    Attention,
+    Attention {
+        /// Open on everything running, not only what needs you. With
+        /// `--format json` or `plain`, print every daemon's sessions, windows
+        /// and panes.
+        #[arg(long)]
+        all: bool,
+    },
 
     /// The background daemon that owns every session, pane, and PTY.
     Daemon {

@@ -19,6 +19,15 @@ pub struct Daemon {
     pub counts: Counts,
     pub reach: Reach,
     pub rows: Vec<Row>,
+    /// The last `daemon.overview` it gave, kept while it is not answering.
+    pub overview: Option<Box<crate::overview::Overview>>,
+    /// The overview was read on the latest try.
+    pub overview_fresh: bool,
+    /// Why the latest try gave nothing.
+    pub overview_why: Option<String>,
+    /// From its registry entry: an overview read through older calls has none.
+    pub pid: u32,
+    pub started_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,9 +46,20 @@ pub enum Reach {
 pub enum Effect {
     None,
     Close,
-    Go { instance: String, row: Box<Row> },
-    Dismiss { instance: String, key: String },
-    Restore { instance: String, key: String },
+    Go {
+        instance: String,
+        row: Box<Row>,
+    },
+    Dismiss {
+        instance: String,
+        key: String,
+    },
+    Restore {
+        instance: String,
+        key: String,
+    },
+    /// Confirmed in a dialog: act on each, in order.
+    Act(Vec<super::everything::Plan>),
 }
 
 /// A row by its daemon instance and key.
@@ -67,11 +87,13 @@ pub struct Screen {
     /// Dismissals no listing has answered yet: a refused one puts its row back.
     unconfirmed: Vec<Dismissed>,
     /// A short message in the footer, and when a frame first showed it.
-    flash: Option<(String, Option<u64>)>,
+    pub(super) flash: Option<(String, Option<u64>)>,
     /// The flash is a jump's: the footer shows it alone.
     going: bool,
     /// First list line shown; kept by the drawing.
     pub scroll: usize,
+    pub view: super::everything::View,
+    pub all: super::everything::All,
 }
 
 /// A dismissal `u` can take back.
@@ -107,8 +129,16 @@ impl Screen {
     /// Takes the registry's latest view: new daemons join as `Checking`,
     /// daemons it no longer lists leave with their rows.
     pub fn registry(&mut self, found: Vec<Daemon>) {
+        let listed: std::collections::HashSet<String> =
+            found.iter().map(|d| d.instance.clone()).collect();
         let mut kept = Vec::with_capacity(found.len());
         for d in found {
+            // One this screen stopped stays gone while the registry lags.
+            if self.all.stopping.contains(&d.instance)
+                && !self.daemons.iter().any(|o| o.instance == d.instance)
+            {
+                continue;
+            }
             match self.daemons.iter().position(|o| o.instance == d.instance) {
                 Some(i) => {
                     let mut old = self.daemons.swap_remove(i);
@@ -124,18 +154,49 @@ impl Screen {
                 None => kept.push(d),
             }
         }
-        // What is left are the daemons that stopped.
-        if let Some(d) = self.daemons.iter().find(|d| !d.rows.is_empty()) {
+        // What is left are the daemons that stopped; one stopped from this
+        // screen already said so.
+        let ours = std::mem::take(&mut self.all.stopping);
+        self.all.stopping = ours
+            .iter()
+            .filter(|i| listed.contains(*i))
+            .cloned()
+            .collect();
+        let all = self.view == super::everything::View::All;
+        if let Some(d) = self
+            .daemons
+            .iter()
+            .find(|d| (all || !d.rows.is_empty()) && !ours.contains(&d.instance))
+        {
             let n = d.rows.len();
-            self.say(format!(
-                "{} has stopped; its {n} {} went with it",
-                super::words::clean(&d.label),
-                if n == 1 { "row" } else { "rows" }
-            ));
+            let label = super::words::clean(&d.label);
+            // What the screen already says about this daemon (an action on
+            // it that did not happen) outranks that it left.
+            if all && self.flash().is_some_and(|f| f.starts_with(&label)) {
+                self.daemons = kept;
+                self.sort_daemons();
+                self.reselect_after_change();
+                return;
+            }
+            self.say(if all {
+                format!("{label} has stopped")
+            } else {
+                format!(
+                    "{label} has stopped; its {n} {} went with it",
+                    if n == 1 { "row" } else { "rows" }
+                )
+            });
         }
         self.daemons = kept;
         self.sort_daemons();
         self.reselect_after_change();
+    }
+
+    /// A daemon this screen stopped leaves the list with the result.
+    pub fn stopped(&mut self, instance: &str) {
+        self.daemons.retain(|d| d.instance != instance);
+        self.reselect_after_change();
+        self.all_reselect();
     }
 
     pub fn say(&mut self, msg: String) {
@@ -417,6 +478,11 @@ impl Screen {
                 }
                 None => self.say("Nothing to undo".into()),
             },
+            KeyCode::Char('a') => {
+                self.view = super::everything::View::All;
+                self.all.from_need = true;
+                self.all_reselect();
+            }
             KeyCode::Char('q') => return Effect::Close,
             // One level at a time: the preview, then the filter, then the screen.
             KeyCode::Esc if self.preview_open => self.preview_open = false,
@@ -531,6 +597,11 @@ pub(crate) mod tests {
             counts: Counts::default(),
             reach: Reach::Live,
             rows,
+            overview: None,
+            overview_fresh: false,
+            overview_why: None,
+            pid: 0,
+            started_at_ms: 0,
         }
     }
 

@@ -14,7 +14,8 @@ use crate::pane_spawn::{
 };
 use crate::rpc::convert::{graph_error_to_rpc, window_to_json};
 use crate::rpc::params::{
-    parse_expected_version, required_str, resolve_session_ref, resolve_window_ref,
+    parse_expected_panes, parse_expected_version, required_str, resolve_session_ref,
+    resolve_window_ref,
 };
 
 /// Register window CRUD methods on the router builder.
@@ -457,9 +458,13 @@ pub(crate) fn register_window_methods(
                             .collect()
                     };
 
-                    gh.destroy_window(window_id, expected_version)
-                        .await
-                        .map_err(graph_error_to_rpc)?;
+                    gh.destroy_window_exactly(
+                        window_id,
+                        expected_version,
+                        parse_expected_panes(&params)?,
+                    )
+                    .await
+                    .map_err(graph_error_to_rpc)?;
 
                     {
                         let mut state = io.lock().await;

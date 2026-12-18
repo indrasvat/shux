@@ -25,6 +25,24 @@ pub(crate) fn parse_expected_version(
     }
 }
 
+/// `expected_panes`: the pane ids a close may end, exactly; absent checks
+/// nothing.
+pub(crate) fn parse_expected_panes(
+    params: &serde_json::Value,
+) -> Result<Option<std::collections::HashSet<shux_core::model::PaneId>>, shux_rpc::RpcError> {
+    let bad =
+        || shux_rpc::RpcError::invalid_params("'expected_panes' must be an array of pane ids");
+    let Some(v) = params.get("expected_panes").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    v.as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|p| p.as_str().and_then(|s| s.parse().ok()).ok_or_else(bad))
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
 /// Extract optional initial pane title from session.create/session.ensure params.
 pub(crate) fn parse_initial_pane_title(
     params: &serde_json::Value,

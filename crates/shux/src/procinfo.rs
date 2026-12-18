@@ -185,6 +185,30 @@ pub(crate) fn argv(_pid: u32) -> Option<Vec<OsString>> {
     None
 }
 
+/// Now, on the clock [`ProcInfo::start`] is read on.
+#[cfg(target_os = "macos")]
+pub(crate) fn start_clock() -> Option<u64> {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(d.as_micros()).ok()
+}
+
+/// Now, on the clock [`ProcInfo::start`] is read on: clock ticks since boot.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_clock() -> Option<u64> {
+    let up = std::fs::read_to_string("/proc/uptime").ok()?;
+    let secs: f64 = up.split_whitespace().next()?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (tick > 0).then_some((secs * tick as f64) as u64)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn start_clock() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
