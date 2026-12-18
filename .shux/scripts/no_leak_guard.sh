@@ -62,13 +62,40 @@ run_daemon_candidates() {
   done
 }
 
+mac_owned_candidates() {
+  local candidates="$1" pid args
+  # Read the candidate environments and open files in batches. One lsof
+  # per unrelated daemon can make a scan take minutes on a busy host.
+  ps -Eww -p "${candidates}" -o pid=,args= 2>/dev/null | while read -r pid args; do
+    case " ${args} " in *" SHUX_LEAK_GUARD_DIR=${run_dir} "*) printf '%s\n' "${pid}" ;; esac
+  done || true
+  { lsof -nP -a -p "${candidates}" -Fpn -- "${marker}" 2>/dev/null || true; } |
+    awk -v marker="${marker}" '/^p/ {pid = substr($0, 2)} substr($0, 2) == marker && /^n/ {print pid}'
+  { lsof -nP -a -p "${candidates}" -d cwd -Fpn 2>/dev/null || true; } |
+    awk -v root="${run_dir}" '
+      /^p/ {pid = substr($0, 2)}
+      /^n/ {path = substr($0, 2); if (path == root || index(path, root "/") == 1) print pid}
+    '
+}
+
 reap_run_leaks() {
-  local kind="$1" candidates="$2" pid
-  local pids=()
+  local kind="$1" candidates="$2" pid csv
+  local eligible=() pids=()
   while read -r pid; do
     case " ${reaped} " in *" ${pid} "*) continue ;; esac
-    if [ -n "${pid}" ] && owned_by_run "${pid}"; then pids+=("${pid}"); fi
+    if [ -n "${pid}" ]; then eligible+=("${pid}"); fi
   done <<<"${candidates}"
+  [ "${#eligible[@]}" -gt 0 ] || return 0
+  if [ "$(uname -s)" = Darwin ]; then
+    csv="$(IFS=,; printf '%s' "${eligible[*]}")"
+    while read -r pid; do
+      if [ -n "${pid}" ]; then pids+=("${pid}"); fi
+    done < <(mac_owned_candidates "${csv}" | awk '/^[0-9]+$/ && !seen[$0]++')
+  else
+    for pid in "${eligible[@]}"; do
+      if owned_by_run "${pid}"; then pids+=("${pid}"); fi
+    done
+  fi
   if [ "${#pids[@]}" -gt 0 ]; then
     echo "shux leak guard: command left ${kind} process(es): ${pids[*]}" >&2 || true
     for pid in "${pids[@]}"; do describe_pid "${pid}" >&2 || true; done

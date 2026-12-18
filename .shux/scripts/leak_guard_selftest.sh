@@ -153,8 +153,14 @@ def record_pid(pid, target=pidfile):
 
 
 if kind != "pty":
+    if kind == "env":
+        argv = [sys.executable, "-c", "import signal; signal.pause()"]
+    else:
+        hold = Path(pidfile).with_suffix(".hold")
+        os.mkfifo(hold)
+        argv = [program, str(hold)]
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)"] if kind == "env" else [program, "60"],
+        argv,
         cwd=None if kind == "env" else os.environ["SHUX_LEAK_GUARD_DIR"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -165,12 +171,14 @@ else:
     env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime))
     env.pop("SHUX_SOCKET", None)
     ready = runtime / "pane-ready"
+    hold = runtime / "pane-hold"
     os.mkfifo(ready)
+    os.mkfifo(hold)
     with os.fdopen(os.open(ready, os.O_RDONLY | os.O_NONBLOCK)) as event:
         subprocess.run([program, "session", "create", "orphan-pty", "-d", "--",
                         "/usr/bin/env", "-u", "SHUX_LEAK_GUARD_DIR", "/bin/sh", "-c",
-                        'trap "" HUP TERM; /bin/sleep 60 & echo "$$ $!" > "$1"; exec /bin/sleep 60',
-                        "sh", str(ready)],
+                        'trap "" HUP TERM; (read -r hold < "$2") & echo "$$ $!" > "$1"; read -r hold < "$2"',
+                        "sh", str(ready), str(hold)],
                        env=env, stdout=subprocess.DEVNULL, timeout=15, check=True)
         assert select.select([event], [], [], 10)[0], "pane never reported its PID"
         pane, child = map(int, event.readline().split())
@@ -220,13 +228,13 @@ orphan_fixture pty "${shux_bin}"
 # tty matched neither branch of `orphan_candidate_pids`, so the guard reported
 # success while the server ran on, holding its display number for good.
 #
-# The leak is `sleep` exec'd through a SYMLINK named `Xvfb`, not a real X server.
+# The fixture is `cat` blocked on a FIFO, exec'd through a symlink named `Xvfb`.
 # `ps -o comm=` reports the exec'd path's basename, which is the whole of what the
 # guard matches on, so the link exercises the real matching path — and this case
 # then runs on a machine with no X server installed, which is most of them. Not a
 # copy: macOS SIGKILLs a copied Apple platform binary at exec, so a copied
-# `sleep` died at once, left nothing behind, and this case failed on every Mac.
-ln -s "$(command -v sleep)" "${selftest_runtime}/Xvfb"
+# binary died at once, left nothing behind, and this case failed on every Mac.
+ln -s "$(command -v cat)" "${selftest_runtime}/Xvfb"
 orphan_fixture xvfb "${selftest_runtime}/Xvfb"
 
 # An orphan from an interrupted run belongs to the manual reaper. A second daemon
