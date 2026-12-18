@@ -1797,12 +1797,10 @@ mod tests {
                     "width {w}: {word:?} in {rows:?}"
                 );
             }
-            let text: String = rows
-                .iter()
-                .map(|r| r.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            assert!(text.contains("· running now"), "width {w}: {rows:?}");
+            assert!(
+                rows.iter().any(|r| r.text.contains("· running now")),
+                "width {w}: the status is split in {rows:?}"
+            );
         }
     }
 

@@ -1467,27 +1467,26 @@ pub fn pane_text(p: &Pane) -> String {
     s
 }
 
-/// The longest start of `s` fitting `room` columns, ending at a space when
-/// one is in it, and the rest without its leading spaces. Takes at least one
-/// character, so a row always moves on.
+/// The longest start of `s` fitting `room` columns and the rest, without
+/// the spaces between them. It ends between fields (two spaces, as before
+/// `· running now`) when it can, else between words, else mid-word; it
+/// takes at least one character, so a row always moves on.
 fn split_row(s: &str, room: u16) -> (&str, &str) {
-    let (mut used, mut space) = (0u16, None);
+    let mut used = 0u16;
+    let (mut field, mut word) = (None, None);
     for (i, c) in s.char_indices() {
         let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16;
+        if c == ' ' && !s[..i].trim_end().is_empty() {
+            word = Some(i);
+            if s[..i].ends_with(' ') {
+                field = Some(i - 1);
+            }
+        }
         if i > 0 && used + cw > room {
-            let at = if c == ' ' {
-                i
-            } else {
-                space
-                    .filter(|&sp| !s[..sp].trim_end().is_empty())
-                    .unwrap_or(i)
-            };
+            let at = field.or(word).unwrap_or(i);
             return (s[..at].trim_end(), s[at..].trim_start());
         }
         used += cw;
-        if c == ' ' {
-            space = Some(i);
-        }
     }
     (s, "")
 }
