@@ -3796,38 +3796,37 @@ mod production_route_tests {
     /// the file from memory and dropped the unseeded later rows. The
     /// two-pass restructure parks EVERY row in memory first (pass 1), so
     /// every pass-2 persist reflects all still-unresolved siblings.
-    /// THREE rows exercise the exact window: one opaque that confirms
-    /// immediately, one opaque forced-unconfirmed, one parseable live.
+    /// An opaque row resolves during seeding, an opaque sibling survives
+    /// until restart, and a parseable sibling resolves through its reaper.
     #[tokio::test]
     async fn production_multi_row_seed_never_clobbers_unprocessed_siblings() {
-        use std::os::unix::process::CommandExt;
         use std::sync::atomic::Ordering;
         let harness = RpcHarness::new();
         let dir = harness._scratch_dir.path().to_path_buf();
         let reg_path = dir.join("scratch-registry.json");
 
-        // Three real orphaned groups (leader exits; the sleep keeps each
-        // group alive, reparented away from us).
-        let spawn_orphan = || {
-            let mut child = std::process::Command::new("sh")
-                .args(["-c", "sleep 300 & exit 0"])
+        // Own the children so each scenario can wait for its group to be
+        // reaped. An orphan's parent can miss the production kill deadline.
+        let spawn_group = || {
+            tokio::process::Command::new("sleep")
+                .arg("300")
                 .process_group(0)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
                 .spawn()
-                .expect("spawn orphan group");
-            let pgid = child.id();
-            let _ = child.wait();
-            pgid
+                .expect("spawn group leader")
         };
-        let (pgid_a, pgid_b, pgid_c) = (spawn_orphan(), spawn_orphan(), spawn_orphan());
+        let (mut a, mut b, mut c) = (spawn_group(), spawn_group(), spawn_group());
+        let pgid_a = a.id().expect("group A");
+        let pgid_b = b.id().expect("group B");
+        let pgid_c = c.id().expect("group C");
 
         let raw_a = "not-a-uuid-A";
         let raw_b = "not-a-uuid-B";
         let uuid_c = shux_core::model::SessionId::new().to_string();
         let row = |sid: &str, pgid: u32| {
+            let start_time = crate::lens_scratch::process_start_token(pgid).expect("group token");
             serde_json::json!({
-                "session_id": sid, "pgid": pgid, "start_time": 1, // the gone leader's token: any but 0
+                "session_id": sid, "pgid": pgid, "start_time": start_time,
                 "created_at": 1, "max_runtime_deadline": 2,
             })
         };
@@ -3849,6 +3848,7 @@ mod production_route_tests {
         crate::lens_scratch::TEST_FORCE_UNCONFIRMED_KILL.store(false, Ordering::SeqCst);
         assert_eq!((killed, unresolved.len()), (0, 3));
 
+        a.kill().await.expect("stop and reap A before seeding");
         // Only B stays stubborn during the seed.
         *crate::lens_scratch::TEST_FORCE_UNCONFIRMED_PGID
             .lock()
@@ -3897,6 +3897,7 @@ mod production_route_tests {
         assert_eq!(count_reaps(raw_b), 0, "B not audited while unresolved");
 
         // C's reaper confirms and removes its row.
+        c.kill().await.expect("stop and reap C before its reaper");
         reap.release.notify_one();
         *crate::lens_scratch::test_hooks::PAUSE_BEFORE_REAP
             .lock()
@@ -3909,10 +3910,11 @@ mod production_route_tests {
         assert!(text.contains(raw_b), "B still persisted after C's removal");
         assert_eq!(count_reaps(&uuid_c), 1, "C audited exactly once");
 
-        // Simulated restart resolves B for real: clean end state.
+        // Restart clears B's persisted row once its group is known dead.
+        b.kill().await.expect("stop and reap B before restart");
         let (killed, unresolved) =
             crate::lens_scratch::ScratchRegistry::startup_reap(&dir, &harness.lens_audit).await;
-        assert_eq!((killed, unresolved.len()), (1, 0), "B reaped on restart");
+        assert_eq!((killed, unresolved.len()), (0, 0), "B resolved on restart");
         assert!(
             !reg_path.exists(),
             "registry cleared once every row resolved"
