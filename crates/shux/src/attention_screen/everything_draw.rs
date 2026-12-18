@@ -1257,7 +1257,11 @@ pub fn dialog_room(d: &Dialog, w: u16, h: u16) -> usize {
 /// Gives `d` the room and line width a `w`×`h` screen draws it with.
 pub fn fit_to(d: &mut Dialog, w: u16, h: u16) {
     let (bw, .., room, _) = dialog_size(d, w, h);
-    d.width = bw.saturating_sub(4);
+    let width = bw.saturating_sub(4);
+    // Rows read at another width cover other lines: reading starts again.
+    if d.width != width {
+        (d.width, d.seen, d.scroll) = (width, 0, 0);
+    }
     d.fit(room);
 }
 
@@ -1729,6 +1733,28 @@ mod tests {
         let list = joined.split_once("WHATENDS").map_or("", |(_, l)| l);
         assert!(list.contains(&name), "{joined}");
         assert!(screen.all.dialog.as_ref().is_some_and(Dialog::seen_all));
+    }
+
+    /// Rows read at one width say nothing about another: widening the screen
+    /// mid-dialog does not count lines never drawn as read.
+    #[test]
+    fn a_wider_screen_does_not_count_unread_lines_as_read() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let sessions = (0..12)
+            .map(|i| {
+                let mut s = session(&format!("s{i}"), vec![pane(&format!("p{i}"), false, 0)], 0);
+                s.name = format!("project-with-an-extraordinarily-long-session-name-{i:02}");
+                s
+            })
+            .collect();
+        let mut screen = all(vec![daemon("i", sessions)]);
+        select(&mut screen, NodeId::Daemon("i".into()));
+        screen.all_key(KeyEvent::from(KeyCode::Char('K')), 10);
+        let d = screen.all.dialog.as_mut().expect("a dialog");
+        fit_to(d, 50, 30);
+        assert!(!d.seen_all(), "the narrow list does not fit");
+        fit_to(d, 200, 20);
+        assert!(!d.seen_all(), "rows {} read narrow", d.seen);
     }
 
     /// A kill confirms only once every line of its list was drawn in full:
