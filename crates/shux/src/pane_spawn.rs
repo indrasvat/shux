@@ -18,30 +18,10 @@ use crate::pane_record::{
     Prepared, finish_pane_recorders, tee_pane_recorders, tee_pane_resize_recorders,
 };
 
-/// Whether the process group `pgid` is gone, its leader already reaped. Only
-/// a probe: signal 0 delivers nothing, so a reused id costs a wrong `false`,
-/// never a stray signal. Polled, as a member killed during the sweep can
-/// linger as a zombie until init reaps it.
-async fn group_emptied(pgid: u32) -> bool {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-    loop {
-        let probe = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid as i32), None);
-        if probe == Err(nix::errno::Errno::ESRCH) {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "re-probes a reaped group until init has reaped its zombies"
-        )]
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-}
-
 /// How long a process group shux is ending gets between SIGHUP and SIGKILL.
 const TEARDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+/// Time for a process to exit on its own after closing its terminal.
+const TERMINAL_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PtyTaskExit {
@@ -659,7 +639,7 @@ async fn run_pane_pty_task(
         nix::sys::signal::Signal::SIGHUP
     };
     let natural = if task_exit == PtyTaskExit::Natural && scratch.is_none() {
-        tokio::time::timeout(std::time::Duration::from_secs(2), handle.wait())
+        tokio::time::timeout(TERMINAL_EXIT_GRACE, handle.wait())
             .await
             .ok()
     } else {
@@ -676,8 +656,8 @@ async fn run_pane_pty_task(
                 .ok(),
             sent: Vec::new(),
         },
-        None if task_exit == PtyTaskExit::Natural => {
-            match handle.wait_exited(std::time::Duration::from_secs(2)).await {
+        None if task_exit == PtyTaskExit::Natural && scratch.is_some() => {
+            match handle.wait_exited(TERMINAL_EXIT_GRACE).await {
                 Some(status) => {
                     sweep_after = true;
                     shux_pty::GroupEnd {
@@ -750,7 +730,10 @@ async fn run_pane_pty_task(
         } else {
             reaped_now
         };
-        tx.send_replace(Some(reaped && group_emptied(pgid).await));
+        let deadline = tokio::time::Instant::now() + crate::patience::peer_patience();
+        tx.send_replace(Some(
+            reaped && shux_pty::process_group::wait_until_empty(pgid, deadline).await,
+        ));
     }
 
     // Drop only the PTY-bound handles. The VT (grid + scrollback) stays
@@ -1486,7 +1469,7 @@ async fn spawn_pane_pty_unshared(
 fn discard_child(mut handle: shux_pty::handle::PtyHandle) {
     let _ = handle.kill();
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle.wait()).await;
+        let _ = tokio::time::timeout(crate::patience::peer_patience(), handle.wait()).await;
     });
 }
 

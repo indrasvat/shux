@@ -966,22 +966,7 @@ async fn resolve_or_create_session(
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
-    // Populate the meta cache exactly like the session.create RPC
-    // handler does (spawn_blocking so the synchronous git probe doesn't
-    // stall the attach acceptor task on a slow filesystem / NFS).
-    let cache_for_blocking = meta_cache.clone();
-    let cwd_for_blocking = cwd.clone();
-    tokio::task::spawn_blocking(move || {
-        let branch = crate::session_meta::detect_git_branch(&cwd_for_blocking);
-        let over_ssh = crate::session_meta::detect_over_ssh();
-        let snapshot = crate::session_meta::SessionMeta {
-            git_branch: branch,
-            over_ssh,
-        };
-        tokio::runtime::Handle::current().block_on(async move {
-            cache_for_blocking.set(session_id, snapshot).await;
-        });
-    });
+    meta_cache.populate(session_id, cwd);
     let snap = graph.snapshot();
     let sess = snap
         .sessions

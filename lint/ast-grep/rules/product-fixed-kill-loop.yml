@@ -1,0 +1,46 @@
+id: product-fixed-kill-loop
+language: rust
+severity: error
+message: "a fixed number of kill attempts does not establish process exit"
+note: "Wait for the child to be reaped or the group to disappear. Use an overall deadline to report a hang."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/shux-testkit/**"
+  - "crates/shux/src/rpc/test_harness.rs"
+  - "crates/shux/src/rpc/surface_tests.rs"
+  - "crates/shux/src/rpc/wire_1.rs"
+  - "crates/shux/src/cli/test_support.rs"
+  - "crates/shux/src/pane_record_fuzz.rs"
+rule:
+  kind: for_expression
+  all:
+    - has:
+        field: value
+        kind: range_expression
+        regex: '\.\.=?(?s:\s*)[^=.\s]'
+    - has:
+        stopBy: end
+        kind: call_expression
+        any:
+          - all:
+              - has:
+                  field: function
+                  regex: '(^|::|\.)(kill|killpg|signal_process_group)$'
+              - has:
+                  field: arguments
+                  has:
+                    kind: scoped_identifier
+                    regex: '::(SIGKILL|SIGTERM|SIGHUP)$'
+          - has:
+              field: function
+              regex: '\.try_wait$'
+          - all:
+              - has:
+                  field: function
+                  regex: '(^|::)(waitpid|waitid)$'
+              - has:
+                  field: arguments
+                  regex: '\bWNOHANG\b'
+  not:
+    matches: in-cfg-test

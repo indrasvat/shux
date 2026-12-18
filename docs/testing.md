@@ -98,14 +98,15 @@ deadline is ordered by the monotonic clock.
   when it loads fewer rules than `lint/ast-grep/rules` defines, when it
   scans no file, and when a Rust path it is given cannot be scanned. A file
   is scanned from the checkout that holds it (the nearest `sgconfig.yml`).
+  The same target runs the production process-exit rule and its fixtures.
 - `[workspace.lints]` in the root `Cargo.toml` is the one lint policy, and
   every crate opts in. A waiver is `#[expect(lint, reason = "...")]`, never
   `#[allow]`: an `expect` fails once the lint it waives stops firing.
 
 Macro arguments are an unparsed token tree to ast-grep, so inside a macro
-(`assert!`, `proptest!`, `tokio::select!`, `dbg!`) the rules match text. Process races (job control, `ps` seeing a zombie or a
-child between `fork` and `exec`, a pane exiting between two reads) cannot be
-linted at all: that is what the flake gate is for. The timing lint scans Rust source. The shortcut check also scans shell commands.
+(`assert!`, `proptest!`, `tokio::select!`, `dbg!`) the rules match text. The flake
+gate exercises runtime scheduling. The timing lint scans Rust source, and the
+shortcut check also scans shell commands.
 
 ## Test ignores
 

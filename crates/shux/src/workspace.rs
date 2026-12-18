@@ -130,7 +130,9 @@ pub(crate) async fn reap_orphan(process: &ProcessId) {
     if still_running(process)
         && let Ok(pgid) = u32::try_from(process.pid)
     {
-        let _ = crate::lens_scratch::kill_pgid_lens_sequence(pgid, process.start_token).await;
+        let deadline = tokio::time::Instant::now() + crate::patience::peer_patience();
+        let _ =
+            crate::lens_scratch::kill_pgid_lens_sequence(pgid, process.start_token, deadline).await;
     }
 }
 
@@ -1012,26 +1014,24 @@ const RESTORE_CONCURRENCY: usize = 8;
 /// one proven to be it (this boot, same start) is signalled. True once gone.
 async fn end_owner(owner: &ProcessId) -> bool {
     // kill(2) with 0 or a negative pid signals a group: never that.
-    if owner.pid <= 0 {
+    if owner.pid <= 0 || !still_running(owner) {
         return true;
     }
     let pid = owner.pid;
-    for (signal, grace) in [(libc::SIGTERM, 500u64), (libc::SIGKILL, 2000)] {
-        if !still_running(owner) {
-            return true;
-        }
-        // SAFETY: kill(2) on a pid proven, just now, to be the recorded process.
-        unsafe { libc::kill(pid, signal) };
-        let deadline = std::time::Instant::now() + Duration::from_millis(grace);
-        while std::time::Instant::now() < deadline && still_running(owner) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "re-checks the process through the signal's grace period"
-            )]
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    let budget = crate::patience::peer_patience();
+    let deadline = tokio::time::Instant::now() + budget;
+    let grace = Duration::from_millis(500).min(budget);
+    // SAFETY: this PID was just verified to name the recorded owner.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    if crate::procinfo::wait_for_exit(pid as u32, grace, || still_running(owner)).await
+        || !still_running(owner)
+    {
+        return true;
     }
-    !still_running(owner)
+    // SAFETY: the recorded owner's identity was rechecked after the wait.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    crate::procinfo::wait_for_exit(pid as u32, remaining, || still_running(owner)).await
 }
 
 /// Whether a pane's recorded program may come back, decided once per restart.

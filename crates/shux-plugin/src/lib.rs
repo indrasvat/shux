@@ -98,77 +98,6 @@ fn kill_plugin_group(pid: Option<u32>) {
     }
 }
 
-/// Is any process still alive in this group?
-///
-/// `killpg(pgid, 0)` delivers nothing and reports whether the group exists —
-/// the standard liveness probe, and the one `shux::lens_scratch` already uses.
-fn plugin_group_alive(pid: Option<u32>) -> bool {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::killpg;
-        use nix::unistd::Pid;
-        match pid.filter(|p| *p > 0) {
-            Some(pid) => killpg(Pid::from_raw(pid as i32), None).is_ok(),
-            None => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
-/// Does `pgid` hold a process that is not a zombie?
-///
-/// `killpg` alone counts zombies, and the plugin's leader is deliberately
-/// left unreaped while its group is watched, so a group holding only that
-/// zombie would look alive. On Linux `/proc` tells them apart, thread by
-/// thread, since a process whose main thread exited reads as `Z` while its
-/// other threads run. Elsewhere this answers `true` and the `killpg` probe
-/// decides.
-#[cfg(target_os = "linux")]
-fn group_has_live_member(pid: Option<u32>) -> bool {
-    let Some(pgid) = pid else { return false };
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return true;
-    };
-    // (alive, pgrp) of one `stat` file; `task/` holds the main thread too.
-    let read = |stat: &std::path::Path| {
-        let stat = std::fs::read_to_string(stat).ok()?;
-        stat_state_and_pgrp(&stat).map(|(state, pgrp)| (!matches!(state, "Z" | "X" | "x"), pgrp))
-    };
-    entries.flatten().any(|entry| {
-        entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-            && read(&entry.path().join("stat")).is_some_and(|(_, pgrp)| pgrp == pgid)
-            && std::fs::read_dir(entry.path().join("task")).is_ok_and(|tasks| {
-                tasks
-                    .flatten()
-                    .any(|task| read(&task.path().join("stat")).is_some_and(|(alive, _)| alive))
-            })
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn group_has_live_member(_pid: Option<u32>) -> bool {
-    true
-}
-
-/// State and process group from a `/proc/<pid>/stat` line. `comm` may hold
-/// spaces and parentheses, so fields are read after the last `)`: state,
-/// ppid, pgrp.
-#[cfg(target_os = "linux")]
-fn stat_state_and_pgrp(stat: &str) -> Option<(&str, u32)> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_ascii_whitespace();
-    let state = fields.next()?;
-    let pgrp = fields.nth(1)?.parse().ok()?;
-    Some((state, pgrp))
-}
-
 /// Wait up to `budget` for a plugin's process group to empty out on its own.
 ///
 /// Polls rather than calling `Child::wait`, deliberately: `wait` reaps, a
@@ -176,13 +105,15 @@ fn stat_state_and_pgrp(stat: &str) -> Option<(&str, u32)> {
 /// Returns as soon as nothing in the group is running, or when the budget
 /// runs out.
 async fn wait_for_group_exit(pid: Option<u32>, budget: Duration) {
+    let Some(pid) = pid else { return };
     let deadline = tokio::time::Instant::now() + budget;
     while tokio::time::Instant::now() < deadline {
-        // `/proc` scans block, so they stay off the async workers.
-        let running = tokio::task::spawn_blocking(move || {
-            plugin_group_alive(pid) && group_has_live_member(pid)
-        });
-        if !running.await.unwrap_or(false) {
+        let running =
+            tokio::task::spawn_blocking(move || shux_pty::process_group::has_live_members(pid));
+        if !matches!(
+            tokio::time::timeout_at(deadline, running).await,
+            Ok(Ok(true))
+        ) {
             return;
         }
         #[expect(
@@ -195,8 +126,22 @@ async fn wait_for_group_exit(pid: Option<u32>, budget: Duration) {
 
 /// Kill a plugin's whole process group, then reap its leader.
 async fn kill_plugin_tree(child: &mut Child) {
-    kill_plugin_group(child.id());
-    let _ = child.kill().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let group = child.id();
+    if let Some(pgid) = group {
+        let _ = shux_pty::process_group::sweep_pinned_group(pgid, deadline).await;
+    }
+    let _ = child.start_kill();
+    if tokio::time::timeout_at(deadline, child.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!(?group, "timed out reaping a killed plugin");
+    } else if let Some(pgid) = group
+        && !shux_pty::process_group::wait_until_empty(pgid, deadline).await
+    {
+        tracing::warn!(pgid, "timed out waiting for a plugin group to disappear");
+    }
 }
 
 /// Kills the plugin's process group if dropped while armed.
@@ -1555,9 +1500,7 @@ async fn run_plugin_io(
     //
     // No path above reaps the child, so its pid is still pinned and this pgid
     // still means what it meant at spawn. Reaping happens after, never before.
-    kill_plugin_group(plugin_pgid);
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    kill_plugin_tree(&mut child).await;
 
     info!(plugin = %name, "plugin io task exited");
 }
@@ -1989,16 +1932,6 @@ fn resolve_owners(graph: &GraphHandle, targets: &Targets) -> TargetOwners {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn proc_stat_fields_are_read_past_a_hostile_comm() {
-        use super::stat_state_and_pgrp as parse;
-        assert_eq!(parse("4242 (a) Z 1 7) S 1 777 777 0 -1"), Some(("S", 777)));
-        assert_eq!(parse("4242 (sh) Z 1 777 777 0"), Some(("Z", 777)));
-        assert_eq!(parse("garbage"), None);
-        assert_eq!(parse("1 (x) S 1"), None);
-    }
-
     use super::*;
     // Only the tests need the concrete id types now that `resolve_owners`
     // goes through the shared reference resolver.

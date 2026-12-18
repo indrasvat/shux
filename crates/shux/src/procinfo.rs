@@ -5,6 +5,157 @@
 //! boundaries: `ps` joins the elements with spaces, which loses them.
 
 use std::ffi::OsString;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+
+/// Wait for the recorded process to exit. Register first and then recheck
+/// its identity so a reused PID cannot make us wait for its successor.
+pub(crate) async fn wait_for_exit(
+    pid: u32,
+    budget: std::time::Duration,
+    still_ours: impl Fn() -> bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + budget;
+    if !still_ours() {
+        return true;
+    }
+    let event = exit_fd(pid).ok().and_then(|fd| {
+        // SAFETY: OwnedFd guarantees an open, stable descriptor until drop.
+        unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
+        }
+        .ok()
+    });
+    if !still_ours() {
+        return true;
+    }
+    if let Some(event) = event {
+        while let Ok(Ok(mut ready)) = tokio::time::timeout_at(deadline, event.readable()).await {
+            match exit_observed(ready.get_inner().as_fd()) {
+                Ok(true) => return true,
+                Ok(false) => ready.clear_ready(),
+                Err(_) => break,
+            }
+        }
+    }
+
+    // Older kernels or a caller without watch permission can still observe
+    // the original process's identity changing.
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while still_ours() {
+        if tokio::time::timeout_at(deadline, tick.tick())
+            .await
+            .is_err()
+        {
+            return !still_ours();
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn exit_fd(pid: u32) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    let pid = libc::pid_t::try_from(pid).map_err(std::io::Error::other)?;
+    // SAFETY: pidfd_open takes a PID and zero flags and returns an owned fd.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful syscall returned a new descriptor.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+}
+
+#[cfg(target_os = "macos")]
+fn exit_fd(pid: u32) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: kqueue takes no arguments and returns an owned descriptor.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: kqueue returned a new descriptor.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    nix::fcntl::fcntl(
+        &fd,
+        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+    )?;
+    let event = libc::kevent {
+        ident: pid as _,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: event describes one change. There is no output buffer.
+    if unsafe {
+        libc::kevent(
+            fd.as_raw_fd(),
+            &event,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "linux")]
+fn exit_observed(fd: BorrowedFd<'_>) -> std::io::Result<bool> {
+    let mut interest = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: this zero-time poll accesses only one initialized pollfd.
+    if unsafe { libc::poll(&mut interest, 1, 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(interest.revents & (libc::POLLIN | libc::POLLHUP) != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn exit_observed(fd: BorrowedFd<'_>) -> std::io::Result<bool> {
+    let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: one writable event slot, a valid nonblocking timeout, and no input changes.
+    let count = unsafe {
+        libc::kevent(
+            fd.as_raw_fd(),
+            std::ptr::null(),
+            0,
+            event.as_mut_ptr(),
+            1,
+            &timeout,
+        )
+    };
+    match count {
+        -1 => Err(std::io::Error::last_os_error()),
+        // SAFETY: kevent filled the one available slot.
+        1 => Ok(unsafe { event.assume_init() }.fflags & libc::NOTE_EXIT != 0),
+        _ => Ok(false),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn exit_fd(_pid: u32) -> std::io::Result<std::os::fd::OwnedFd> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn exit_observed(_fd: BorrowedFd<'_>) -> std::io::Result<bool> {
+    Ok(false)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProcInfo {
@@ -197,6 +348,39 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn exit_notification_arrives_before_the_parent_reaps() {
+        let mut child = Child(Command::new("sleep").arg("300").spawn().expect("spawn"));
+        let pid = child.0.id();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let watcher = tokio::spawn({
+            let ready = ready.clone();
+            async move {
+                let registered = std::cell::Cell::new(false);
+                wait_for_exit(pid, shux_testkit::BUDGET, move || {
+                    if registered.replace(true) {
+                        ready.notify_one();
+                    }
+                    true
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(shux_testkit::BUDGET, ready.notified())
+            .await
+            .expect("register the process watcher");
+        child.0.kill().expect("end the child");
+        assert!(watcher.await.expect("join the watcher"));
+        assert!(
+            !child
+                .0
+                .wait()
+                .expect("reap only after notification")
+                .success()
+        );
     }
 
     #[test]

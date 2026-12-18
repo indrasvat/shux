@@ -534,7 +534,7 @@ pub(crate) async fn handle_daemon_command(
                 }
                 return Ok(());
             };
-            let gone = stop_and_wait(p, socket);
+            let gone = stop_and_wait(p, socket).await;
             if let cli::OutputFormat::Json = format {
                 println!("{{\"stopped\": {gone}, \"pid\": {p}}}");
             } else if gone {
@@ -596,22 +596,13 @@ async fn discard_workspace(socket: &Path, format: cli::OutputFormat) -> anyhow::
     let ours = our_live_daemon(socket);
     if let Some(p) = ours {
         let pid = nix::unistd::Pid::from_raw(p as i32);
+        let started = crate::procinfo::info(p).map(|info| info.start);
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGCONT);
-        if !stop_and_wait(p, socket) && is_live_shux_daemon(p, socket) {
+        if !stop_and_wait(p, socket).await && is_live_shux_daemon(p, socket) {
             // Discarding is asked for outright: one that will not stop is ended.
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-            let gone = std::time::Instant::now() + crate::patience::peer_patience();
-            while is_live_shux_daemon(p, socket) {
-                if std::time::Instant::now() >= gone {
-                    anyhow::bail!(
-                        "daemon (pid {p}) survived SIGKILL; its workspace was not discarded"
-                    );
-                }
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "another process's exit has no event to wait on; poll its identity"
-                )]
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            if !crate::client::daemon_left(p, socket, started).await {
+                anyhow::bail!("daemon (pid {p}) survived SIGKILL; its workspace was not discarded");
             }
         }
     }
@@ -662,25 +653,14 @@ async fn discard_workspace(socket: &Path, format: cli::OutputFormat) -> anyhow::
 }
 
 /// SIGTERM daemon `p` and wait for it to go: whether it went.
-pub(crate) fn stop_and_wait(p: u32, socket: &Path) -> bool {
+pub(crate) async fn stop_and_wait(p: u32, socket: &Path) -> bool {
     // SIGTERM → the daemon's signal handler runs a graceful shutdown.
+    let started = crate::procinfo::info(p).map(|info| info.start);
     let pid = nix::unistd::Pid::from_raw(p as i32);
     let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
-    // Identity, not `kill(pid, 0)`: an exited daemon stays a zombie until
-    // its parent reaps it, which a subreaper may never do.
-    let deadline = std::time::Instant::now() + crate::patience::peer_patience();
-    let mut gone = !is_live_shux_daemon(p, socket);
-    while !gone && std::time::Instant::now() < deadline {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "another process's exit has no event to wait on; poll its identity"
-        )]
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        gone = !is_live_shux_daemon(p, socket);
-    }
     // Nothing is unlinked here: the daemon removes its own socket and pidfile
     // on the way out, and by now a client may have started its successor.
-    gone
+    crate::client::daemon_left(p, socket, started).await
 }
 
 pub(crate) fn not_gone(p: u32) -> String {
@@ -1252,7 +1232,7 @@ pub(crate) async fn shutdown_all_pane_io(io_state: Arc<Mutex<PaneIoState>>) {
             let _ = waiter.await;
         }
     };
-    if tokio::time::timeout(Duration::from_secs(3), wait_all)
+    if tokio::time::timeout(crate::patience::peer_patience(), wait_all)
         .await
         .is_err()
     {

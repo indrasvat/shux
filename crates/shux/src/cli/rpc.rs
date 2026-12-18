@@ -178,16 +178,13 @@ pub async fn rpc_call(
     // could reach it again.
     let gone = || async {
         match pid {
-            Some(pid) => crate::client::daemon_left(pid, &socket).await,
+            Some(pid) => crate::client::daemon_left(pid, &socket, started).await,
             None => true,
         }
     };
     let again = match resend(&answer, method, retired) {
         Resend::No => false,
-        Resend::Yes => {
-            gone().await;
-            true
-        }
+        Resend::Yes => gone().await,
         Resend::OnceGone => pid.is_some() && gone().await,
     };
     if !again {

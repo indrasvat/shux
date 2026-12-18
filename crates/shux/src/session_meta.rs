@@ -9,7 +9,7 @@
 //! re-shell-out on every frame.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shux_core::model::SessionId;
@@ -55,6 +55,17 @@ impl SessionMetaCache {
     pub async fn remove(&self, sid: SessionId) {
         self.inner.write().await.remove(&sid);
     }
+
+    pub(crate) fn populate(&self, sid: SessionId, cwd: PathBuf) {
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let meta = SessionMeta {
+                git_branch: detect_git_branch(&cwd).await,
+                over_ssh: detect_over_ssh(),
+            };
+            cache.set(sid, meta).await;
+        });
+    }
 }
 
 /// Detect the current git branch for `cwd`. Returns `None` for any
@@ -65,63 +76,49 @@ impl SessionMetaCache {
 /// branch query (no working-tree scan, just reads HEAD). Falls back to
 /// the short hash via `git rev-parse --short HEAD` when HEAD is
 /// detached.
-pub fn detect_git_branch(cwd: &Path) -> Option<String> {
+pub async fn detect_git_branch(cwd: &Path) -> Option<String> {
     // Generous for a HEAD-only query but bounded enough that a hung NFS /
     // fsmonitor won't stall daemon startup.
-    detect_git_branch_within(cwd, std::time::Duration::from_millis(500))
+    detect_git_branch_within(cwd, std::time::Duration::from_millis(500)).await
 }
 
 /// [`detect_git_branch`], giving each git query up to `budget`.
-fn detect_git_branch_within(cwd: &Path, budget: std::time::Duration) -> Option<String> {
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
+async fn detect_git_branch_within(cwd: &Path, budget: std::time::Duration) -> Option<String> {
+    async fn run(cwd: &Path, budget: std::time::Duration, args: &[&str]) -> Option<String> {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
 
-    let run = |args: &[&str]| -> Option<String> {
-        let mut cmd = Command::new("git");
+        let mut cmd = tokio::process::Command::new("git");
         cmd.args(args)
             .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .stdin(Stdio::null());
-        shux_pty::inherit_only_stdio(&mut cmd);
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        shux_pty::inherit_only_stdio(cmd.as_std_mut());
         let mut child = cmd.spawn().ok()?;
-
-        let deadline = std::time::Instant::now() + budget;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => {
-                    use std::io::Read;
-                    let mut buf = String::new();
-                    child.stdout?.read_to_string(&mut buf).ok()?;
-                    let trimmed = buf.trim().to_string();
-                    return if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed)
-                    };
-                }
-                Ok(Some(_)) => return None,
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "polls a git child that has no async handle, up to its budget"
-                    )]
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(_) => return None,
+        let mut stdout = child.stdout.take()?;
+        let mut text = String::new();
+        let wait = async { tokio::try_join!(child.wait(), stdout.read_to_string(&mut text)) };
+        match tokio::time::timeout(budget, wait).await {
+            Ok(Ok((status, _))) if status.success() => {
+                let branch = text.trim();
+                (!branch.is_empty()).then(|| branch.to_owned())
             }
+            Err(_) => {
+                let _ = child.kill().await;
+                None
+            }
+            _ => None,
         }
-    };
+    }
 
-    run(&["symbolic-ref", "--short", "HEAD"]).or_else(|| {
+    if let Some(branch) = run(cwd, budget, &["symbolic-ref", "--short", "HEAD"]).await {
+        Some(branch)
+    } else {
         // Detached HEAD: fall back to short SHA.
-        run(&["rev-parse", "--short", "HEAD"])
-    })
+        run(cwd, budget, &["rev-parse", "--short", "HEAD"]).await
+    }
 }
 
 /// True if this process appears to be running over an SSH connection.
@@ -135,24 +132,24 @@ pub fn detect_over_ssh() -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn detect_git_branch_in_this_repo() {
+    #[tokio::test]
+    async fn detect_git_branch_in_this_repo() {
         // We're inside indrasvat/shux which is a git repo, so this
         // should yield Some(branch).
         // The test's budget, not the daemon's: git under a loaded test run
         // can take longer than the daemon is willing to wait.
         let cwd = std::env::current_dir().expect("cwd");
-        let branch = detect_git_branch_within(&cwd, shux_testkit::BUDGET);
+        let branch = detect_git_branch_within(&cwd, shux_testkit::BUDGET).await;
         assert!(
             branch.is_some(),
             "expected to detect a branch in the shux repo, got None"
         );
     }
 
-    #[test]
-    fn detect_git_branch_outside_repo() {
+    #[tokio::test]
+    async fn detect_git_branch_outside_repo() {
         // /tmp is reliably not a git repo on macOS and Linux.
-        let branch = detect_git_branch(Path::new("/tmp"));
+        let branch = detect_git_branch(Path::new("/tmp")).await;
         // Note: this can FALSE-POSITIVE if /tmp is somehow inside a
         // worktree on a developer machine; the assert is "never panics
         // and returns a plausible result", not "always None".

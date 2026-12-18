@@ -58,6 +58,15 @@ expect 1 "empty tree: a scan of nothing is an error, not a pass" guard
 t 'fn ok() {}'
 expect 0 "a clean test file passes" guard
 
+p 'fn cleanup() { for _ in 0..SWEEPS { killpg(group, Signal::SIGKILL); } }'
+expect 1 "production cannot finish cleanup after a fixed number of signals" guard
+p 'fn cleanup() { for _ in 0..10 { if child.try_wait().is_some() { return; } } }'
+expect 1 "production cannot confirm reap with a fixed number of child probes" guard
+p 'fn cleanup() { while !reaped() { killpg(group, Signal::SIGKILL); } }'
+expect 0 "waiting for group cleanup passes" guard
+u 'fn fixture() { for _ in 0..10 { killpg(group, Signal::SIGKILL); } }'
+expect 0 "the production rule does not scan test fixtures" guard
+
 # Each banned shape, in an integration test and in a unit-test module.
 shapes=(
     'fn t() { let deadline = Instant::now() + BUDGET; }'

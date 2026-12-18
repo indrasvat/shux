@@ -576,19 +576,13 @@ pub(crate) fn last_daemon() -> Option<DaemonConnection> {
 /// Whether daemon `pid` on `socket` is leaving: it exits within
 /// [`crate::patience::peer_patience`]. A daemon that is not leaving keeps its
 /// state, so a call it dropped is never sent again.
-pub(crate) async fn daemon_left(pid: u32, socket: &Path) -> bool {
-    let deadline = tokio::time::Instant::now() + crate::patience::peer_patience();
-    while crate::daemon_boot::is_live_shux_daemon(pid, socket) {
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "another process's exit has no event to wait on; poll its identity"
-        )]
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    true
+pub(crate) async fn daemon_left(pid: u32, socket: &Path, started: Option<u64>) -> bool {
+    crate::procinfo::wait_for_exit(pid, crate::patience::peer_patience(), || {
+        crate::daemon_boot::is_live_shux_daemon(pid, socket)
+            && started
+                .is_none_or(|start| crate::procinfo::info(pid).is_some_and(|p| p.start == start))
+    })
+    .await
 }
 
 /// The CLI this command speaks for: the one that handed it off to this
@@ -755,6 +749,7 @@ async fn stop_stale_daemon(socket: &Path) -> Result<(), ClientError> {
     let Some(pid) = crate::daemon_boot::our_live_daemon(socket) else {
         return Ok(());
     };
+    let started = crate::procinfo::info(pid).map(|info| info.start);
     // ESRCH means it is already gone, which the wait below sees too.
     if nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid as i32),
@@ -764,16 +759,8 @@ async fn stop_stale_daemon(socket: &Path) -> Result<(), ClientError> {
     {
         info!(pid, "Sent SIGTERM to stale daemon");
     }
-    let deadline = tokio::time::Instant::now() + crate::patience::peer_patience();
-    while crate::daemon_boot::is_live_shux_daemon(pid, socket) {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(ClientError::StaleDaemonAlive(pid));
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "another process's exit has no event to wait on; poll its identity"
-        )]
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    if !daemon_left(pid, socket, started).await {
+        return Err(ClientError::StaleDaemonAlive(pid));
     }
     Ok(())
 }

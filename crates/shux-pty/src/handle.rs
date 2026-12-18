@@ -381,8 +381,8 @@ fn has_output(fd: BorrowedFd<'_>) -> std::io::Result<bool> {
         .is_some_and(|r| r.contains(PollFlags::POLLIN)))
 }
 
-/// SIGKILL sweeps of a pinned group after the first, at most.
-const GROUP_SWEEPS: usize = 10;
+/// Bounds failure of cleanup after escalation, even for a stuck group.
+const REAP_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How [`PtyHandle::end_group`] left the leader.
 #[derive(Debug)]
@@ -418,7 +418,7 @@ pub struct PtyHandle {
     /// [`PtyHandle::release_slave`] once the child is reaped *and* the master
     /// has nothing queued, which is what lets the read reach EOF.
     slave: Option<OwnedFd>,
-    child: Child,
+    child: Option<Child>,
     pid: u32,
     /// Reaped here or by someone else: see [`Leader::Gone`].
     reaped: bool,
@@ -438,14 +438,19 @@ impl Drop for PtyHandle {
             return;
         }
         let _ = self.kill();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-        while matches!(self.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-            self.discard_output();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "Drop cannot await; a bounded reap of a SIGKILLed child"
-            )]
-            std::thread::sleep(std::time::Duration::from_millis(2));
+        if let Some(mut child) = self.child.take() {
+            // Drop cannot await. Hand the child to a reaper without blocking
+            // a runtime worker or imposing a deadline on waitpid itself.
+            let pid = self.pid;
+            if let Err(error) = std::thread::Builder::new().spawn(move || {
+                let deadline = std::time::Instant::now() + REAP_HANG_GUARD;
+                if !super::process_group::sweep_pinned_group_blocking(pid, deadline) {
+                    warn!(pid, "PTY group still has live members during drop");
+                }
+                let _ = child.wait();
+            }) {
+                warn!(pid, %error, "could not start the PTY reaper");
+            }
         }
     }
 }
@@ -813,7 +818,7 @@ impl PtyHandle {
             probe: None,
             // Kept, not dropped: see the field's docs (issue #162).
             slave: Some(pty_pair.slave),
-            child,
+            child: Some(child),
             pid,
             reaped: false,
             spawned_at: std::time::Instant::now(),
@@ -968,7 +973,7 @@ impl PtyHandle {
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, PtyError> {
-        let status = self.child.try_wait().map_err(PtyError::Child)?;
+        let status = self.child_mut().try_wait().map_err(PtyError::Child)?;
         self.reaped |= status.is_some();
         Ok(status)
     }
@@ -1002,40 +1007,45 @@ impl PtyHandle {
             }
         }
         let leader = loop {
-            let early = tokio::time::Instant::now() < deadline;
-            match self.leader() {
-                leader if early && leader != Leader::Gone => {
-                    self.discard_output();
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                leader => break leader,
+            let leader = self.leader();
+            if leader == Leader::Gone || tokio::time::Instant::now() >= deadline {
+                break leader;
             }
+            if leader == Leader::Exited {
+                let pid = self.pid;
+                let live = tokio::task::spawn_blocking(move || {
+                    super::process_group::has_live_members(pid)
+                });
+                if matches!(tokio::time::timeout_at(deadline, live).await, Ok(Ok(false))) {
+                    break leader;
+                }
+            }
+            self.discard_output();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
         if leader == Leader::Running {
             sent.push(nix::libc::SIGKILL);
         }
+        let reap_by = deadline + REAP_HANG_GUARD;
         let _ = self.kill();
-        // A member mid-fork can hand its child past one SIGKILL; the group is
-        // pinned, so sweep again until it is empty or the sweeps run out.
-        for _ in 0..GROUP_SWEEPS {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            if self.leader() == Leader::Gone
-                || self
-                    .signal_process_group(nix::sys::signal::Signal::SIGKILL)
-                    .is_err()
-            {
-                break;
-            }
+        // A member mid-fork can hand its child past one SIGKILL. Keep the
+        // leader unreaped to pin the group while checking for live members.
+        if self.leader() != Leader::Gone
+            && !super::process_group::sweep_pinned_group(self.pid, reap_by).await
+        {
+            warn!(
+                pid = self.pid,
+                "PTY group still has live members after teardown"
+            );
         }
-        let status =
-            match tokio::time::timeout(std::time::Duration::from_secs(1), self.wait()).await {
-                Ok(Ok(status)) => Some(status),
-                Ok(Err(e)) => {
-                    warn!(pid = self.pid, error = %e, "PTY child wait after teardown failed");
-                    None
-                }
-                Err(_) => None,
-            };
+        let status = match tokio::time::timeout_at(reap_by, self.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(e)) => {
+                warn!(pid = self.pid, error = %e, "PTY child wait after teardown failed");
+                None
+            }
+            Err(_) => None,
+        };
         GroupEnd { status, sent }
     }
 
@@ -1182,7 +1192,7 @@ impl PtyHandle {
                 return Ok(());
             }
         }
-        self.child.kill().map_err(PtyError::Child)
+        self.child_mut().kill().map_err(PtyError::Child)
     }
 
     pub fn kill(&mut self) -> Result<(), PtyError> {
@@ -1198,7 +1208,11 @@ impl PtyHandle {
                 return Ok(());
             }
         }
-        self.child.kill().map_err(PtyError::Child)
+        self.child_mut().kill().map_err(PtyError::Child)
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child is owned until drop")
     }
 
     #[cfg(unix)]

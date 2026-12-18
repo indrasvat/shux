@@ -1243,16 +1243,15 @@ async fn wait_for_group_reap(pgid: u32, start_time: u64) {
     }
 }
 
-pub(crate) async fn kill_pgid_lens_sequence(pgid: u32, start_time: u64) -> KillOutcome {
+pub(crate) async fn kill_pgid_lens_sequence(
+    pgid: u32,
+    start_time: u64,
+    deadline: tokio::time::Instant,
+) -> KillOutcome {
     match signal_scratch_group(pgid, start_time).await {
         GroupStop::Complete(outcome) => outcome,
         GroupStop::Pending => {
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                wait_for_group_reap(pgid, start_time),
-            )
-            .await
-            {
+            match tokio::time::timeout_at(deadline, wait_for_group_reap(pgid, start_time)).await {
                 Ok(()) => KillOutcome::Died,
                 Err(_) => KillOutcome::Unconfirmed,
             }
@@ -2611,7 +2610,7 @@ pub(crate) mod tests {
         // refuse before any signal is sent (the test surviving IS the
         // assertion). AlreadyDead = "nothing this caller may kill".
         assert_eq!(
-            kill_pgid_lens_sequence(0, 0).await,
+            kill_pgid_lens_sequence(0, 0, tokio::time::Instant::now()).await,
             KillOutcome::AlreadyDead
         );
     }
@@ -2623,7 +2622,7 @@ pub(crate) mod tests {
         use std::sync::atomic::Ordering;
         TEST_FORCE_UNCONFIRMED_KILL.store(true, Ordering::SeqCst);
         assert_eq!(
-            kill_pgid_lens_sequence(12345, 0).await,
+            kill_pgid_lens_sequence(12345, 0, tokio::time::Instant::now()).await,
             KillOutcome::Unconfirmed,
             "forced path reports Unconfirmed, never a false kill"
         );
@@ -2834,7 +2833,12 @@ pub(crate) mod tests {
         });
         *TEST_FORCE_PROBE_DENIED.lock().unwrap() = Some(pgid);
         assert_eq!(
-            kill_pgid_lens_sequence(pgid, process_start_token(pgid).expect("token")).await,
+            kill_pgid_lens_sequence(
+                pgid,
+                process_start_token(pgid).expect("token"),
+                tokio::time::Instant::now(),
+            )
+            .await,
             KillOutcome::Unconfirmed,
             "denied probe must map to Unconfirmed (row survives), never AlreadyDead"
         );
