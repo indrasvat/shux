@@ -57,7 +57,7 @@ pub use font_zone::SnapshotAllocator;
 /// every codepoint a user's script-driven status segment can emit
 /// renders correctly OOTB. To update: pull the latest from
 /// <https://github.com/ryanoasis/nerd-fonts/releases/latest/>.
-const FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFontMono-Regular.ttf");
+static FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFontMono-Regular.ttf");
 
 /// Embedded mathematical / arrow symbol fallback. Noto Sans Math
 /// covers common text-presentation arrows such as U+21BB (↻) that
