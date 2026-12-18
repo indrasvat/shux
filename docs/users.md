@@ -77,6 +77,24 @@ filters, `q` closes. Nothing to set up: agents and shells that report their stat
 bar's `◆ N waiting` counts the panes waiting on you in this session, and the rest
 when there are some elsewhere: `◆ 3 waiting (1 here)`.
 
+Press `a` on that screen (or run `shux attention --all`) to see **everything**
+running in every daemon: a tree of daemons, sessions, windows and panes, each pane
+with what it runs, whether it is running or at its prompt, how long it has been
+quiet, its last command and exit, its CPU and memory, and who is attached. `a`
+switches back. From there:
+
+- `Enter` goes to a pane, window or session.
+- `D` **detaches** the terminals attached to a session; every program keeps running.
+- `S` on a daemon **stops** it: every program ends, and its sessions come back on the
+  next shux command (fresh shells, old scrollback). A stop is not a kill.
+- `K` **kills** a pane, window or session, or every session of a daemon: gone for good.
+- `Space` marks sessions, and `i` marks every session that has been quiet for a while
+  and runs nothing; `D` or `K` then act on the marked ones.
+
+Every confirmation lists each window and pane that ends, and asks you to type the
+session's name when an agent or an attached terminal is in it, or when it is the
+session you are in. A daemon that is not answering is never acted on.
+
 ## Running commands directly
 
 shux can launch a pane with a specific command instead of a shell:

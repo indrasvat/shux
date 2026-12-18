@@ -624,6 +624,11 @@ fn going_to_a_pane_that_has_gone_says_so() {
         counts: Default::default(),
         reach: screen::Reach::Live,
         rows: Vec::new(),
+        overview: None,
+        overview_fresh: false,
+        overview_why: None,
+        pid: 0,
+        started_at_ms: 0,
     };
     a.ok(&["session", "kill", "ask"]);
 
@@ -654,6 +659,11 @@ fn going_to_a_closed_pane_keeps_the_window_you_were_in() {
         counts: Default::default(),
         reach: screen::Reach::Live,
         rows: Vec::new(),
+        overview: None,
+        overview_fresh: false,
+        overview_why: None,
+        pid: 0,
+        started_at_ms: 0,
     };
     a.ok(&["pane", "kill", "-s", "ask", "-p", &row.pane_id]);
 

@@ -165,7 +165,7 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
         args.command,
         Some(
             Command::Version
-                | Command::Attention
+                | Command::Attention { .. }
                 | Command::Daemon { .. }
                 | Command::Config { .. }
                 | Command::Resume { .. }
@@ -1153,8 +1153,8 @@ pub(crate) async fn dispatch(args: Cli) -> anyhow::Result<()> {
 
         Some(Command::Version) => cli::handle_version(&socket_path, args.format).await,
 
-        Some(Command::Attention) => {
-            crate::attention_screen::standalone::run(args.format, named_socket).await
+        Some(Command::Attention { all }) => {
+            crate::attention_screen::standalone::run(args.format, named_socket, all).await
         }
 
         Some(Command::Resume { command }) => match command {

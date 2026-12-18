@@ -44,6 +44,15 @@ pub(crate) fn graph_error_to_rpc(e: shux_core::graph::GraphError) -> shux_rpc::R
             expected,
             actual,
         } => shux_rpc::RpcError::version_conflict(resource, id, expected, actual),
+        GraphError::PanesChanged { resource, ref id } => shux_rpc::RpcError::with_data(
+            shux_rpc::ErrorCode::VersionConflict,
+            serde_json::json!({
+                "resource": resource,
+                "id": id,
+                "detail": e.to_string(),
+                "hint": "Re-read the resource state and retry with its current panes",
+            }),
+        ),
         GraphError::Retired => shux_rpc::RpcError::with_data(
             shux_rpc::ErrorCode::InternalError,
             serde_json::json!({ "kind": DAEMON_RETIRING, "detail": e.to_string() }),

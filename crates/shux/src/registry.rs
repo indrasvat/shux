@@ -357,6 +357,8 @@ impl Registry {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         match std::fs::symlink_metadata(&entry.socket) {
             Ok(m) if m.file_type().is_socket() && m.uid() == me() => Some(Scanned::Live(entry)),
+            // A stopping daemon removes its socket before it leaves.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             _ => refused("its socket is not a socket of ours"),
         }
     }
@@ -649,6 +651,15 @@ mod tests {
         assert_eq!(reg.scan().unwrap(), [Scanned::Live(live)]);
         let mode = std::fs::metadata(reg.path().join("a.json")).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_daemon_whose_socket_is_gone_is_stopping_not_refused() {
+        let (root, reg) = registry();
+        let stopping = entry("a", &root.path().join("gone.sock"));
+        let _held = reg.register(&stopping).unwrap();
+        assert_eq!(reg.scan().unwrap(), []);
+        assert!(reg.path().join("a.json").exists());
     }
 
     #[test]

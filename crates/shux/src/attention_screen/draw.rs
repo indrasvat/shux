@@ -32,13 +32,13 @@ pub struct Style {
 }
 
 impl Style {
-    fn fg(c: Rgb) -> Self {
+    pub(super) fn fg(c: Rgb) -> Self {
         Self {
             fg: Some(Paint::Rgb(c)),
             ..Self::default()
         }
     }
-    fn bold(mut self) -> Self {
+    pub(super) fn bold(mut self) -> Self {
         self.bold = true;
         self
     }
@@ -78,10 +78,24 @@ impl Canvas {
     }
 
     /// Paints `bg` across `x0..x1` of row `y`.
-    fn band(&mut self, y: u16, x0: u16, x1: u16, bg: Option<Paint>) {
+    pub(super) fn band(&mut self, y: u16, x0: u16, x1: u16, bg: Option<Paint>) {
         for x in x0..x1.min(self.w) {
             if let Some(c) = self.at(x, y) {
                 c.style.bg = bg;
+            }
+        }
+    }
+
+    /// Mutes rows `y0..y1` to one plain colour: what sits behind a dialog.
+    pub(super) fn dim(&mut self, y0: u16, y1: u16, fg: Paint) {
+        for y in y0..y1.min(self.h) {
+            for x in 0..self.w {
+                if let Some(c) = self.at(x, y) {
+                    c.style = Style {
+                        fg: Some(fg),
+                        ..Style::default()
+                    };
+                }
             }
         }
     }
@@ -234,12 +248,13 @@ fn heading(g: Group) -> &'static str {
     }
 }
 
-fn plain_width(s: &str) -> u16 {
-    s.chars().map(|c| c.width().unwrap_or(0) as u16).sum()
+pub(super) fn plain_width(s: &str) -> u16 {
+    let w: usize = s.chars().map(|c| c.width().unwrap_or(0)).sum();
+    u16::try_from(w).unwrap_or(u16::MAX)
 }
 
 /// `s` cut to `w` columns, with `…` when cut.
-fn clip(s: &str, w: u16) -> String {
+pub(super) fn clip(s: &str, w: u16) -> String {
     if plain_width(s) <= w {
         return s.to_string();
     }
@@ -260,7 +275,7 @@ fn clip(s: &str, w: u16) -> String {
 }
 
 /// `s` cut to `w` columns in the middle, so its end (a pane's `.N`) stays.
-fn clip_middle(s: &str, w: u16) -> String {
+pub(super) fn clip_middle(s: &str, w: u16) -> String {
     if plain_width(s) <= w || w < 3 {
         return clip(s, w);
     }
@@ -279,7 +294,7 @@ fn clip_middle(s: &str, w: u16) -> String {
 }
 
 /// Words wrapped to `w` columns, at most `max` lines; the last says `…` when cut.
-fn wrap(s: &str, w: u16, max: usize) -> Vec<String> {
+pub(super) fn wrap(s: &str, w: u16, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
     for word in s.split(' ') {
@@ -726,6 +741,7 @@ fn footer(cv: &mut Canvas, screen: &Screen, t: &Theme, narrow: bool, preview_ope
         if narrow {
             h.push(("→", "preview"));
         }
+        h.push(("a", "everything"));
         h.extend([
             ("d", "dismiss"),
             ("u", "undo"),
@@ -916,7 +932,14 @@ fn preview(
 }
 
 /// The pane's last non-blank rows that fit, in their own colours, clipped.
-fn screen_rows(cv: &mut Canvas, frame: &FrameEnvelope, x0: u16, x1: u16, y: u16, room: usize) {
+pub(super) fn screen_rows(
+    cv: &mut Canvas,
+    frame: &FrameEnvelope,
+    x0: u16,
+    x1: u16,
+    y: u16,
+    room: usize,
+) {
     let text_of = |r: &shux_vt::RowRepr| -> bool {
         r.runs.iter().any(|run| match run {
             Run::Cells {
@@ -969,6 +992,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_line_wider_than_u16_measures_as_the_widest() {
+        assert_eq!(plain_width(&"x".repeat(70_000)), u16::MAX);
+    }
+
+    #[test]
     fn text_after_a_joined_emoji_lands_where_the_canvas_put_it() {
         let mut cv = Canvas::new(24, 1);
         let end = cv.put(
@@ -996,6 +1024,11 @@ mod tests {
                 counts: Default::default(),
                 reach,
                 rows: Vec::new(),
+                overview: None,
+                overview_fresh: false,
+                overview_why: None,
+                pid: 0,
+                started_at_ms: 0,
             };
             let view = View {
                 theme: &Theme::DEFAULT,
