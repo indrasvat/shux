@@ -27,7 +27,34 @@ pub fn run_client(args: Cli) -> anyhow::Result<()> {
         .with_writer(|| crate::client_log::ClientLogWriter)
         .init();
 
-    let rt = tokio::runtime::Runtime::new()?;
+    let snapshot_client = matches!(
+        &args.command,
+        Some(
+            Command::Session {
+                command: cli::SessionCommand::Snapshot { .. },
+            } | Command::Window {
+                command: WindowCommand::Snapshot { .. },
+            } | Command::Pane {
+                command: PaneCommand::Snapshot { .. }
+                    | PaneCommand::Glance { .. }
+                    | PaneCommand::Diff { .. },
+            },
+        )
+    );
+    let list_on_macos = cfg!(target_os = "macos")
+        && matches!(
+            &args.command,
+            Some(Command::Session {
+                command: cli::SessionCommand::List { .. },
+            })
+        );
+    let rt = if snapshot_client || list_on_macos {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+    } else {
+        tokio::runtime::Runtime::new()?
+    };
     // Rendering belongs to `report_fatal`, which is the single place an error
     // reaches the operator. Printing here as well as returning the `Err` is
     // what produced the double-print in issue #133.

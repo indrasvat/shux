@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::pane_io::{PaneIoState, PaneRevision};
@@ -16,6 +17,30 @@ use crate::pane_spawn::publish_daemon_config;
 use crate::{
     attach, cli, daemon, lens_scratch, onboarding, rpc, session_meta, statusbar_runner, style,
 };
+
+#[cfg(target_os = "macos")]
+pub(crate) const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
+#[cfg(target_os = "macos")]
+pub(crate) const OWN_MALLOC_SPACE_EFFICIENT: &str = "SHUX_OWN_MALLOC_SPACE_EFFICIENT";
+
+const DAEMON_LOG: &str = "SHUX_DAEMON_LOG";
+
+pub(crate) fn daemon_log_path() -> Option<PathBuf> {
+    std::env::var_os(DAEMON_LOG)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn uses_lazy_snapshot_fonts() -> bool {
+    use shux_core::config::{ConfigHandle, SnapshotFontLoading, default_config_path};
+
+    ConfigHandle::load_or_default(&default_config_path())
+        .current()
+        .snapshot
+        .fonts
+        == SnapshotFontLoading::Lazy
+}
 
 /// Daemon entry point.
 ///
@@ -32,6 +57,11 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
         Some(p) => p,
         None => daemon::socket_path()?,
     };
+    let log_path = daemon_log_path();
+    if let Some(path) = &log_path {
+        // Give the launcher the error before daemonize redirects stderr.
+        open_daemon_log(path)?;
+    }
 
     // Step 1: Daemonize BEFORE tokio. The instance lock is held until this
     // function returns, which is after its socket and pidfile are removed.
@@ -41,19 +71,54 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     let instance_lock = Arc::new(instance_lock);
     // Held before an install can replace the path (see `kept_build`).
     crate::kept_build::open_image(&sock_path);
-    // An outer terminal's OSC 7577 token is not ours to pass on: plugins,
-    // status-bar commands and the share tunnel inherit this environment.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os(OWN_MALLOC_SPACE_EFFICIENT).is_some() {
+        // libmalloc has already read the daemon's policy. Panes and plugins
+        // must inherit only an allocator setting supplied by the caller.
+        // SAFETY: the daemon is still single-threaded before the runtime starts.
+        unsafe {
+            std::env::remove_var(MALLOC_SPACE_EFFICIENT);
+            std::env::remove_var(OWN_MALLOC_SPACE_EFFICIENT);
+        }
+    }
+    // Panes and plugins must not reuse this daemon's log or an outer
+    // terminal's OSC 7577 token.
     // SAFETY: still single-threaded, after the fork and before any runtime.
-    unsafe { std::env::remove_var(crate::program_resume::TOKEN_VAR) };
+    unsafe {
+        std::env::remove_var(crate::program_resume::TOKEN_VAR);
+        std::env::remove_var(DAEMON_LOG);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+        && uses_lazy_snapshot_fonts()
+    {
+        // Reuse freed pages across blocking workers as panes come and go.
+        // SAFETY: the daemon has not started threads and the value is valid
+        // for glibc's arena-limit setting.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    }
 
     // Step 2: Now we are the daemon process — create tokio runtime
     let rt = tokio::runtime::Runtime::new()?;
     let served = rt.block_on(async {
-        // Initialize tracing (to file, since stdio is /dev/null)
-        // TODO: Set up file-based tracing subscriber
+        // The detached daemon's stdio is /dev/null. A private file can collect
+        // diagnostics during a user-requested canary.
+        use tracing_subscriber::fmt::writer::BoxMakeWriter;
+        let writer = log_path
+            .as_deref()
+            .map(open_daemon_log)
+            .transpose()?
+            .map_or_else(
+                || BoxMakeWriter::new(std::io::stdout),
+                |file| BoxMakeWriter::new(std::sync::Mutex::new(file)),
+            );
         tracing_subscriber::fmt()
             .with_env_filter("shux=info")
             .with_target(false)
+            .with_ansi(false)
+            .with_writer(writer)
             .init();
 
         let tokens = shux_core::daemon::ShutdownTokens::new();
@@ -162,6 +227,28 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     served?;
 
     Ok(())
+}
+
+fn open_daemon_log(path: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    anyhow::ensure!(
+        path.is_absolute(),
+        "SHUX_DAEMON_LOG must be absolute: {}",
+        path.display()
+    );
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open SHUX_DAEMON_LOG {}", path.display()))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "SHUX_DAEMON_LOG must be a regular file: {}",
+        path.display()
+    );
+    Ok(file)
 }
 
 /// A process's argv. Exactly one variant is built per platform.

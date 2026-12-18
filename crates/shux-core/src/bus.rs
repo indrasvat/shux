@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::SystemTime;
 
 use tokio::sync::{broadcast, watch};
@@ -99,7 +99,8 @@ struct EventBusInner {
     /// Data-plane broadcast sender. Carries sampled `PaneOutputEvent`
     /// chunks (PR 2c). Deliberately NOT mirrored to history — see
     /// `PR2c-DESIGN.md` for the secret-leak / DoS rationale.
-    data_plane: broadcast::Sender<PaneOutputEvent>,
+    data_plane: OnceLock<broadcast::Sender<PaneOutputEvent>>,
+    data_plane_capacity: usize,
     /// Next data-plane seq, separate from the control plane so subscribers
     /// gap-detect each independently. Held across the send so chunks reach
     /// subscribers in seq order.
@@ -190,13 +191,13 @@ impl EventBus {
     /// Create a new event bus with custom configuration.
     pub fn with_config(config: EventBusConfig) -> Self {
         let (sender, _) = broadcast::channel(config.broadcast_capacity);
-        let (data_plane, _) = broadcast::channel(config.data_plane_capacity);
         EventBus {
             inner: Arc::new(EventBusInner {
                 sender,
                 seq_counter: AtomicU64::new(1), // Start at 1 so 0 means "no events seen".
                 history: RwLock::new(EventHistory::new(config.history_capacity)),
-                data_plane,
+                data_plane: OnceLock::new(),
+                data_plane_capacity: config.data_plane_capacity,
                 data_seq: Mutex::new(1),
                 watches: Mutex::default(),
             }),
@@ -342,18 +343,17 @@ impl EventBus {
         let mut next = self.inner.data_seq.lock().expect("data seq lock poisoned");
         let seq = *next;
         *next += 1;
-        let event = PaneOutputEvent {
-            seq,
-            pane_id,
-            window_id,
-            session_id,
-            timestamp: SystemTime::now(),
-            bytes: bytes_b64,
-            sampled,
-        };
-        // No subscribers is fine; data plane has NO history so the
-        // chunk is simply dropped (this is the design — see PR2c-DESIGN.md).
-        let _ = self.inner.data_plane.send(event);
+        if let Some(sender) = self.inner.data_plane.get() {
+            let _ = sender.send(PaneOutputEvent {
+                seq,
+                pane_id,
+                window_id,
+                session_id,
+                timestamp: SystemTime::now(),
+                bytes: bytes_b64,
+                sampled,
+            });
+        }
         seq
     }
 
@@ -362,7 +362,11 @@ impl EventBus {
     /// `pane_id` if they only care about one pane.
     pub fn subscribe_pane_output(&self) -> PaneOutputSubscription {
         PaneOutputSubscription {
-            receiver: self.inner.data_plane.subscribe(),
+            receiver: self
+                .inner
+                .data_plane
+                .get_or_init(|| broadcast::channel(self.inner.data_plane_capacity).0)
+                .subscribe(),
         }
     }
 
@@ -1152,6 +1156,33 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn first_output_subscription_starts_at_the_live_tail() {
+        let bus = EventBus::with_config(EventBusConfig {
+            data_plane_capacity: 2,
+            ..EventBusConfig::default()
+        });
+        let (pane, window, session) = pane_output_ids();
+        let publish = || bus.publish_pane_output(pane, window, session, "output".into(), false);
+        assert_eq!(publish(), 1);
+        assert!(
+            bus.inner.data_plane.get().is_none(),
+            "idle output allocated the ring"
+        );
+        let mut sub = bus.subscribe_pane_output();
+        assert_eq!(publish(), 2);
+        assert_eq!(sub.receiver.try_recv().unwrap().seq, 2);
+        assert_eq!(publish(), 3);
+        assert_eq!(publish(), 4);
+        assert_eq!(publish(), 5);
+        assert!(matches!(
+            sub.recv().await,
+            Some(PaneOutputSubscriptionEvent::Lagged(1))
+        ));
+        assert_eq!(sub.receiver.try_recv().unwrap().seq, 4);
+        assert_eq!(sub.receiver.try_recv().unwrap().seq, 5);
     }
 
     /// Seqs reach history and subscribers in order however many threads

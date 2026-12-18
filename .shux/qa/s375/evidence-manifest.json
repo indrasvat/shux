@@ -1,0 +1,6 @@
+{
+  "tier": "trivial",
+  "solid_qa_report": "SOLID-QA.md",
+  "commit_under_audit": "bb5f6191ac1baa3d3e0c2d3bbf3a74b7d7d446dd",
+  "neutrality": "neutrality.json"
+}

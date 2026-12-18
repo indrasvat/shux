@@ -28,8 +28,8 @@ nerd_fonts = true
 # emoji) still resolve — no tofu either way. Doesn't affect live
 # attach (your terminal font controls that).
 # Font changes hot-reload: edit this line and the next snapshot uses
-# the new font. On a bad path the last-good rasterizer is retained
-# and a warning is logged.
+# the new font. An invalid edit keeps the last good fonts. The daemon logs
+# the error and returns it on the next image request.
 # font = "/path/to/your-font.ttf"
 #
 # Optional ordered fallback chain for PNG snapshots only. Entries can
@@ -58,6 +58,12 @@ nerd_fonts = true
 # the NF equivalent.
 # Example for rust: symbol = ' ' (or
 # symbol = "\uE7A8 " using TOML escape syntax).
+
+[snapshot]
+# "lazy" builds on the first image request and releases fonts after idle_seconds.
+# "eager" loads all faces at daemon startup and keeps them loaded.
+fonts = "lazy"
+idle_seconds = 60
 
 [keys]
 # Prefix key (e.g. "ctrl-space", "ctrl-b", "alt-w")

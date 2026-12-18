@@ -16,6 +16,7 @@ ignore = [
     # Unmaintained, not a vulnerability, and no safe upgrade exists; replacing
     # chrono (jiff or time) is its own change.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration tracked separately" },
+    { id = "RUSTSEC-2026-0192", reason = "Unmaintained notice with no vulnerability listed. Default fonts are bundled and custom fonts are explicitly configured locally." },
 ]
 
 [licenses]

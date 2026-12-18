@@ -32,11 +32,24 @@
 //! via shaping, italics with a real italic face, OSC 8 hyperlink
 //! styling, RTL text, GPU acceleration.
 
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
 use fontdue::{Font, FontSettings};
 use image::{ImageBuffer, Rgba, RgbaImage};
 use shux_vt::{
     Cell, CellFlags, CellStyle, Color, ComposedPlacement, CursorShape, Grid, UnderlineStyle,
 };
+
+mod embedded_glyphs;
+mod fit;
+use fit::fit_and_rasterize;
+
+#[cfg(target_os = "macos")]
+mod font_zone;
+#[cfg(target_os = "macos")]
+pub use font_zone::SnapshotAllocator;
 
 /// Embedded text font. JetBrains Mono Nerd Font Mono Regular, the
 /// upstream Nerd Fonts patched build (2.4 MB) under SIL Open Font
@@ -44,7 +57,7 @@ use shux_vt::{
 /// every codepoint a user's script-driven status segment can emit
 /// renders correctly OOTB. To update: pull the latest from
 /// <https://github.com/ryanoasis/nerd-fonts/releases/latest/>.
-const FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFontMono-Regular.ttf");
+static FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFontMono-Regular.ttf");
 
 /// Embedded mathematical / arrow symbol fallback. Noto Sans Math
 /// covers common text-presentation arrows such as U+21BB (↻) that
@@ -53,7 +66,7 @@ const MATH_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSansMath-Regular.tt
 
 /// Embedded text-symbol fallback. Noto Sans Symbols 2 covers braille
 /// spinner glyphs (U+2800..U+28FF) and many status / UI symbols.
-const SYMBOLS_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSansSymbols2-Regular.ttf");
+static SYMBOLS_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSansSymbols2-Regular.ttf");
 
 /// Embedded text-symbol fallback. Noto Sans Symbols covers
 /// Miscellaneous Technical glyphs that Symbols 2 deliberately does
@@ -67,7 +80,7 @@ const SYMBOLS_1_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSansSymbols-Re
 /// rendering as tofu. Composed emoji (ZWJ / VS16 / regional-indicator
 /// flag pairs) are out of scope until `shux-vt` gains grapheme-cluster
 /// storage. See `assets/NOTICE.md` for re-fetch instructions.
-const EMOJI_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoEmoji-Regular.ttf");
+static EMOJI_FONT_BYTES: &[u8] = include_bytes!("../assets/NotoEmoji-Regular.ttf");
 
 /// Builtin font token for the bundled JetBrains Mono Nerd Font.
 pub const BUILTIN_NERD_FONT: &str = "builtin:nerd-font";
@@ -97,6 +110,11 @@ struct GlyphDrawContext<'a> {
     fg: Rgb,
     style: CellStyle,
     clip: Option<InkClip<'a>>,
+}
+
+enum GlyphSource<'a> {
+    Font(&'a Font),
+    Bitmap(embedded_glyphs::Glyph),
 }
 
 /// The clip region each cell of a composed frame belongs to, for
@@ -167,6 +185,203 @@ pub enum RasterError {
     Font(String),
     #[error("font has no horizontal line metrics at size {0}")]
     NoMetrics(f32),
+    #[error("could not allocate a snapshot font zone")]
+    FontZone,
+}
+
+/// Font data retained for on-demand parsing, independent of the config file.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FontSource {
+    Bundled(&'static [u8]),
+    Custom(Arc<[u8]>),
+}
+
+impl FontSource {
+    /// Check the face and character map without building glyph outlines.
+    pub fn custom(bytes: Vec<u8>) -> Result<Self, RasterError> {
+        let face = ttf_parser::Face::parse(&bytes, 0)
+            .map_err(|error| RasterError::Font(error.to_string()))?;
+        if let Some(cmap) = face.tables().cmap {
+            let mut invalid = false;
+            for table in cmap.subtables {
+                table.codepoints(|codepoint| {
+                    if let Some(glyph) = table.glyph_index(codepoint) {
+                        invalid |= char::from_u32(codepoint).is_none()
+                            || glyph.0 >= face.number_of_glyphs();
+                    }
+                });
+            }
+            if invalid {
+                return Err(RasterError::Font("invalid character map".into()));
+            }
+        }
+        if let Some(gsub) = face.tables().gsub {
+            use ttf_parser::gsub::SubstitutionSubtable;
+            let count = face.number_of_glyphs();
+            let invalid = gsub.lookups.into_iter().any(|lookup| {
+                lookup
+                    .subtables
+                    .into_iter::<SubstitutionSubtable>()
+                    .any(|table| invalid_substitution(table, count))
+            });
+            if invalid {
+                return Err(RasterError::Font("invalid glyph substitution".into()));
+            }
+        }
+        Ok(Self::Custom(bytes.into()))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bundled(bytes) => bytes,
+            Self::Custom(bytes) => bytes,
+        }
+    }
+
+    fn has_glyph(&self, ch: char) -> bool {
+        // Match fontdue's cmap lookup, including non-Unicode subtables.
+        // Resolving a character here avoids parsing unrelated outlines.
+        ttf_parser::Face::parse(self.bytes(), 0).is_ok_and(|face| {
+            face.tables().cmap.is_some_and(|cmap| {
+                cmap.subtables.into_iter().any(|table| {
+                    table
+                        .glyph_index(ch as u32)
+                        .is_some_and(|glyph| glyph.0 != 0)
+                })
+            })
+        })
+    }
+
+    fn has_embedded_primary(&self) -> bool {
+        cfg!(shux_embedded_glyphs)
+            && matches!(self, Self::Bundled(bytes) if std::ptr::eq(*bytes, FONT_BYTES))
+    }
+}
+
+fn invalid_substitution(table: ttf_parser::gsub::SubstitutionSubtable<'_>, count: u16) -> bool {
+    use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable};
+    use ttf_parser::opentype_layout::Coverage;
+
+    let out_of_range = |glyph: ttf_parser::GlyphId| glyph.0 >= count;
+    match table {
+        SubstitutionSubtable::Single(SingleSubstitution::Format1 { coverage, delta }) => {
+            let invalid = |id: u16| id.wrapping_add_signed(delta) >= count;
+            match coverage {
+                Coverage::Format1 { glyphs } => glyphs.into_iter().any(|glyph| invalid(glyph.0)),
+                Coverage::Format2 { records } => records
+                    .into_iter()
+                    .any(|record| (record.start.0..record.end.0).any(invalid)),
+            }
+        }
+        SubstitutionSubtable::Single(SingleSubstitution::Format2 { substitutes, .. }) => {
+            substitutes.into_iter().any(out_of_range)
+        }
+        SubstitutionSubtable::Multiple(table) => table
+            .sequences
+            .into_iter()
+            .any(|sequence| sequence.substitutes.into_iter().any(out_of_range)),
+        SubstitutionSubtable::Alternate(table) => table
+            .alternate_sets
+            .into_iter()
+            .any(|set| set.alternates.into_iter().any(out_of_range)),
+        SubstitutionSubtable::Ligature(table) => table
+            .ligature_sets
+            .into_iter()
+            .any(|set| set.into_iter().any(|ligature| out_of_range(ligature.glyph))),
+        SubstitutionSubtable::ReverseChainSingle(table) => {
+            table.substitutes.into_iter().any(out_of_range)
+        }
+        _ => false,
+    }
+}
+
+struct FontSlot {
+    source: Option<FontSource>,
+    parsed: OnceLock<Result<ParsedFont, RasterError>>,
+    error_reported: AtomicBool,
+}
+
+impl FontSlot {
+    fn lazy(source: &FontSource) -> Self {
+        Self {
+            source: Some(source.clone()),
+            parsed: OnceLock::new(),
+            error_reported: AtomicBool::new(false),
+        }
+    }
+
+    fn ready(font: ParsedFont) -> Self {
+        Self {
+            source: None,
+            parsed: OnceLock::from(Ok(font)),
+            error_reported: AtomicBool::new(false),
+        }
+    }
+
+    fn font(&self, storage: &FontStorage, settings: FontSettings) -> Result<&Font, &RasterError> {
+        self.parsed
+            .get_or_init(|| {
+                let source = self
+                    .source
+                    .as_ref()
+                    .expect("unparsed fonts retain their source");
+                storage.parse(source.bytes(), settings)
+            })
+            .as_ref()
+            .map(ParsedFont::font)
+    }
+}
+
+enum ParsedFont {
+    System(Font),
+    // Individual frees move dirty blocks to the system allocator's shared pool.
+    // Destroy the owning zone in one call while its allocations are still live.
+    #[cfg(target_os = "macos")]
+    Zone(std::mem::ManuallyDrop<Font>),
+}
+
+impl ParsedFont {
+    fn font(&self) -> &Font {
+        match self {
+            Self::System(font) => font,
+            #[cfg(target_os = "macos")]
+            Self::Zone(font) => font,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FontStorage {
+    #[cfg(target_os = "macos")]
+    zone: Option<font_zone::FontZone>,
+}
+
+impl FontStorage {
+    fn releasable() -> Result<Self, RasterError> {
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            zone: font_zone::FontZone::new()?,
+        })
+    }
+
+    fn parse(&self, bytes: &[u8], settings: FontSettings) -> Result<ParsedFont, RasterError> {
+        #[cfg(target_os = "macos")]
+        if let Some(zone) = &self.zone {
+            return zone
+                .parse(bytes, settings)
+                .map(|font| ParsedFont::Zone(std::mem::ManuallyDrop::new(font)))
+                .map_err(|error| RasterError::Font(error.into()));
+        }
+        Font::from_bytes(bytes, settings)
+            .map(ParsedFont::System)
+            .map_err(|error| RasterError::Font(error.into()))
+    }
+}
+
+struct FontChain {
+    slots: Vec<FontSlot>,
+    // End all access to the parsed fonts before destroying their allocation zone.
+    storage: FontStorage,
 }
 
 /// Pixel color (sRGB, no alpha — caller supplies opaque pixels).
@@ -214,7 +429,8 @@ pub struct Rasterizer {
     /// glyphs from later entries are size-fitted and centered within
     /// each cell's bounding box (see `draw_cell`) so emoji rendered
     /// from Noto Emoji don't spill into adjacent columns.
-    fonts: Vec<Font>,
+    fonts: FontChain,
+    settings: FontSettings,
     font_size: f32,
     cell_w: u32,
     cell_h: u32,
@@ -285,27 +501,73 @@ impl Rasterizer {
             scale: font_size,
             ..FontSettings::default()
         };
-        let mut parsed: Vec<Font> = Vec::new();
-        for bytes in fonts {
-            let f = Font::from_bytes(bytes, settings).map_err(|e| RasterError::Font(e.into()))?;
-            parsed.push(f);
-        }
-        if parsed.is_empty() {
-            return Err(RasterError::Font("no fonts provided".into()));
-        }
-        let primary = &parsed[0];
-        let line = primary
-            .horizontal_line_metrics(font_size)
-            .ok_or(RasterError::NoMetrics(font_size))?;
-        let m = primary.metrics('M', font_size);
-        let cell_w = m.advance_width.ceil().max(1.0) as u32;
-        let cell_h = line.new_line_size.ceil().max(1.0) as u32;
+        let storage = FontStorage::default();
+        let slots = fonts
+            .into_iter()
+            .map(|bytes| storage.parse(bytes, settings).map(FontSlot::ready))
+            .collect::<Result<_, _>>()?;
+        Self::from_chain(settings, FontChain { slots, storage })
+    }
+
+    /// Use embedded glyphs for the bundled primary and parse custom faces on demand.
+    pub fn with_lazy_fonts(fonts: &[FontSource]) -> Result<Self, RasterError> {
+        let settings = FontSettings {
+            scale: fit::SNAPSHOT_FONT_SIZE,
+            ..FontSettings::default()
+        };
+        let (primary, fallbacks) = fonts
+            .split_first()
+            .ok_or_else(|| RasterError::Font("no fonts provided".into()))?;
+        let storage = FontStorage::releasable()?;
+        let primary = if primary.has_embedded_primary() {
+            FontSlot::lazy(primary)
+        } else {
+            FontSlot::ready(storage.parse(primary.bytes(), settings)?)
+        };
+        let slots = std::iter::once(primary)
+            .chain(fallbacks.iter().map(FontSlot::lazy))
+            .collect();
+        Self::from_chain(settings, FontChain { slots, storage })
+    }
+
+    /// Parse the entire chain at construction for eager snapshot mode.
+    pub fn with_eager_fonts(fonts: &[FontSource]) -> Result<Self, RasterError> {
+        Self::with_fonts(fit::SNAPSHOT_FONT_SIZE, fonts.iter().map(FontSource::bytes))
+    }
+
+    fn from_chain(settings: FontSettings, fonts: FontChain) -> Result<Self, RasterError> {
+        let font_size = settings.scale;
+        let primary = fonts
+            .slots
+            .first()
+            .ok_or_else(|| RasterError::Font("no fonts provided".into()))?;
+        let (cell_w, cell_h, ascent) = if primary
+            .source
+            .as_ref()
+            .is_some_and(FontSource::has_embedded_primary)
+        {
+            embedded_glyphs::primary_cell()
+        } else {
+            let primary = primary
+                .font(&fonts.storage, settings)
+                .expect("the primary was parsed before construction");
+            let line = primary
+                .horizontal_line_metrics(font_size)
+                .ok_or(RasterError::NoMetrics(font_size))?;
+            let m = primary.metrics('M', font_size);
+            (
+                m.advance_width.ceil().max(1.0) as u32,
+                line.new_line_size.ceil().max(1.0) as u32,
+                line.ascent,
+            )
+        };
         Ok(Self {
-            fonts: parsed,
+            fonts,
+            settings,
             font_size,
             cell_w,
             cell_h,
-            ascent: line.ascent,
+            ascent,
         })
     }
 
@@ -314,7 +576,7 @@ impl Rasterizer {
     /// caller still gets fontdue's "missing glyph" rendering — better
     /// than panicking or skipping the cell).
     fn font_for(&self, ch: char) -> &Font {
-        &self.fonts[self.font_idx_for(ch)]
+        self.font_for_char(ch).1
     }
 
     /// Index of the font in the fallback chain that has a glyph for
@@ -325,19 +587,84 @@ impl Rasterizer {
     /// have native advance widths that don't match the primary text
     /// font's cell metric, so blitting them at the primary's geometry
     /// would spill across cell boundaries.
-    fn font_idx_for(&self, ch: char) -> usize {
-        for (i, f) in self.fonts.iter().enumerate() {
-            if f.lookup_glyph_index(ch) != 0 {
-                return i;
+    fn font_for_char(&self, ch: char) -> (usize, &Font) {
+        self.resolve_glyph_source(ch, |_, _, _| None, |font| font)
+    }
+
+    fn resolve_glyph_source<'a, T>(
+        &'a self,
+        ch: char,
+        cached: impl Fn(usize, &FontSource, u32) -> Option<T>,
+        parsed: impl Fn(&'a Font) -> T,
+    ) -> (usize, T) {
+        for (i, f) in self.fonts.slots.iter().enumerate() {
+            if f.parsed.get().is_none()
+                && let Some(source) = &f.source
+            {
+                if let Some(glyph) = cached(i, source, ch as u32) {
+                    return (i, glyph);
+                }
+                if !source.has_glyph(ch) {
+                    continue;
+                }
+            }
+            if let Ok(font) = f.font(&self.fonts.storage, self.settings)
+                && font.lookup_glyph_index(ch) != 0
+            {
+                return (i, parsed(font));
             }
         }
-        0
+        let primary = &self.fonts.slots[0];
+        if let Some(source) = &primary.source
+            && let Some(glyph) = cached(0, source, fit::MISSING_GLYPH)
+        {
+            return (0, glyph);
+        }
+        (
+            0,
+            parsed(
+                primary
+                    .font(&self.fonts.storage, self.settings)
+                    .expect("validated primary font"),
+            ),
+        )
+    }
+
+    fn cached_glyph(
+        &self,
+        index: usize,
+        source: &FontSource,
+        scalar: u32,
+        span_w: u32,
+    ) -> Option<embedded_glyphs::Glyph> {
+        let FontSource::Bundled(bytes) = source else {
+            return None;
+        };
+        let cache = if index == 0 && source.has_embedded_primary() {
+            embedded_glyphs::PRIMARY
+        } else if std::ptr::eq(*bytes, EMOJI_FONT_BYTES) {
+            embedded_glyphs::EMOJI
+        } else if std::ptr::eq(*bytes, SYMBOLS_FONT_BYTES) {
+            embedded_glyphs::SYMBOLS
+        } else {
+            return None;
+        };
+        embedded_glyphs::glyph(cache, scalar, self.cell_w, self.cell_h, span_w)
+    }
+
+    /// Take a fallback failure once per renderer. Concurrent renders share
+    /// this diagnostic, and the remaining chain serves subsequent requests.
+    pub fn take_font_error(&self) -> Option<&RasterError> {
+        self.fonts.slots.iter().find_map(|slot| {
+            let error = slot.parsed.get()?.as_ref().err()?;
+            (!slot.error_reported.swap(true, Ordering::Relaxed)).then_some(error)
+        })
     }
 
     /// Number of fonts in the fallback chain. Exposed for tests + the
     /// glyph-coverage assertion suite.
     pub fn font_count(&self) -> usize {
-        self.fonts.len()
+        self.fonts.slots.len()
     }
 
     /// Does the fallback chain resolve `ch` to a real glyph?
@@ -346,7 +673,7 @@ impl Rasterizer {
     /// "the bundled font has a glyph for every codepoint the shux
     /// statusbar might emit" without inspecting pixels.
     pub fn has_glyph(&self, ch: char) -> bool {
-        self.fonts.iter().any(|f| f.lookup_glyph_index(ch) != 0)
+        self.font_for(ch).lookup_glyph_index(ch) != 0
     }
 
     /// Diagnostic helper: count non-empty (coverage > 0) pixels
@@ -729,47 +1056,68 @@ impl Rasterizer {
         if ch == ' ' || ch == '\0' {
             return;
         }
-        let idx = self.font_idx_for(ch);
-        let font = &self.fonts[idx];
-        let (metrics, bitmap, glyph_x, glyph_y) = if idx == 0 {
-            // Primary font: cell metrics were derived from it, so baseline
-            // positioning aligns by construction.
-            let (m, bmp) = font.rasterize(ch, self.font_size);
+        let centered = |width, height, bitmap| {
+            let x = ctx.x as i32 + (ctx.cell_pixels_w as i32 - width as i32).max(0) / 2;
+            let y = ctx.y as i32 + (self.cell_h as i32 - height as i32).max(0) / 2;
+            (width, height, bitmap, x, y)
+        };
+        let on_baseline = |width, height, xmin, ymin, bitmap| {
             let baseline_y = ctx.y as i32 + self.ascent.round() as i32;
-            let pen = if after_base && 2 * m.xmin + (m.width as i32) < 0 {
+            let pen = if after_base && 2 * xmin + (width as i32) < 0 {
                 (ctx.cell_pixels_w + self.cell_w) as i32 / 2
             } else {
                 0
             };
-            let gx = ctx.x as i32 + pen + m.xmin;
-            let gy = baseline_y - m.height as i32 - m.ymin;
-            (m, bmp, gx, gy)
-        } else {
-            // Fallback font (e.g. Noto Emoji): its native advance and ascent
-            // don't match the primary's, so fit and center inside the cell box.
-            let (m, bmp) =
-                fit_and_rasterize(font, ch, self.font_size, ctx.cell_pixels_w, self.cell_h);
-            let gx = ctx.x as i32 + (ctx.cell_pixels_w as i32 - m.width as i32).max(0) / 2;
-            let gy = ctx.y as i32 + (self.cell_h as i32 - m.height as i32).max(0) / 2;
-            (m, bmp, gx, gy)
+            let x = ctx.x as i32 + pen + xmin;
+            let y = baseline_y - height as i32 - ymin;
+            (width, height, bitmap, x, y)
+        };
+        let (idx, glyph) = self.resolve_glyph_source(
+            ch,
+            |index, source, scalar| {
+                self.cached_glyph(index, source, scalar, ctx.cell_pixels_w)
+                    .map(GlyphSource::Bitmap)
+            },
+            GlyphSource::Font,
+        );
+        let (width, height, bitmap, glyph_x, glyph_y) = match glyph {
+            GlyphSource::Bitmap(glyph) if idx == 0 => on_baseline(
+                glyph.width,
+                glyph.height,
+                glyph.xmin,
+                glyph.ymin,
+                Cow::Borrowed(glyph.bitmap),
+            ),
+            GlyphSource::Bitmap(glyph) => {
+                centered(glyph.width, glyph.height, Cow::Borrowed(glyph.bitmap))
+            }
+            GlyphSource::Font(font) if idx == 0 => {
+                // The primary face supplies the baseline and cell metrics.
+                let (m, bmp) = font.rasterize(ch, self.font_size);
+                on_baseline(
+                    m.width as u32,
+                    m.height as u32,
+                    m.xmin,
+                    m.ymin,
+                    Cow::Owned(bmp),
+                )
+            }
+            GlyphSource::Font(font) => {
+                let (m, bmp) =
+                    fit_and_rasterize(font, ch, self.font_size, ctx.cell_pixels_w, self.cell_h);
+                centered(m.width as u32, m.height as u32, Cow::Owned(bmp))
+            }
         };
         blit_glyph(
-            img,
-            glyph_x,
-            glyph_y,
-            metrics.width as u32,
-            metrics.height as u32,
-            ctx.clip,
-            &bitmap,
-            ctx.fg,
+            img, glyph_x, glyph_y, width, height, ctx.clip, &bitmap, ctx.fg,
         );
         if ctx.style.flags.contains(CellFlags::BOLD) {
             blit_glyph(
                 img,
                 glyph_x + 1,
                 glyph_y,
-                metrics.width as u32,
-                metrics.height as u32,
+                width,
+                height,
                 ctx.clip,
                 &bitmap,
                 ctx.fg,
@@ -866,35 +1214,6 @@ impl Rasterizer {
             }
         }
     }
-}
-
-/// Re-rasterize a glyph at a font size that fits inside a target box
-/// (`box_w × box_h`). Used for fallback-font glyphs whose native
-/// advance / height don't match the primary font's cell metric.
-///
-/// Strategy: probe at the primary font size first. If the result
-/// already fits, use it. Otherwise scale the font size down by the
-/// tighter of the two dimensions (`box_w / probe_w` vs `box_h / probe_h`)
-/// and re-rasterize once. Never enlarges — a small emoji glyph stays
-/// small, so the user gets the proportionally-correct visual weight
-/// instead of a smeared upscale. Floors at 6pt so even an absurdly
-/// small cell still gets something legible.
-fn fit_and_rasterize(
-    font: &Font,
-    ch: char,
-    primary_size: f32,
-    box_w: u32,
-    box_h: u32,
-) -> (fontdue::Metrics, Vec<u8>) {
-    let (probe_metrics, probe_bitmap) = font.rasterize(ch, primary_size);
-    if probe_metrics.width <= box_w as usize && probe_metrics.height <= box_h as usize {
-        return (probe_metrics, probe_bitmap);
-    }
-    let scale_w = box_w as f32 / probe_metrics.width.max(1) as f32;
-    let scale_h = box_h as f32 / probe_metrics.height.max(1) as f32;
-    let scale = scale_w.min(scale_h).min(1.0);
-    let fit_size = (primary_size * scale).max(6.0);
-    font.rasterize(ch, fit_size)
 }
 
 fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, rgb: Rgb) {
@@ -1645,9 +1964,9 @@ mod tests {
         assert!(r.has_glyph('\u{1F37A}')); // 🍺
         assert!(r.has_glyph('\u{1F9E9}')); // 🧩
         assert!(r.has_glyph('\u{1F680}')); // 🚀
-        assert_eq!(r.font_idx_for('A'), 0, "ASCII resolves at primary (JBM)");
+        assert_eq!(r.font_for_char('A').0, 0, "ASCII resolves at primary (JBM)");
         assert_eq!(
-            r.font_idx_for('\u{1F37A}'),
+            r.font_for_char('\u{1F37A}').0,
             4,
             "emoji resolves at the emoji fallback"
         );
@@ -1662,6 +1981,65 @@ mod tests {
             );
         }
         assert!(builtin_font_bytes("builtin:nope").is_none());
+    }
+
+    #[test]
+    fn fallback_loading_stops_at_the_face_that_has_the_glyph() {
+        let rasterizer = Rasterizer::with_lazy_fonts(&[
+            FontSource::Bundled(MATH_FONT_BYTES),
+            FontSource::Bundled(FONT_BYTES),
+            FontSource::Bundled(MATH_FONT_BYTES),
+            FontSource::Bundled(EMOJI_FONT_BYTES),
+        ])
+        .unwrap();
+        let loaded = || {
+            rasterizer
+                .fonts
+                .slots
+                .iter()
+                .filter(|slot| slot.parsed.get().is_some())
+                .count()
+        };
+
+        assert_eq!(loaded(), 1);
+        assert!(rasterizer.has_glyph('A'));
+        assert_eq!(loaded(), 1);
+        assert_eq!(rasterizer.font_for_char('\u{e0b0}').0, 1);
+        assert_eq!(loaded(), 2, "the unused emoji face must remain unparsed");
+        assert_eq!(rasterizer.font_for_char('🦀').0, 3);
+        assert_eq!(
+            loaded(),
+            3,
+            "an earlier fallback without the glyph must stay unparsed"
+        );
+    }
+
+    #[test]
+    fn cached_fallbacks_render_the_same_pixels_without_parsing_faces() {
+        let fonts: Vec<_> = DEFAULT_FALLBACK_FONT_SPECS
+            .iter()
+            .map(|spec| FontSource::Bundled(builtin_font_bytes(spec).unwrap()))
+            .collect();
+        let lazy = Rasterizer::with_lazy_fonts(&fonts).unwrap();
+        let eager = Rasterizer::with_eager_fonts(&fonts).unwrap();
+        let mut vt = VirtualTerminal::new(3, 20);
+        vt.process("\x1b[1;3;38;2;80;180;230mA 中  🦀👩‍💻🍺🚀┌ é Ｗ".as_bytes());
+        let opts = RasterOptions::default();
+        assert_eq!(
+            lazy.render(vt.grid(), &opts),
+            eager.render(vt.grid(), &opts)
+        );
+        if cfg!(shux_embedded_glyphs) {
+            assert!(lazy.fonts.slots[0].parsed.get().is_none(), "primary parsed");
+            assert!(
+                lazy.fonts.slots[2].parsed.get().is_none(),
+                "Symbols 2 parsed"
+            );
+            assert!(
+                lazy.fonts.slots[4].parsed.get().is_none(),
+                "Noto Emoji parsed"
+            );
+        }
     }
 
     /// Tofu-free assertion for common text-presentation glyphs used

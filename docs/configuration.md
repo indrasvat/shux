@@ -30,6 +30,10 @@ nerd_fonts = true
 # font = "/path/to/primary.ttf"
 # font_fallbacks = ["builtin:nerd-font", "builtin:math", "builtin:symbols", "builtin:symbols-legacy", "builtin:emoji"]
 
+[snapshot]
+fonts = "lazy"             # set to "eager" to load all faces at daemon startup
+idle_seconds = 60          # positive seconds since the last image request finished
+
 [keys]
 prefix = "ctrl-space"      # any "<mod>-<key>" combo crossterm understands
 
@@ -44,6 +48,33 @@ env = {}
 
 # Status-bar customization — see below
 ```
+
+## Snapshot fonts
+
+The first PNG or heatmap prepares the renderer on a background worker.
+Standard-size snapshots can use bundled bitmaps from JetBrains Mono, Noto Emoji
+and Noto Sans Symbols 2. The renderer parses a face's outlines when it needs
+them and looks up fallback glyphs in the configured order.
+Text-only glances, captures, lists and watches leave fonts unloaded. When image
+requests stop for `snapshot.idle_seconds`, the daemon releases the renderer.
+The next image request builds it again.
+
+Set `fonts = "eager"` under `[snapshot]` to load every face at startup and keep
+it resident. Starting a macOS daemon in eager mode also uses the default system
+allocator policy. In lazy mode shux starts the daemon with Darwin's space-efficient
+malloc policy unless the caller set `MallocSpaceEfficient` explicitly.
+On Linux with glibc, lazy mode limits malloc to one arena unless the caller
+set `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES`.
+
+A bad font edit keeps the last valid font chain. The daemon logs the error and
+returns it on the next image request. With a bad startup font, the bundled chain
+is the fallback. If a fallback face fails when a glyph first needs it, the next
+image completion reports the failure. Later images use the remaining faces.
+
+For a canary, set `SHUX_DAEMON_LOG` to an absolute path before starting the
+daemon. The daemon appends diagnostics, including renderer builds, releases and
+font errors, to that file. New log files are private to the current user. The
+log setting applies only to the daemon that starts with it.
 
 ## Status bar
 
@@ -198,10 +229,10 @@ that). On change:
 1. Re-parse the TOML; on parse error, keep the previous valid config and
    log a warning.
 2. Atomically swap the live snapshot.
-3. Notify all consumers — render loop redraws with the new appearance,
-   snapshot rasterizer rebuilds when `appearance.font` or
-   `appearance.font_fallbacks` changes, and status-bar runner tears
-   down the old segments and respawns with the new list.
+3. Notify all consumers. The render loop redraws with the new appearance.
+   The daemon revalidates the configured font files, including files replaced
+   at the same path, before the renderer switches font chains.
+   The status-bar runner tears down the old segments and respawns with the new list.
 
 Each attached client watches the same file for `[keys]` and `[keybindings]`,
 so a new prefix works in a running attach. A change that does not parse keeps

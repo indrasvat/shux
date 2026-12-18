@@ -1213,6 +1213,16 @@ fn start_daemon_process(socket_path: &Path) -> Result<std::process::Child, Clien
 
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("__daemon");
+    #[cfg(target_os = "macos")]
+    {
+        let allocator = crate::daemon_boot::MALLOC_SPACE_EFFICIENT;
+        // libmalloc reads this policy at exec. Eager mode uses the usual
+        // allocator policy, and an explicit environment setting wins.
+        if std::env::var_os(allocator).is_none() && crate::daemon_boot::uses_lazy_snapshot_fonts() {
+            cmd.env(allocator, "1")
+                .env(crate::daemon_boot::OWN_MALLOC_SPACE_EFFICIENT, "1");
+        }
+    }
     // The override is the starting client's; the daemon and its panes keep
     // the default.
     cmd.env_remove(crate::patience::PEER_PATIENCE_ENV);
@@ -1227,10 +1237,15 @@ fn start_daemon_process(socket_path: &Path) -> Result<std::process::Child, Clien
     cmd.arg("--socket")
         .arg(daemon::socket_endpoint(socket_path));
 
-    // Detach: don't inherit stdin/stdout/stderr
+    // An explicit daemon log can fail to open before daemonization redirects
+    // stderr. Let the launcher report that error to its caller.
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::null());
+    cmd.stderr(if crate::daemon_boot::daemon_log_path().is_some() {
+        std::process::Stdio::inherit()
+    } else {
+        std::process::Stdio::null()
+    });
 
     cmd.spawn().map_err(ClientError::Io)
 }

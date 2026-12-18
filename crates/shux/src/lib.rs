@@ -64,6 +64,7 @@ pub mod session_persist;
 pub mod settle;
 pub mod share;
 pub mod snapshot;
+mod snapshot_cache;
 pub mod statusbar_build;
 pub mod statusbar_runner;
 pub mod style;

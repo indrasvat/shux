@@ -50,9 +50,18 @@ mod strict {
         #[serde(default)]
         pub shell: Shell,
         #[serde(default)]
+        pub snapshot: Snapshot,
+        #[serde(default)]
         pub statusbar: StatusBar,
         #[serde(default)]
         pub theme: Theme,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Snapshot {
+        pub fonts: Option<shux_core::config::SnapshotFontLoading>,
+        pub idle_seconds: Option<std::num::NonZeroU32>,
     }
 
     #[derive(Debug, Default, Deserialize)]
