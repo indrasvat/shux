@@ -1,3 +1,10 @@
+## [0.74.1](https://github.com/indrasvat/shux/compare/v0.74.0...v0.74.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **shux:** scope leak checks and confirm daemon cleanup ([#373](https://github.com/indrasvat/shux/issues/373)) ([63b2fad](https://github.com/indrasvat/shux/commit/63b2fad61670a6e78d135499b79907048c2aa368))
+
 # [0.74.0](https://github.com/indrasvat/shux/compare/v0.73.5...v0.74.0) (2026-12-18)
 
 
