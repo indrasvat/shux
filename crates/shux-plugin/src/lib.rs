@@ -496,9 +496,8 @@ impl PluginManager {
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
         let pid = child.id();
-        // Armed for the whole handshake. Every early return below reaps the
-        // tree itself and leaves this a no-op; the case it exists for is the
-        // future being DROPPED, which no `return` can cover.
+        // Armed until installation registers the child or hands it to a reaper.
+        // Dropping the install during the handshake still kills the group.
         let mut cancel_guard = PluginGroupGuard::new(pid);
 
         // Stage 1: handshake. Send plugin.init, read one line from
@@ -551,7 +550,13 @@ impl PluginManager {
                 return Err(PluginError::HandshakeFailed(format!("read: {e}")));
             }
             Err(_) => {
-                kill_plugin_tree(&mut child).await;
+                // Report the handshake deadline while cleanup is still in
+                // progress. Shutdown joins the reaper with the other retirees.
+                start_kill_plugin_tree(&mut child);
+                cancel_guard.disarm();
+                self.retire(tokio::spawn(async move {
+                    kill_plugin_tree(&mut child).await;
+                }));
                 return Err(PluginError::HandshakeFailed(format!(
                     "manifest not received within {:?}",
                     self.handshake_timeout
