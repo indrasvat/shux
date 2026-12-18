@@ -27,24 +27,33 @@ pub fn run_client(args: Cli) -> anyhow::Result<()> {
         .with_writer(|| crate::client_log::ClientLogWriter)
         .init();
 
-    // These clients wait on a single daemon connection. Rendering and
-    // session state live in the daemon, so the CLI needs no worker pool.
-    let rt = match &args.command {
+    let snapshot_client = matches!(
+        &args.command,
         Some(
             Command::Session {
-                command: cli::SessionCommand::List { .. } | cli::SessionCommand::Snapshot { .. },
-            }
-            | Command::Window {
+                command: cli::SessionCommand::Snapshot { .. },
+            } | Command::Window {
                 command: WindowCommand::Snapshot { .. },
-            }
-            | Command::Pane {
-                command:
-                    PaneCommand::Snapshot { .. } | PaneCommand::Glance { .. } | PaneCommand::Diff { .. },
+            } | Command::Pane {
+                command: PaneCommand::Snapshot { .. }
+                    | PaneCommand::Glance { .. }
+                    | PaneCommand::Diff { .. },
             },
-        ) => tokio::runtime::Builder::new_current_thread()
+        )
+    );
+    let list_on_macos = cfg!(target_os = "macos")
+        && matches!(
+            &args.command,
+            Some(Command::Session {
+                command: cli::SessionCommand::List { .. },
+            })
+        );
+    let rt = if snapshot_client || list_on_macos {
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()?,
-        _ => tokio::runtime::Runtime::new()?,
+            .build()?
+    } else {
+        tokio::runtime::Runtime::new()?
     };
     // Rendering belongs to `report_fatal`, which is the single place an error
     // reaches the operator. Printing here as well as returning the `Err` is

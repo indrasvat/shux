@@ -97,7 +97,7 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
         // Reuse freed pages across blocking workers as panes come and go.
         // SAFETY: the daemon has not started threads and the value is valid
         // for glibc's arena-limit setting.
-        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
     }
 
     // Step 2: Now we are the daemon process — create tokio runtime

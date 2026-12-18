@@ -1,6 +1,7 @@
 use fontdue::{Font, Metrics};
 
 pub(crate) const SNAPSHOT_FONT_SIZE: f32 = 14.0;
+pub(crate) const MISSING_GLYPH: u32 = u32::MAX;
 
 /// Fit a fallback glyph inside the primary font's cell box.
 ///

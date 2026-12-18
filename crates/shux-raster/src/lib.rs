@@ -42,7 +42,7 @@ use shux_vt::{
     Cell, CellFlags, CellStyle, Color, ComposedPlacement, CursorShape, Grid, UnderlineStyle,
 };
 
-mod embedded_fallback;
+mod embedded_glyphs;
 mod fit;
 use fit::fit_and_rasterize;
 
@@ -114,7 +114,7 @@ struct GlyphDrawContext<'a> {
 
 enum GlyphSource<'a> {
     Font(&'a Font),
-    Bitmap(embedded_fallback::Glyph),
+    Bitmap(embedded_glyphs::Glyph),
 }
 
 /// The clip region each cell of a composed frame belongs to, for
@@ -251,6 +251,11 @@ impl FontSource {
             })
         })
     }
+
+    fn has_embedded_primary(&self) -> bool {
+        cfg!(shux_embedded_glyphs)
+            && matches!(self, Self::Bundled(bytes) if std::ptr::eq(*bytes, FONT_BYTES))
+    }
 }
 
 fn invalid_substitution(table: ttf_parser::gsub::SubstitutionSubtable<'_>, count: u16) -> bool {
@@ -297,6 +302,14 @@ struct FontSlot {
 }
 
 impl FontSlot {
+    fn lazy(source: &FontSource) -> Self {
+        Self {
+            source: Some(source.clone()),
+            parsed: OnceLock::new(),
+            error_reported: AtomicBool::new(false),
+        }
+    }
+
     fn ready(font: ParsedFont) -> Self {
         Self {
             source: None,
@@ -496,7 +509,7 @@ impl Rasterizer {
         Self::from_chain(settings, FontChain { slots, storage })
     }
 
-    /// Parse the primary immediately and resolve fallbacks in order as needed.
+    /// Use embedded glyphs for the bundled primary and parse custom faces on demand.
     pub fn with_lazy_fonts(fonts: &[FontSource]) -> Result<Self, RasterError> {
         let settings = FontSettings {
             scale: fit::SNAPSHOT_FONT_SIZE,
@@ -506,13 +519,13 @@ impl Rasterizer {
             .split_first()
             .ok_or_else(|| RasterError::Font("no fonts provided".into()))?;
         let storage = FontStorage::releasable()?;
-        let primary = FontSlot::ready(storage.parse(primary.bytes(), settings)?);
+        let primary = if primary.has_embedded_primary() {
+            FontSlot::lazy(primary)
+        } else {
+            FontSlot::ready(storage.parse(primary.bytes(), settings)?)
+        };
         let slots = std::iter::once(primary)
-            .chain(fallbacks.iter().map(|source| FontSlot {
-                source: Some(source.clone()),
-                parsed: OnceLock::new(),
-                error_reported: AtomicBool::new(false),
-            }))
+            .chain(fallbacks.iter().map(FontSlot::lazy))
             .collect();
         Self::from_chain(settings, FontChain { slots, storage })
     }
@@ -527,22 +540,34 @@ impl Rasterizer {
         let primary = fonts
             .slots
             .first()
-            .ok_or_else(|| RasterError::Font("no fonts provided".into()))?
-            .font(&fonts.storage, settings)
-            .expect("the primary was parsed before construction");
-        let line = primary
-            .horizontal_line_metrics(font_size)
-            .ok_or(RasterError::NoMetrics(font_size))?;
-        let m = primary.metrics('M', font_size);
-        let cell_w = m.advance_width.ceil().max(1.0) as u32;
-        let cell_h = line.new_line_size.ceil().max(1.0) as u32;
+            .ok_or_else(|| RasterError::Font("no fonts provided".into()))?;
+        let (cell_w, cell_h, ascent) = if primary
+            .source
+            .as_ref()
+            .is_some_and(FontSource::has_embedded_primary)
+        {
+            embedded_glyphs::primary_cell()
+        } else {
+            let primary = primary
+                .font(&fonts.storage, settings)
+                .expect("the primary was parsed before construction");
+            let line = primary
+                .horizontal_line_metrics(font_size)
+                .ok_or(RasterError::NoMetrics(font_size))?;
+            let m = primary.metrics('M', font_size);
+            (
+                m.advance_width.ceil().max(1.0) as u32,
+                line.new_line_size.ceil().max(1.0) as u32,
+                line.ascent,
+            )
+        };
         Ok(Self {
             fonts,
             settings,
             font_size,
             cell_w,
             cell_h,
-            ascent: line.ascent,
+            ascent,
         })
     }
 
@@ -563,24 +588,24 @@ impl Rasterizer {
     /// font's cell metric, so blitting them at the primary's geometry
     /// would spill across cell boundaries.
     fn font_for_char(&self, ch: char) -> (usize, &Font) {
-        self.resolve_glyph_source(ch, |_| None, |font| font)
+        self.resolve_glyph_source(ch, |_, _, _| None, |font| font)
     }
 
     fn resolve_glyph_source<'a, T>(
         &'a self,
         ch: char,
-        cached: impl Fn(&FontSource) -> Option<T>,
+        cached: impl Fn(usize, &FontSource, u32) -> Option<T>,
         parsed: impl Fn(&'a Font) -> T,
     ) -> (usize, T) {
         for (i, f) in self.fonts.slots.iter().enumerate() {
             if f.parsed.get().is_none()
                 && let Some(source) = &f.source
             {
+                if let Some(glyph) = cached(i, source, ch as u32) {
+                    return (i, glyph);
+                }
                 if !source.has_glyph(ch) {
                     continue;
-                }
-                if let Some(glyph) = cached(source) {
-                    return (i, glyph);
                 }
             }
             if let Ok(font) = f.font(&self.fonts.storage, self.settings)
@@ -589,33 +614,42 @@ impl Rasterizer {
                 return (i, parsed(font));
             }
         }
+        let primary = &self.fonts.slots[0];
+        if let Some(source) = &primary.source
+            && let Some(glyph) = cached(0, source, fit::MISSING_GLYPH)
+        {
+            return (0, glyph);
+        }
         (
             0,
             parsed(
-                self.fonts.slots[0]
+                primary
                     .font(&self.fonts.storage, self.settings)
-                    .expect("primary parsed on construction"),
+                    .expect("validated primary font"),
             ),
         )
     }
 
-    fn cached_fallback_glyph(
+    fn cached_glyph(
         &self,
+        index: usize,
         source: &FontSource,
-        ch: char,
+        scalar: u32,
         span_w: u32,
-    ) -> Option<embedded_fallback::Glyph> {
+    ) -> Option<embedded_glyphs::Glyph> {
         let FontSource::Bundled(bytes) = source else {
             return None;
         };
-        let cache = if std::ptr::eq(*bytes, EMOJI_FONT_BYTES) {
-            embedded_fallback::EMOJI
+        let cache = if index == 0 && source.has_embedded_primary() {
+            embedded_glyphs::PRIMARY
+        } else if std::ptr::eq(*bytes, EMOJI_FONT_BYTES) {
+            embedded_glyphs::EMOJI
         } else if std::ptr::eq(*bytes, SYMBOLS_FONT_BYTES) {
-            embedded_fallback::SYMBOLS
+            embedded_glyphs::SYMBOLS
         } else {
             return None;
         };
-        embedded_fallback::glyph(cache, ch, self.cell_w, self.cell_h, span_w)
+        embedded_glyphs::glyph(cache, scalar, self.cell_w, self.cell_h, span_w)
     }
 
     /// Take a fallback failure once per renderer. Concurrent renders share
@@ -1027,30 +1061,46 @@ impl Rasterizer {
             let y = ctx.y as i32 + (self.cell_h as i32 - height as i32).max(0) / 2;
             (width, height, bitmap, x, y)
         };
+        let on_baseline = |width, height, xmin, ymin, bitmap| {
+            let baseline_y = ctx.y as i32 + self.ascent.round() as i32;
+            let pen = if after_base && 2 * xmin + (width as i32) < 0 {
+                (ctx.cell_pixels_w + self.cell_w) as i32 / 2
+            } else {
+                0
+            };
+            let x = ctx.x as i32 + pen + xmin;
+            let y = baseline_y - height as i32 - ymin;
+            (width, height, bitmap, x, y)
+        };
         let (idx, glyph) = self.resolve_glyph_source(
             ch,
-            |source| {
-                self.cached_fallback_glyph(source, ch, ctx.cell_pixels_w)
+            |index, source, scalar| {
+                self.cached_glyph(index, source, scalar, ctx.cell_pixels_w)
                     .map(GlyphSource::Bitmap)
             },
             GlyphSource::Font,
         );
         let (width, height, bitmap, glyph_x, glyph_y) = match glyph {
+            GlyphSource::Bitmap(glyph) if idx == 0 => on_baseline(
+                glyph.width,
+                glyph.height,
+                glyph.xmin,
+                glyph.ymin,
+                Cow::Borrowed(glyph.bitmap),
+            ),
             GlyphSource::Bitmap(glyph) => {
                 centered(glyph.width, glyph.height, Cow::Borrowed(glyph.bitmap))
             }
             GlyphSource::Font(font) if idx == 0 => {
                 // The primary face supplies the baseline and cell metrics.
                 let (m, bmp) = font.rasterize(ch, self.font_size);
-                let baseline_y = ctx.y as i32 + self.ascent.round() as i32;
-                let pen = if after_base && 2 * m.xmin + (m.width as i32) < 0 {
-                    (ctx.cell_pixels_w + self.cell_w) as i32 / 2
-                } else {
-                    0
-                };
-                let gx = ctx.x as i32 + pen + m.xmin;
-                let gy = baseline_y - m.height as i32 - m.ymin;
-                (m.width as u32, m.height as u32, Cow::Owned(bmp), gx, gy)
+                on_baseline(
+                    m.width as u32,
+                    m.height as u32,
+                    m.xmin,
+                    m.ymin,
+                    Cow::Owned(bmp),
+                )
             }
             GlyphSource::Font(font) => {
                 let (m, bmp) =
@@ -1973,13 +2023,14 @@ mod tests {
         let lazy = Rasterizer::with_lazy_fonts(&fonts).unwrap();
         let eager = Rasterizer::with_eager_fonts(&fonts).unwrap();
         let mut vt = VirtualTerminal::new(3, 20);
-        vt.process("\x1b[1;38;2;80;180;230m🦀👩‍💻🍺🚀┌ é Ｗ".as_bytes());
+        vt.process("\x1b[1;3;38;2;80;180;230mA 中  🦀👩‍💻🍺🚀┌ é Ｗ".as_bytes());
         let opts = RasterOptions::default();
         assert_eq!(
             lazy.render(vt.grid(), &opts),
             eager.render(vt.grid(), &opts)
         );
-        if cfg!(shux_fallback_bitmaps) {
+        if cfg!(shux_embedded_glyphs) {
+            assert!(lazy.fonts.slots[0].parsed.get().is_none(), "primary parsed");
             assert!(
                 lazy.fonts.slots[2].parsed.get().is_none(),
                 "Symbols 2 parsed"

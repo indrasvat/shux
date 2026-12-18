@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 
 #[path = "src/fit.rs"]
 mod fit;
@@ -24,9 +24,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // architecture the runtime rasterizer supplies the target's pixels.
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH")?;
     let matching_arch = target_arch == std::env::consts::ARCH;
-    println!("cargo:rustc-check-cfg=cfg(shux_fallback_bitmaps)");
+    println!("cargo:rustc-check-cfg=cfg(shux_embedded_glyphs)");
     if matching_arch {
-        println!("cargo:rustc-cfg=shux_fallback_bitmaps");
+        println!("cargo:rustc-cfg=shux_embedded_glyphs");
+    }
+    let cell = (cell_w, cell_h, line.ascent);
+    if matching_arch {
+        write_glyphs(&out.join("primary-glyphs.bin"), &primary, cell, true)?;
+    } else {
+        std::fs::write(out.join("primary-glyphs.bin"), [0u8; 16])?;
     }
 
     for entry in std::fs::read_dir(assets)? {
@@ -45,9 +51,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => continue,
         };
         if matching_arch {
-            write_glyphs(&out.join(cache), &font, cell_w, cell_h)?;
+            write_glyphs(&out.join(cache), &font, cell, false)?;
         } else {
-            std::fs::write(out.join(cache), [0u8; 12])?;
+            std::fs::write(out.join(cache), [0u8; 16])?;
         }
     }
     Ok(())
@@ -74,28 +80,60 @@ fn load_font(path: &Path) -> Result<Font, Box<dyn std::error::Error>> {
 fn write_glyphs(
     path: &Path,
     font: &Font,
-    cell_w: u32,
-    cell_h: u32,
+    (cell_w, cell_h, ascent): (u32, u32, f32),
+    primary: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut chars: Vec<_> = font.chars().keys().copied().collect();
+    let mut chars: Vec<_> = font.chars().keys().map(|&ch| ch as u32).collect();
+    if primary {
+        chars.push(fit::MISSING_GLYPH);
+    }
     chars.sort_unstable();
     let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-    // Header, sorted 16-byte scalar records, then concatenated alpha masks.
+    // Header, sorted 20-byte scalar records, then concatenated alpha masks.
     out.write_all(&cell_w.to_le_bytes())?;
     out.write_all(&cell_h.to_le_bytes())?;
+    out.write_all(&ascent.to_le_bytes())?;
     out.write_all(&u32::try_from(chars.len())?.to_le_bytes())?;
     let mut pixels = Vec::new();
-    for ch in chars {
-        out.write_all(&(ch as u32).to_le_bytes())?;
-        for span_w in [cell_w, 2 * cell_w] {
-            let (metrics, bitmap) =
-                fit::fit_and_rasterize(font, ch, fit::SNAPSHOT_FONT_SIZE, span_w, cell_h);
-            out.write_all(&u32::try_from(pixels.len())?.to_le_bytes())?;
-            out.write_all(&[u8::try_from(metrics.width)?, u8::try_from(metrics.height)?])?;
-            pixels.extend(bitmap);
+    for scalar in chars {
+        out.write_all(&scalar.to_le_bytes())?;
+        if primary {
+            let (metrics, bitmap) = match char::from_u32(scalar) {
+                Some(ch) => font.rasterize(ch, fit::SNAPSHOT_FONT_SIZE),
+                None => font.rasterize_indexed(0, fit::SNAPSHOT_FONT_SIZE),
+            };
+            let record = bitmap_record(&mut pixels, metrics, &bitmap)?;
+            out.write_all(&record)?;
+            out.write_all(&record)?;
+        } else {
+            let ch = char::from_u32(scalar).expect("fontdue character");
+            for span_w in [cell_w, 2 * cell_w] {
+                let (metrics, bitmap) =
+                    fit::fit_and_rasterize(font, ch, fit::SNAPSHOT_FONT_SIZE, span_w, cell_h);
+                out.write_all(&bitmap_record(&mut pixels, metrics, &bitmap)?)?;
+            }
         }
     }
     out.write_all(&pixels)?;
     out.flush()?;
     Ok(())
+}
+
+fn bitmap_record(
+    pixels: &mut Vec<u8>,
+    metrics: Metrics,
+    bitmap: &[u8],
+) -> Result<[u8; 8], std::num::TryFromIntError> {
+    let offset = u32::try_from(pixels.len())?.to_le_bytes();
+    pixels.extend_from_slice(bitmap);
+    Ok([
+        offset[0],
+        offset[1],
+        offset[2],
+        offset[3],
+        u8::try_from(metrics.width)?,
+        u8::try_from(metrics.height)?,
+        i8::try_from(metrics.xmin)?.to_le_bytes()[0],
+        i8::try_from(metrics.ymin)?.to_le_bytes()[0],
+    ])
 }
