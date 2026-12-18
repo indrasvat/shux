@@ -99,9 +99,9 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
         let lens_audit = lens_scratch::LensAuditLog::open_default();
 
         // Lens scratch registry startup reap (LENS-R-044, DEC-7): scratch
-        // sessions never survive a restart. Kill any process groups a prior
-        // daemon incarnation left registered BEFORE the RPC server starts
-        // accepting `lens.run` calls that would populate a fresh registry.
+        // sessions never survive a restart. Signal the prior daemon's
+        // groups before starting RPC. The live registry tracks groups
+        // that still need confirmation.
         let (reaped, unresolved_scratch) =
             lens_scratch::ScratchRegistry::startup_reap(&runtime_dir, &lens_audit).await;
         if reaped > 0 {
@@ -873,8 +873,8 @@ pub(crate) async fn run_rpc_server(
 
     // Seed rows the startup reap could NOT confirm dead (P5 round-4 codex
     // — the daemon-lifecycle half of N3): seeded rows survive normal
-    // persists, count toward the quota, and get a short-deadline standard
-    // reaper so the RUNNING daemon retries the kill. Seeding happens
+    // persists, count toward the quota, and are watched until the kernel
+    // confirms their removal. Seeding happens
     // before the RPC server accepts connections, so the very first
     // lens.run sees them in the quota.
     scratch_registry

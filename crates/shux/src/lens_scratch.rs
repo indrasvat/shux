@@ -795,14 +795,12 @@ impl ScratchRegistry {
     }
 
     /// Startup reap (LENS-R-044/DEC-7): read a leftover registry file from
-    /// a prior daemon incarnation; kill every row's process GROUP unless
-    /// the leader's OS start token proves the PID was recycled; delete the
-    /// file; write one audit entry per row. Runs BEFORE the RPC server
-    /// accepts `lens.run` calls.
+    /// a prior daemon incarnation and signal the recorded process groups.
+    /// Audit and drop resolved rows. Return the rest for `seed_unresolved`
+    /// so daemon startup need not wait for another process to reap them.
     ///
     /// Decision table (codex M4 + P5 round-2 codex N2):
-    /// - recorded token 0 (capture failed at registration): liveness-only
-    ///   fallback — the kill sequence's own group probe decides (logged).
+    /// - recorded token 0 (capture failed): leave any live group untouched.
     /// - leader alive, token MATCHES: ours — kill.
     /// - leader alive, token DIFFERS: recycled PID — spare (row still
     ///   cleared with the file).
@@ -865,11 +863,14 @@ impl ScratchRegistry {
         let mut killed = 0usize;
         let mut unresolved: Vec<RegistryRow> = Vec::new();
         for row in rows {
-            let outcome = kill_pgid_lens_sequence(row.pgid, row.start_time).await;
-            let was_killed = match outcome {
-                KillOutcome::Died => true,
-                KillOutcome::AlreadyDead => false,
-                KillOutcome::Unconfirmed => {
+            let was_killed = match signal_scratch_group(row.pgid, row.start_time).await {
+                GroupStop::Complete(KillOutcome::Died) => true,
+                GroupStop::Complete(KillOutcome::AlreadyDead) => false,
+                GroupStop::Pending => {
+                    unresolved.push(row);
+                    continue;
+                }
+                GroupStop::Complete(KillOutcome::Unconfirmed) => {
                     // Row NOT resolved: no reap audit (nothing was reaped),
                     // re-persist so the next restart retries.
                     tracing::error!(
@@ -919,20 +920,14 @@ impl ScratchRegistry {
     /// died with the previous daemon); pane teardown and graph destroy are
     /// no-ops for it by construction.
     ///
-    /// A row whose `session_id` does not parse (P5 round-5 codex — the
-    /// last clobber branch) cannot be keyed into `rows`, but the KILL only
-    /// needs the pgid: it is retried inline in pass 2. Confirmed dead →
-    /// audited (reason=registry, the raw string as session_id) and
-    /// durably dropped (round-6); unconfirmed → it stays on the OPAQUE
-    /// unresolved list that `persist` serializes alongside `rows` on every
-    /// write, so the next incarnation's startup reap picks it up again.
-    /// Never silently lost.
+    /// Malformed session IDs stay on an opaque list included in every
+    /// persist. The reaper can signal their groups by PGID, then audit and
+    /// drop the rows once their groups are confirmed gone.
     ///
     /// TWO-PASS structure (P5 round-7 codex — the multi-row clobber):
     /// PASS 1 parks EVERY row in memory FIRST (parseable → `rows`,
     /// unparseable → `opaque_unresolved`) with no kills and no persists;
-    /// only then does PASS 2 process rows (inline kills for opaque,
-    /// reaper arming for parseable). Sequential processing used to leave
+    /// only then does PASS 2 process rows. Sequential processing used to leave
     /// not-yet-reached rows existing ONLY on disk — an early confirmed
     /// resolution's persist rewrote the file from memory and dropped the
     /// unseeded later rows (and a crash in that window lost them
@@ -1003,10 +998,8 @@ impl ScratchRegistry {
                  daemon; retrying its reap shortly"
             );
             // Standard reaper, short deadline, honest audit reason: the
-            // deadline arm fires (no pane-exit event can ever match the
-            // ghost pane) and the reap retries through kill_confirmed; its
-            // confirmed resolution goes through `registry.remove`, which
-            // persists as part of itself.
+            // deadline arm fires because no pane exit can match a ghost
+            // pane. The reaper persists its removal after confirmation.
             tokio::spawn(scratch_reaper(
                 session_id,
                 ghost_pane,
@@ -1021,45 +1014,43 @@ impl ScratchRegistry {
             ));
         }
 
-        // ── PASS 2b: resolve the opaque rows inline. ──
+        // ── PASS 2b: resolve opaque groups already gone; watch pending groups. ──
         for row in opaque {
-            let outcome = kill_with_retry(row.pgid, row.start_time).await;
-            if outcome == KillOutcome::Unconfirmed {
-                tracing::error!(
-                    session_id = %row.session_id,
+            match signal_scratch_group(row.pgid, row.start_time).await {
+                GroupStop::Complete(KillOutcome::Unconfirmed) => tracing::error!(
                     pgid = row.pgid,
-                    "scratch-registry seed: inline kill UNCONFIRMED; carrying \
-                     the row opaquely through every persist for the next restart"
-                );
-                // Already parked on `opaque_unresolved` in pass 1 — every
-                // persist carries it from here on.
-                continue;
+                    session_id = %row.session_id,
+                    "scratch-registry seed: unable to confirm group ownership; retaining the row"
+                ),
+                GroupStop::Complete(outcome) => self.resolve_opaque(row, outcome).await,
+                GroupStop::Pending => {
+                    let registry = self.clone();
+                    tokio::spawn(async move {
+                        wait_for_group_reap(row.pgid, row.start_time).await;
+                        registry.resolve_opaque(row, KillOutcome::Died).await;
+                    });
+                }
             }
-            // Resolved: audited with the RAW id string, then durably
-            // dropped (P5 round-6 codex — startup_reap re-persisted this
-            // row to disk, so without an immediate persist a restart in
-            // the window would reprocess it and duplicate the audit).
-            self.audit
-                .append(json!({
-                    "ts": iso_now(),
-                    "caller": shux_rpc::current_caller(),
-                    "method": "scratch.reap",
-                    "reason": "registry",
-                    "session_id": row.session_id,
-                    "pgid": row.pgid,
-                    "killed": outcome == KillOutcome::Died,
-                }))
-                .await;
-            let mut inner = self.lock_inner();
-            inner
-                .opaque_unresolved
-                .retain(|r| !(r.session_id == row.session_id && r.pgid == row.pgid));
-            // INVARIANT (P5 round-7 codex): pass 1 parked EVERY row from
-            // the startup vector in memory before any pass-2 persist could
-            // run, so this rewrite reflects ALL still-unresolved siblings
-            // — memory ⊇ unresolved disk rows, always.
-            self.persist(&inner);
         }
+    }
+
+    async fn resolve_opaque(&self, row: RegistryRow, outcome: KillOutcome) {
+        self.audit
+            .append(json!({
+                "ts": iso_now(),
+                "caller": shux_rpc::current_caller(),
+                "method": "scratch.reap",
+                "reason": "registry",
+                "session_id": row.session_id,
+                "pgid": row.pgid,
+                "killed": outcome == KillOutcome::Died,
+            }))
+            .await;
+        let mut inner = self.lock_inner();
+        inner
+            .opaque_unresolved
+            .retain(|r| !(r.session_id == row.session_id && r.pgid == row.pgid));
+        self.persist(&inner);
     }
 }
 
@@ -1151,7 +1142,8 @@ fn group_is_ours(pgid: u32, start_time: u64) -> bool {
 /// The LENS-R-042 kill sequence: probe → killpg(SIGTERM) → 500 ms grace
 /// (polling for group death — the only "wait for a process group to die"
 /// primitive Unix offers a non-parent; deadline-bounded, never a sync-on-
-/// output sleep) → killpg(SIGKILL) → bounded death confirmation.
+/// output sleep) → killpg(SIGKILL). If the group is still present, the caller
+/// owns death confirmation.
 ///
 /// pgid 0 is REJECTED (P5 round-1 claude N5): `killpg(0, sig)` signals the
 /// CALLER's own process group — a persisted 0 would kill the daemon.
@@ -1159,16 +1151,20 @@ fn group_is_ours(pgid: u32, start_time: u64) -> bool {
 ///
 /// Zombie caveat: a dead-but-unreaped group "exists" to the signal-0
 /// probe (as `Alive` or, on macOS zombie-only groups, `Denied`) until the
-/// parent — the pane PTY task in the daemon — reaps it. The daemon's
-/// parent reap normally lands within the bounded loops, at which point
-/// the probe flips to `Gone`; if it never lands, the outcome is honestly
-/// `Unconfirmed` and the registry row survives for the next startup reap.
-pub(crate) async fn kill_pgid_lens_sequence(pgid: u32, start_time: u64) -> KillOutcome {
+/// parent reaps it. A pending group retains its row
+/// until the running registry observes that transition.
+enum GroupStop {
+    Complete(KillOutcome),
+    Pending,
+}
+
+async fn signal_scratch_group(pgid: u32, start_time: u64) -> GroupStop {
+    use GroupStop::{Complete, Pending};
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
     #[cfg(test)]
     if TEST_FORCE_UNCONFIRMED_KILL.load(std::sync::atomic::Ordering::SeqCst) {
-        return KillOutcome::Unconfirmed;
+        return Complete(KillOutcome::Unconfirmed);
     }
     #[cfg(test)]
     if TEST_FORCE_UNCONFIRMED_PGID
@@ -1176,29 +1172,24 @@ pub(crate) async fn kill_pgid_lens_sequence(pgid: u32, start_time: u64) -> KillO
         .map(|g| *g == Some(pgid))
         .unwrap_or(false)
     {
-        return KillOutcome::Unconfirmed;
+        return Complete(KillOutcome::Unconfirmed);
     }
     if pgid == 0 {
         tracing::warn!("scratch reap: refusing pgid 0 (would signal our own group)");
-        return KillOutcome::AlreadyDead;
+        return Complete(KillOutcome::AlreadyDead);
     }
     let pid = Pid::from_raw(pgid as i32);
     match probe_group(pgid) {
-        GroupProbe::Gone => return KillOutcome::AlreadyDead,
+        GroupProbe::Gone => return Complete(KillOutcome::AlreadyDead),
         GroupProbe::Denied => {
             // PR #92 greptile P2: a denied probe means the group EXISTS
             // (EPERM) — reporting AlreadyDead would clear the registry
             // row and silently orphan it. Denied is ambiguous, though: a
             // foreign group we may never signal, OR our own just-died
             // zombie whose parent reap is in flight (macOS probes
-            // zombie-only groups as EPERM). Proceed through the bounded
-            // sequence: the reap flips a transient zombie to Gone; a
-            // genuinely foreign group stays Denied and falls out as
-            // Unconfirmed — the row survives either way it should.
-            tracing::warn!(
-                pgid,
-                "scratch reap: group probe denied (exists, possibly not                  ours); continuing the bounded sequence"
-            );
+            // zombie-only groups as EPERM). Keep the row until a probe
+            // confirms that the group is gone.
+            tracing::warn!(pgid, "scratch reap: group probe denied");
         }
         GroupProbe::Alive => {}
     }
@@ -1208,20 +1199,19 @@ pub(crate) async fn kill_pgid_lens_sequence(pgid: u32, start_time: u64) -> KillO
             pgid,
             "scratch reap: no start token recorded; leaving the row"
         );
-        return KillOutcome::Unconfirmed;
+        return Complete(KillOutcome::Unconfirmed);
     }
     if !group_is_ours(pgid, start_time) {
-        return KillOutcome::AlreadyDead;
+        return Complete(KillOutcome::AlreadyDead);
     }
     let _ = killpg(pid, Signal::SIGTERM);
     let grace_deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < grace_deadline {
-        // Only Gone concludes inside the loops; Denied keeps polling —
-        // the transient zombie-EPERM window resolves when the parent
-        // reap lands, and the deadline delivers the honest Unconfirmed
-        // for anything that never flips.
+    loop {
         if probe_group(pgid) == GroupProbe::Gone {
-            return KillOutcome::Died;
+            return Complete(KillOutcome::Died);
+        }
+        if Instant::now() >= grace_deadline {
+            break;
         }
         #[expect(
             clippy::disallowed_methods,
@@ -1230,21 +1220,44 @@ pub(crate) async fn kill_pgid_lens_sequence(pgid: u32, start_time: u64) -> KillO
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     if !group_is_ours(pgid, start_time) {
-        return KillOutcome::Died;
+        return Complete(KillOutcome::Died);
     }
     let _ = killpg(pid, Signal::SIGKILL);
-    let confirm_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < confirm_deadline {
-        if probe_group(pgid) == GroupProbe::Gone {
-            return KillOutcome::Died;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "re-probes the group until SIGKILL's death is confirmed or the window ends"
-        )]
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    if probe_group(pgid) == GroupProbe::Gone {
+        Complete(KillOutcome::Died)
+    } else {
+        Pending
     }
-    KillOutcome::Unconfirmed
+}
+
+async fn wait_for_group_reap(pgid: u32, start_time: u64) {
+    // A prior daemon's children were adopted elsewhere. Only a kernel
+    // group probe can confirm that they have been reaped by their parent.
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if probe_group(pgid) == GroupProbe::Gone || !group_is_ours(pgid, start_time) {
+            return;
+        }
+    }
+}
+
+pub(crate) async fn kill_pgid_lens_sequence(pgid: u32, start_time: u64) -> KillOutcome {
+    match signal_scratch_group(pgid, start_time).await {
+        GroupStop::Complete(outcome) => outcome,
+        GroupStop::Pending => {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                wait_for_group_reap(pgid, start_time),
+            )
+            .await
+            {
+                Ok(()) => KillOutcome::Died,
+                Err(_) => KillOutcome::Unconfirmed,
+            }
+        }
+    }
 }
 
 /// Errno-aware signal-0 group probe (PR #92 greptile P2): the old
@@ -1284,37 +1297,6 @@ fn probe_group(pgid: u32) -> GroupProbe {
 /// matching pgid as `Denied` before touching the real syscall.
 #[cfg(test)]
 pub(crate) static TEST_FORCE_PROBE_DENIED: StdMutex<Option<u32>> = StdMutex::new(None);
-
-/// The kill sequence with one bounded retry of the full sequence on an
-/// unconfirmed first pass (P5 round-2 codex N3's optional retry — covers
-/// the transient case where a zombie leader's reap lands just past the
-/// first confirmation window). Returns the FINAL outcome.
-async fn kill_with_retry(pgid: u32, start_time: u64) -> KillOutcome {
-    let first = kill_pgid_lens_sequence(pgid, start_time).await;
-    if first != KillOutcome::Unconfirmed {
-        return first;
-    }
-    tracing::warn!(
-        pgid,
-        "scratch reap: group survived the kill sequence unconfirmed; retrying once"
-    );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "backoff before the one retry, for a zombie leader's reap to land"
-    )]
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    kill_pgid_lens_sequence(pgid, start_time).await
-}
-
-/// Kill the group and require CONFIRMED death (retry included). `false`
-/// means the caller must leave the registry row in place for the next
-/// daemon's startup reap.
-async fn kill_confirmed(pgid: u32, start_time: u64) -> bool {
-    matches!(
-        kill_with_retry(pgid, start_time).await,
-        KillOutcome::AlreadyDead | KillOutcome::Died
-    )
-}
 
 // ── param parsing (LENS-R-040/046) ──────────────────────────────────────
 
@@ -1554,16 +1536,12 @@ async fn reap_scratch(
     reason: &str,
 ) -> bool {
     if claim.inherited {
-        // No PTY task here holds the group: the startup sequence, by pgid
-        // and start token, is the only way to end it.
-        if !kill_confirmed(claim.pgid, claim.start_time).await {
-            tracing::error!(
-                pgid = claim.pgid,
-                session_id = %session_id,
-                "scratch reap: inherited group's death UNCONFIRMED after retry; \
-                 leaving the registry row for the next daemon's startup reap"
-            );
-            return false;
+        // The prior daemon's group has no PTY task here. Keep its slot
+        // and durable row until its new parent actually reaps it.
+        match signal_scratch_group(claim.pgid, claim.start_time).await {
+            GroupStop::Complete(KillOutcome::Unconfirmed) => return false,
+            GroupStop::Complete(_) => {}
+            GroupStop::Pending => wait_for_group_reap(claim.pgid, claim.start_time).await,
         }
         let _ = graph.destroy_session(session_id, None).await;
     } else {
@@ -1875,6 +1853,23 @@ pub(crate) mod test_hooks {
             p.reached.notify_one();
             p.release.notified().await;
         }
+    }
+
+    pub(super) fn spawn_group_member(pgid: i32) -> tokio::process::Child {
+        tokio::process::Command::new("sleep")
+            .arg("300")
+            .process_group(pgid)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn owned group member")
+    }
+
+    pub(super) async fn reap_signalled_group(child: &mut tokio::process::Child) {
+        let status = tokio::time::timeout(shux_testkit::BUDGET, child.wait())
+            .await
+            .expect("reaper signalled the group")
+            .expect("reap the group member");
+        assert!(!status.success(), "reaper killed the group member");
     }
 }
 
@@ -2541,28 +2536,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn startup_reap_kills_on_matching_start_token() {
         let dir = tmpdir();
-        let mut child = spawn_group_leader();
-        let pid = child.id();
+        let mut child = test_hooks::spawn_group_member(0);
+        let pid = child.id().expect("group leader");
         let token = process_start_token(pid).expect("start token of live child");
         write_registry_row(dir.path(), pid, token);
 
-        // Reap the child CONCURRENTLY, like production: the daemon's PTY
-        // task (the parent) reaps its child as it dies, so the death
-        // probe sees ESRCH. A test-held zombie now honestly probes
-        // Denied (PR #92 greptile P2 errno mapping) and would read as
-        // Unconfirmed — which is the truth for a never-reaped group.
-        let reaper = std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-
         let audit = LensAuditLog::open(dir.path());
         let (killed, unresolved) = ScratchRegistry::startup_reap(dir.path(), &audit).await;
+        assert_eq!((killed, unresolved.len()), (0, 1), "child still unreaped");
+        test_hooks::reap_signalled_group(&mut child).await;
+        let (_, unresolved) = ScratchRegistry::startup_reap(dir.path(), &audit).await;
         assert!(
             unresolved.is_empty(),
             "a confirmed kill leaves nothing unresolved"
         );
-        assert_eq!(killed, 1, "matching start token reaps the group");
-        reaper.join().expect("reaper thread");
         assert!(!pid_alive(pid), "group leader killed");
         assert!(!dir.path().join("scratch-registry.json").exists());
         // Audit entry with reason=registry landed and the chain verifies.
@@ -2574,24 +2561,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn startup_reap_kills_orphaned_descendants_when_leader_is_gone() {
-        // `sh -c 'sleep 300 & exit'` in its own group: the leader exits
-        // immediately, the sleep survives IN THE GROUP — the exact shape
-        // codex N2 proved the old start-token gate orphaned (token None →
-        // skip). A pgid stays allocated while any member lives, so the
-        // group probe must kill it.
-        use std::os::unix::process::CommandExt;
+        // A direct child joins the leader's group and outlives it. The
+        // fixture controls both reaps so PID 1's scheduling is irrelevant.
         let dir = tmpdir();
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 300 & exit 0"])
-            .process_group(0)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn leader-exits group");
-        let pgid = child.id();
-        // Reap the leader zombie so only the live sleep keeps the group
-        // alive (a zombie leader would also hold it, masking the point).
-        let _ = child.wait();
+        let mut leader = test_hooks::spawn_group_member(0);
+        let pgid = leader.id().expect("group leader");
+        let token = process_start_token(pgid).expect("group token");
+        let mut member = test_hooks::spawn_group_member(i32::try_from(pgid).expect("pgid"));
+        leader.kill().await.expect("reap the group leader");
         assert!(
             process_start_token(pgid).is_none(),
             "leader must be gone (start token unreadable)"
@@ -2605,16 +2582,16 @@ pub(crate) mod tests {
             );
         }
 
-        // Row recorded with a real (nonzero) token — by restart time the
-        // leader is unreadable, which is precisely the (recorded, None) arm.
-        write_registry_row(dir.path(), pgid, 98765);
+        write_registry_row(dir.path(), pgid, token);
         let audit = LensAuditLog::open(dir.path());
         let (killed, unresolved) = ScratchRegistry::startup_reap(dir.path(), &audit).await;
+        assert_eq!((killed, unresolved.len()), (0, 1), "member still unreaped");
+        test_hooks::reap_signalled_group(&mut member).await;
+        let (_, unresolved) = ScratchRegistry::startup_reap(dir.path(), &audit).await;
         assert!(
             unresolved.is_empty(),
             "a reaped leader-gone group leaves nothing unresolved"
         );
-        assert_eq!(killed, 1, "leader-gone live group must be reaped");
         {
             use nix::sys::signal::killpg;
             use nix::unistd::Pid;
@@ -2650,11 +2627,6 @@ pub(crate) mod tests {
             KillOutcome::Unconfirmed,
             "forced path reports Unconfirmed, never a false kill"
         );
-        // kill_confirmed retries once, stays honest, returns false.
-        assert!(
-            !kill_confirmed(12345, 0).await,
-            "unconfirmed death must not read as confirmed"
-        );
         TEST_FORCE_UNCONFIRMED_KILL.store(false, Ordering::SeqCst);
     }
 
@@ -2665,17 +2637,11 @@ pub(crate) mod tests {
         use std::sync::atomic::Ordering;
         let dir = tmpdir();
         let path = dir.path().join("scratch-registry.json");
-        // A REAL live group, so the second (unforced) startup genuinely
-        // reaps something. Reaped concurrently, like production (see
-        // startup_reap_kills_on_matching_start_token).
-        let mut child = spawn_group_leader();
-        let pid = child.id();
+        let mut child = test_hooks::spawn_group_member(0);
+        let pid = child.id().expect("group leader");
         let token = process_start_token(pid).expect("start token of live child");
         write_registry_row(dir.path(), pid, token);
         let audit = LensAuditLog::open(dir.path());
-        let reaper = std::thread::spawn(move || {
-            let _ = child.wait();
-        });
 
         // First startup: the kill sequence is forced Unconfirmed — the row
         // must survive (re-persisted), with NO reap audit (round 3: the
@@ -2709,15 +2675,16 @@ pub(crate) mod tests {
             .count();
         assert_eq!(reap_audits, 0, "no reap audit for an unresolved row");
 
-        // Second startup, flag cleared: the retry reaps for real (the
-        // reaper thread reaps the dying child so the probe confirms).
+        // The next startup signals the retained group, then the parent
+        // reaps it. A follow-up pass can now clear and audit its row.
         let (killed, unresolved) = ScratchRegistry::startup_reap(dir.path(), &audit).await;
+        assert_eq!((killed, unresolved.len()), (0, 1), "child still unreaped");
+        test_hooks::reap_signalled_group(&mut child).await;
+        let (_, unresolved) = ScratchRegistry::startup_reap(dir.path(), &audit).await;
         assert!(
             unresolved.is_empty(),
             "the confirmed retry resolves the row"
         );
-        assert_eq!(killed, 1, "the re-persisted row is reaped on retry");
-        reaper.join().expect("reaper thread");
         assert!(!pid_alive(pid), "group leader killed on the retry");
         assert!(!path.exists(), "registry removed once every row resolved");
         assert!(
@@ -3134,6 +3101,14 @@ mod production_route_tests {
         RpcHarness, count_procs_containing, dispatch_err, dispatch_ok, graph_scratch_sessions,
         kill_scratch_and_wait,
     };
+    use test_hooks::reap_signalled_group;
+
+    fn owned_group() -> (tokio::process::Child, u32, u64) {
+        let child = test_hooks::spawn_group_member(0);
+        let pgid = child.id().expect("live group");
+        let start = process_start_token(pgid).expect("group token");
+        (child, pgid, start)
+    }
 
     /// LENS-R-043 atomicity through the PRODUCTION lens.run route (P5
     /// round-1 codex B1): with 15/16 slots occupied, two CONCURRENT
@@ -3481,29 +3456,16 @@ mod production_route_tests {
         let dir = harness._scratch_dir.path().to_path_buf();
         let reg_path = dir.join("scratch-registry.json");
 
-        // A real orphaned group from a "previous daemon": leader exits,
-        // the sleep survives IN the group, reparented away from us (so a
-        // later kill leaves no zombie for the death probe to trip on).
-        use std::os::unix::process::CommandExt;
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 300 & exit 0"])
-            .process_group(0)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn orphan group");
-        let pgid = child.id();
-        let _ = child.wait(); // reap the leader; the sleep keeps the group alive
+        let (mut child, pgid, start_time) = owned_group();
 
-        // The previous daemon's registry row (raw on-disk schema;
-        // start_time 0 = liveness-only fallback).
+        // The previous daemon's registry row.
         let seeded_sid = shux_core::model::SessionId::new().to_string();
         std::fs::write(
             &reg_path,
             serde_json::to_vec_pretty(&serde_json::json!([{
                 "session_id": seeded_sid,
                 "pgid": pgid,
-                "start_time": 1, // the gone leader's token: any but 0
+                "start_time": start_time,
                 "created_at": 1,
                 "max_runtime_deadline": 2,
             }]))
@@ -3563,6 +3525,7 @@ mod production_route_tests {
         *crate::lens_scratch::test_hooks::PAUSE_BEFORE_REAP
             .lock()
             .unwrap() = None;
+        reap_signalled_group(&mut child).await;
         shux_testkit::wait_until_async(
             "the running daemon's retry to reap the seeded row",
             || async {
@@ -3600,19 +3563,9 @@ mod production_route_tests {
         let dir = harness._scratch_dir.path().to_path_buf();
         let reg_path = dir.join("scratch-registry.json");
 
-        // A real orphaned group from a "previous daemon" (leader exits;
-        // the sleep keeps the group alive, reparented away from us so a
-        // later kill leaves no zombie for the death probe).
-        use std::os::unix::process::CommandExt;
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 300 & exit 0"])
-            .process_group(0)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn orphan group");
-        let pgid = child.id();
-        let _ = child.wait();
+        // This test owns the parent reap, so startup cannot confirm group
+        // death until the test releases the child with wait().
+        let (mut child, pgid, start_time) = owned_group();
 
         // Well-formed row, NON-UUID session id.
         let raw_id = "not-a-uuid-scratch-row";
@@ -3621,7 +3574,7 @@ mod production_route_tests {
             serde_json::to_vec_pretty(&serde_json::json!([{
                 "session_id": raw_id,
                 "pgid": pgid,
-                "start_time": 1, // the gone leader's token: any but 0
+                "start_time": start_time,
                 "created_at": 1,
                 "max_runtime_deadline": 2,
             }]))
@@ -3668,9 +3621,7 @@ mod production_route_tests {
         );
         assert!(text.contains(&normal_sid), "normal row persisted too");
 
-        // Clear the normal scratch, then the "next startup" resolves the
-        // opaque row for real: kill confirmed, row gone, audited with the
-        // RAW id.
+        // The normal scratch's removal must persist the opaque row too.
         kill_scratch_and_wait(&harness, &normal_sid).await;
         let text = std::fs::read_to_string(&reg_path).expect("opaque row still persisted");
         assert!(
@@ -3679,9 +3630,33 @@ mod production_route_tests {
         );
         let (killed, unresolved) =
             crate::lens_scratch::ScratchRegistry::startup_reap(&dir, &harness.lens_audit).await;
-        assert_eq!(killed, 1, "the next startup confirms the kill");
-        assert!(unresolved.is_empty());
-        assert!(!reg_path.exists(), "registry cleared once resolved");
+        assert_eq!(
+            (killed, unresolved.len()),
+            (0, 1),
+            "startup keeps the unreaped row"
+        );
+        let restarted = ScratchRegistry::new(&dir, harness.lens_audit.clone());
+        restarted
+            .seed_unresolved(
+                unresolved,
+                &harness.graph,
+                &harness.io,
+                &harness.bus,
+                Duration::ZERO,
+            )
+            .await;
+        assert_eq!(
+            restarted.test_total(),
+            1,
+            "unreaped group still takes a slot"
+        );
+        reap_signalled_group(&mut child).await;
+        shux_testkit::wait_until_async(
+            "the restarted registry to clear the reaped group",
+            || async { !reg_path.exists() },
+        )
+        .await;
+        assert_eq!(restarted.test_total(), 0, "reap frees the quota slot");
         let audit_text = std::fs::read_to_string(dir.join("lens-audit.ndjson")).unwrap_or_default();
         assert!(
             audit_text
@@ -3710,17 +3685,7 @@ mod production_route_tests {
         let dir = harness._scratch_dir.path().to_path_buf();
         let reg_path = dir.join("scratch-registry.json");
 
-        // Real orphaned group whose kill WILL confirm once unforced.
-        use std::os::unix::process::CommandExt;
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 300 & exit 0"])
-            .process_group(0)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn orphan group");
-        let pgid = child.id();
-        let _ = child.wait();
+        let (mut child, pgid, start_time) = owned_group();
 
         let raw_id = "not-a-uuid-durable-drop";
         std::fs::write(
@@ -3728,7 +3693,7 @@ mod production_route_tests {
             serde_json::to_vec_pretty(&serde_json::json!([{
                 "session_id": raw_id,
                 "pgid": pgid,
-                "start_time": 1, // the gone leader's token: any but 0
+                "start_time": start_time,
                 "created_at": 1,
                 "max_runtime_deadline": 2,
             }]))
@@ -3748,7 +3713,8 @@ mod production_route_tests {
             "precondition: startup left the unresolved row persisted"
         );
 
-        // Seed with the flag CLEARED: the inline kill confirms death.
+        child.kill().await.expect("reap the child before seeding");
+        // The seed pass now confirms the group is gone.
         harness
             .scratch_registry
             .seed_unresolved(
@@ -3807,24 +3773,14 @@ mod production_route_tests {
 
         // Own the children so each scenario can wait for its group to be
         // reaped. An orphan's parent can miss the production kill deadline.
-        let spawn_group = || {
-            tokio::process::Command::new("sleep")
-                .arg("300")
-                .process_group(0)
-                .kill_on_drop(true)
-                .spawn()
-                .expect("spawn group leader")
-        };
-        let (mut a, mut b, mut c) = (spawn_group(), spawn_group(), spawn_group());
-        let pgid_a = a.id().expect("group A");
-        let pgid_b = b.id().expect("group B");
-        let pgid_c = c.id().expect("group C");
+        let (mut a, pgid_a, start_a) = owned_group();
+        let (mut b, pgid_b, start_b) = owned_group();
+        let (mut c, pgid_c, start_c) = owned_group();
 
         let raw_a = "not-a-uuid-A";
         let raw_b = "not-a-uuid-B";
         let uuid_c = shux_core::model::SessionId::new().to_string();
-        let row = |sid: &str, pgid: u32| {
-            let start_time = crate::lens_scratch::process_start_token(pgid).expect("group token");
+        let row = |sid: &str, pgid: u32, start_time: u64| {
             serde_json::json!({
                 "session_id": sid, "pgid": pgid, "start_time": start_time,
                 "created_at": 1, "max_runtime_deadline": 2,
@@ -3833,9 +3789,9 @@ mod production_route_tests {
         std::fs::write(
             &reg_path,
             serde_json::to_vec_pretty(&serde_json::json!([
-                row(raw_a, pgid_a),
-                row(raw_b, pgid_b),
-                row(&uuid_c, pgid_c),
+                row(raw_a, pgid_a, start_a),
+                row(raw_b, pgid_b, start_b),
+                row(&uuid_c, pgid_c, start_c),
             ]))
             .unwrap(),
         )
