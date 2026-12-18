@@ -201,7 +201,7 @@ pub(crate) fn start_clock() -> Option<u64> {
     let secs: f64 = up.split_whitespace().next()?.parse().ok()?;
     // SAFETY: sysconf has no preconditions.
     let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    (tick > 0).then(|| (secs * tick as f64) as u64)
+    (tick > 0).then_some((secs * tick as f64) as u64)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
