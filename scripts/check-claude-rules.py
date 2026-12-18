@@ -16,7 +16,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from ast_grep_py import SgRoot
 import yaml
@@ -28,7 +28,7 @@ COMMIT = re.compile(
     r"(?:\([a-z0-9][a-z0-9._/-]*\))?!?: [a-z0-9](?:[^\n]*[^.\s])?|"
     r'Revert "[^\n]+"'
 )
-AUTOSQUASH = re.compile(r"(?:fixup|squash|amend)! (.+)")
+AUTOSQUASH = re.compile(r"(?:(?:fixup|squash|amend)! )+(.+)")
 CLIPPY = {"cli-print", "production-panic", "unwrap-reason", "unsafe-reason"}
 SHELL = {"shellcheck-reason", "guard-shell", "cargo-color"}
 RUST = {"literal-timeouts", "pane-lock"}
@@ -187,9 +187,14 @@ def pr_event() -> dict:
 def pull_request(pr: dict) -> dict:
     if pr:
         # The event keeps its original body when someone edits the PR and
-        # re-runs a job. Use the current public PR body with the original refs.
-        url = f"https://api.github.com/repos/indrasvat/shux/pulls/{int(pr['number'])}"
-        with urlopen(url, timeout=15) as response:
+        # re-runs a job. Use the current PR body with the original refs.
+        api = os.environ["GITHUB_API_URL"]
+        repo = os.environ["GITHUB_REPOSITORY"]
+        request = Request(f"{api}/repos/{repo}/pulls/{int(pr['number'])}", headers={
+            "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+            "Accept": "application/vnd.github+json",
+        })
+        with urlopen(request, timeout=15) as response:
             return {**pr, "body": json.load(response)["body"]}
     body = os.environ.get("RULES_PR_BODY")
     if body:
