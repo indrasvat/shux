@@ -1,3 +1,10 @@
+# [0.74.0](https://github.com/indrasvat/shux/compare/v0.73.5...v0.74.0) (2026-12-18)
+
+
+### Features
+
+* **attention:** everything view: see, jump to, detach, stop and kill across daemons ([#371](https://github.com/indrasvat/shux/issues/371)) ([8f8cea8](https://github.com/indrasvat/shux/commit/8f8cea83c0796a688943d2ec69c1ac89b234a52c)), closes [#368](https://github.com/indrasvat/shux/issues/368)
+
 ## [0.73.5](https://github.com/indrasvat/shux/compare/v0.73.4...v0.73.5) (2026-12-18)
 
 
