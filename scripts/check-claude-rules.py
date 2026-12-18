@@ -12,8 +12,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 
 from ast_grep_py import SgRoot
 import yaml
@@ -70,7 +72,7 @@ def report(rule: str, findings: list[tuple[str, int, str, str]], warning: bool =
                 raise ValueError(f"{BASELINE}: malformed exception: {line}")
             existing[baseline_rule, path, digest] += 1
     rejected = 0
-    for path, line, snippet, message in dict.fromkeys(findings):
+    for path, line, snippet, message in dict.fromkeys(map(tuple, findings)):
         digest = hashlib.sha256(snippet.strip().encode()).hexdigest()
         key = rule, path, digest
         if existing[key]:
@@ -282,18 +284,50 @@ def diff_check(rule: str) -> list[str]:
         receipt = os.environ.get("RULES_BASE_TEST_LOG")
         if not test_paths:
             return []
-        if receipt:
-            text = Path(receipt).read_text()
-            failures = [line.strip() for line in text.splitlines() if re.search(r"\bFAIL\s+\[", line)]
-            if failures:
-                return ["base test run reported failure; confirm the intended assertion failed: " + "; ".join(failures)]
-            return ["no nextest test failure in the base run receipt; inspect for passing tests or build errors"]
-        return ["no base run receipt; confirm the new regression tests fail on the base for the intended reason: " + ", ".join(test_paths)]
+        selection = os.environ.get("RULES_BASE_TEST")
+        if not receipt and not selection:
+            return ["no base run receipt; confirm the regression tests fail on the base for the intended reason: " + ", ".join(test_paths)]
+        output = Path(receipt).read_text() if receipt else run_test_on_base(base, head, test_paths, selection)
+        output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+        failures = [line.strip() for line in output.splitlines() if re.search(r"\bFAIL\s+\[", line)]
+        if failures:
+            return ["base test run reported failure; confirm the intended assertion failed: " + "; ".join(failures)]
+        return ["no nextest test failure in the base run; inspect for passing tests or build errors"]
     raise ValueError(f"unknown diff check: {rule}")
 
 
 def tracked_at(head: str) -> set[str]:
     return set(git("ls-tree", "-r", "-z", "--name-only", head).split("\0"))
+
+
+def run_test_on_base(base: str, head: str, paths: list[str], selection: str) -> str:
+    package, separator, test = selection.partition("::")
+    if not separator or not re.fullmatch(r"[a-zA-Z0-9_-]+", package) or not re.fullmatch(r"[a-zA-Z0-9_:]+", test):
+        raise ValueError("RULES_BASE_TEST must be crate::test_name")
+    candidate_paths = set(paths) & tracked_at(head)
+    env = dict(os.environ)
+    for name in git("rev-parse", "--local-env-vars").splitlines():
+        env.pop(name, None)
+    env.pop("SHUX_SOCKET", None)
+    with tempfile.TemporaryDirectory(prefix="shuxred-", dir="/tmp") as directory:
+        worktree = Path(directory) / "base"
+        git("worktree", "add", "--detach", str(worktree), base)
+        try:
+            runtime = Path(directory) / "rt"
+            runtime.mkdir(mode=0o700)
+            env["XDG_RUNTIME_DIR"] = str(runtime)
+            env["XDG_STATE_HOME"] = str(Path(directory) / "state")
+            for path in sorted(candidate_paths):
+                destination = worktree / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(git("show", f"{head}:{path}"))
+            command = ["make", "test-focus", f"PKG={package}", f"FILTER=-E {shlex.quote(f'test(={test})')}"]
+            print("+", shlex.join(command), f"on base {base[:12]}", flush=True)
+            result = subprocess.run(command, cwd=worktree, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            print(result.stdout, end="")
+            return result.stdout
+        finally:
+            git("worktree", "remove", "--force", str(worktree))
 
 
 def dependency_findings() -> list:

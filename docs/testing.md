@@ -220,8 +220,9 @@ description in its GitHub event payload.
   `Skill: no change needed, because …` in the PR description.
 - When an integration test changes, the base-test advisory asks for red-first
   evidence. Set `RULES_BASE_TEST_LOG` to a normal-load nextest run log from the
-  base for a diagnostic based on its reported result. Read the failure to
-  confirm its cause.
+  base or set `RULES_BASE_TEST=crate::test_name` to run that test once against
+  the merge base with this branch's integration test changes. Read the failure
+  to confirm its cause.
 
 `lint/claude-rules-baseline.tsv` records existing source exceptions by rule,
 path and snippet hash, with one reason per occurrence. Remove an entry when
