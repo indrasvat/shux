@@ -137,7 +137,7 @@ fn idle_daemon_stays_below_fifteen_mib_after_text_only_glance() {
     );
     assert!(glance["text"].is_string());
     let pid = h.daemon_pid().expect("daemon wrote its pidfile");
-    let bytes = daemon_resident_bytes(pid);
+    let bytes = daemon_private_bytes(pid);
     assert!(bytes <= 15 << 20, "idle daemon retained {bytes} bytes");
 }
 
@@ -312,7 +312,7 @@ fn renderer_reloads_font_bytes_and_rejects_an_invalid_edit() {
 }
 
 #[cfg(target_os = "macos")]
-fn daemon_resident_bytes(pid: u32) -> u64 {
+fn daemon_private_bytes(pid: u32) -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
     // SAFETY: RUSAGE_INFO_V2 writes exactly rusage_info_v2 on success.
     unsafe {
@@ -325,16 +325,19 @@ fn daemon_resident_bytes(pid: u32) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn daemon_resident_bytes(pid: u32) -> u64 {
+fn daemon_private_bytes(pid: u32) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read daemon RSS");
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .and_then(|value| value.split_whitespace().next())
-        .expect("VmRSS present")
-        .parse::<u64>()
-        .expect("VmRSS in KiB")
-        * 1024
+    let kib = |field: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|value| value.split_whitespace().next())
+            .unwrap_or_else(|| panic!("/proc/{pid}/status has no {field}"))
+            .parse::<u64>()
+            .expect("RSS field in KiB")
+    };
+    // Match macOS's physical footprint by excluding clean file mappings.
+    (kib("RssAnon:") + kib("RssShmem:")) * 1024
 }
 
 fn parse_rpc_output(method: &str, output: Output) -> serde_json::Value {
