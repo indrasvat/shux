@@ -198,8 +198,9 @@ make test-stress STRESS_FILTER='binary(<binary>)' STRESS_COUNT=200 STRESS_LOAD=1
 CI invoke it through `make check-test-inventory`. The commit hook also checks
 the current branch and the proposed commit subject. On the first push, set
 `RULES_PR_BODY` to the absolute path of the intended PR description. For later
-pushes the hook can read the description from the open PR. CI reads the PR
-description in its GitHub event payload.
+pushes the hook can read the description from the open PR. CI keeps the refs
+from the GitHub event and fetches the current description, including on a
+manual rerun after an edit.
 
 - The Rust checks use Clippy for production print, panic, unwrap and unsafe
   diagnostics. The separate pane-lock check covers direct expressions after
@@ -219,8 +220,7 @@ description in its GitHub event payload.
   definition changes without affecting the skill, include
   `Skill: no change needed, because …` in the PR description.
 - When an integration test changes, the base-test advisory asks for red-first
-  evidence. Set `RULES_BASE_TEST_LOG` to a normal-load nextest run log from the
-  base or set `RULES_BASE_TEST=crate::test_name` to run that test once against
+  evidence. Set `RULES_BASE_TEST=crate::test_name` to run that test once against
   the merge base with this branch's integration test changes. Read the failure
   to confirm its cause.
 

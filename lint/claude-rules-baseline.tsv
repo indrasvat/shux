@@ -187,8 +187,6 @@ cli-print	crates/shux/src/gate/review.rs	f77969a7886e045b68544a4283bd0db43a63174
 cli-print	crates/shux/src/gate/review.rs	ff247f90d5cf3a3a7c1688e5f1b565a4faf68da54e1265ef77f7386310a6e329	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
 cli-print	crates/shux/src/main.rs	78459687aa4f0bf7bc2b86fa95d02cbbc9c458e21777356a4924f4be6b7bd5b4	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
 cli-print	crates/shux/src/resume_report.rs	9fb2c924a20d5509c4975c7f99a1140ce6a6beb693add5ba40446983b6af5314	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
-guard-shell	.shux/scripts/agent_review_guard_selftest.sh	382fd3e468c91ca9f3c2c1353727176ca7c666d05f982929b19b170c58c2f975	Existing shell status handling is preserved pending a separate guard-by-guard audit.
-guard-shell	.shux/scripts/agent_review_guard_selftest.sh	3929d14aeebc7b2ce0c9838ec57a756f94d09e2d81582ab6affd248bf6be99ae	Existing shell status handling is preserved pending a separate guard-by-guard audit.
 guard-shell	.shux/scripts/build_skew_check.sh	4c03a0619312d9d7e5d3b25c9ef4da2fbcde1be01196342a5077f6c70eb3a2cd	Existing shell status handling is preserved pending a separate guard-by-guard audit.
 guard-shell	.shux/scripts/build_skew_check.sh	a330cc67dee2f9ef680ff1334c694e9bf0f1235fc926bd7bd5254d4b90915b09	Existing shell status handling is preserved pending a separate guard-by-guard audit.
 guard-shell	.shux/scripts/build_skew_check.sh	b374fbb262fa1be2cf7cff9eee43d02eb6eb5b989304535ba159f3599325178a	Existing best-effort teardown tolerates already-absent resources.

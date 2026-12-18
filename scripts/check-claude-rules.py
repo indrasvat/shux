@@ -16,6 +16,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from urllib.request import urlopen
 
 from ast_grep_py import SgRoot
 import yaml
@@ -24,10 +25,10 @@ import yaml
 BASELINE = Path("lint/claude-rules-baseline.tsv")
 COMMIT = re.compile(
     r"(?:feat|fix|docs|style|refactor|test|chore|perf|build|ci|revert)"
-    r"(?:\([a-z0-9][a-z0-9._/-]*\))?!?: [a-z0-9][^\n]*[^.\s]|"
-    r"(?:feat|fix|docs|style|refactor|test|chore|perf|build|ci|revert)"
-    r"(?:\([a-z0-9][a-z0-9._/-]*\))?!?: [a-z0-9]"
+    r"(?:\([a-z0-9][a-z0-9._/-]*\))?!?: [a-z0-9](?:[^\n]*[^.\s])?|"
+    r'Revert "[^\n]+"'
 )
+AUTOSQUASH = re.compile(r"(?:fixup|squash|amend)! (.+)")
 CLIPPY = {"cli-print", "production-panic", "unwrap-reason", "unsafe-reason"}
 SHELL = {"shellcheck-reason", "guard-shell", "cargo-color"}
 RUST = {"literal-timeouts", "pane-lock"}
@@ -176,19 +177,33 @@ def shell_findings(rule: str, files: list[Path]) -> list:
     return findings
 
 
-def pull_request() -> dict:
+def pr_event() -> dict:
     event = os.environ.get("GITHUB_EVENT_PATH")
     if event and os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         return json.loads(Path(event).read_text())["pull_request"]
+    return {}
+
+
+def pull_request(pr: dict) -> dict:
+    if pr:
+        # The event keeps its original body when someone edits the PR and
+        # re-runs a job. Use the current public PR body with the original refs.
+        url = f"https://api.github.com/repos/indrasvat/shux/pulls/{int(pr['number'])}"
+        with urlopen(url, timeout=15) as response:
+            return {**pr, "body": json.load(response)["body"]}
     body = os.environ.get("RULES_PR_BODY")
     if body:
         return {"body": Path(body).read_text()}
     if os.environ.get("RULES_PRE_PUSH"):
-        # New branches supply the proposed body via RULES_PR_BODY. Existing PRs
-        # use the description on GitHub unless an updated body was supplied.
-        return json.loads(subprocess.check_output(
-            ["gh", "pr", "view", "--json", "body"], text=True
-        ))
+        try:
+            existing = json.loads(subprocess.check_output(
+                ["gh", "pr", "view", "--json", "state,body"], text=True
+            ))
+            if existing["state"] == "OPEN":
+                return existing
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        raise ValueError("no open PR description available; set RULES_PR_BODY=/absolute/path/to/body.md")
     return {}
 
 
@@ -229,7 +244,7 @@ def pr_errors(body: str, added: int, head: str) -> list[str]:
 
 
 def diff_check(rule: str) -> list[str]:
-    pr = pull_request() if rule in {"pr-form", "skill-update"} else {}
+    pr = pr_event()
     head = pr.get("head", {}).get("sha", "HEAD")
     base = pr.get("base", {}).get("sha", os.environ.get("BASE_REF") or "origin/main")
     base = git("merge-base", base, head).strip()
@@ -259,6 +274,7 @@ def diff_check(rule: str) -> list[str]:
         relevant = [path for path in sorted(changed) if SURFACE.fullmatch(path)]
         if not relevant or any(path.startswith("skills/shux/") for path in changed):
             return []
+        pr = pull_request(pr)
         if re.search(r"^Skill: no change needed, because \S", pr.get("body") or "", re.M):
             return []
         if not pr and not os.environ.get("RULES_PRE_PUSH"):
@@ -266,6 +282,7 @@ def diff_check(rule: str) -> list[str]:
             return []
         return ["update skills/shux/ or explain why the tracked surface changes need no update: " + ", ".join(relevant)]
     if rule == "pr-form":
+        pr = pull_request(pr)
         if not pr:
             return []
         counts = git("diff", "--numstat", "-z", "--no-renames", base, head).split("\0")
@@ -281,13 +298,12 @@ def diff_check(rule: str) -> list[str]:
         return []
     if rule == "test-on-base":
         test_paths = [path for path in sorted(changed) if re.fullmatch(r"crates/[^/]+/tests/.*\.rs", path)]
-        receipt = os.environ.get("RULES_BASE_TEST_LOG")
         if not test_paths:
             return []
         selection = os.environ.get("RULES_BASE_TEST")
-        if not receipt and not selection:
-            return ["no base run receipt; confirm the regression tests fail on the base for the intended reason: " + ", ".join(test_paths)]
-        output = Path(receipt).read_text() if receipt else run_test_on_base(base, head, test_paths, selection)
+        if not selection:
+            return ["no base test selected; confirm the regression tests fail on the base for the intended reason: " + ", ".join(test_paths)]
+        output = run_test_on_base(base, head, test_paths, selection)
         output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
         failures = [line.strip() for line in output.splitlines() if re.search(r"\bFAIL\s+\[", line)]
         if failures:
@@ -346,12 +362,14 @@ def dependency_findings() -> list:
 def branch_errors() -> list[str]:
     if subprocess.run(["git", "symbolic-ref", "--quiet", "HEAD"], capture_output=True, text=True).stdout.strip() == "refs/heads/main":
         return ["commits must be made on a topic branch"]
-    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and pull_request()["head"]["ref"] == "main":
+    if pr_event().get("head", {}).get("ref") == "main":
         return ["pull requests must come from a topic branch"]
     return []
 
 
 def check_push() -> None:
+    if sys.stdin.isatty():
+        return
     head = git("rev-parse", "HEAD").strip()
     for line in sys.stdin:
         _local, sha, remote, _old_sha = line.split()
@@ -384,6 +402,12 @@ def main() -> int:
             ["git", "stripspace", "--strip-comments"], input=Path(sys.argv[2]).read_text(), text=True
         ).splitlines()
         subject = subjects[0] if subjects else ""
+        if subject.startswith("Merge ") and subprocess.run(
+            ["git", "rev-parse", "--quiet", "--verify", "MERGE_HEAD"], capture_output=True
+        ).returncode == 0:
+            return 0
+        if autosquash := AUTOSQUASH.fullmatch(subject):
+            subject = autosquash[1]
         errors = [] if COMMIT.fullmatch(subject) else [f"non-conventional commit subject: {subject}"]
     elif rule == "skill-size":
         source = Path("skills/shux/SKILL.md").read_text()
