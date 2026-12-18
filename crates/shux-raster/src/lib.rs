@@ -32,11 +32,18 @@
 //! via shaping, italics with a real italic face, OSC 8 hyperlink
 //! styling, RTL text, GPU acceleration.
 
+use std::sync::{Arc, OnceLock};
+
 use fontdue::{Font, FontSettings};
 use image::{ImageBuffer, Rgba, RgbaImage};
 use shux_vt::{
     Cell, CellFlags, CellStyle, Color, ComposedPlacement, CursorShape, Grid, UnderlineStyle,
 };
+
+#[cfg(target_os = "macos")]
+mod font_zone;
+#[cfg(target_os = "macos")]
+pub use font_zone::SnapshotAllocator;
 
 /// Embedded text font. JetBrains Mono Nerd Font Mono Regular, the
 /// upstream Nerd Fonts patched build (2.4 MB) under SIL Open Font
@@ -167,6 +174,174 @@ pub enum RasterError {
     Font(String),
     #[error("font has no horizontal line metrics at size {0}")]
     NoMetrics(f32),
+    #[error("could not allocate a snapshot font zone")]
+    FontZone,
+}
+
+/// Font data retained for on-demand parsing, independent of the config file.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FontSource {
+    Bundled(&'static [u8]),
+    Custom(Arc<[u8]>),
+}
+
+impl FontSource {
+    /// Check the face and character map without building glyph outlines.
+    pub fn custom(bytes: Vec<u8>) -> Result<Self, RasterError> {
+        let face = ttf_parser::Face::parse(&bytes, 0)
+            .map_err(|error| RasterError::Font(error.to_string()))?;
+        if let Some(cmap) = face.tables().cmap {
+            let mut invalid = false;
+            for table in cmap.subtables {
+                table.codepoints(|codepoint| {
+                    if let Some(glyph) = table.glyph_index(codepoint) {
+                        invalid |= char::from_u32(codepoint).is_none()
+                            || glyph.0 >= face.number_of_glyphs();
+                    }
+                });
+            }
+            if invalid {
+                return Err(RasterError::Font("invalid character map".into()));
+            }
+        }
+        if let Some(gsub) = face.tables().gsub {
+            use ttf_parser::gsub::SubstitutionSubtable;
+            let count = face.number_of_glyphs();
+            let invalid = gsub.lookups.into_iter().any(|lookup| {
+                lookup
+                    .subtables
+                    .into_iter::<SubstitutionSubtable>()
+                    .any(|table| invalid_substitution(table, count))
+            });
+            if invalid {
+                return Err(RasterError::Font("invalid glyph substitution".into()));
+            }
+        }
+        Ok(Self::Custom(bytes.into()))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bundled(bytes) => bytes,
+            Self::Custom(bytes) => bytes,
+        }
+    }
+}
+
+fn invalid_substitution(table: ttf_parser::gsub::SubstitutionSubtable<'_>, count: u16) -> bool {
+    use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable};
+    use ttf_parser::opentype_layout::Coverage;
+
+    let out_of_range = |glyph: ttf_parser::GlyphId| glyph.0 >= count;
+    match table {
+        SubstitutionSubtable::Single(SingleSubstitution::Format1 { coverage, delta }) => {
+            let invalid = |id: u16| id.wrapping_add_signed(delta) >= count;
+            match coverage {
+                Coverage::Format1 { glyphs } => glyphs.into_iter().any(|glyph| invalid(glyph.0)),
+                Coverage::Format2 { records } => records
+                    .into_iter()
+                    .any(|record| (record.start.0..record.end.0).any(invalid)),
+            }
+        }
+        SubstitutionSubtable::Single(SingleSubstitution::Format2 { substitutes, .. }) => {
+            substitutes.into_iter().any(out_of_range)
+        }
+        SubstitutionSubtable::Multiple(table) => table
+            .sequences
+            .into_iter()
+            .any(|sequence| sequence.substitutes.into_iter().any(out_of_range)),
+        SubstitutionSubtable::Alternate(table) => table
+            .alternate_sets
+            .into_iter()
+            .any(|set| set.alternates.into_iter().any(out_of_range)),
+        SubstitutionSubtable::Ligature(table) => table
+            .ligature_sets
+            .into_iter()
+            .any(|set| set.into_iter().any(|ligature| out_of_range(ligature.glyph))),
+        SubstitutionSubtable::ReverseChainSingle(table) => {
+            table.substitutes.into_iter().any(out_of_range)
+        }
+        _ => false,
+    }
+}
+
+struct FontSlot {
+    source: Option<FontSource>,
+    parsed: OnceLock<Result<ParsedFont, RasterError>>,
+}
+
+impl FontSlot {
+    fn ready(font: ParsedFont) -> Self {
+        Self {
+            source: None,
+            parsed: OnceLock::from(Ok(font)),
+        }
+    }
+
+    fn font(&self, storage: &FontStorage, settings: FontSettings) -> Result<&Font, &RasterError> {
+        self.parsed
+            .get_or_init(|| {
+                let source = self
+                    .source
+                    .as_ref()
+                    .expect("unparsed fonts retain their source");
+                storage.parse(source.bytes(), settings)
+            })
+            .as_ref()
+            .map(ParsedFont::font)
+    }
+}
+
+enum ParsedFont {
+    System(Font),
+    // Individual frees move dirty blocks to the system allocator's shared pool.
+    // Destroy the owning zone in one call while its allocations are still live.
+    #[cfg(target_os = "macos")]
+    Zone(std::mem::ManuallyDrop<Font>),
+}
+
+impl ParsedFont {
+    fn font(&self) -> &Font {
+        match self {
+            Self::System(font) => font,
+            #[cfg(target_os = "macos")]
+            Self::Zone(font) => font,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FontStorage {
+    #[cfg(target_os = "macos")]
+    zone: Option<font_zone::FontZone>,
+}
+
+impl FontStorage {
+    fn releasable() -> Result<Self, RasterError> {
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            zone: font_zone::FontZone::new()?,
+        })
+    }
+
+    fn parse(&self, bytes: &[u8], settings: FontSettings) -> Result<ParsedFont, RasterError> {
+        #[cfg(target_os = "macos")]
+        if let Some(zone) = &self.zone {
+            return zone
+                .parse(bytes, settings)
+                .map(|font| ParsedFont::Zone(std::mem::ManuallyDrop::new(font)))
+                .map_err(|error| RasterError::Font(error.into()));
+        }
+        Font::from_bytes(bytes, settings)
+            .map(ParsedFont::System)
+            .map_err(|error| RasterError::Font(error.into()))
+    }
+}
+
+struct FontChain {
+    slots: Vec<FontSlot>,
+    // End all access to the parsed fonts before destroying their allocation zone.
+    storage: FontStorage,
 }
 
 /// Pixel color (sRGB, no alpha — caller supplies opaque pixels).
@@ -214,7 +389,8 @@ pub struct Rasterizer {
     /// glyphs from later entries are size-fitted and centered within
     /// each cell's bounding box (see `draw_cell`) so emoji rendered
     /// from Noto Emoji don't spill into adjacent columns.
-    fonts: Vec<Font>,
+    fonts: FontChain,
+    settings: FontSettings,
     font_size: f32,
     cell_w: u32,
     cell_h: u32,
@@ -285,15 +461,47 @@ impl Rasterizer {
             scale: font_size,
             ..FontSettings::default()
         };
-        let mut parsed: Vec<Font> = Vec::new();
-        for bytes in fonts {
-            let f = Font::from_bytes(bytes, settings).map_err(|e| RasterError::Font(e.into()))?;
-            parsed.push(f);
-        }
-        if parsed.is_empty() {
-            return Err(RasterError::Font("no fonts provided".into()));
-        }
-        let primary = &parsed[0];
+        let storage = FontStorage::default();
+        let slots = fonts
+            .into_iter()
+            .map(|bytes| storage.parse(bytes, settings).map(FontSlot::ready))
+            .collect::<Result<_, _>>()?;
+        Self::from_chain(settings, FontChain { slots, storage })
+    }
+
+    /// Parse the primary immediately and resolve fallbacks in order as needed.
+    pub fn with_lazy_fonts(font_size: f32, fonts: &[FontSource]) -> Result<Self, RasterError> {
+        let settings = FontSettings {
+            scale: font_size,
+            ..FontSettings::default()
+        };
+        let (primary, fallbacks) = fonts
+            .split_first()
+            .ok_or_else(|| RasterError::Font("no fonts provided".into()))?;
+        let storage = FontStorage::releasable()?;
+        let primary = FontSlot::ready(storage.parse(primary.bytes(), settings)?);
+        let slots = std::iter::once(primary)
+            .chain(fallbacks.iter().map(|source| FontSlot {
+                source: Some(source.clone()),
+                parsed: OnceLock::new(),
+            }))
+            .collect();
+        Self::from_chain(settings, FontChain { slots, storage })
+    }
+
+    /// Parse the entire chain at construction for eager snapshot mode.
+    pub fn with_eager_fonts(font_size: f32, fonts: &[FontSource]) -> Result<Self, RasterError> {
+        Self::with_fonts(font_size, fonts.iter().map(FontSource::bytes))
+    }
+
+    fn from_chain(settings: FontSettings, fonts: FontChain) -> Result<Self, RasterError> {
+        let font_size = settings.scale;
+        let primary = fonts
+            .slots
+            .first()
+            .ok_or_else(|| RasterError::Font("no fonts provided".into()))?
+            .font(&fonts.storage, settings)
+            .expect("the primary was parsed before construction");
         let line = primary
             .horizontal_line_metrics(font_size)
             .ok_or(RasterError::NoMetrics(font_size))?;
@@ -301,7 +509,8 @@ impl Rasterizer {
         let cell_w = m.advance_width.ceil().max(1.0) as u32;
         let cell_h = line.new_line_size.ceil().max(1.0) as u32;
         Ok(Self {
-            fonts: parsed,
+            fonts,
+            settings,
             font_size,
             cell_w,
             cell_h,
@@ -314,7 +523,7 @@ impl Rasterizer {
     /// caller still gets fontdue's "missing glyph" rendering — better
     /// than panicking or skipping the cell).
     fn font_for(&self, ch: char) -> &Font {
-        &self.fonts[self.font_idx_for(ch)]
+        self.font_for_char(ch).1
     }
 
     /// Index of the font in the fallback chain that has a glyph for
@@ -325,19 +534,34 @@ impl Rasterizer {
     /// have native advance widths that don't match the primary text
     /// font's cell metric, so blitting them at the primary's geometry
     /// would spill across cell boundaries.
-    fn font_idx_for(&self, ch: char) -> usize {
-        for (i, f) in self.fonts.iter().enumerate() {
-            if f.lookup_glyph_index(ch) != 0 {
-                return i;
+    fn font_for_char(&self, ch: char) -> (usize, &Font) {
+        for (i, f) in self.fonts.slots.iter().enumerate() {
+            if let Ok(font) = f.font(&self.fonts.storage, self.settings)
+                && font.lookup_glyph_index(ch) != 0
+            {
+                return (i, font);
             }
         }
-        0
+        (
+            0,
+            self.fonts.slots[0]
+                .font(&self.fonts.storage, self.settings)
+                .expect("primary parsed on construction"),
+        )
+    }
+
+    /// A fallback that failed during rendering must surface as a snapshot error.
+    pub fn font_error(&self) -> Option<&RasterError> {
+        self.fonts
+            .slots
+            .iter()
+            .find_map(|slot| slot.parsed.get()?.as_ref().err())
     }
 
     /// Number of fonts in the fallback chain. Exposed for tests + the
     /// glyph-coverage assertion suite.
     pub fn font_count(&self) -> usize {
-        self.fonts.len()
+        self.fonts.slots.len()
     }
 
     /// Does the fallback chain resolve `ch` to a real glyph?
@@ -346,7 +570,7 @@ impl Rasterizer {
     /// "the bundled font has a glyph for every codepoint the shux
     /// statusbar might emit" without inspecting pixels.
     pub fn has_glyph(&self, ch: char) -> bool {
-        self.fonts.iter().any(|f| f.lookup_glyph_index(ch) != 0)
+        self.font_for(ch).lookup_glyph_index(ch) != 0
     }
 
     /// Diagnostic helper: count non-empty (coverage > 0) pixels
@@ -729,8 +953,7 @@ impl Rasterizer {
         if ch == ' ' || ch == '\0' {
             return;
         }
-        let idx = self.font_idx_for(ch);
-        let font = &self.fonts[idx];
+        let (idx, font) = self.font_for_char(ch);
         let (metrics, bitmap, glyph_x, glyph_y) = if idx == 0 {
             // Primary font: cell metrics were derived from it, so baseline
             // positioning aligns by construction.
@@ -1645,9 +1868,9 @@ mod tests {
         assert!(r.has_glyph('\u{1F37A}')); // 🍺
         assert!(r.has_glyph('\u{1F9E9}')); // 🧩
         assert!(r.has_glyph('\u{1F680}')); // 🚀
-        assert_eq!(r.font_idx_for('A'), 0, "ASCII resolves at primary (JBM)");
+        assert_eq!(r.font_for_char('A').0, 0, "ASCII resolves at primary (JBM)");
         assert_eq!(
-            r.font_idx_for('\u{1F37A}'),
+            r.font_for_char('\u{1F37A}').0,
             4,
             "emoji resolves at the emoji fallback"
         );
@@ -1662,6 +1885,33 @@ mod tests {
             );
         }
         assert!(builtin_font_bytes("builtin:nope").is_none());
+    }
+
+    #[test]
+    fn fallback_loading_stops_at_the_face_that_has_the_glyph() {
+        let rasterizer = Rasterizer::with_lazy_fonts(
+            14.0,
+            &[
+                FontSource::Bundled(MATH_FONT_BYTES),
+                FontSource::Bundled(FONT_BYTES),
+                FontSource::Bundled(EMOJI_FONT_BYTES),
+            ],
+        )
+        .unwrap();
+        let loaded = || {
+            rasterizer
+                .fonts
+                .slots
+                .iter()
+                .filter(|slot| slot.parsed.get().is_some())
+                .count()
+        };
+
+        assert_eq!(loaded(), 1);
+        assert!(rasterizer.has_glyph('A'));
+        assert_eq!(loaded(), 1);
+        assert_eq!(rasterizer.font_for_char('\u{e0b0}').0, 1);
+        assert_eq!(loaded(), 2, "the unused emoji face must remain unparsed");
     }
 
     /// Tofu-free assertion for common text-presentation glyphs used

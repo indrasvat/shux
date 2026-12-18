@@ -246,7 +246,7 @@ pub(crate) async fn snapshot_window(
     window_id: shux_core::model::WindowId,
     cols: Option<u16>,
     rows: Option<u16>,
-    rasterizer: Arc<shux_raster::Rasterizer>,
+    rasterizer: crate::snapshot_cache::SnapshotRenderer,
     config: &shux_core::config::ConfigHandle,
     meta_cache: &session_meta::SessionMetaCache,
     onboarding: &onboarding::OnboardingHandle,
@@ -440,6 +440,7 @@ pub(crate) async fn snapshot_window(
             ..Default::default()
         };
         let mut img = rasterizer.render_regions(&composed.grid, &opts, &composed.regions);
+        rasterizer.check_fonts()?;
         rasterizer.composite_composed(&mut img, &composed.placements);
         let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
         {
@@ -504,120 +505,75 @@ pub(crate) fn resolve_grid_default_colors(
     }
 }
 
-pub(crate) enum SnapshotFontBytes {
-    Static(&'static [u8]),
-    Owned(Vec<u8>),
-}
-
-impl SnapshotFontBytes {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Static(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
+/// Resolve and validate the configured chain without parsing its glyph outlines.
+pub(crate) fn snapshot_fonts(
+    cfg: &shux_core::config::Config,
+) -> Result<Vec<shux_raster::FontSource>, shux_raster::RasterError> {
+    use shux_raster::{FontSource, RasterError};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let custom = |path: &std::path::Path, key: &str| {
+        let read = || -> std::io::Result<Vec<u8>> {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "font must be a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let bytes = read().map_err(|error| {
+            RasterError::Font(format!("{key}: read {} failed: {error}", path.display()))
+        })?;
+        FontSource::custom(bytes)
+            .map_err(|error| RasterError::Font(format!("{key}: {}: {error}", path.display())))
+    };
+    let mut specs: Vec<&str> = match cfg.appearance.font_fallbacks.as_deref() {
+        Some([]) => return Err(RasterError::Font(
+            "appearance.font_fallbacks must not be empty; omit it to use the default fallback chain".into(),
+        )),
+        Some(specs) => specs.iter().map(String::as_str).collect(),
+        None => shux_raster::DEFAULT_FALLBACK_FONT_SPECS.to_vec(),
+    };
+    let primary = if let Some(path) = cfg.appearance.font.as_deref() {
+        custom(path, "appearance.font")?
+    } else {
+        if specs.first() == Some(&shux_raster::BUILTIN_NERD_FONT) {
+            specs.remove(0);
         }
+        FontSource::Bundled(
+            shux_raster::builtin_font_bytes(shux_raster::BUILTIN_NERD_FONT)
+                .expect("builtin nerd font token should resolve"),
+        )
+    };
+    let mut fonts = vec![primary];
+    for spec in specs {
+        let font = if let Some(bytes) = shux_raster::builtin_font_bytes(spec) {
+            FontSource::Bundled(bytes)
+        } else if spec.starts_with("builtin:") {
+            return Err(RasterError::Font(format!(
+                "appearance.font_fallbacks: unknown builtin font token {spec:?}; expected one of {}",
+                shux_raster::DEFAULT_FALLBACK_FONT_SPECS.join(", ")
+            )));
+        } else {
+            custom(std::path::Path::new(spec), "appearance.font_fallbacks")?
+        };
+        fonts.push(font);
     }
+    Ok(fonts)
 }
 
-/// Build the snapshot rasterizer from current config.
-///
-/// - `appearance.font` unset → bundled JBM-NF primary + default fallback chain.
-/// - `appearance.font` set + file readable + font parseable → that
-///   font as primary, then configured/default fallbacks.
-/// - `appearance.font` set BUT unreadable or unparseable → returns
-///   `Err`. The hot-reload caller's `Err` branch keeps the last-good
-///   rasterizer; the startup caller logs the error and falls back to the
-///   bundled chain so snapshot RPCs still return PNGs.
-/// - `appearance.font_fallbacks` omitted → default builtin fallback
-///   tokens. Set explicitly → exact ordered fallback chain after the
-///   primary font. Empty lists are rejected. When `appearance.font` is
-///   unset, the bundled JBM-NF font remains the primary metrics anchor
-///   and the explicit list is used strictly as glyph fallback coverage.
-///
-/// Council review (PR #46): the previous behaviour silently fell back
-/// to the bundled chain on bad custom-font paths, contradicting the
-/// "keep last good rasterizer" comment in the hot-reload spawn and
-/// making the `Err` branch of the reload loop unreachable for the
-/// most common failure mode.
+#[cfg(test)]
 pub(crate) fn build_snapshot_rasterizer(
     cfg: &shux_core::config::Config,
 ) -> Result<shux_raster::Rasterizer, shux_raster::RasterError> {
-    let primary = match cfg.appearance.font.as_ref() {
-        None => None,
-        Some(path) => Some(std::fs::read(path).map_err(|e| {
-            shux_raster::RasterError::Font(format!(
-                "appearance.font: read {} failed: {e}",
-                path.display()
-            ))
-        })?),
-    };
-    let explicit_fallback_specs = cfg.appearance.font_fallbacks.clone();
-    if explicit_fallback_specs.as_ref().is_some_and(Vec::is_empty) {
-        return Err(shux_raster::RasterError::Font(
-            "appearance.font_fallbacks must not be empty; omit it to use the default fallback chain"
-                .into(),
-        ));
-    }
-    let mut fallback_specs = explicit_fallback_specs.unwrap_or_else(|| {
-        shux_raster::DEFAULT_FALLBACK_FONT_SPECS
-            .iter()
-            .map(|spec| (*spec).to_string())
-            .collect()
-    });
-    let mut bundled_primary = None;
-    if primary.is_none() {
-        bundled_primary = Some(
-            shux_raster::builtin_font_bytes(shux_raster::BUILTIN_NERD_FONT)
-                .expect("builtin nerd font token should resolve"),
-        );
-        if fallback_specs
-            .first()
-            .is_some_and(|spec| spec == shux_raster::BUILTIN_NERD_FONT)
-        {
-            fallback_specs.remove(0);
-        }
-    }
-    let fallback_fonts: Vec<SnapshotFontBytes> = fallback_specs
-        .iter()
-        .map(|spec| {
-            if let Some(bytes) = shux_raster::builtin_font_bytes(spec) {
-                Ok(SnapshotFontBytes::Static(bytes))
-            } else if spec.starts_with("builtin:") {
-                Err(shux_raster::RasterError::Font(format!(
-                    "appearance.font_fallbacks: unknown builtin font token {spec:?}; expected one of {}",
-                    shux_raster::DEFAULT_FALLBACK_FONT_SPECS.join(", ")
-                )))
-            } else {
-                std::fs::read(spec)
-                    .map(SnapshotFontBytes::Owned)
-                    .map_err(|e| {
-                        shux_raster::RasterError::Font(format!(
-                            "appearance.font_fallbacks: read {spec} failed: {e}"
-                        ))
-                    })
-            }
-        })
-        .collect::<Result<_, _>>()?;
-
-    let fallback_refs = fallback_fonts.iter().map(SnapshotFontBytes::as_slice);
-    let primary_ref = primary.as_deref().or(bundled_primary);
-    shux_raster::Rasterizer::with_primary_and_fallback_fonts(14.0, primary_ref, fallback_refs)
-}
-
-/// Cheap equality-key for the subset of config that affects the
-/// rasterizer chain. Returning the same value across two config
-/// reloads means we can skip the rebuild — most reloads (border
-/// styles, theme tweaks, statusbar segments) don't touch fonts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SnapshotFontKey {
-    primary: Option<std::path::PathBuf>,
-    fallbacks: Option<Vec<String>>,
-}
-
-pub(crate) fn snapshot_font_key(cfg: &shux_core::config::Config) -> SnapshotFontKey {
-    SnapshotFontKey {
-        primary: cfg.appearance.font.clone(),
-        fallbacks: cfg.appearance.font_fallbacks.clone(),
-    }
+    shux_raster::Rasterizer::with_eager_fonts(14.0, &snapshot_fonts(cfg)?)
 }
 
 #[cfg(test)]
@@ -822,12 +778,11 @@ mod tests {
 
     #[test]
     fn snapshot_font_key_tracks_fallback_changes() {
-        let mut before = Config::default();
-        before.appearance.font = Some(std::path::PathBuf::from("/tmp/primary.ttf"));
+        let before = Config::default();
         let mut after = before.clone();
         after.appearance.font_fallbacks = Some(vec![shux_raster::BUILTIN_SYMBOLS.to_string()]);
 
-        assert_ne!(snapshot_font_key(&before), snapshot_font_key(&after));
+        assert!(snapshot_fonts(&before).unwrap() != snapshot_fonts(&after).unwrap());
     }
 
     #[tokio::test]

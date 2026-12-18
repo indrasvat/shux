@@ -30,6 +30,10 @@ nerd_fonts = true
 # font = "/path/to/primary.ttf"
 # font_fallbacks = ["builtin:nerd-font", "builtin:math", "builtin:symbols", "builtin:symbols-legacy", "builtin:emoji"]
 
+[snapshot]
+fonts = "lazy"             # set to "eager" to load all faces at daemon startup
+idle_seconds = 60          # positive seconds since the last image request finished
+
 [keys]
 prefix = "ctrl-space"      # any "<mod>-<key>" combo crossterm understands
 
@@ -44,6 +48,23 @@ env = {}
 
 # Status-bar customization — see below
 ```
+
+## Snapshot fonts
+
+The first PNG or heatmap loads the primary font on a background worker. The
+renderer loads fallback faces as it searches for a glyph the primary lacks.
+Text-only glances, captures, lists and watches leave fonts unloaded. When image
+requests stop for `snapshot.idle_seconds`, the daemon releases the renderer.
+The next image request builds it again.
+
+Set `fonts = "eager"` under `[snapshot]` to load every face at startup and keep
+it resident. A bad font edit keeps the last valid font chain. The daemon logs
+the error and returns it on the next image request. With a bad startup font,
+the bundled chain is the fallback.
+
+For a canary, set `SHUX_DAEMON_LOG` to an absolute path before starting the
+daemon. The daemon appends diagnostics, including renderer builds, releases and
+font errors, to that file. New log files are private to the current user.
 
 ## Status bar
 
@@ -198,10 +219,9 @@ that). On change:
 1. Re-parse the TOML; on parse error, keep the previous valid config and
    log a warning.
 2. Atomically swap the live snapshot.
-3. Notify all consumers — render loop redraws with the new appearance,
-   snapshot rasterizer rebuilds when `appearance.font` or
-   `appearance.font_fallbacks` changes, and status-bar runner tears
-   down the old segments and respawns with the new list.
+3. Notify all consumers. The render loop redraws with the new appearance.
+   Snapshot font edits are validated before the renderer switches font chains.
+   The status-bar runner tears down the old segments and respawns with the new list.
 
 Each attached client watches the same file for `[keys]` and `[keybindings]`,
 so a new prefix works in a running attach. A change that does not parse keeps

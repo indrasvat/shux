@@ -46,6 +46,17 @@ impl ShuxHarness {
         cmd
     }
 
+    fn snapshot_fixture(&self) -> Command {
+        let mut command = self.shux();
+        command
+            .env_remove("SHUX_SOCKET")
+            .env("XDG_CONFIG_HOME", self.runtime_dir().join("config"))
+            .env("XDG_STATE_HOME", self.runtime_dir().join("state"))
+            .env("SHUX_REGISTRY_DIR", self.runtime_dir().join("registry"))
+            .env("SHUX_DAEMON_LOG", self.runtime_dir().join("snapshot.log"));
+        command
+    }
+
     fn rpc(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
         let params = params.to_string();
         let output = self
@@ -92,6 +103,238 @@ impl Drop for ShuxHarness {
     fn drop(&mut self) {
         self.terminate_daemon();
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn idle_daemon_stays_below_fifteen_mib_after_text_only_glance() {
+    let h = ShuxHarness::new();
+    let command = |args: &[&str]| h.snapshot_fixture().args(args).output().expect("run shux");
+    let created = parse_rpc_output(
+        "session.create",
+        command(&[
+            "--format",
+            "json",
+            "rpc",
+            "call",
+            "session.create",
+            "--params",
+            r#"{"name":"memory","command":["/bin/sh"]}"#,
+        ]),
+    );
+    let params = serde_json::json!({"pane_id": created["pane_id"], "include_png": false});
+    let glance = parse_rpc_output(
+        "pane.glance",
+        command(&[
+            "--format",
+            "json",
+            "rpc",
+            "call",
+            "pane.glance",
+            "--params",
+            &params.to_string(),
+        ]),
+    );
+    assert!(glance["text"].is_string());
+    let pid = h.daemon_pid().expect("daemon wrote its pidfile");
+    let bytes = daemon_resident_bytes(pid);
+    assert!(bytes <= 15 << 20, "idle daemon retained {bytes} bytes");
+}
+
+#[tokio::test]
+async fn renderer_builds_once_for_concurrent_cold_requests_and_rebuilds_identically() {
+    let h = ShuxHarness::new();
+    let config = h.runtime_dir().join("config/shux");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "[snapshot]\nidle_seconds = 1\n").unwrap();
+    let output = h.snapshot_fixture().args([
+        "--format", "json", "session", "create", "font-fixture", "-d", "--",
+        "/bin/sh", "-c", "printf '\\033[?25l\\033[1;3;38;2;12;34;56mA é 中 ┌  👩‍💻 🦀 READY\\033[0m'; read -r hold",
+    ]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let pane = created["pane_id"].as_str().expect("pane id");
+    assert!(
+        h.snapshot_fixture()
+            .args(["pane", "wait-for", "-p", pane, "--text", "READY"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let socket = UnixStream::connect(h.runtime_dir().join("shux/shux.sock"))
+        .await
+        .unwrap();
+    let mut connection = Framed::new(socket, shux_rpc::create_codec());
+    let png_request =
+        |id: u32| {
+            Bytes::from(serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0", "id": id, "method": "pane.snapshot", "params": {"pane_id": pane}
+    })).unwrap())
+        };
+    let deadline = shux_testkit::Deadline::start();
+    for id in 0..32 {
+        deadline
+            .run(connection.feed(png_request(id)))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    deadline.run(connection.flush()).await.unwrap().unwrap();
+    let mut png = None;
+    for _ in 0..32 {
+        let frame = deadline
+            .run(connection.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        let payload = reply["result"]["png_base64"]
+            .as_str()
+            .unwrap_or_else(|| panic!("snapshot failed: {reply}"));
+        assert_eq!(
+            png.get_or_insert_with(|| payload.to_owned()).as_str(),
+            payload
+        );
+    }
+    let log = || std::fs::read_to_string(h.runtime_dir().join("snapshot.log")).unwrap();
+    assert_eq!(log().matches("snapshot renderer built").count(), 1);
+    shux_testkit::wait_until_async("renderer release", || async {
+        log().contains("snapshot renderer released")
+    })
+    .await;
+
+    let deadline = shux_testkit::Deadline::start();
+    deadline
+        .run(connection.send(png_request(32)))
+        .await
+        .unwrap()
+        .unwrap();
+    let frame = deadline
+        .run(connection.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(reply["result"]["png_base64"].as_str(), png.as_deref());
+    assert_eq!(log().matches("snapshot renderer built").count(), 2);
+}
+
+#[test]
+fn renderer_reloads_font_bytes_and_rejects_an_invalid_edit() {
+    let h = ShuxHarness::new();
+    let config = h.runtime_dir().join("config/shux");
+    std::fs::create_dir_all(&config).unwrap();
+    let path = config.join("config.toml");
+    let font = h.runtime_dir().join("configured.ttf");
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shux-raster/assets");
+    let write_config = || {
+        let font_path = serde_json::to_string(&font).unwrap();
+        std::fs::write(&path, format!("[appearance]\nfont = {font_path}\n")).unwrap();
+    };
+    std::fs::copy(assets.join("JetBrainsMonoNerdFontMono-Regular.ttf"), &font).unwrap();
+    write_config();
+
+    let run = |args: &[&str]| h.snapshot_fixture().args(args).output().unwrap();
+    let response = run(&[
+        "--format",
+        "json",
+        "session",
+        "create",
+        "reload",
+        "-d",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '\\033[?25lAAAA READY'; read -r hold",
+    ]);
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+    let pane = created["pane_id"].as_str().expect("pane id");
+    assert!(
+        run(&["pane", "wait-for", "-p", pane, "--text", "READY"])
+            .status
+            .success()
+    );
+    let snapshot = || {
+        run(&[
+            "--format", "json", "pane", "snapshot", "-s", "reload", "-p", pane,
+        ])
+    };
+    let png = |response: Output| {
+        assert!(
+            response.status.success(),
+            "{}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        let frame: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+        frame["png_base64"].as_str().unwrap().to_owned()
+    };
+    let original = png(snapshot());
+    let log = || std::fs::read_to_string(h.runtime_dir().join("snapshot.log")).unwrap();
+
+    std::fs::copy(assets.join("NotoSansMath-Regular.ttf"), &font).unwrap();
+    write_config();
+    shux_testkit::wait_until("new font config to become active", || {
+        log().contains("snapshot font config active")
+    });
+    let updated = png(snapshot());
+    assert_ne!(updated, original, "the custom font was replaced in place");
+
+    std::fs::write(&font, b"invalid font").unwrap();
+    write_config();
+    shux_testkit::wait_until("invalid font to be rejected", || {
+        log().contains("snapshot font config rejected")
+    });
+    let error = snapshot();
+    assert!(!error.status.success());
+    let diagnostic = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&error.stdout),
+        String::from_utf8_lossy(&error.stderr)
+    );
+    assert!(diagnostic.contains("configured.ttf"), "{diagnostic}");
+    assert_eq!(
+        png(snapshot()),
+        updated,
+        "the last valid bytes survived reload"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn daemon_resident_bytes(pid: u32) -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // SAFETY: RUSAGE_INFO_V2 writes exactly rusage_info_v2 on success.
+    unsafe {
+        assert_eq!(
+            libc::proc_pid_rusage(pid as i32, libc::RUSAGE_INFO_V2, usage.as_mut_ptr().cast()),
+            0,
+        );
+        usage.assume_init().ri_phys_footprint
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn daemon_resident_bytes(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read daemon RSS");
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.split_whitespace().next())
+        .expect("VmRSS present")
+        .parse::<u64>()
+        .expect("VmRSS in KiB")
+        * 1024
 }
 
 fn parse_rpc_output(method: &str, output: Output) -> serde_json::Value {

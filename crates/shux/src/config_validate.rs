@@ -50,6 +50,8 @@ mod strict {
         #[serde(default)]
         pub shell: Shell,
         #[serde(default)]
+        pub snapshot: shux_core::config::SnapshotConfig,
+        #[serde(default)]
         pub statusbar: StatusBar,
         #[serde(default)]
         pub theme: Theme,

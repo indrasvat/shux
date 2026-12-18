@@ -49,11 +49,29 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     // Step 2: Now we are the daemon process — create tokio runtime
     let rt = tokio::runtime::Runtime::new()?;
     let served = rt.block_on(async {
-        // Initialize tracing (to file, since stdio is /dev/null)
-        // TODO: Set up file-based tracing subscriber
+        // The detached daemon's stdio is /dev/null. A private file can collect
+        // diagnostics during a user-requested canary.
+        use std::os::unix::fs::OpenOptionsExt;
+        use tracing_subscriber::fmt::writer::BoxMakeWriter;
+        let writer = std::env::var_os("SHUX_DAEMON_LOG")
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(path)
+                    .ok()
+            })
+            .map_or_else(
+                || BoxMakeWriter::new(std::io::stdout),
+                |file| BoxMakeWriter::new(std::sync::Mutex::new(file)),
+            );
         tracing_subscriber::fmt()
             .with_env_filter("shux=info")
             .with_target(false)
+            .with_ansi(false)
+            .with_writer(writer)
             .init();
 
         let tokens = shux_core::daemon::ShutdownTokens::new();

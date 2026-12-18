@@ -279,6 +279,10 @@ Implementation notes:
   tokens (`builtin:nerd-font`, `builtin:math`, `builtin:symbols`,
   `builtin:symbols-legacy`, `builtin:emoji`) or font paths. With `font` unset,
   bundled JetBrains Mono still anchors metrics.
+- The daemon loads the snapshot renderer on the first PNG or heatmap and
+  releases it after `[snapshot] idle_seconds` (default 60). Text-only glances
+  and diffs leave it cold. Set `[snapshot] fonts = "eager"` in the config to
+  load all faces at startup and keep them resident.
 - Not yet at terminal font parity: colour emoji, composed emoji/ZWJ sequences,
   ligatures, RTL shaping, CJK/system-font discovery and platform font fallback.
   For those, trust live attach or keep visual tests to supported scalar glyphs.

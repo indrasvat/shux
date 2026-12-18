@@ -12,6 +12,10 @@ use shux::daemon_boot::run_daemon;
 use shux::dispatch::run_client;
 use shux::style;
 
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: shux_raster::SnapshotAllocator = shux_raster::SnapshotAllocator;
+
 fn main() {
     // Inject the colorised agent reference at runtime so it honours
     // NO_COLOR + the IsTerminal piped-stdout check. clap's derive macro
@@ -29,6 +33,11 @@ fn main() {
     let result = if let Err(e) = shux::patience::init() {
         Err(e)
     } else if matches!(args.command, Some(Command::__daemon)) {
+        #[cfg(target_os = "macos")]
+        // SAFETY: ALLOCATOR above is the global allocator for this executable.
+        unsafe {
+            shux_raster::SnapshotAllocator::enable_font_zones()
+        };
         // Internal daemon subcommand — called by auto-start. `--socket` is a
         // global arg, so the re-exec'd daemon sees whatever the client saw.
         run_daemon(args.socket.clone())

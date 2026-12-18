@@ -18,6 +18,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 shux-vt = { path = "../shux-vt" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+ttf-parser = "0.21"
+
+[build-dependencies]
+fontdue = "0.9"
 
 # The gate's pixel/exact tiers used to live here and made serde + sha2 library
 # dependencies of the rasterizer (#151 moved them to `crates/shux`). What is left

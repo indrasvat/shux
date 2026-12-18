@@ -54,9 +54,34 @@ pub struct Config {
     #[serde(default)]
     pub shell: ShellConfig,
     #[serde(default)]
+    pub snapshot: SnapshotConfig,
+    #[serde(default)]
     pub statusbar: StatusBarConfig,
     #[serde(default)]
     pub theme: crate::theme::ThemeConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SnapshotConfig {
+    pub fonts: SnapshotFontLoading,
+    pub idle_seconds: std::num::NonZeroU32,
+}
+
+impl Default for SnapshotConfig {
+    fn default() -> Self {
+        Self {
+            fonts: SnapshotFontLoading::Lazy,
+            idle_seconds: std::num::NonZeroU32::new(60).expect("positive idle period"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotFontLoading {
+    Lazy,
+    Eager,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

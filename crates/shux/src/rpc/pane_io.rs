@@ -38,10 +38,7 @@ use crate::settle::{
     settle_u32_param, settle_u64_param, validate_stability_params, validate_wait_settled_params,
     wait_settled_frame_stability,
 };
-use crate::snapshot::{
-    build_snapshot_rasterizer, parse_snapshot_dims, preview_for_log, snapshot_font_key,
-    snapshot_window,
-};
+use crate::snapshot::{parse_snapshot_dims, preview_for_log, snapshot_window};
 use crate::{lens_scratch, onboarding, pane_command, session_meta, statusbar_runner};
 
 /// Writes `bytes` to the pane's program, ending an open paste first.
@@ -77,7 +74,7 @@ pub(crate) fn register_pane_io_methods(
     builder: shux_rpc::RouterBuilder,
     graph: shux_core::graph::GraphHandle,
     io_state: Arc<Mutex<PaneIoState>>,
-    _cancel: tokio_util::sync::CancellationToken,
+    cancel: tokio_util::sync::CancellationToken,
     config: shux_core::config::ConfigHandle,
     meta_cache: session_meta::SessionMetaCache,
     onboarding: onboarding::OnboardingHandle,
@@ -125,88 +122,7 @@ pub(crate) fn register_pane_io_methods(
     let io_wait = io_state.clone(); // pane.record.wait
     let io12 = io_state;
 
-    // Shared rasterizer for `pane.snapshot` / `window.snapshot` / `session.snapshot`.
-    // Wrapped in an `ArcSwap` so the snapshot handlers can pick up
-    // `appearance.font` changes via the existing config hot-reload
-    // signal without a daemon restart. On reload failure (bad font
-    // path, corrupt file) the last-good rasterizer is kept and the
-    // error logged — snapshots never produce blank PNGs because of a
-    // misconfiguration. PR #46.
-    //
-    // Race-window note (council review, PR #46): we capture the
-    // build-time config snapshot ONCE here and pass it INTO the reload
-    // task. The task starts from that exact same snapshot's font key
-    // and re-checks the current config before entering its `notified`
-    // loop. This closes the TOCTOU between (a) the initial build and
-    // (b) the spawned task starting to await — without it, a config
-    // change in that gap would be silently lost because
-    // `ConfigHandle::replace` uses `notify_waiters()` which only wakes
-    // tasks ALREADY parked on `notified()`.
-    let build_snap = config.current();
-    let initial_font_key = snapshot_font_key(&build_snap);
-    let rasterizer: Arc<arc_swap::ArcSwap<shux_raster::Rasterizer>> =
-        Arc::new(arc_swap::ArcSwap::from(Arc::new(
-            build_snapshot_rasterizer(&build_snap).unwrap_or_else(|e| {
-                tracing::warn!(
-                    error = %e,
-                    "appearance.font invalid at startup, falling back to bundled chain"
-                );
-                shux_raster::Rasterizer::new(14.0)
-                    .expect("shux-raster: bundled font corrupt — should be unreachable")
-            }),
-        )));
-    {
-        let raster_handle = rasterizer.clone();
-        let config_for_reload = config.clone();
-        let notify = config_for_reload.change_notify();
-        tokio::spawn(async move {
-            let mut last_font_key = initial_font_key;
-            // Catch any change that landed between the initial build
-            // and this task taking its first scheduling slot. Without
-            // this, the racing change is silently swallowed and the
-            // user sees a stale rasterizer until they edit the config
-            // again. Council review (PR #46).
-            let bootstrap_snap = config_for_reload.current();
-            let bootstrap_key = snapshot_font_key(&bootstrap_snap);
-            if bootstrap_key != last_font_key {
-                match build_snapshot_rasterizer(&bootstrap_snap) {
-                    Ok(new_raster) => {
-                        raster_handle.store(Arc::new(new_raster));
-                        last_font_key = bootstrap_key;
-                        tracing::info!(
-                            "snapshot rasterizer caught a config change \
-                             that raced the daemon startup"
-                        );
-                    }
-                    Err(e) => tracing::warn!(
-                        error = %e,
-                        "snapshot rasterizer bootstrap reload failed; keeping initial"
-                    ),
-                }
-            }
-            loop {
-                notify.notified().await;
-                let cfg_snap = config_for_reload.current();
-                let new_key = snapshot_font_key(&cfg_snap);
-                if new_key == last_font_key {
-                    continue;
-                }
-                match build_snapshot_rasterizer(&cfg_snap) {
-                    Ok(new_raster) => {
-                        raster_handle.store(Arc::new(new_raster));
-                        last_font_key = new_key;
-                        tracing::info!("snapshot rasterizer rebuilt after config change");
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "snapshot rasterizer rebuild failed; keeping last good"
-                        );
-                    }
-                }
-            }
-        });
-    }
+    let rasterizer = crate::snapshot_cache::SnapshotCache::start(config.clone(), cancel);
     let rasterizer_pane = rasterizer.clone();
     let rasterizer_window = rasterizer.clone();
     let rasterizer_session = rasterizer.clone();
@@ -860,10 +776,11 @@ pub(crate) fn register_pane_io_methods(
             move |params: Option<serde_json::Value>| {
                 let gh = g6.clone();
                 let io = io6.clone();
-                let r = rasterizer_pane.load_full();
+                let rasterizer = rasterizer_pane.clone();
                 async move {
                     let params = params.unwrap_or_default();
                     let pane_id = resolve_pane_id_from_params(&gh, &params)?;
+                    let r = rasterizer.acquire().await?;
 
                     // Read visible dims FIRST, validate the pixel budget BEFORE
                     // any allocation, then clone only the visible viewport (not
@@ -916,6 +833,7 @@ pub(crate) fn register_pane_io_methods(
                             }),
                         };
                         let img = r.render(&grid_snapshot, &opts);
+                        r.check_fonts()?;
                         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
                         {
                             use image::ImageEncoder;
@@ -958,7 +876,7 @@ pub(crate) fn register_pane_io_methods(
             move |params: Option<serde_json::Value>| {
                 let gh = g12.clone();
                 let io = io13.clone();
-                let r = rasterizer_glance.load_full();
+                let rasterizer = rasterizer_glance.clone();
                 let audit = audit_glance.clone();
                 async move {
                     let params = params.unwrap_or_default();
@@ -994,7 +912,7 @@ pub(crate) fn register_pane_io_methods(
                     // all read from the same critical section. Render + text
                     // extraction happen from THIS clone, outside the lock
                     // (LENS-R-011): same revision guaranteed for both.
-                    let (cw, ch) = r.cell_size();
+                    let renderer = if include_png { Some(rasterizer.acquire().await?) } else { None };
                     let (
                         revision,
                         cursor_row,
@@ -1023,7 +941,8 @@ pub(crate) fn register_pane_io_methods(
                         // the post-encode 8 MiB check could fire. Text-only
                         // glances skip it: no PNG payload exists to cap.
                         // Shared with the diff heat path (PR #91 codex P1).
-                        if include_png {
+                        if let Some(r) = &renderer {
+                            let (cw, ch) = r.cell_size();
                             lens_pixel_budget_check(
                                 cols,
                                 rows,
@@ -1127,7 +1046,7 @@ pub(crate) fn register_pane_io_methods(
                     // frame), so a revision-watching caller can no longer
                     // miss a color-only repaint. Residual known limitation:
                     // OSC 4 palette redefinition remains Class B.
-                    let png_base64 = if let Some(render_grid) = render_grid {
+                    let png_base64 = if let Some((render_grid, r)) = render_grid.zip(renderer) {
                         let render_cursor = include_cursor && cursor_visible;
                         let cursor_pos = render_cursor.then_some((cursor_row, present_cursor_col));
                         let cursor_shape = if render_cursor {
@@ -1148,6 +1067,7 @@ pub(crate) fn register_pane_io_methods(
                         };
                         let png_buf = tokio::task::spawn_blocking(move || {
                             let img = r.render(&render_grid, &opts);
+                            r.check_fonts()?;
                             let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
                             {
                                 use image::ImageEncoder;
@@ -1494,7 +1414,7 @@ pub(crate) fn register_pane_io_methods(
             move |params: Option<serde_json::Value>| {
                 let gh = g15.clone();
                 let io = io16.clone();
-                let r = rasterizer_diff.load_full();
+                let rasterizer = rasterizer_diff.clone();
                 let audit = audit_diff.clone();
                 async move {
                     let params = params.unwrap_or_default();
@@ -1526,7 +1446,7 @@ pub(crate) fn register_pane_io_methods(
                     // One lock: existence check, checkpoint lookup (LENS-R-033),
                     // and the atomic current-grid clone all in one critical
                     // section so `to_revision`/grid/cursor agree.
-                    let (cw, ch) = r.cell_size();
+                    let renderer = if want_heat { Some(rasterizer.acquire().await?) } else { None };
                     let (
                         cp_grid,
                         cp_cursor,
@@ -1553,7 +1473,8 @@ pub(crate) fn register_pane_io_methods(
                         // so stale/invalidated (more actionable) wins over
                         // the payload error; heat-less diffs skip it — the
                         // cell-level diff never rasterizes.
-                        if want_heat {
+                        if let Some(r) = &renderer {
+                            let (cw, ch) = r.cell_size();
                             lens_pixel_budget_check(
                                 vt.grid().cols(),
                                 vt.grid().rows(),
@@ -1641,18 +1562,20 @@ pub(crate) fn register_pane_io_methods(
                     // MOVED into the closure — nothing reads it afterwards
                     // (greptile PR #91: the clone was a needless heap copy
                     // of rows×cols booleans).
-                    let heat_png_base64 = if want_heat {
+                    let heat_png_base64 = if let Some(r) = renderer {
                         let changed_mask = diff.changed_mask;
                         let (rows, cols) = (diff.rows, diff.cols);
                         let heat = tokio::task::spawn_blocking(move || {
-                            render_lens_heat_png(
+                            let heat = render_lens_heat_png(
                                 &r,
                                 &cur_grid,
                                 default_colors,
                                 &changed_mask,
                                 rows,
                                 cols,
-                            )
+                            )?;
+                            r.check_fonts()?;
+                            Ok::<_, String>(heat)
                         })
                         .await
                         .map_err(|e| {
@@ -1728,7 +1651,7 @@ pub(crate) fn register_pane_io_methods(
                 move |params: Option<serde_json::Value>| {
                     let gh = g8.clone();
                     let io = io8.clone();
-                    let r = rasterizer_window.load_full();
+                    let rasterizer = rasterizer_window.clone();
                     let cfg = cfg.clone();
                     let meta = meta.clone();
                     let onb = onb.clone();
@@ -1738,6 +1661,7 @@ pub(crate) fn register_pane_io_methods(
                         let window_id = resolve_window_id_from_params(&gh, &params)?;
                         let (cols, rows) = parse_snapshot_dims(&params)?;
                         let snap = gh.snapshot();
+                        let r = rasterizer.acquire().await?;
                         let (result, _revisions) = snapshot_window(
                             &snap,
                             &io,
@@ -1768,7 +1692,7 @@ pub(crate) fn register_pane_io_methods(
                 move |params: Option<serde_json::Value>| {
                     let gh = g9.clone();
                     let io = io9.clone();
-                    let r = rasterizer_session.load_full();
+                    let rasterizer = rasterizer_session.clone();
                     let cfg = cfg.clone();
                     let meta = meta.clone();
                     let onb = onb.clone();
@@ -1796,6 +1720,7 @@ pub(crate) fn register_pane_io_methods(
                             .filter_map(|pid| snap.panes.get(&pid).map(|p| (pid, p.version)))
                             .collect();
                         let (cols, rows) = parse_snapshot_dims(&params)?;
+                        let r = rasterizer.acquire().await?;
                         // Council major 5: render from the SAME snapshot the
                         // session_version/panes[] metadata above came from —
                         // a second gh.snapshot() here could interleave with a
