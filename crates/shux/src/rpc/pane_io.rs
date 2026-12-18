@@ -820,7 +820,7 @@ pub(crate) fn register_pane_io_methods(
                     // Rasterize + PNG-encode off the runtime worker. Both are
                     // pure-CPU and don't yield, so we route them to a blocking
                     // worker that won't starve other RPC handlers.
-                    let (img, png_buf) = tokio::task::spawn_blocking(move || {
+                    let (width, height, b64) = tokio::task::spawn_blocking(move || {
                         let opts = shux_raster::RasterOptions {
                             cursor: cursor_pos.map(|(row, col, _)| (row, col)),
                             cursor_shape: cursor_pos.map(|(_, _, shape)| shape).unwrap_or_default(),
@@ -847,20 +847,19 @@ pub(crate) fn register_pane_io_methods(
                                 )
                                 .map_err(|e| format!("PNG encode failed: {e}"))?;
                         }
-                        Ok::<_, String>((img, buf))
+                        use base64::Engine;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+                        Ok::<_, String>((img.width(), img.height(), b64))
                     })
                     .await
                     .map_err(|e| shux_rpc::RpcError::internal(&format!("rasterize join: {e}")))?
                     .map_err(|e| shux_rpc::RpcError::internal(&e))?;
 
-                    use base64::Engine;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_buf);
-
                     Ok(serde_json::json!({
                         "pane_id": pane_id.to_string(),
                         "png_base64": b64,
-                        "width": img.width(),
-                        "height": img.height(),
+                        "width": width,
+                        "height": height,
                         "cell_width": cw,
                         "cell_height": ch,
                         "cols": snap_cols,

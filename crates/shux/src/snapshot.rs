@@ -401,7 +401,7 @@ pub(crate) async fn snapshot_window(
     .await;
     let border_colors = shux_ui::BorderColors::from_theme(&theme);
 
-    let (img, png_buf) = tokio::task::spawn_blocking(move || {
+    let (width, height, b64) = tokio::task::spawn_blocking(move || {
         let panes: std::collections::HashMap<
             shux_core::model::PaneId,
             (&shux_vt::Grid, &shux_vt::Cursor),
@@ -455,21 +455,20 @@ pub(crate) async fn snapshot_window(
                 )
                 .map_err(|e| format!("PNG encode failed: {e}"))?;
         }
-        Ok::<_, String>((img, buf))
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+        Ok::<_, String>((img.width(), img.height(), b64))
     })
     .await
     .map_err(|e| shux_rpc::RpcError::internal(&format!("rasterize join: {e}")))?
     .map_err(|e| shux_rpc::RpcError::internal(&e))?;
 
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_buf);
-
     Ok((
         serde_json::json!({
             "window_id": window_id.to_string(),
             "png_base64": b64,
-            "width": img.width(),
-            "height": img.height(),
+            "width": width,
+            "height": height,
             "cell_width": cw,
             "cell_height": ch,
             "cols": cols,

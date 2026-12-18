@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 unsafe extern "C" {
     fn malloc_create_zone(start_size: usize, flags: c_uint) -> *mut c_void;
     fn malloc_destroy_zone(zone: *mut c_void);
+    fn malloc_zone_malloc(zone: *mut c_void, size: usize) -> *mut c_void;
     fn malloc_zone_memalign(zone: *mut c_void, alignment: usize, size: usize) -> *mut c_void;
     fn malloc_zone_calloc(zone: *mut c_void, count: usize, size: usize) -> *mut c_void;
     fn malloc_zone_realloc(zone: *mut c_void, ptr: *mut c_void, size: usize) -> *mut c_void;
@@ -17,6 +18,16 @@ unsafe extern "C" {
 
 thread_local! { static CURRENT: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) }; }
 static ENABLED: AtomicBool = AtomicBool::new(false);
+const MALLOC_ALIGNMENT: usize = 16;
+
+#[inline]
+fn current_zone() -> *mut c_void {
+    if ENABLED.load(Ordering::Relaxed) {
+        CURRENT.try_with(Cell::get).unwrap_or(ptr::null_mut())
+    } else {
+        ptr::null_mut()
+    }
+}
 
 pub(crate) struct FontZone(NonNull<c_void>);
 
@@ -88,10 +99,14 @@ impl SnapshotAllocator {
 // zone owning each pointer. FontZone owns allocations made through its override.
 unsafe impl GlobalAlloc for SnapshotAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let zone = CURRENT.try_with(Cell::get).unwrap_or(ptr::null_mut());
+        let zone = current_zone();
         if zone.is_null() {
             // SAFETY: forwarded from the caller of GlobalAlloc::alloc.
             unsafe { System.alloc(layout) }
+        } else if layout.align() <= MALLOC_ALIGNMENT {
+            // SAFETY: the scope holds the zone live; Darwin malloc provides
+            // at least 16-byte alignment.
+            unsafe { malloc_zone_malloc(zone, layout.size()).cast() }
         } else {
             // SAFETY: the scope holds the zone live; alignment is a power of two
             // and memalign requires at least pointer alignment.
@@ -108,12 +123,12 @@ unsafe impl GlobalAlloc for SnapshotAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let zone = CURRENT.try_with(Cell::get).unwrap_or(ptr::null_mut());
+        let zone = current_zone();
         if zone.is_null() {
             // SAFETY: forwarded from the caller.
             return unsafe { System.alloc_zeroed(layout) };
         }
-        if layout.align() <= align_of::<usize>() {
+        if layout.align() <= MALLOC_ALIGNMENT {
             // SAFETY: malloc-zone allocations have pointer alignment or greater.
             return unsafe { malloc_zone_calloc(zone, 1, layout.size()).cast() };
         }
@@ -127,13 +142,13 @@ unsafe impl GlobalAlloc for SnapshotAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let zone = CURRENT.try_with(Cell::get).unwrap_or(ptr::null_mut());
+        let zone = current_zone();
         // SAFETY: the caller's pointer names a live allocation.
         if zone.is_null() || unsafe { malloc_zone_from_ptr(ptr.cast()) } != zone {
             // SAFETY: forwarded from the caller.
             return unsafe { System.realloc(ptr, layout, size) };
         }
-        if layout.align() <= align_of::<usize>() {
+        if layout.align() <= MALLOC_ALIGNMENT {
             // SAFETY: the allocation belongs to this zone. The nonzero size
             // requires only pointer alignment.
             return unsafe { malloc_zone_realloc(zone, ptr.cast(), size).cast() };

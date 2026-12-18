@@ -58,7 +58,10 @@ requests stop for `snapshot.idle_seconds`, the daemon releases the renderer.
 The next image request builds it again.
 
 Set `fonts = "eager"` under `[snapshot]` to load every face at startup and keep
-it resident. A bad font edit keeps the last valid font chain. The daemon logs
+it resident. Starting a macOS daemon in eager mode also uses the default system
+allocator policy. In lazy mode shux starts the daemon with Darwin's space-efficient
+malloc policy unless the caller set `MallocSpaceEfficient` explicitly. A bad font
+edit keeps the last valid font chain. The daemon logs
 the error and returns it on the next image request. With a bad startup font,
 the bundled chain is the fallback.
 

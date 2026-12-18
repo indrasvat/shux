@@ -18,6 +18,11 @@ use crate::{
     attach, cli, daemon, lens_scratch, onboarding, rpc, session_meta, statusbar_runner, style,
 };
 
+#[cfg(target_os = "macos")]
+pub(crate) const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
+#[cfg(target_os = "macos")]
+pub(crate) const OWN_MALLOC_SPACE_EFFICIENT: &str = "SHUX_OWN_MALLOC_SPACE_EFFICIENT";
+
 /// Daemon entry point.
 ///
 /// 1. Daemonize (double-fork) — BEFORE tokio runtime
@@ -47,6 +52,16 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     let instance_lock = Arc::new(instance_lock);
     // Held before an install can replace the path (see `kept_build`).
     crate::kept_build::open_image(&sock_path);
+    #[cfg(target_os = "macos")]
+    if std::env::var_os(OWN_MALLOC_SPACE_EFFICIENT).is_some() {
+        // libmalloc has already read the daemon's policy. Panes and plugins
+        // must inherit only an allocator setting supplied by the caller.
+        // SAFETY: the daemon is still single-threaded before the runtime starts.
+        unsafe {
+            std::env::remove_var(MALLOC_SPACE_EFFICIENT);
+            std::env::remove_var(OWN_MALLOC_SPACE_EFFICIENT);
+        }
+    }
     // An outer terminal's OSC 7577 token is not ours to pass on: plugins,
     // status-bar commands and the share tunnel inherit this environment.
     // SAFETY: still single-threaded, after the fork and before any runtime.

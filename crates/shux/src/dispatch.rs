@@ -27,7 +27,25 @@ pub fn run_client(args: Cli) -> anyhow::Result<()> {
         .with_writer(|| crate::client_log::ClientLogWriter)
         .init();
 
-    let rt = tokio::runtime::Runtime::new()?;
+    // These clients wait on a single daemon connection. Rendering and
+    // session state live in the daemon, so the CLI needs no worker pool.
+    let rt = match &args.command {
+        Some(
+            Command::Session {
+                command: cli::SessionCommand::List { .. } | cli::SessionCommand::Snapshot { .. },
+            }
+            | Command::Window {
+                command: WindowCommand::Snapshot { .. },
+            }
+            | Command::Pane {
+                command:
+                    PaneCommand::Snapshot { .. } | PaneCommand::Glance { .. } | PaneCommand::Diff { .. },
+            },
+        ) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+        _ => tokio::runtime::Runtime::new()?,
+    };
     // Rendering belongs to `report_fatal`, which is the single place an error
     // reaches the operator. Printing here as well as returning the `Err` is
     // what produced the double-print in issue #133.

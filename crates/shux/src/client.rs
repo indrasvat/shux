@@ -1213,6 +1213,24 @@ fn start_daemon_process(socket_path: &Path) -> Result<std::process::Child, Clien
 
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("__daemon");
+    #[cfg(target_os = "macos")]
+    {
+        use shux_core::config::{ConfigHandle, SnapshotFontLoading, default_config_path};
+
+        let allocator = crate::daemon_boot::MALLOC_SPACE_EFFICIENT;
+        // libmalloc reads this policy at exec. Eager mode uses the usual
+        // allocator policy, and an explicit environment setting wins.
+        if std::env::var_os(allocator).is_none()
+            && ConfigHandle::load_or_default(&default_config_path())
+                .current()
+                .snapshot
+                .fonts
+                == SnapshotFontLoading::Lazy
+        {
+            cmd.env(allocator, "1")
+                .env(crate::daemon_boot::OWN_MALLOC_SPACE_EFFICIENT, "1");
+        }
+    }
     // The override is the starting client's; the daemon and its panes keep
     // the default.
     cmd.env_remove(crate::patience::PEER_PATIENCE_ENV);
