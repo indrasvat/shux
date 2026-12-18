@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# The leak guards' process scoping claims this checkout's daemons and orphans,
-# and nothing that belongs to a checkout nested inside it (an agent's git
-# worktree under .claude/worktrees/): `make reap` there would kill another
-# run's daemon, and the guard would blame its own command for the leak.
+# The manual reaper scopes daemons to this checkout and excludes checkouts
+# nested inside it, including agent worktrees under `.claude/worktrees/`.
 #
 # Real processes, real `ps`: each stand-in is `sleep` with a daemon's argv.
 
@@ -58,14 +56,6 @@ if ! grep -qx "${ours}" <<<"${claimed}"; then
 fi
 if grep -qx "${nested}" <<<"${claimed}"; then
   echo "FAIL: a nested worktree's daemon ${nested} is claimed as this checkout's" >&2
-  fail=1
-fi
-if ! pid_cwd_in_repo "${ours}"; then
-  echo "FAIL: a process working in ${root}/target is not in this checkout" >&2
-  fail=1
-fi
-if pid_cwd_in_repo "${nested}"; then
-  echo "FAIL: a process working in a nested worktree is counted as this checkout's" >&2
   fail=1
 fi
 [ "${fail}" -eq 0 ] || exit 1

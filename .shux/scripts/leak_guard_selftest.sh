@@ -41,25 +41,6 @@ assert_leaked_daemon_reaped() {
   exit 1
 }
 
-assert_no_new_orphan_automation_processes() {
-  local baseline_file="$1"
-  local current pid
-  current="$(orphan_candidate_pids || true)"
-  while read -r pid; do
-    [ -n "${pid}" ] || continue
-    if ! grep -qx "${pid}" "${baseline_file}"; then
-      echo "leak guard self-test left a new orphan automation process: ${pid}" >&2
-      ps -p "${pid}" -o pid=,ppid=,stat=,tty=,args= >&2 || true
-      kill -TERM "${pid}" >/dev/null 2>&1 || true
-      sleep 1
-      kill -KILL "${pid}" >/dev/null 2>&1 || true
-      exit 1
-    fi
-  done <<<"${current}"
-}
-
-orphan_baseline="$(mktemp "${TMPDIR:-/tmp}/shux-orphan-leak-baseline.XXXXXX")"
-orphan_candidate_pids >"${orphan_baseline}" 2>/dev/null || true
 # The runtime dir this test's intentional leak will live in — owned here so the
 # post-condition is attributable to exactly one daemon.
 selftest_runtime="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak-guard-selftest.XXXXXX")"
@@ -86,13 +67,27 @@ cleanup_wedge() {
   rm -rf "${wedge_runtime}"
 }
 on_exit() {
-  local rc=0
+  local rc=0 fixture pid born
   [ -z "${wedge_runtime:-}" ] || cleanup_wedge
   [ -z "${baseline_runtime:-}" ] || stop_baseline_daemon
-  [ -z "${foreign_root:-}" ] || stop_foreign_daemon
+  if [ -n "${foreign_root:-}" ]; then
+    stop_foreign_daemon
+    for fixture in stopped live owned; do stop_daemon_at "${foreign_root}/${fixture}"; done
+  fi
+  if [ -n "${pty_runtime:-}" ]; then
+    (assert_leaked_daemon_reaped "${pty_runtime}") || rc=1
+    rm -rf "${pty_runtime}"
+  fi
   (assert_leaked_daemon_reaped "${selftest_runtime}") || rc=1
-  (assert_no_new_orphan_automation_processes "${orphan_baseline}") || rc=1
-  rm -f "${orphan_baseline}"
+  for fixture in env pty pty-child xvfb; do
+    [ -s "${selftest_runtime}/${fixture}.pid" ] || continue
+    IFS=$'\t' read -r pid born <"${selftest_runtime}/${fixture}.pid"
+    if is_process "${pid}" "${born}" && ! pid_is_gone "${pid}"; then
+      echo "leak guard self-test left its ${fixture} fixture running: ${pid}" >&2
+      terminate_pids "${pid}"
+      rc=1
+    fi
+  done
   rm -rf "${selftest_runtime}" "${selftest_state}"
   [ -z "${fake_home:-}" ] || rm -rf "${fake_home}"
   [ -z "${baseline_runtime:-}" ] || rm -rf "${baseline_runtime}"
@@ -126,8 +121,7 @@ fi
 
 assert_leaked_daemon_reaped "${selftest_runtime}"
 
-# A wrapped run gets its own XDG_STATE_HOME, gone afterwards; one that writes a
-# workspace into the real state directory fails (issue #329).
+# A wrapped run gets its own XDG_STATE_HOME, gone afterwards (issue #329).
 fake_home="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak-guard-home.XXXXXX")"
 # shellcheck disable=SC2016  # the wrapped shell expands these, inside the guard's environment
 seen_state="$(env -u XDG_STATE_HOME HOME="${fake_home}" .shux/scripts/no_leak_guard.sh \
@@ -137,77 +131,87 @@ if [ -z "${seen_state}" ] || [ -e "${seen_state}" ]; then
   rm -rf "${fake_home}"
   exit 1
 fi
-set +e
-# shellcheck disable=SC2016  # the wrapped shell expands $HOME, the fake one
-env -u XDG_STATE_HOME HOME="${fake_home}" .shux/scripts/no_leak_guard.sh \
-  bash -c 'mkdir -p "$HOME/.local/state/shux/servers/0123456789abcdef"' 2>/dev/null
-real_state_status=$?
-set -e
-if [ "${real_state_status}" -eq 0 ]; then
-  echo "no_leak_guard did not fail a run that wrote into the real state directory" >&2
-  exit 1
-fi
-
-set +e
-.shux/scripts/no_leak_guard.sh python3 - <<'PY'
-import subprocess
-import sys
-import time
-
-subprocess.Popen(
-    ["sleep", "60"],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-    close_fds=True,
-)
-time.sleep(0.25)
-sys.exit(0)
-PY
-child_guard_status=$?
-set -e
-
-if [ "${child_guard_status}" -eq 0 ]; then
-  echo "no_leak_guard did not fail for an intentionally orphaned automation process" >&2
-  exit 1
-fi
-
-assert_no_new_orphan_automation_processes "${orphan_baseline}"
-
-set +e
-.shux/scripts/no_leak_guard.sh python3 - <<'PY'
+orphan_fixture() {
+  local kind="$1" program="${2:-}" report status=0 pid
+  report="$(.shux/scripts/no_leak_guard.sh python3 - "${kind}" "${program}" \
+    "${selftest_runtime}/${kind}.pid" "${pty_runtime:-}" 2>&1 <<'ORPHAN'
+from contextlib import closing
 import os
-import pty
-import shutil
+from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
-import time
 
-master, slave = pty.openpty()
-shell = shutil.which("bash") or "/bin/sh"
-subprocess.Popen(
-    [shell, "-lc", "sleep 60"],
-    stdin=slave,
-    stdout=slave,
-    stderr=slave,
-    pass_fds=(master,),
-    start_new_session=True,
-    close_fds=True,
-)
-os.close(slave)
-time.sleep(0.25)
-sys.exit(0)
-PY
-orphan_guard_status=$?
-set -e
+kind, program, pidfile, pty_runtime = sys.argv[1:]
 
-if [ "${orphan_guard_status}" -eq 0 ]; then
-  echo "no_leak_guard did not fail for an intentionally orphaned PTY process" >&2
-  exit 1
-fi
+def record_pid(pid, target=pidfile):
+    born = subprocess.check_output(["bash", "-c", '. .shux/scripts/lib/proc_scope.sh; start_time "$1"',
+                                    "bash", str(pid)], text=True).rstrip("\n")
+    assert born
+    Path(target).write_text(f"{pid}\t{born}\n")
 
-assert_no_new_orphan_automation_processes "${orphan_baseline}"
+
+if kind != "pty":
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"] if kind == "env" else [program, "60"],
+        cwd=None if kind == "env" else os.environ["SHUX_LEAK_GUARD_DIR"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    record_pid(child.pid)
+else:
+    runtime = Path(pty_runtime)
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime))
+    env.pop("SHUX_SOCKET", None)
+    ready = runtime / "pane-ready"
+    os.mkfifo(ready)
+    with os.fdopen(os.open(ready, os.O_RDONLY | os.O_NONBLOCK)) as event:
+        subprocess.run([program, "session", "create", "orphan-pty", "-d", "--",
+                        "/usr/bin/env", "-u", "SHUX_LEAK_GUARD_DIR", "/bin/sh", "-c",
+                        'trap "" HUP TERM; /bin/sleep 60 & echo "$$ $!" > "$1"; exec /bin/sleep 60',
+                        "sh", str(ready)],
+                       env=env, stdout=subprocess.DEVNULL, timeout=15, check=True)
+        assert select.select([event], [], [], 10)[0], "pane never reported its PID"
+        pane, child = map(int, event.readline().split())
+        record_pid(pane)
+        record_pid(child, Path(pidfile).with_name("pty-child.pid"))
+    daemon = int((runtime / "shux/shux.pid").read_text())
+    # Wait on the kernel exit event before the guard looks for the reparented pane.
+    if hasattr(select, "kqueue"):
+        with closing(select.kqueue()) as queue:
+            queue.control([select.kevent(daemon, filter=select.KQ_FILTER_PROC,
+                                         flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)], 0)
+            os.kill(daemon, signal.SIGKILL)
+            assert queue.control(None, 1, 10), "fixture daemon did not exit"
+    else:
+        fd = os.pidfd_open(daemon)
+        os.kill(daemon, signal.SIGKILL)
+        assert select.select([fd], [], [], 10)[0], "fixture daemon did not exit"
+        os.close(fd)
+    (runtime / "shux/shux.pid").unlink(missing_ok=True)
+ORPHAN
+  )" || status=$?
+  pid="$(cut -f1 "${selftest_runtime}/${kind}.pid" 2>/dev/null || true)"
+  if [ "${status}" -ne 1 ] || [ -z "${pid}" ] ||
+    ! grep -Eq "orphan automation process\(es\):(.* )?${pid}( |$)" <<<"${report}"; then
+    echo "no_leak_guard did not report its ${kind} fixture (pid ${pid:-missing}, status ${status}):" >&2
+    echo "${report}" >&2
+    exit 1
+  fi
+  if [ "${kind}" = pty ]; then
+    pid="$(cut -f1 "${selftest_runtime}/pty-child.pid")"
+    if ! grep -Eq "orphan automation process\(es\):(.* )?${pid}( |$)" <<<"${report}"; then
+      echo "no_leak_guard did not report the orphaned pane descendant ${pid}:" >&2
+      echo "${report}" >&2
+      exit 1
+    fi
+  fi
+}
+
+orphan_fixture env
+pty_runtime="$(mktemp -d /tmp/shux-lpty.XXXXXX)"
+orphan_fixture pty "${shux_bin}"
 
 # An orphaned X server or GUI terminal — the shapes the issue #175 rig owns.
 #
@@ -222,56 +226,11 @@ assert_no_new_orphan_automation_processes "${orphan_baseline}"
 # then runs on a machine with no X server installed, which is most of them. Not a
 # copy: macOS SIGKILLs a copied Apple platform binary at exec, so a copied
 # `sleep` died at once, left nothing behind, and this case failed on every Mac.
-xvfb_shim_dir="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak-guard-xvfb.XXXXXX")"
-ln -s "$(command -v sleep)" "${xvfb_shim_dir}/Xvfb"
+ln -s "$(command -v sleep)" "${selftest_runtime}/Xvfb"
+orphan_fixture xvfb "${selftest_runtime}/Xvfb"
 
-# The fixture records the pid it orphaned, and the guard has to NAME it: a
-# fixture that failed to launch also makes the guard exit non-zero, and that
-# is not detection.
-set +e
-xvfb_guard_err="$(.shux/scripts/no_leak_guard.sh python3 - "${xvfb_shim_dir}/Xvfb" "${xvfb_shim_dir}/pid" 2>&1 >/dev/null <<'XVFBLEAK'
-import subprocess
-import sys
-import time
-
-p = subprocess.Popen(
-    [sys.argv[1], "60"],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-    close_fds=True,
-)
-with open(sys.argv[2], "w") as f:
-    f.write(str(p.pid))
-time.sleep(0.25)
-sys.exit(0)
-XVFBLEAK
-)"
-xvfb_guard_status=$?
-set -e
-xvfb_pid="$(cat "${xvfb_shim_dir}/pid" 2>/dev/null || true)"
-rm -rf "${xvfb_shim_dir}"
-if [ -n "${xvfb_pid}" ]; then
-  kill -KILL -- "-${xvfb_pid}" >/dev/null 2>&1 || true
-fi
-
-if [ -z "${xvfb_pid}" ]; then
-  echo "the orphaned-X-server fixture never started (guard status ${xvfb_guard_status}):" >&2
-  echo "${xvfb_guard_err}" >&2
-  exit 1
-fi
-if [ "${xvfb_guard_status}" -eq 0 ] \
-  || ! grep -Eq "orphan automation process\(es\):(.* )?${xvfb_pid}( |$)" <<<"${xvfb_guard_err}"; then
-  echo "no_leak_guard did not report the orphaned X server ${xvfb_pid} (status ${xvfb_guard_status}):" >&2
-  echo "${xvfb_guard_err}" >&2
-  exit 1
-fi
-
-# ── issue #179: an orphan from an interrupted run is baseline, and must be NAMED ──
-#
-# The daemon here is started OUTSIDE the guard, so it is baseline exactly as an orphan
-# is. A second daemon is started from a path outside REPO_ROOT: the reaper's central
+# An orphan from an interrupted run belongs to the manual reaper. A second daemon
+# is started from a path outside REPO_ROOT: the reaper's central
 # safety claim is that it never selects one, and only asserting inclusion left dropping
 # the scope filter entirely invisible. The reaper is only ever run with `--dry-run` —
 # a self-test must never be able to kill a process it did not create — so this also has
@@ -314,42 +273,63 @@ cp "${shux_bin}" "${foreign_root}/bin/foreign-shux"
   session create leak-guard-foreign-$$ -d -- sh -lc 'sleep 60' >/dev/null)
 foreign_pid="$(cat "${foreign_root}/run/shux/shux.pid")"
 
-# A concurrent daemon may save a workspace during the guarded command. Use the
-# actual socket and owner of the isolated foreign daemon in the fixture home.
-foreign_socket="$(cd "${foreign_root}/run/shux" && pwd -P)/shux.sock"
-if ! env HOME="${fake_home}" .shux/scripts/no_leak_guard.sh bash -s -- "${foreign_pid}" "${foreign_socket}" <<'FIXTURE'; then
-  set -eu
-  dir="$HOME/.local/state/shux/servers/fedcba9876543210"
-  mkdir -p "$dir"
-  printf "%s\n" "$1" >"$dir/owner"
-  jq -n --arg socket "$2" '{socket: $socket}' >"$dir/workspace.json"
-FIXTURE
-  describe_pid "${foreign_pid}" >&2
-  exit 1
-fi
+# An outside daemon may start and stop while the guard runs. The same deliberate
+# write by a guarded daemon must still fail after the daemon has stopped.
+env HOME="${fake_home}" python3 - "${foreign_root}" "${shux_bin}" <<'STOPPED'
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
 
-set +e
-baseline_warning="$(.shux/scripts/no_leak_guard.sh true 2>&1 >/dev/null)"
-guard_status=$?
-set -e
-if [ "${guard_status}" -ne 0 ]; then
-  echo "no_leak_guard failed on a no-op command (status ${guard_status})" >&2
-  echo "${baseline_warning}" >&2
-  exit 1
-fi
-case "${baseline_warning}" in
-  *EXEMPT*) ;;
-  *)
-    echo "no_leak_guard stayed silent about an already-running daemon (${baseline_pid})" >&2
-    echo "${baseline_warning}" >&2
-    exit 1
-    ;;
-esac
-if ! names_pid "${baseline_pid}" "${baseline_warning}"; then
-  echo "no_leak_guard's exempt list does not name daemon ${baseline_pid}" >&2
-  echo "${baseline_warning}" >&2
-  exit 1
-fi
+root = Path(sys.argv[1])
+runtime = root / "stopped"
+runtime.mkdir()
+fixture_env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime))
+for key in ("SHUX_SOCKET", "XDG_STATE_HOME", "SHUX_LEAK_GUARD_DIR"):
+    fixture_env.pop(key, None)
+shux = str(root / "bin/foreign-shux")
+guard = [".shux/scripts/no_leak_guard.sh"]
+start = [shux, "session", "create", "stopped", "-d", "--", "sleep", "60"]
+stop = [shux, "daemon", "stop"]
+servers = Path(os.environ["HOME"]) / ".local/state/shux/servers"
+live_runtime = root / "live"
+live_runtime.mkdir()
+live_env = dict(fixture_env, XDG_RUNTIME_DIR=str(live_runtime), XDG_STATE_HOME=str(root / "live-state"))
+live_shux = sys.argv[2]
+
+# The ready line comes from inside the guard, before either saved workspace exists.
+with subprocess.Popen(guard + ["sh", "-c", "echo ready; read -r done"],
+                      env=fixture_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as check:
+    live_started = False
+    try:
+        if not select.select([check.stdout], [], [], 10)[0] or check.stdout.readline() != b"ready\n":
+            raise RuntimeError("guarded command did not signal readiness")
+        subprocess.run(start, env=fixture_env, check=True, timeout=15, stdout=subprocess.DEVNULL)
+        subprocess.run(stop, env=fixture_env, check=True, timeout=15)
+        assert list(servers.glob("*/workspace.json")), "stopped daemon did not leave a workspace"
+        subprocess.run([live_shux, *start[1:]], env=live_env, check=True, timeout=15, stdout=subprocess.DEVNULL)
+        live_started = True
+    finally:
+        check.communicate(b"done\n", timeout=15)
+        if live_started:
+            subprocess.run([live_shux, "daemon", "stop"], env=live_env, check=True, timeout=15)
+    if check.returncode:
+        raise RuntimeError(f"guard blamed an unrelated stopped daemon (status {check.returncode})")
+
+runtime = root / "owned"
+runtime.mkdir()
+fixture_env["XDG_RUNTIME_DIR"] = str(runtime)
+owned = subprocess.run(
+    guard + ["sh", "-c", 'unset XDG_STATE_HOME; "$@" && "$1" daemon stop', "sh"] + start,
+    env=fixture_env, stderr=subprocess.PIPE, text=True, timeout=30,
+)
+if owned.returncode != 1 or "command wrote a workspace into the real state directory" not in owned.stderr:
+    raise RuntimeError(f"guard missed its own stopped daemon (status {owned.returncode}): {owned.stderr}")
+print("leak guard attributed only the guarded daemon's saved workspace")
+STOPPED
+
+.shux/scripts/no_leak_guard.sh true
 
 # A CLIENT that merely mentions `__daemon` is not a daemon. It was one while the match
 # was a substring of the whole argv, which made it exempt here and a kill target there.
@@ -397,9 +377,7 @@ if ! names_pid "${baseline_pid}" "${symlinked_listing}"; then
   exit 1
 fi
 
-# The warning is advisory; a failed write to stderr must not stop the wrapped command.
-# Under `set -e` it did — the guard aborted before running anything and exited 1, its own
-# leaked-daemon status, for a run that executed nothing.
+# A closed diagnostic stream must preserve the wrapped command's exit status.
 guard_marker="$(mktemp "${TMPDIR:-/tmp}/shux-leak-guard-marker.XXXXXX")"
 rm -f "${guard_marker}"
 set +e
@@ -447,6 +425,13 @@ reap_wedged_daemon() {
   local mode="$1" wedge_runtime wedge_pid wedge_tree="" bystander_needle
   local bystander_pid="" wedge_reap_status bystander_alive pid holder="" ready
   wedge_runtime="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak-guard-wedge.XXXXXX")"
+  wedge_runtime="$(cd "${wedge_runtime}" && pwd -P)"
+  # Give the real reaper a checkout containing only this fixture's binary.
+  local scripts="${wedge_runtime}/.shux/scripts"
+  mkdir -p "${scripts}/lib" "${wedge_runtime}/bin"
+  cp .shux/scripts/reap_daemons.sh "${scripts}/"
+  cp .shux/scripts/lib/proc_scope.sh "${scripts}/lib/"
+  cp "${shux_bin}" "${wedge_runtime}/bin/shux"
   wedge_pid=""
   # Every early exit goes through here, so a failed setup leaks nothing.
   abort_wedge() {
@@ -475,7 +460,7 @@ sleep ${fork_needle} &
 HANDOFF
     pane="trap '' HUP TERM; sh '${wedge_runtime}/handoff.sh' \$PPID & exec sleep 400"
   fi
-  set -- env -u SHUX_SOCKET XDG_RUNTIME_DIR="${wedge_runtime}" "${shux_bin}" --format json \
+  set -- env -u SHUX_SOCKET XDG_RUNTIME_DIR="${wedge_runtime}" "${wedge_runtime}/bin/shux" --format json \
     session create leak-guard-wedge-$$ -d -- sh -c "${pane}"
   if [ "${mode}" = subreaper ]; then
     ready="${wedge_runtime}/subreaper-ready"
@@ -546,7 +531,7 @@ BYSTANDER
   fi
 
   set +e
-  .shux/scripts/reap_daemons.sh >/dev/null
+  "${scripts}/reap_daemons.sh"
   wedge_reap_status=$?
   set -e
   bystander_alive=1
@@ -574,8 +559,7 @@ BYSTANDER
     kill -TERM "${holder}" >/dev/null 2>&1 || true
     wait "${holder}" 2>/dev/null || true
   fi
-  rm -rf "${wedge_runtime}"
-  wedge_tree="" holder="" wedge_runtime=""
+  wedge_tree="" holder=""
   [ -z "${survivors}" ] || exit 1
 
   if [ "${wedge_reap_status}" -ne 0 ]; then
@@ -586,42 +570,19 @@ BYSTANDER
     echo "reap_daemons.sh killed a process it did not strand" >&2
     exit 1
   fi
+  rm -rf "${wedge_runtime}"
+  wedge_runtime=""
 }
 
-# The stranded-child sweep is the most destructive code in the reaper, so it is exercised
-# for REAL — but only once the daemons this test made are gone and no other daemon of this
-# checkout is running, so a real reap cannot reach a concurrent session's work.
-if [ -z "$(shux_daemon_pids)" ]; then
-  reap_wedged_daemon plain
-  reap_wedged_daemon forking
-  # PR_SET_CHILD_SUBREAPER is Linux-only, and `handoff` watches /proc.
-  if [ "$(uname -s)" = "Linux" ]; then
-    reap_wedged_daemon subreaper
-    reap_wedged_daemon handoff
-  fi
-else
-  echo "note: other daemons from this checkout are running; skipping the reap sweep case" >&2
-fi
-
-# The other half of the contract: with nothing of ours running, the guard says nothing.
-# Only assertable on an empty process table — a concurrent session in this checkout is
-# entitled to its daemon, and warning about that one is the feature working.
-if [ -z "$(shux_daemon_pids)" ]; then
-  set +e
-  quiet_warning="$(.shux/scripts/no_leak_guard.sh true 2>&1 >/dev/null)"
-  quiet_status=$?
-  set -e
-  if [ "${quiet_status}" -ne 0 ] || [ -n "${quiet_warning}" ]; then
-    echo "no_leak_guard was not quiet with no daemons running (status ${quiet_status})" >&2
-    echo "${quiet_warning}" >&2
-    exit 1
-  fi
-else
-  echo "note: other daemons from this checkout are running; skipping the quiet-baseline case" >&2
+reap_wedged_daemon plain
+reap_wedged_daemon forking
+# PR_SET_CHILD_SUBREAPER is Linux-only, and `handoff` watches /proc.
+if [ "$(uname -s)" = "Linux" ]; then
+  reap_wedged_daemon subreaper
+  reap_wedged_daemon handoff
 fi
 
 # Pid reuse between the reaper's steps, forced in a pid namespace it cannot leak out of.
 .shux/scripts/reap_pid_reuse_selftest.sh
 
-assert_no_new_orphan_automation_processes "${orphan_baseline}"
 echo "shux leak guard self-test passed"

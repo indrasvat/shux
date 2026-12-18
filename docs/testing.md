@@ -36,6 +36,12 @@ deadline is ordered by the monotonic clock.
 
 ## Enforcement
 
+- `make test-shux-leak-guard` exercises the run identity used by guarded targets such as
+  `make test` and `make test-stress`. A run gets a private directory and its daemons
+  record any writes to the caller's default state directory in that run's journal.
+  The guard checks that journal and cleans up processes that carry the run's identity.
+  Test panes inherit an empty, read-only marker so protected programs and their
+  descendants can still be attributed when the OS hides their environment.
 - `clippy.toml` disallows `std::thread::sleep`, `tokio::time::sleep`,
   `tokio::time::sleep_until` and the `nix`/`libc` sleeps everywhere. `make clippy` (CI's Clippy step) pins
   `CLIPPY_CONF_DIR` to the root: clippy reads the nearest `clippy.toml` and

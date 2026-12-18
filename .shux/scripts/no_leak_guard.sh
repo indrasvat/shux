@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# Run a command and hard-fail if it leaves behind any new `shux` process or
-# orphaned automation child process. The orphan check protects the macOS PTY
-# pool and catches detached test fixtures without sweeping up unrelated OS
-# workers that may appear during a run.
-#
-# This protects automation from leaking daemons while avoiding destructive
-# broad cleanup: PIDs that existed before the command are never killed.
-
+# Fail if the wrapped command leaves a daemon, an orphaned automation child,
+# or a workspace in the default state directory.
 set -euo pipefail
 
 if [ "$#" -eq 0 ]; then
@@ -14,131 +8,95 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
-# shellcheck disable=SC2034  # consumed by lib/proc_scope.sh
-# `pwd -P`: a daemon's argv is always the physical path (see lib/proc_scope.sh).
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
-# Process scoping lives in ONE place — see the header of proc_scope.sh for why.
 # shellcheck source=lib/proc_scope.sh disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/lib/proc_scope.sh"
 
-shux_pids() { shux_daemon_pids; }
-
-# shellcheck disable=SC2207  # mapfile is bash 4+; macOS ships bash 3.2
-baseline_shux=($(shux_pids))
-# shellcheck disable=SC2207  # mapfile is bash 4+; macOS ships bash 3.2
-baseline_orphans=($(orphan_candidate_pids))
-
-# Pre-existing daemons stay exempt — a guard must never blame a command for, or kill,
-# a process it did not start, and a concurrent session in this checkout is entitled to
-# its daemon. But exempt was also SILENT, so a daemon orphaned by an interrupted run
-# was invisible to every later invocation and accumulated forever: four of them sat in
-# `ps` through a full green `make check` (issue #179). Say they are there.
-#
-# The warning is advisory, so a failed write must never stop the wrapped command from
-# running. Under `set -e` it did: with stderr closed or full the guard aborted before
-# `"$@"` and exited 1 — its own "leaked daemon" status, for a run that executed nothing —
-# and through a pipe someone closed early it died of SIGPIPE. A subshell keeps both
-# inside: the signal lands on the child, and `|| true` absorbs the status.
-if [ "${#baseline_shux[@]}" -gt 0 ]; then
-  (
-    echo "⚠ shux leak guard: ${#baseline_shux[@]} shux daemon(s) from this checkout were already"
-    echo "  running before this command, so they are EXEMPT from the check below:"
-    for pid in "${baseline_shux[@]}"; do
-      describe_pid "${pid}"
-    done
-    echo "  If no session of yours is using them, \`make reap\` stops them."
-  ) >&2 || true
-fi
-
-# A daemon saves its workspace under $XDG_STATE_HOME (issue #329). A wrapped
-# run gets a private one, so test daemons never write into the real one or
-# restore each other's leftovers across runs. A server directory appearing in
-# the real one is a leak like any other.
-real_servers="${HOME:-/nonexistent}/.local/state/shux/servers"
-list_servers() { find "${real_servers}" -mindepth 1 -maxdepth 1 2>/dev/null | sort || true; }
-owned_by_foreign_daemon() {
-  local dir="$1" pid socket args binary endpoint parent
-  pid="$(cat "${dir}/owner" 2>/dev/null)" || return 1
-  case "${pid}" in ''|*[!0-9]*) return 1 ;; esac
-  socket="$(jq -er '.socket | strings | select(startswith("/"))' "${dir}/workspace.json" 2>/dev/null)" || return 1
-  args="$(ps -ww -p "${pid}" -o args= 2>/dev/null)" || return 1
-  binary="${args%% __daemon --socket *}"
-  [ "${binary}" != "${args}" ] || return 1
-  # A developer build may be installed under another name. Match the daemon
-  # entry point and its recorded socket rather than the executable basename.
-  case "${binary}" in /*) ;; *) return 1 ;; esac
-  ! path_in_checkout "${binary}" || return 1
-  endpoint="${args#"${binary} __daemon --socket "}"
-  case "${endpoint}" in /*) ;; *) return 1 ;; esac
-  # The Unix socket length limit can force argv to use a shorter symlink spelling.
-  parent="$(cd -- "${endpoint%/*}/" 2>/dev/null && pwd -P)" || return 1
-  [ "${parent%/}/${endpoint##*/}" = "${socket}" ]
-}
-servers_before="$(list_servers)"
-private_state=""
+run_dir="$(mktemp -d "${TMPDIR:-/tmp}/shux-leak.XXXXXX")"
+trap 'rm -rf -- "${run_dir}"' EXIT
+run_dir="$(cd "${run_dir}" && pwd -P)"
+export SHUX_LEAK_GUARD_DIR="${run_dir}"
+export SHUX_LEAK_GUARD_PROTECTED_STATE="${HOME:-}/.local/state/shux"
+marker="${run_dir}/pane-owner"
+: >"${marker}"
 if [ -z "${XDG_STATE_HOME:-}" ]; then
-  private_state="$(mktemp -d "${TMPDIR:-/tmp}/shux-state.XXXXXX")"
-  export XDG_STATE_HOME="${private_state}"
-  trap 'rm -rf "${private_state}"' EXIT
+  export XDG_STATE_HOME="${run_dir}/state"
+  mkdir "${XDG_STATE_HOME}"
 fi
 
-set +e
-"$@"
-cmd_status=$?
-set -e
-
-while IFS= read -r dir; do
-  [ -n "${dir}" ] || continue
-  if owned_by_foreign_daemon "${dir}"; then
-    continue
+owned_by_run() {
+  local pid="$1" field args cwd fd
+  if [ -r "/proc/${pid}/environ" ]; then
+    while IFS= read -r -d '' field; do
+      [ "${field}" != "SHUX_LEAK_GUARD_DIR=${run_dir}" ] || return 0
+    done 2>/dev/null <"/proc/${pid}/environ"
+    for fd in /proc/"${pid}"/fd/*; do
+      [ "$(readlink "${fd}" 2>/dev/null)" != "${marker}" ] || return 0
+    done
+  else
+    args="$(ps -Eww -p "${pid}" -o args= 2>/dev/null)" || return 1
+    case " ${args} " in *" SHUX_LEAK_GUARD_DIR=${run_dir} "*) return 0 ;; esac
+    if lsof -nP -a -p "${pid}" -Fn "${marker}" 2>/dev/null | grep -Fx "n${marker}" >/dev/null; then
+      return 0
+    fi
   fi
-  echo "shux leak guard: command wrote a workspace into the real state directory: ${dir}" >&2
+  # macOS hides the environment of protected system executables. A fixture
+  # launched in this private directory still carries the run's identity in its cwd.
+  cwd="$(pid_cwd "${pid}")"
+  case "${cwd}" in "${run_dir}"|"${run_dir}/"*) return 0 ;; esac
+  return 1
+}
+
+run_daemon_candidates() {
+  local pid args binary
+  ps -axww -o pid=,args= | while read -r pid args; do
+    case "${args}" in
+      /*" __daemon --socket "*)
+        binary="${args%% __daemon --socket *}"
+        if [ -x "${binary}" ] ||
+          [ "$(ps -ww -p "${pid}" -o comm= 2>/dev/null)" = "${binary}" ] ||
+          [ "$(readlink "/proc/${pid}/exe" 2>/dev/null)" = "${binary} (deleted)" ]; then
+          printf '%s\n' "${pid}"
+        fi
+        ;;
+    esac
+  done
+}
+
+reap_run_leaks() {
+  local kind="$1" candidates="$2" pid
+  local pids=()
+  while read -r pid; do
+    case " ${reaped} " in *" ${pid} "*) continue ;; esac
+    if [ -n "${pid}" ] && owned_by_run "${pid}"; then pids+=("${pid}"); fi
+  done <<<"${candidates}"
+  if [ "${#pids[@]}" -gt 0 ]; then
+    echo "shux leak guard: command left ${kind} process(es): ${pids[*]}" >&2 || true
+    for pid in "${pids[@]}"; do describe_pid "${pid}" >&2 || true; done
+    terminate_pids --if owned_by_run "${pids[@]}"
+    reaped="${reaped} ${pids[*]}"
+    cmd_status=1
+  fi
+}
+
+cmd_status=0
+"$@" || cmd_status=$?
+
+if [ -s "${run_dir}/escaped-workspaces" ]; then
+  while IFS= read -r workspace; do
+    echo "shux leak guard: command wrote a workspace into the real state directory: ${workspace}" >&2 || true
+  done <"${run_dir}/escaped-workspaces"
   cmd_status=1
-done < <(comm -13 <(printf '%s\n' "${servers_before}") <(list_servers))
+fi
 
-# shellcheck disable=SC2207  # mapfile is bash 4+; macOS ships bash 3.2
-after_shux=($(shux_pids))
-new_shux_pids=()
-set +u
-for pid in "${after_shux[@]}"; do
-  [ -n "${pid}" ] || continue
-  if ! pid_in_list "${pid}" "${baseline_shux[@]:-}"; then
-    new_shux_pids+=("${pid}")
-  fi
+reaped=""
+daemons="$(run_daemon_candidates)"
+reap_run_leaks "shux daemon" "${daemons}"
+# Reaping a pane can itself orphan a descendant. Look again whenever a pass
+# found another owned process and leave already-handled PIDs alone.
+while :; do
+  before="${reaped}"
+  orphans="$(orphan_candidate_pids)"
+  reap_run_leaks "orphan automation" "${orphans}"
+  [ "${before}" != "${reaped}" ] || break
 done
-set -u
-
-if [ "${#new_shux_pids[@]}" -gt 0 ]; then
-  echo "shux leak guard: command left new shux process(es): ${new_shux_pids[*]}" >&2
-  for pid in "${new_shux_pids[@]}"; do
-    describe_pid "${pid}" >&2
-  done
-  terminate_pids "${new_shux_pids[@]}"
-fi
-
-# Re-scan after daemon cleanup: killing a daemon must not strand pane commands.
-# shellcheck disable=SC2207  # mapfile is bash 4+; macOS ships bash 3.2
-after_orphans=($(orphan_candidate_pids))
-new_orphan_pids=()
-set +u
-for pid in "${after_orphans[@]}"; do
-  [ -n "${pid}" ] || continue
-  if ! pid_in_list "${pid}" "${baseline_orphans[@]:-}"; then
-    new_orphan_pids+=("${pid}")
-  fi
-done
-set -u
-
-if [ "${#new_orphan_pids[@]}" -gt 0 ]; then
-  echo "shux leak guard: command left new orphan automation process(es): ${new_orphan_pids[*]}" >&2
-  for pid in "${new_orphan_pids[@]}"; do
-    describe_pid "${pid}" >&2
-  done
-  terminate_pids "${new_orphan_pids[@]}"
-fi
-
-if [ "${#new_shux_pids[@]}" -gt 0 ] || [ "${#new_orphan_pids[@]}" -gt 0 ]; then
-  exit 1
-fi
-
 exit "${cmd_status}"

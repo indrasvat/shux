@@ -52,6 +52,24 @@ pub fn state_root() -> Option<PathBuf> {
     }
 }
 
+// The test guard supplies a private journal. Record an escape while the owning
+// daemon is alive, so the guard can attribute it even after the daemon stops.
+fn record_guard_escape(root: &Path, workspace: &Path) -> io::Result<()> {
+    let Some(guard_dir) = std::env::var_os("SHUX_LEAK_GUARD_DIR").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let protected_state = std::env::var_os("SHUX_LEAK_GUARD_PROTECTED_STATE");
+    if !guard_dir.is_absolute() || protected_state.as_deref().map(Path::new) != Some(root) {
+        return Ok(());
+    }
+    let mut journal = open_regular(
+        &guard_dir.join("escaped-workspaces"),
+        OpenOptions::new().append(true).create(true).mode(0o600),
+    )?;
+    let entry = format!("{}\n", workspace.display());
+    journal.write_all(entry.as_bytes())
+}
+
 /// The directory name for a socket: its canonical key, hashed. The pidfile
 /// suffix is not used: it is empty for every runtime dir's default socket.
 pub fn key_for(socket_key: &Path) -> String {
@@ -241,6 +259,7 @@ impl Store {
         store
             .replace(OWNER, std::process::id().to_string().as_bytes())
             .map_err(unusable)?;
+        record_guard_escape(root, &store.dir).map_err(unusable)?;
         Ok(store)
     }
 

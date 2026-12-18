@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -588,6 +589,37 @@ fn siginfo_pid(info: &nix::libc::siginfo_t) -> nix::libc::pid_t {
     }
 }
 
+// The test guard's empty, read-only marker identifies protected macOS programs
+// and their descendants even when their environment cannot be inspected.
+fn inherit_test_guard_marker(cmd: &mut std::process::Command) {
+    let Some(dir) = std::env::var_os("SHUX_LEAK_GUARD_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if !dir.is_absolute() {
+        return;
+    }
+    let Ok(marker) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(dir.join("pane-owner"))
+    else {
+        return;
+    };
+    if !marker.metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
+        return;
+    }
+    // SAFETY: only the empty marker's descriptor, retained by this closure,
+    // is made inheritable after the ordinary stdio-only sweep.
+    unsafe {
+        cmd.pre_exec(move || {
+            if nix::libc::fcntl(marker.as_raw_fd(), nix::libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn drain_read(fd: std::os::fd::RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
     // SAFETY: the fd is owned by self.pty and remains valid for the duration
     // of this synchronous nonblocking read.
@@ -766,6 +798,7 @@ impl PtyHandle {
         }
 
         crate::spawn::inherit_only_stdio(&mut cmd);
+        inherit_test_guard_marker(&mut cmd);
         let child = cmd.spawn().map_err(PtyError::Spawn)?;
         let pid = child.id();
         // SAFETY: the master `OwnedFd` moves into the AsyncFd, which owns it

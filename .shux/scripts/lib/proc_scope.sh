@@ -53,31 +53,6 @@ path_in_checkout() {
   done
 }
 
-# True when PID's working directory is inside this repository.
-#
-# FAILS CLOSED. If the cwd cannot be determined at all — no `/proc`, no `lsof` — the pid is
-# treated as a candidate rather than skipped. Skipping made the guard emit NOTHING on such a
-# host, so every leak passed silently (codex review of PR #95): a guard that cannot attribute
-# must over-report, never under-report. A one-shot warning says why.
-pid_cwd_in_repo() {
-  local pid="$1" cwd
-  cwd="$(pid_cwd "${pid}")"
-  if [ -z "${cwd}" ]; then
-    if [ ! -r "/proc/self/cwd" ] && ! command -v lsof >/dev/null 2>&1; then
-      if [ -z "${_PROC_SCOPE_WARNED:-}" ]; then
-        echo "⚠ leak guard: neither /proc nor lsof is available; cannot attribute processes" >&2
-        echo "  to this repository, so ALL orphan candidates are reported (fail closed)." >&2
-        _PROC_SCOPE_WARNED=1
-      fi
-      return 0
-    fi
-    # The tool exists but told us nothing — the process probably exited between listing
-    # and probing. Not ours to report.
-    return 1
-  fi
-  path_in_checkout "${cwd}"
-}
-
 # Leaked shux DAEMONS belonging to this repository.
 #
 # Only a daemon can leak — a CLIENT invocation is transient and exits on its own, so it
@@ -107,12 +82,11 @@ shux_daemon_pids() {
     done
 }
 
-# Orphaned automation processes (PPID 1) that belong to this repository.
+# Orphaned automation process candidates (PPID 1). The caller proves ownership.
 #
 # `ps -o comm=` prints a PATH on macOS, so matching it against bare names like `python3`
-# never fired — that branch was dead and the guard was weaker than it read. Compare the
-# BASENAME, and require the working directory to be inside this repo so a concurrent
-# session in another checkout is never a candidate.
+# never fired — that branch was dead and the guard was weaker than it read.
+# Compare the BASENAME.
 #
 # `Xvfb`/`kitty` are here for the GUI-terminal rig (issue #175), the first automation in
 # this tree to own processes that are neither a shell nor a shux binary. They were
@@ -125,14 +99,11 @@ orphan_candidate_pids() {
       $2 == 1 {
         n = split($4, parts, "/")
         base = parts[n]
-        if ($3 ~ /^(ttys|pts\/)/ || base ~ /^(sh|bash|zsh|fish|sleep|yes|python|python[0-9.]*|node|cargo|shux|Xvfb|kitty)$/) {
+        if ($3 ~ /^(ttys|pts\/)/ || base ~ /^(sh|bash|zsh|fish|sleep|yes|[Pp]ython[0-9.]*|node|cargo|shux|Xvfb|kitty)$/) {
           print $1
         }
       }
-    ' |
-    while read -r pid; do
-      if pid_cwd_in_repo "${pid}"; then printf '%s\n' "${pid}"; fi
-    done
+    '
 }
 
 # One-line `ps` description of a pid, or nothing when it has already exited.
@@ -184,15 +155,24 @@ is_process() {
   [ -n "$2" ] && [ "$(start_time "$1")" = "$2" ]
 }
 
-# TERM, then KILL what survives. Callers must have attributed every pid first —
-# this helper does no scoping of its own. Past the TERM, a pid is touched only while it
+# TERM, then KILL what survives. With --if, verify the caller's ownership predicate
+# on the same process just before TERM. Past the TERM, a pid is touched only while it
 # is still the process it was on entry: one that TERM ended may be another's by then.
 terminate_pids() {
-  local pid i waited born
+  local pid i waited born predicate="" stamp
+  if [ "$1" = --if ]; then
+    predicate="$2"
+    shift 2
+  fi
   born=()
   for pid in "$@"; do
-    born+=("$(start_time "${pid}")")
-    kill -TERM "${pid}" >/dev/null 2>&1 || true
+    stamp="$(start_time "${pid}")"
+    if [ -z "${predicate}" ] || { "${predicate}" "${pid}" && is_process "${pid}" "${stamp}"; }; then
+      born+=("${stamp}")
+      kill -TERM "${pid}" >/dev/null 2>&1 || true
+    else
+      born+=("")
+    fi
   done
   sleep 1
   i=0
