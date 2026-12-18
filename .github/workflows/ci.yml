@@ -496,7 +496,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25  # v2.1.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+      # The release binary, not cargo-deny-action: that Docker action pulls its
+      # base image from Docker Hub on every run, and fails when Docker Hub
+      # throttles the runners.
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32  # v2.88.0
+        with:
+          tool: cargo-deny@0.20.2  # the pin in scripts/ensure-deny.sh
+      # The arguments cargo-deny-action v2.1.1 passed.
+      - run: cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check
 
   # Beta-toolchain clippy — forward-looking lint pass. `continue-on-error`
   # alone makes it non-blocking, so it runs EVERYWHERE, PRs included.
