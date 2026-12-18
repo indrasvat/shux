@@ -23,6 +23,9 @@ set -euo pipefail
 mode="${1:-count}"
 [[ "$mode" == count || "$mode" == time ]] || { echo "usage: $0 [count|time]" >&2; exit 2; }
 root="$(git rev-parse --show-toplevel)"
+# shellcheck source=scripts/loaded-run.sh
+source "$root/scripts/loaded-run.sh"
+loaded_run -- "$@"
 before_ref="${FLAKE_PROOF_BEFORE:-8ef34f8}"
 out="${FLAKE_PROOF_OUT:-$root/.shux/out/flake-gate-proof}"
 command -v ast-grep >/dev/null || { echo "✗ no ast-grep on PATH (make flake-gate-proof puts the pinned one there)" >&2; exit 1; }
@@ -41,6 +44,7 @@ cleanup() {
 }
 trap cleanup EXIT
 git -C "$root" worktree add -q --detach "$wt" HEAD
+cp "$root/scripts/loaded-run.sh" "$root/scripts/loaded-run.py" "$wt/scripts/"
 
 # The stub test-stress.sh a count run gets: it hands back each run it was
 # asked for, as "<count>\t<1 if every test is in scope>\t<filter>".

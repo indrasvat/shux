@@ -35,8 +35,12 @@ for n in "$count" "$helper_count"; do
         { echo "flake-gate: FLAKE_COUNT and FLAKE_HELPER_COUNT must be positive integers, not '$n'" >&2; exit 2; }
 done
 cores="$(getconf _NPROCESSORS_ONLN)"
-load="${FLAKE_LOAD:-$((2 * cores))}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/loaded-run.sh
+source "$root/scripts/loaded-run.sh"
+export FLAKE_LOAD="${FLAKE_LOAD:-$((2 * cores))}"
+loaded_run --load FLAKE_LOAD -- "$@"
+load="$FLAKE_LOAD"
 cd "$root"
 spans_rules="$root/lint/ast-grep/test-spans.yml"
 command -v ast-grep >/dev/null ||

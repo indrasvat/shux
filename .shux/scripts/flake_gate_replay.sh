@@ -24,6 +24,9 @@
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
+# shellcheck source=scripts/loaded-run.sh
+source "$root/scripts/loaded-run.sh"
+loaded_run -- "$@"
 before_ref="${FLAKE_PROOF_BEFORE:-8ef34f8}"
 out="${FLAKE_REPLAY_OUT:-$root/.shux/out/flake-gate-replay}"
 recheck="${FLAKE_REPLAY_RECHECK:-}"
@@ -68,6 +71,7 @@ install() {
     cp "$scratch/gate-$1.sh" "$wt/scripts/flake-gate.sh"
     cp "$scratch/test-spans.yml" "$wt/lint/ast-grep/test-spans.yml"
     cp "$scratch/test-only-files.sh" "$wt/scripts/test-only-files.sh"
+    cp "$root/scripts/loaded-run.sh" "$root/scripts/loaded-run.py" "$root/scripts/test-stress.sh" "$wt/scripts/"
 }
 
 # pick <side>: the tests that gate selects, into $scratch/<side>.set.

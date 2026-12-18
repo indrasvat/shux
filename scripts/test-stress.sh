@@ -23,8 +23,6 @@ set -euo pipefail
 count="${STRESS_COUNT:-10}"
 [[ "$count" =~ ^[1-9][0-9]*$ ]] || { echo "test-stress: STRESS_COUNT must be a positive integer, not '$count'" >&2; exit 2; }
 filter="${STRESS_FILTER:-all()}"
-load="${STRESS_LOAD:-0}"
-jobs="${NEXTEST_JOBS:-16}"
 base_profile="${NEXTEST_PROFILE:-default}"
 scope=()
 case "${STRESS_IGNORE_DEFAULT_FILTER:-}" in
@@ -33,17 +31,18 @@ case "${STRESS_IGNORE_DEFAULT_FILTER:-}" in
 *) echo "test-stress: STRESS_IGNORE_DEFAULT_FILTER must be 1 or unset, not '$STRESS_IGNORE_DEFAULT_FILTER'" >&2; exit 2 ;;
 esac
 root="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/loaded-run.sh
+source "$root/scripts/loaded-run.sh"
+export STRESS_LOAD="${STRESS_LOAD:-0}" NEXTEST_JOBS="${NEXTEST_JOBS:-16}"
+[[ "$STRESS_LOAD" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "test-stress: STRESS_LOAD must be a nonnegative integer" >&2; exit 2; }
+loaded_run --stress --load STRESS_LOAD -- "$@"
+load="$STRESS_LOAD"
+jobs="$NEXTEST_JOBS"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/shux-test-stress.XXXXXX")"
 tmp="$(CDPATH='' cd -- "$tmp" && pwd)"
-hog=""
-cleanup() {
-    if [[ -n "$hog" ]]; then
-        kill "$hog" 2>/dev/null || true
-        wait "$hog" 2>/dev/null || true
-    fi
-    rm -rf "$tmp"
-}
-trap cleanup EXIT
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # toml_str <s>: <s> as a TOML basic string.
 toml_str() {
     local s="${1//\\/\\\\}"
@@ -58,15 +57,6 @@ if [[ "$base_profile" == default ]] && ((count > 1)); then
     printf '\n[profile.stress-first]\ninherits = "default"\n[profile.stress-first.junit]\npath = %s\n' \
         "$(toml_str "$tmp/first.xml")" >>"$config"
     profile=stress-first
-fi
-
-if ((load > 0)); then
-    command -v stress-ng >/dev/null || {
-        echo "test-stress: STRESS_LOAD=$load needs stress-ng, which is not installed" >&2
-        exit 1
-    }
-    stress-ng --cpu "$load" --timeout 0 >/dev/null 2>&1 &
-    hog=$!
 fi
 
 # slowest_first: the repo config, plus a nextest priority (100 down to 1) for
@@ -91,7 +81,7 @@ slowest_first() {
 hogs_alive() {
     ((load == 0)) && return 0
     local state
-    state="$(ps -o stat= -p "$hog" 2>/dev/null || true)"
+    state="$(ps -o stat= -p "$SHUX_STRESS_PID" 2>/dev/null || true)"
     [[ -n "$state" && "$state" != Z* ]]
 }
 

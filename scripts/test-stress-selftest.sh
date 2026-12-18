@@ -15,6 +15,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/shux-stress-selftest.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/repo/scripts" "$work/repo/.config"
 cp "$script" "$work/repo/scripts/test-stress.sh"
+cp "$here/loaded-run.sh" "$here/loaded-run.py" "$work/repo/scripts/"
 printf '[profile.default]\nretries = 0\n' >"$work/repo/.config/nextest.toml"
 cat >"$work/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
@@ -54,15 +55,13 @@ fi
 [[ "$n" != "${STUB_FAIL_RUN:-}" ]] || exit 100
 exit "${STUB_STATUS:-0}"
 EOF
-# A hog that dies at once (cargo's first run then waits until it is gone), or,
-# with STUB_HOG_LIVES, one that runs until it is sent SIGTERM, which it records,
-# or for 10s at most.
+# A hog that dies at once, or a group that lives for up to 10s.
 cat >"$work/bin/stress-ng" <<'EOF'
 #!/usr/bin/env bash
 [[ -n "${STUB_HOG_LIVES:-}" ]] || { echo "$$" >"$STUB_LOG/hog.pid"; exit 0; }
-trap 'touch "$STUB_LOG/hog.term"; kill "$s" 2>/dev/null; exit 0' TERM
 sleep 10 &
 s=$!
+echo "$s" >"$STUB_LOG/hog-worker.pid"
 echo "$$" >"$STUB_LOG/hog.pid"
 wait "$s"
 EOF
@@ -79,7 +78,7 @@ run() {
     # The caller's NEXTEST_PROFILE is not this run's: PROFILE sets it.
     (cd "$work/repo" && PATH="$work/bin:$PATH" STUB_LOG="$work/log" STRESS_COUNT="$1" STRESS_LOAD="${LOAD:-0}" \
         NEXTEST_PROFILE="${PROFILE:-default}" STRESS_IGNORE_DEFAULT_FILTER="${IGNORE:-}" \
-        TMPDIR="${STUB_TMPDIR:-$work/tmp}" bash scripts/test-stress.sh) >"$work/out" 2>&1 || status=$?
+        CI=true TMPDIR="${STUB_TMPDIR:-$work/tmp}" bash scripts/test-stress.sh) >"$work/out" 2>&1 || status=$?
 }
 # priorities <run>: "<priority> <binary> <test>" per override the run's config adds.
 priorities() {
@@ -218,10 +217,11 @@ else
 fi
 
 LOAD=1 STUB_HOG_LIVES=1 run 2
-if ((status == 0)) && [[ -f "$work/log/hog.term" ]]; then
-    ok "a live hog is stopped when the stress run ends"
+state="$(ps -o stat= -p "$(cat "$work/log/hog-worker.pid" 2>/dev/null || echo 0)" 2>/dev/null || true)"
+if ((status == 0)) && [[ -f "$work/log/hog-worker.pid" && ( -z "$state" || "$state" == Z* ) ]]; then
+    ok "the stress worker process is stopped when the stress run ends"
 else
-    bad "a live hog is stopped when the stress run ends (exit $status)"
+    bad "the stress worker process is stopped when the stress run ends (exit $status, state '$state')"
 fi
 
 LOAD=1 STUB_HOG_DIES=1 run 2

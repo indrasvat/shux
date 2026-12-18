@@ -54,6 +54,10 @@ COVERAGE_DIR := coverage
 # `cpu.max` and cgroup v1 `cpu.cfs_quota_us`.
 NEXTEST_CPUS := $(shell bash scripts/cpu-budget.sh 2>/dev/null || echo 4)
 NEXTEST_JOBS ?= $(shell echo $$(( $(NEXTEST_CPUS) * 4 )))
+ifneq ($(SHUX_LOADED_NEXTEST_JOBS),)
+override NEXTEST_JOBS := $(SHUX_LOADED_NEXTEST_JOBS)
+endif
+LOADED_RUN := python3 scripts/loaded-run.py
 # `--status-level fail`: print failures and the summary, not 2131 PASS lines.
 # The pass list was 90% of pre-push output and buried the one line that matters.
 # Override with `make test NEXTEST_STATUS=pass` when you want the roll call.
@@ -240,9 +244,9 @@ test: nextest-ready ## Run the whole workspace suite (same command CI runs)
 	@echo "$(COLOR_GREEN)✓ Tests passed$(COLOR_RESET)"
 
 .PHONY: test-stress
-test-stress: nextest-ready ## Repeat tests to expose timing dependence (STRESS_COUNT, STRESS_FILTER, STRESS_LOAD)
-	@bash scripts/test-stress-selftest.sh && \
-		NEXTEST_JOBS=$(NEXTEST_JOBS) .shux/scripts/no_leak_guard.sh bash scripts/test-stress.sh
+test-stress: ## Repeat tests to expose timing dependence (STRESS_COUNT, STRESS_FILTER, STRESS_LOAD)
+	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --load STRESS_LOAD -- bash -ec '\
+		bash scripts/ensure-nextest.sh; exec .shux/scripts/no_leak_guard.sh bash scripts/test-stress.sh'
 
 .PHONY: test-verbose
 test-verbose: nextest-ready ## Run tests with output visible
@@ -793,7 +797,8 @@ lens-gate-bench-run:
 
 .PHONY: test-lens-soak
 test-lens-soak: nextest-ready ## Run s2: the lens settle 100 times on one daemon (out of make test; nextest default-filter)
-	$(call lens_run,Running the lens settle soak (s2),--test lens_settle,--ignore-default-filter -E 'test(=s2_settle_flake_gate_100x)')
+	@$(LOADED_RUN) -- .shux/scripts/no_leak_guard.sh $(NEXTEST) -j 1 --test lens_settle \
+		--ignore-default-filter -E 'test(=s2_settle_flake_gate_100x)'
 
 .PHONY: test-lens-gate-run
 test-lens-gate-run: nextest-ready ## Run the task-081 scenario-runner suite (drives real fixture TUIs via `shux lens gate`) serially under the leak guard
@@ -869,7 +874,12 @@ fmt: ## Format all code
 	@echo "$(COLOR_GREEN)✓ Formatting complete$(COLOR_RESET)"
 
 .PHONY: check-after-hygiene
-check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock
+check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock check-loaded-runs
+
+.PHONY: pre-push
+pre-push: ## Hold the machine test lock across the full pre-push suite
+	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --pre-push -- $(MAKE) --no-print-directory \
+		check-loaded-runs check-ci-job check-test-shortcuts check-vt-qa test test-doc deny SHORTCUT_PRE_PUSH=1
 
 .PHONY: check
 check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards locally
@@ -970,10 +980,17 @@ flake-gate-selftest: ## Prove the flake gate selects, tiers and counts what it s
 	@bin="$$(bash scripts/ensure-ast-grep.sh)" && export PATH="$$bin:$$PATH" && \
 		bash scripts/flake-gate-selftest.sh && bash scripts/test-stress-selftest.sh
 
+.PHONY: check-loaded-runs
+check-loaded-runs: ## Reject unguarded stress and suite repetitions and test the machine lock
+	@python3 scripts/check-loaded-runs.py
+	@python3 scripts/test-loaded-run.py
+
 .PHONY: flake-gate
-flake-gate: nextest-ready flake-gate-selftest ## Run the tests a branch adds or edits FLAKE_COUNT times, and those it reaches through helpers FLAKE_HELPER_COUNT times, under CPU load (BASE=<ref>, FLAKE_LOAD)
-	@bin="$$(bash scripts/ensure-ast-grep.sh)" && export PATH="$$bin:$$PATH" && \
-		NEXTEST_JOBS=$(NEXTEST_JOBS) .shux/scripts/no_leak_guard.sh bash scripts/flake-gate.sh
+flake-gate: ## Run the tests a branch adds or edits FLAKE_COUNT times, and those it reaches through helpers FLAKE_HELPER_COUNT times, under CPU load (BASE=<ref>, FLAKE_LOAD)
+	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --load FLAKE_LOAD -- bash -ec '\
+		$(MAKE) --no-print-directory nextest-ready flake-gate-selftest; \
+		bin="$$(bash scripts/ensure-ast-grep.sh)"; export PATH="$$bin:$$PATH"; \
+		exec .shux/scripts/no_leak_guard.sh bash scripts/flake-gate.sh'
 
 .PHONY: flake-gate-proof
 flake-gate-proof: nextest-ready ## On real builds: per kind of change, the flake gate selects fewer tests than the per-module one and keeps the changed test (MODE=count|time)

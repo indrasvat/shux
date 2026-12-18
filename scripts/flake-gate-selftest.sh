@@ -59,7 +59,8 @@ cd "$work/repo"
 git init -q -b main
 git config user.email selftest@example.invalid
 git config user.name selftest
-cp "$here/flake-gate.sh" "$here/test-only-files.sh" scripts/
+cp "$here/flake-gate.sh" "$here/test-only-files.sh" "$here/loaded-run.sh" "$here/loaded-run.py" scripts/
+export CI=true # All commands here use stub cargo and a stub stress runner.
 cp "$spans" lint/ast-grep/
 # shellcheck disable=SC2016  # the stub prints its own environment when it runs
 printf '#!/usr/bin/env bash\necho "FILTER ${STRESS_COUNT}${STRESS_IGNORE_DEFAULT_FILTER:+ all}: $STRESS_FILTER"\n' \
