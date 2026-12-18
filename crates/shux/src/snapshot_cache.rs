@@ -10,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::snapshot::snapshot_fonts;
 
-const FONT_SIZE: f32 = 14.0;
 type Build = Result<Arc<Rasterizer>, String>;
 
 pub(crate) struct SnapshotCache {
@@ -69,23 +68,17 @@ impl SnapshotRenderer {
 impl SnapshotCache {
     pub(crate) fn start(config: ConfigHandle, cancel: CancellationToken) -> Arc<Self> {
         let initial = config.current();
-        let fonts = snapshot_fonts(&initial);
-        let (mut fonts, mut pending_error) = match fonts {
-            Ok(fonts) => (fonts, None),
-            Err(error) => {
-                tracing::warn!(%error, "snapshot font config rejected; using bundled fonts");
-                (
-                    snapshot_fonts(&Config::default()).expect("bundled chain"),
-                    Some(error.to_string()),
-                )
-            }
+        let mut pending_error = None;
+        let mut bundled = |error: String| {
+            tracing::warn!(%error, "snapshot font config rejected; using bundled fonts");
+            pending_error = Some(error);
+            snapshot_fonts(&Config::default()).expect("bundled chain")
         };
+        let mut fonts = snapshot_fonts(&initial).unwrap_or_else(|error| bundled(error.to_string()));
         let mode = initial.snapshot.fonts;
         let entry = if mode == SnapshotFontLoading::Eager {
             let build = build_renderer(&fonts, mode).or_else(|error| {
-                tracing::warn!(%error, "snapshot font config rejected; using bundled fonts");
-                pending_error = Some(error);
-                fonts = snapshot_fonts(&Config::default()).expect("bundled chain");
+                fonts = bundled(error);
                 build_renderer(&fonts, mode)
             });
             let (_, build) = watch::channel(Some(build));
@@ -172,8 +165,7 @@ impl SnapshotCache {
     async fn watch_config(&self, config: ConfigHandle, mut last: Arc<Config>) {
         let changed = config.change_notify();
         loop {
-            let notified = std::pin::pin!(changed.notified());
-            let mut notified = notified;
+            let mut notified = std::pin::pin!(changed.notified());
             notified.as_mut().enable();
             let current = config.current();
             if !Arc::ptr_eq(&current, &last) {
@@ -288,8 +280,8 @@ impl SnapshotCache {
 
 fn build_renderer(fonts: &[FontSource], mode: SnapshotFontLoading) -> Build {
     let result = match mode {
-        SnapshotFontLoading::Eager => Rasterizer::with_eager_fonts(FONT_SIZE, fonts),
-        SnapshotFontLoading::Lazy => Rasterizer::with_lazy_fonts(FONT_SIZE, fonts),
+        SnapshotFontLoading::Eager => Rasterizer::with_eager_fonts(fonts),
+        SnapshotFontLoading::Lazy => Rasterizer::with_lazy_fonts(fonts),
     };
     match &result {
         Ok(_) => tracing::info!("snapshot renderer built"),
@@ -312,45 +304,43 @@ fn trim_allocator() {
         // SAFETY: malloc_trim is thread-safe, and zero requests no retained padding.
         unsafe { libc::malloc_trim(0) };
     }
-    #[cfg(target_os = "linux")]
-    discard_bundled_font_pages();
-}
-
-#[cfg(target_os = "linux")]
-fn discard_bundled_font_pages() {
-    // SAFETY: sysconf(_SC_PAGESIZE) has no pointer arguments or side effects.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let Ok(page) = usize::try_from(page) else {
-        return;
-    };
-    if page == 0 {
-        return;
-    }
-    for spec in shux_raster::DEFAULT_FALLBACK_FONT_SPECS {
-        let Some(bytes) = shux_raster::builtin_font_bytes(spec) else {
-            continue;
-        };
-        let base = bytes.as_ptr().addr();
-        let start = base.div_ceil(page) * page;
-        let end = (base + bytes.len()) / page * page;
-        if end > start {
-            // SAFETY: the entire range consists of page-aligned, read-only
-            // file-backed pages inside this embedded asset. A concurrent
-            // reader can still fault those same bytes back in.
-            unsafe {
-                libc::madvise(
-                    bytes.as_ptr().wrapping_add(start - base).cast_mut().cast(),
-                    end - start,
-                    libc::MADV_DONTNEED,
-                )
-            };
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn eager_fonts_are_ready_at_start_and_survive_the_idle_deadline() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "[snapshot]\nfonts = \"eager\"\nidle_seconds = 1\n",
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let cache =
+            SnapshotCache::start(ConfigHandle::load_or_default(file.path()), cancel.clone());
+        let original = {
+            let state = cache.state.lock().unwrap();
+            let entry = state.entry.as_ref().expect("eager fonts built at startup");
+            entry
+                .build
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .clone()
+        };
+        drop(cache.acquire().await.unwrap());
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        let next = cache.acquire().await.unwrap();
+        assert!(Arc::ptr_eq(&original, &next.rasterizer));
+        cancel.cancel();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_image_request_holds_its_renderer_across_the_idle_deadline() {

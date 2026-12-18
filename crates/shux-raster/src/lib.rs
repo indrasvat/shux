@@ -497,9 +497,9 @@ impl Rasterizer {
     }
 
     /// Parse the primary immediately and resolve fallbacks in order as needed.
-    pub fn with_lazy_fonts(font_size: f32, fonts: &[FontSource]) -> Result<Self, RasterError> {
+    pub fn with_lazy_fonts(fonts: &[FontSource]) -> Result<Self, RasterError> {
         let settings = FontSettings {
-            scale: font_size,
+            scale: fit::SNAPSHOT_FONT_SIZE,
             ..FontSettings::default()
         };
         let (primary, fallbacks) = fonts
@@ -518,8 +518,8 @@ impl Rasterizer {
     }
 
     /// Parse the entire chain at construction for eager snapshot mode.
-    pub fn with_eager_fonts(font_size: f32, fonts: &[FontSource]) -> Result<Self, RasterError> {
-        Self::with_fonts(font_size, fonts.iter().map(FontSource::bytes))
+    pub fn with_eager_fonts(fonts: &[FontSource]) -> Result<Self, RasterError> {
+        Self::with_fonts(fit::SNAPSHOT_FONT_SIZE, fonts.iter().map(FontSource::bytes))
     }
 
     fn from_chain(settings: FontSettings, fonts: FontChain) -> Result<Self, RasterError> {
@@ -605,9 +605,6 @@ impl Rasterizer {
         ch: char,
         span_w: u32,
     ) -> Option<embedded_fallback::Glyph> {
-        if self.font_size != fit::SNAPSHOT_FONT_SIZE {
-            return None;
-        }
         let FontSource::Bundled(bytes) = source else {
             return None;
         };
@@ -1938,15 +1935,12 @@ mod tests {
 
     #[test]
     fn fallback_loading_stops_at_the_face_that_has_the_glyph() {
-        let rasterizer = Rasterizer::with_lazy_fonts(
-            14.0,
-            &[
-                FontSource::Bundled(MATH_FONT_BYTES),
-                FontSource::Bundled(FONT_BYTES),
-                FontSource::Bundled(MATH_FONT_BYTES),
-                FontSource::Bundled(EMOJI_FONT_BYTES),
-            ],
-        )
+        let rasterizer = Rasterizer::with_lazy_fonts(&[
+            FontSource::Bundled(MATH_FONT_BYTES),
+            FontSource::Bundled(FONT_BYTES),
+            FontSource::Bundled(MATH_FONT_BYTES),
+            FontSource::Bundled(EMOJI_FONT_BYTES),
+        ])
         .unwrap();
         let loaded = || {
             rasterizer
@@ -1976,8 +1970,8 @@ mod tests {
             .iter()
             .map(|spec| FontSource::Bundled(builtin_font_bytes(spec).unwrap()))
             .collect();
-        let lazy = Rasterizer::with_lazy_fonts(14.0, &fonts).unwrap();
-        let eager = Rasterizer::with_eager_fonts(14.0, &fonts).unwrap();
+        let lazy = Rasterizer::with_lazy_fonts(&fonts).unwrap();
+        let eager = Rasterizer::with_eager_fonts(&fonts).unwrap();
         let mut vt = VirtualTerminal::new(3, 20);
         vt.process("\x1b[1;38;2;80;180;230m🦀👩‍💻🍺🚀┌ é Ｗ".as_bytes());
         let opts = RasterOptions::default();

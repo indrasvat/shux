@@ -63,11 +63,12 @@ Set `fonts = "eager"` under `[snapshot]` to load every face at startup and keep
 it resident. Starting a macOS daemon in eager mode also uses the default system
 allocator policy. In lazy mode shux starts the daemon with Darwin's space-efficient
 malloc policy unless the caller set `MallocSpaceEfficient` explicitly.
-On Linux with glibc, lazy mode shares two malloc arenas unless the caller
-set `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES`. A bad font edit keeps the last
-valid font chain. The daemon logs
-the error and returns it on the next image request. With a bad startup font,
-the bundled chain is the fallback.
+On Linux with glibc, lazy mode limits malloc to two arenas unless the caller
+set `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES`.
+
+A bad font edit keeps the last valid font chain. The daemon logs the error and
+returns it on the next image request. With a bad startup font, the bundled chain
+is the fallback.
 
 For a canary, set `SHUX_DAEMON_LOG` to an absolute path before starting the
 daemon. The daemon appends diagnostics, including renderer builds, releases and

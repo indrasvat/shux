@@ -572,7 +572,7 @@ pub(crate) fn snapshot_fonts(
 pub(crate) fn build_snapshot_rasterizer(
     cfg: &shux_core::config::Config,
 ) -> Result<shux_raster::Rasterizer, shux_raster::RasterError> {
-    shux_raster::Rasterizer::with_eager_fonts(14.0, &snapshot_fonts(cfg)?)
+    shux_raster::Rasterizer::with_eager_fonts(&snapshot_fonts(cfg)?)
 }
 
 #[cfg(test)]
@@ -777,9 +777,13 @@ mod tests {
 
     #[test]
     fn snapshot_font_key_tracks_fallback_changes() {
-        let before = Config::default();
+        let mut before = Config::default();
+        before.appearance.font_fallbacks = Some(vec![
+            shux_raster::BUILTIN_SYMBOLS.to_string(),
+            shux_raster::BUILTIN_EMOJI.to_string(),
+        ]);
         let mut after = before.clone();
-        after.appearance.font_fallbacks = Some(vec![shux_raster::BUILTIN_SYMBOLS.to_string()]);
+        after.appearance.font_fallbacks.as_mut().unwrap().reverse();
 
         assert!(snapshot_fonts(&before).unwrap() != snapshot_fonts(&after).unwrap());
     }

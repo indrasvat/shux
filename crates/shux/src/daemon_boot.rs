@@ -23,6 +23,17 @@ pub(crate) const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
 #[cfg(target_os = "macos")]
 pub(crate) const OWN_MALLOC_SPACE_EFFICIENT: &str = "SHUX_OWN_MALLOC_SPACE_EFFICIENT";
 
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn uses_lazy_snapshot_fonts() -> bool {
+    use shux_core::config::{ConfigHandle, SnapshotFontLoading, default_config_path};
+
+    ConfigHandle::load_or_default(&default_config_path())
+        .current()
+        .snapshot
+        .fonts
+        == SnapshotFontLoading::Lazy
+}
+
 /// Daemon entry point.
 ///
 /// 1. Daemonize (double-fork) — BEFORE tokio runtime
@@ -70,13 +81,7 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if std::env::var_os("MALLOC_ARENA_MAX").is_none()
         && std::env::var_os("GLIBC_TUNABLES").is_none()
-        && shux_core::config::ConfigHandle::load_or_default(
-            &shux_core::config::default_config_path(),
-        )
-        .current()
-        .snapshot
-        .fonts
-            == shux_core::config::SnapshotFontLoading::Lazy
+        && uses_lazy_snapshot_fonts()
     {
         // Reuse freed pages across blocking workers as panes come and go.
         // SAFETY: the daemon has not started threads and the value is valid
