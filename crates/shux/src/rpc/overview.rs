@@ -328,7 +328,12 @@ mod tests {
                 .process_group(group)
                 .spawn()
                 .expect("spawn a child");
-            Self(child)
+            let child = Self(child);
+            let expected = argv.join(" ");
+            shux_testkit::wait_until("the child to exec the requested command", || {
+                command_line(child.pid()).as_deref() == Some(expected.as_str())
+            });
+            child
         }
 
         fn pid(&self) -> i32 {
@@ -382,7 +387,7 @@ mod tests {
     /// A pipeline whose first process has exited still holds the terminal.
     #[test]
     fn a_job_whose_leader_has_gone_still_runs() {
-        let shell = Child::spawn(&["sh"], 0);
+        let shell = Child::spawn(&["/bin/bash", "--noprofile", "--norc"], 0);
         let lead = Child::spawn(&["sleep", "601"], 0);
         let group = lead.pid();
         let _member = Child::spawn(&["sleep", "602"], group);
@@ -404,7 +409,7 @@ mod tests {
     /// group: the shell holding the terminal is then not proof of idle.
     #[test]
     fn a_command_in_the_shells_own_group_is_running() {
-        let shell = Child::spawn(&["sh"], 0);
+        let shell = Child::spawn(&["/bin/bash", "--noprofile", "--norc"], 0);
         let _job = Child::spawn(&["sleep", "603"], shell.pid());
         let pane = finished(
             "",
@@ -421,7 +426,7 @@ mod tests {
     /// A terminal that cannot be asked leaves the pane unknown, never idle.
     #[test]
     fn a_terminal_that_cannot_be_asked_is_unknown() {
-        let shell = Child::spawn(&["sh"], 0);
+        let shell = Child::spawn(&["/bin/bash", "--noprofile", "--norc"], 0);
         let pane = finished(
             "",
             Held {

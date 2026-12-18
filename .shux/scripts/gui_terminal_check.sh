@@ -21,10 +21,6 @@ repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 # shellcheck source=lib/shux_harness.sh disable=SC1091  # path is runtime-resolved
 source "${repo_root}/.shux/scripts/lib/shux_harness.sh"
 
-# The orphan half of the leak guard only claims a process whose working
-# directory is inside this repository (lib/proc_scope.sh). Launching kitty from
-# a scratch directory would put its `shux session attach` child outside that
-# attribution and make a leaked client invisible.
 cd "${repo_root}"
 
 lib_dir="${repo_root}/.shux/scripts/lib"

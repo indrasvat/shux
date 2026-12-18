@@ -292,7 +292,16 @@ mod tests {
             .process_group(group)
             .spawn()
             .expect("spawn a child");
-        Child(child)
+        let child = Child(child);
+        let pid = child.0.id();
+        shux_testkit::wait_until("the child to exec and have resident pages", || {
+            crate::procinfo::argv(pid).is_some_and(|args| {
+                args.iter()
+                    .map(std::ffi::OsString::as_os_str)
+                    .eq(argv.iter().map(std::ffi::OsStr::new))
+            }) && usage(pid as i32).is_some_and(|u| u.rss > 0)
+        });
+        child
     }
 
     /// A shell spinning on one core.
@@ -395,8 +404,9 @@ mod tests {
         let group = vec![lead.0.id() as i32];
         let mut s = Sampler::default();
         assert_eq!(s.sample(std::slice::from_ref(&group))[0].cpu_pct, None);
-        let _joined = spawn(&["sleep", "600"], group[0]);
+        let joined = spawn(&["sleep", "600"], group[0]);
         let load = s.sample(std::slice::from_ref(&group))[0];
+        assert!(s.last.keys().any(|&(pid, _)| pid == joined.0.id() as i32));
         assert!(load.cpu_pct.is_some(), "{load:?}");
     }
 

@@ -157,7 +157,7 @@ pub async fn handle_daemon_upgrade(
             nix::unistd::Pid::from_raw(pid as i32),
             nix::sys::signal::Signal::SIGCONT,
         );
-        if !crate::daemon_boot::stop_and_wait(pid, socket) {
+        if !crate::daemon_boot::stop_and_wait(pid, socket).await {
             return report.say(3, "not_stopped", &crate::daemon_boot::not_gone(pid), "");
         }
         return report.say(

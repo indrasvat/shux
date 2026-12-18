@@ -1508,15 +1508,11 @@ fn frames_reach(raw: &[u8]) -> (u64, Option<u64>) {
     (whole, None)
 }
 
-/// A viewer cut off at `at`, after `cut` bytes had gone out, got `raw`:
+/// A viewer cut off at `at` got `raw`:
 /// whole frames only up to what was written by the cutoff, and nothing
 /// begun after it.
-fn assert_cut_off_at(raw: &[u8], at: shux::share::Cutoff, cut: u64) {
+fn assert_cut_off_at(raw: &[u8], at: shux::share::Cutoff) {
     let (whole, short) = frames_reach(raw);
-    assert!(
-        at.written >= cut,
-        "the cutoff saw {at:?}, short of the {cut} bytes sent"
-    );
     assert!(
         whole <= at.written,
         "a whole frame reaching stream position {whole} got through; writes finished by the cutoff end at {}",
@@ -1531,56 +1527,47 @@ fn assert_cut_off_at(raw: &[u8], at: shux::share::Cutoff, cut: u64) {
     }
 }
 
-/// A viewer whose origin write is blocked partway through a chunk on a
-/// socket that holds almost nothing and reads nothing, on a flooding
-/// session `name`. Returns its host (kept attached), its link, the cookie, the socket,
-/// the terminal bytes the origin had sent when it stuck, and the session.
-async fn stalled_viewer(
+/// Keep an actual gateway write pending until the operation under test cuts it off.
+async fn blocked_viewer(
     rig: &Rig,
     name: &str,
-) -> (Host, GrantId, String, TcpStream, u64, SessionId) {
-    let flood = serde_json::json!([
-        "sh",
-        "-c",
-        "i=0; while :; do i=$((i+1)); printf \"\\033[3%dmTICK %s %0200d\\033[0m\\n\" $((i%7+1)) $i 0; done"
-    ]);
-    let (session, _) = rig.session(name, flood).await;
-    let mut host = Host::attach(rig, name, 240, 101).await;
-    host.draws("TICK").await;
+    after_lagging: bool,
+) -> (
+    Host,
+    GrantId,
+    String,
+    TcpStream,
+    shux::share::Cutoff,
+    SessionId,
+) {
+    let command = serde_json::json!(["sh", "-c", "printf 'RE%sADY\\n' ''; exec cat"]);
+    let (session, _) = rig.session(name, command).await;
+    let mut host = Host::attach(rig, name, 80, 24).await;
+    host.draws("READY").await;
     let (id, secret) = rig.link(&session, |_| {});
     let cookie = rig.redeem(&id, &secret).await.cookie(&id);
-    let sock = tokio::net::TcpSocket::new_v4().expect("socket");
-    sock.set_recv_buffer_size(4096).expect("rcvbuf");
-    let tcp = sock.connect(rig.addr).await.expect("connect");
-    let mut tcp = raw_upgrade_on(tcp, &id, &cookie).await;
-    tcp.write_all(&frame(0x1, br#"{"t":"hello","cols":240,"rows":100}"#))
-        .await
-        .expect("hello");
-    // Stuck: what the origin has fully sent holds still while the pane
-    // keeps printing and the host keeps drawing it. A full window held
-    // back is credit, not a blocked write: acknowledge it (unread) until
-    // the origin stops short of the window, its write blocked on the
-    // socket.
-    let mut acked = 0;
-    let cut = loop {
-        let before = rig.gw.bytes_sent();
-        let seen = host.frames();
-        host.frames_past(seen + 10).await;
-        let now = rig.gw.bytes_sent();
-        if now != before || now == 0 {
-            continue;
-        }
-        if now - acked < shux::share::wire::WINDOW {
-            break now;
-        }
-        acked = now;
-        let ack = format!(r#"{{"t":"ack","offset":{acked}}}"#);
-        tcp.write_all(&frame(0x1, ack.as_bytes()))
-            .await
-            .expect("ack");
-    };
     let session = session.parse().expect("session id");
-    (host, id, cookie, tcp, cut, session)
+    if after_lagging {
+        let mut lagged = Viewer::connect(rig.addr, &id, &cookie, ORIGIN, 80, 23)
+            .await
+            .expect("connect the no-ack viewer");
+        lagged.acks = false;
+        assert!(lagged.draws("READY").await);
+        assert_eq!(lagged.ends().await.as_deref(), Some("lagging"));
+        assert_eq!(rig.gw.cutoff(session), None, "Lagging is not a cutoff");
+    }
+    let entered = rig.gw.block_next_terminal_write();
+    let viewer = Viewer::connect(rig.addr, &id, &cookie, ORIGIN, 80, 23)
+        .await
+        .expect("connect the live viewer");
+    let blocked = shux_testkit::Deadline::start()
+        .run(entered)
+        .await
+        .expect("the gateway never entered the terminal write")
+        .expect("the gateway dropped the write latch");
+    assert!(blocked.begun > 0);
+    assert_eq!(blocked.written, 0, "the first terminal write is held");
+    (host, id, cookie, viewer.ws.into_inner(), blocked, session)
 }
 
 #[test]
@@ -1588,7 +1575,7 @@ fn a_revoked_viewer_gets_no_terminal_bytes_past_the_cutoff() {
     let _ = dirs();
     runtime().block_on(async {
         let rig = Rig::start("cutoff").await;
-        let (_host, id, _, mut tcp, cut, session) = stalled_viewer(&rig, "cutoff").await;
+        let (_host, id, _, mut tcp, blocked, session) = blocked_viewer(&rig, "cutoff", false).await;
         // Read alongside the revoke, so anything the origin still writes
         // gets through.
         let reader = tokio::spawn(async move {
@@ -1602,34 +1589,43 @@ fn a_revoked_viewer_gets_no_terminal_bytes_past_the_cutoff() {
             .gw
             .cutoff(session)
             .expect("no cutoff was taken on the revoke");
-        assert_cut_off_at(&raw, at, cut);
+        assert_eq!(at, blocked, "revoke must cut off the pending write");
+        assert_cut_off_at(&raw, at);
         rig.stop().await;
     });
 }
 
 #[test]
 fn deleting_the_session_cuts_off_a_viewer_whose_write_is_blocked() {
+    assert_deletion_cuts_off_write("killcut", false);
+}
+
+#[test]
+fn deleting_the_session_cuts_off_a_blocked_write_after_another_stream_lagged() {
+    assert_deletion_cuts_off_write("lagkillcut", true);
+}
+
+fn assert_deletion_cuts_off_write(name: &str, after_lagging: bool) {
     let _ = dirs();
     runtime().block_on(async {
-        let rig = Rig::start("killcut").await;
-        let (_host, id, cookie, mut tcp, cut, session) = stalled_viewer(&rig, "killcut").await;
-        rig.rpc("session.kill", serde_json::json!({ "name": "killcut" }))
+        let rig = Rig::start(name).await;
+        let (_host, id, cookie, mut tcp, blocked, session) =
+            blocked_viewer(&rig, name, after_lagging).await;
+        rig.rpc("session.kill", serde_json::json!({ "name": name }))
             .await;
-        // Reading drains the socket, so the blocked write completes: only a
-        // cutoff on the deletion itself keeps what follows from the viewer.
+        // Deletion must close the socket even though the write never resumes.
         let mut raw = Vec::new();
         let closed = tokio::time::timeout(BUDGET, tcp.read_to_end(&mut raw)).await;
         assert!(
             closed.is_ok(),
             "the socket stayed open after its session was deleted"
         );
-        // The blocked write may finish before the cutoff is taken; a write
-        // it interrupts may not finish after it.
         let at = rig
             .gw
             .cutoff(session)
             .expect("no cutoff was taken on the deletion");
-        assert_cut_off_at(&raw, at, cut);
+        assert_eq!(at, blocked, "deletion must cut off the pending write");
+        assert_cut_off_at(&raw, at);
         assert_eq!(
             upgrade(rig.addr, &id, &cookie, ORIGIN).await.err(),
             Some(403),

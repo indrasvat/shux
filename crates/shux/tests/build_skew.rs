@@ -662,55 +662,101 @@ fn a_create_racing_a_pending_upgrade_lands_on_the_successor() {
     );
 }
 
-/// Commands racing the moment a pending upgrade retires the daemon, from
-/// other processes, all succeed: on the old daemon before it retires, or
-/// once on its successor. Repeated, because the window is narrow.
-#[test]
-fn every_command_racing_the_retirement_succeeds() {
-    for round in 0..20 {
-        let h = Harness::new();
-        h.occupied_by(OLDER);
-        assert_eq!(h.json(&["daemon", "upgrade", "--when-idle"]).0, Some(0));
-        let spawn = |args: &[&str]| {
-            h.shux()
-                .args(args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .expect("spawn")
-        };
-        let killer = spawn(&["session", "kill", "agent"]);
-        let racers: Vec<_> = (0..4)
-            .map(|i| match i % 2 {
-                0 => spawn(&["session", "list"]),
-                _ => spawn(&[
-                    "session",
-                    "create",
-                    &format!("late{i}"),
-                    "-d",
-                    "--",
-                    "/bin/sh",
-                ]),
-            })
-            .collect();
-        let killed = killer.wait_with_output().expect("kill");
-        assert!(
-            killed.status.success(),
-            "round {round}: kill: {}",
-            text(&killed.stderr)
-        );
-        for racer in racers {
-            ok(
-                &racer.wait_with_output().expect("racer"),
-                &format!("round {round}: racing the retirement"),
-            );
-        }
-        let after = ok(&h.run(&["session", "list"]), "list");
-        assert!(
-            after.contains("late1") && after.contains("late3"),
-            "round {round}: {after}"
-        );
+/// The next daemon can publish its build before an old client can write.
+/// The failed write still belongs to the retired connection.
+#[tokio::test]
+async fn every_command_racing_the_retirement_succeeds() {
+    use serde_json::json;
+    use shux::cli::rpc::rpc_call;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const READY: &str = "SHUX_TEST_RETIREMENT_READY";
+    if let Some(ready) = std::env::var_os(READY) {
+        let mut stream = shux::client::ensure_daemon_running()
+            .await
+            .expect("connect before retirement");
+        let mut gate = tokio::net::UnixStream::connect(ready)
+            .await
+            .expect("ready gate");
+        gate.read_exact(&mut [0]).await.expect("successor ready");
+        rpc_call(&mut stream, "session.create", json!({ "name": "late" }))
+            .await
+            .expect("the unsent request reaches the successor after it replaces the record");
+        return;
     }
+
+    let h = Harness::new();
+    h.occupied_by(OLDER);
+    let old = h.daemon_pid();
+    h.build_file();
+    let ready = h.runtime.path().join("ready.sock");
+    let listener = tokio::net::UnixListener::bind(&ready).expect("ready gate");
+    let client = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "every_command_racing_the_retirement_succeeds",
+            "--nocapture",
+        ])
+        .env("XDG_RUNTIME_DIR", h.runtime.path())
+        .env_remove("SHUX_SOCKET")
+        .env(READY, &ready)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn isolated client");
+    let (mut gate, _) = tokio::time::timeout(shux_testkit::BUDGET, listener.accept())
+        .await
+        .expect("client connected before retirement")
+        .expect("accept ready gate");
+    assert_eq!(h.json(&["daemon", "upgrade", "--when-idle"]).0, Some(0));
+    ok(
+        &h.run(&["session", "kill", "agent"]),
+        "end the last session",
+    );
+    shux_testkit::wait_until("the retired daemon to exit", || !alive(old));
+    let build = h.pid_dir().join("shux.build.json");
+    // Age the retired record and its hard-linked receipt without waiting.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&build)
+        .expect("old build record")
+        .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+        .expect("age the retired record");
+    // A second publication of the same retirement leaves the receipt on the first inode.
+    let republished = build.with_extension("republished");
+    let record = std::fs::read(&build).expect("read the retired record");
+    std::fs::write(&republished, record).expect("write a new inode for the retired record");
+    std::fs::rename(&republished, &build).expect("republish the retired record");
+    ok(
+        &h.run(&["session", "create", "successor", "-d", "--", "/bin/sh"]),
+        "start the successor",
+    );
+    let successor = h.daemon_pid();
+    assert_ne!(successor, old);
+    shux_testkit::wait_until("the successor to replace the retirement record", || {
+        std::fs::read_to_string(&build)
+            .ok()
+            .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
+            .is_some_and(|record| record["pid"] == successor && record["retiring"] == false)
+    });
+
+    gate.write_all(b"x").await.expect("release the old writer");
+    let result = tokio::time::timeout(shux_testkit::BUDGET, client.wait_with_output())
+        .await
+        .expect("the writer finishes after retirement")
+        .expect("client result");
+    ok(&result, "write after retirement");
+    let (status, after) = h.json(&["session", "list"]);
+    assert_eq!(status, Some(0));
+    let names: Vec<_> = after["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .map(|session| session["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names.iter().filter(|&&name| name == "late").count(), 1);
+    assert!(names.contains(&"successor"), "{after}");
 }
 
 /// `daemon upgrade` against another wire generation is asked through the

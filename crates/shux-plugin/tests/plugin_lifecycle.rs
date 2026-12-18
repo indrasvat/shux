@@ -101,7 +101,11 @@ async fn within_budget<T: Send + 'static>(task: tokio::task::JoinHandle<T>) -> T
     tokio::spawn(async move {
         let _ = tx.send(task.await);
     });
-    tokio::task::spawn_blocking(move || rx.recv_timeout(BUDGET))
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(rx.recv_timeout(BUDGET));
+    });
+    result
         .await
         .expect("the budget wait panicked")
         .unwrap_or_else(|_| panic!("the task was still running after {BUDGET:?}"))
@@ -176,8 +180,18 @@ async fn install_rejects_duplicate_names() {
 /// The handshake budget fires on a plugin that never answers, and the plugin
 /// goes with it. On tokio's paused clock the budget expires when the test
 /// advances it, not when a loaded machine gets round to it.
-#[tokio::test(start_paused = true)]
-async fn install_times_out_on_silent_plugin() {
+#[test]
+fn install_times_out_on_silent_plugin() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(2)
+        .build()
+        .unwrap()
+        .block_on(silent_plugin_times_out_before_reap());
+}
+
+async fn silent_plugin_times_out_before_reap() {
     let tmp = tempfile::tempdir().unwrap();
     // A run-unique marker: `shux`'s own daemon-lifecycle unit test scans the
     // global process table for a bare `sleep 30`.
@@ -190,7 +204,7 @@ exec -a {marker} sleep 300
     );
     let script = write_script(tmp.path(), "silent.sh", &silent);
 
-    let _hold = hold_clock();
+    let hold = hold_clock();
     let mgr = PluginManager::with_state_root(EventBus::new(), tmp.path().join("state"));
     let start = tokio::time::Instant::now();
     let install = tokio::spawn({
@@ -203,6 +217,15 @@ exec -a {marker} sleep 300
         1,
         "the silent plugin never started"
     );
+    // Both blocking workers are held: the group scan cannot complete until
+    // after the timeout is observable to the installer.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (entered, holding) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = entered.send(());
+        let _ = held.recv();
+    });
+    holding.await.expect("hold the blocking pool");
     tokio::time::advance(HANDSHAKE_TIMEOUT).await;
     let err = within_budget(install).await.unwrap_err();
 
@@ -211,7 +234,13 @@ exec -a {marker} sleep 300
             if m.contains("manifest not received")),
         "want the handshake budget to fire, got: {err}"
     );
+    // why: the manually paused clock moved only when the test drove the deadline
+    // ast-grep-ignore: test-wall-clock-assert
     assert_eq!(start.elapsed(), HANDSHAKE_TIMEOUT);
+    drop(release);
+    drop(hold);
+    tokio::time::resume();
+    mgr.shutdown().await;
     assert_eq!(
         wait_for_no_procs(&marker).await,
         0,

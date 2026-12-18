@@ -148,27 +148,7 @@ pub(crate) fn register_session_methods(
                         Ok(session_id) => {
                             set_initial_pane_title(&gh, session_id, pane_title).await?;
 
-                            // Populate session-meta cache: git branch from
-                            // the spawn cwd, SSH context from the daemon
-                            // env. spawn_blocking because detect_git_branch
-                            // shells out to `git`; using async tokio for
-                            // this would force the runtime to wait for git.
-                            let meta_cache_clone = meta.clone();
-                            let cwd_for_meta = cwd.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let branch = session_meta::detect_git_branch(&cwd_for_meta);
-                                let over_ssh = session_meta::detect_over_ssh();
-                                let snapshot = session_meta::SessionMeta {
-                                    git_branch: branch,
-                                    over_ssh,
-                                };
-                                // Tiny tokio block to write the cache —
-                                // SessionMetaCache.set is async because the
-                                // inner RwLock is tokio::sync.
-                                tokio::runtime::Handle::current().block_on(async move {
-                                    meta_cache_clone.set(session_id, snapshot).await;
-                                });
-                            });
+                            meta.populate(session_id, cwd.clone());
 
                             let snap = gh.snapshot();
                             // Spawn PTY for the initial pane. A session whose
@@ -352,21 +332,7 @@ pub(crate) fn register_session_methods(
                         Ok(session_id) => {
                             set_initial_pane_title(&gh, session_id, pane_title).await?;
 
-                            // Populate session-meta cache (git branch, SSH).
-                            // Same pattern as session.create above.
-                            let meta_cache_clone = meta.clone();
-                            let cwd_for_meta = cwd.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let branch = session_meta::detect_git_branch(&cwd_for_meta);
-                                let over_ssh = session_meta::detect_over_ssh();
-                                let snapshot = session_meta::SessionMeta {
-                                    git_branch: branch,
-                                    over_ssh,
-                                };
-                                tokio::runtime::Handle::current().block_on(async move {
-                                    meta_cache_clone.set(session_id, snapshot).await;
-                                });
-                            });
+                            meta.populate(session_id, cwd.clone());
 
                             let snap = gh.snapshot();
                             // Spawn PTY for the initial pane. Same contract as

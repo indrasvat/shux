@@ -206,7 +206,7 @@ enum Msg {
     Line(String),
     /// Its log reached its end.
     LogEnd,
-    Exited,
+    Exited(bool),
     Stop,
 }
 
@@ -247,6 +247,39 @@ fn kill_group(group: i32) {
         nix::unistd::Pid::from_raw(group),
         nix::sys::signal::Signal::SIGKILL,
     );
+}
+
+fn child_exit_without_reaping(pid: i32) -> bool {
+    loop {
+        // SAFETY: waitid writes to the live siginfo buffer. WNOWAIT keeps
+        // the child pinned until the supervisor finishes signalling.
+        let mut info: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            nix::libc::waitid(
+                nix::libc::P_PID,
+                pid as nix::libc::id_t,
+                &mut info,
+                nix::libc::WEXITED | nix::libc::WNOWAIT,
+            )
+        };
+        if rc < 0 {
+            if nix::errno::Errno::last() == nix::errno::Errno::EINTR {
+                continue;
+            }
+            return false;
+        }
+        if matches!(
+            info.si_code,
+            nix::libc::CLD_EXITED | nix::libc::CLD_KILLED | nix::libc::CLD_DUMPED
+        ) {
+            return true;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "macOS can also return a stopped child from WEXITED"
+        )]
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Runs cloudflared for the gateway on `127.0.0.1:port` until stdin closes
@@ -317,9 +350,9 @@ pub fn supervise(cloudflared: &Path, port: u16) -> anyhow::Result<()> {
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let status = child.wait();
-            let _ = tx.send(Msg::Exited);
-            let _ = done_tx.send(status);
+            let exited = child_exit_without_reaping(group);
+            let _ = done_tx.send(exited);
+            let _ = tx.send(Msg::Exited(exited));
         });
     }
     std::thread::spawn(move || {
@@ -340,12 +373,16 @@ pub fn supervise(cloudflared: &Path, port: u16) -> anyhow::Result<()> {
                     alive &= report(r);
                 }
             }
-            Ok(Msg::Exited) => {
+            Ok(Msg::Exited(false)) => anyhow::bail!("could not watch the tunnel child exit"),
+            Ok(Msg::Exited(true)) => {
                 // Its last words (a 429, say) may still be in the pipe: with
                 // its group gone nothing else holds the log, so read to its
                 // end before saying why it went.
                 kill_group(group);
-                while let Ok(m) = rx.recv_timeout(DRAIN) {
+                let deadline = std::time::Instant::now() + DRAIN;
+                while let Ok(m) =
+                    rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
                     match m {
                         Msg::Line(line) => {
                             if let Some(r) = parser.feed(&line) {
@@ -353,7 +390,7 @@ pub fn supervise(cloudflared: &Path, port: u16) -> anyhow::Result<()> {
                             }
                         }
                         Msg::LogEnd => break,
-                        Msg::Exited | Msg::Stop => {}
+                        Msg::Exited(_) | Msg::Stop => {}
                     }
                 }
                 break Exit::Exited;
@@ -365,19 +402,30 @@ pub fn supervise(cloudflared: &Path, port: u16) -> anyhow::Result<()> {
     // Asked to stop, it gets DRAIN to deliver what it carries (the frame
     // telling a guest why the share ended); then, and whatever it left
     // behind in its group, it is killed.
-    let mut reaped = false;
+    let deadline = std::time::Instant::now() + REAP;
+    let mut exited = false;
     if why == Exit::Stopped {
         let _ = nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(group),
             nix::sys::signal::Signal::SIGTERM,
         );
-        reaped = done_rx.recv_timeout(DRAIN).is_ok();
+        match done_rx.recv_timeout(DRAIN) {
+            Ok(true) => exited = true,
+            Ok(false) => anyhow::bail!("could not watch the tunnel child exit"),
+            Err(_) => {}
+        }
     }
-    kill_group(group);
-    if !reaped {
-        let _ = done_rx.recv();
+    if !shux_pty::process_group::sweep_pinned_group_blocking(group as u32, deadline) {
+        anyhow::bail!("tunnel group survived SIGKILL");
     }
-    kill_group(group);
+    if !exited
+        && !done_rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or(false)
+    {
+        anyhow::bail!("tunnel child exit was not confirmed");
+    }
+    child.wait()?;
     report(Report::Exit(why));
     drop(listener);
     drop(home);
@@ -426,7 +474,7 @@ pub struct Supervisor {
     liveness: Option<tokio::process::ChildStdin>,
     reports: Option<tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>>,
     /// cloudflared's process group, once reported.
-    group: Option<i32>,
+    group: Option<(i32, u64)>,
 }
 
 impl Supervisor {
@@ -470,7 +518,12 @@ impl Supervisor {
         loop {
             match reports.next_line().await {
                 Ok(Some(line)) => match Report::parse(&line) {
-                    Some(Report::Group(g)) => self.group = Some(g),
+                    Some(Report::Group(g)) => {
+                        self.group = u32::try_from(g)
+                            .ok()
+                            .and_then(crate::procinfo::info)
+                            .map(|info| (g, info.start));
+                    }
                     Some(r) => return Some(r),
                     None => {}
                 },
@@ -551,7 +604,9 @@ impl Supervisor {
         drop(self.liveness.take());
         if tokio::time::timeout(REAP, self.child.wait()).await.is_err() {
             tracing::warn!("share: the supervisor outlived its stop; killing it and cloudflared");
-            if let Some(g) = self.group {
+            if let Some((g, start)) = self.group
+                && crate::procinfo::info(g as u32).is_some_and(|info| info.start == start)
+            {
                 kill_group(g);
             }
             let _ = self.child.kill().await;

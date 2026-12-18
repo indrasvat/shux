@@ -7,6 +7,7 @@ pub mod capture;
 pub mod command;
 pub mod handle;
 pub mod manager;
+pub mod process_group;
 pub mod spawn;
 
 pub use capture::strip_ansi;

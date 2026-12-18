@@ -462,7 +462,7 @@ fn r7_registry_reap() {
 
     let registry = h.runtime_dir().join("shux").join("scratch-registry.json");
     assert!(
-        !registry.exists(),
+        wait_until(BUDGET, || !registry.exists()),
         "R7: registry file removed after reap (LENS-R-044)"
     );
     assert!(

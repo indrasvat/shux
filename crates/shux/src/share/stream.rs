@@ -414,6 +414,16 @@ async fn serve(
             };
             writing.store(bytes > 0, Ordering::Relaxed);
             admitted.live.begin(bytes);
+            if bytes > 0
+                && let Some(entered) = gw
+                    .inner
+                    .blocked_write
+                    .get()
+                    .and_then(|latch| super::lock(latch).take())
+                && entered.send(admitted.live.position()).is_ok()
+            {
+                std::future::pending::<()>().await;
+            }
             if let Err(exit) = socket_write(ws.send(message)).await {
                 return exit;
             }

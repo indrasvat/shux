@@ -21,7 +21,7 @@ set -euo pipefail
 
 # Rules defined under lint/ast-grep/rules. A rule deleted or renamed without
 # updating this fails the scan instead of silently guarding less.
-EXPECTED_RULES=11
+EXPECTED_RULES=12
 AST_GREP_VERSION=0.51.3
 
 hook=0

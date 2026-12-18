@@ -528,12 +528,45 @@ fn set_peer(peer: Option<Peer>) {
     *PEER.lock().unwrap_or_else(|e| e.into_inner()) = peer;
 }
 
-static LAST_DAEMON: std::sync::Mutex<Option<(std::path::PathBuf, Option<u32>)>> =
-    std::sync::Mutex::new(None);
+#[derive(Clone)]
+pub(crate) struct DaemonConnection {
+    pub socket: std::path::PathBuf,
+    pub pid: Option<u32>,
+    pub started: Option<u64>,
+}
+
+struct Connected {
+    stream: UnixStream,
+    daemon: DaemonConnection,
+}
+
+impl Connected {
+    fn new(socket: &Path, stream: UnixStream) -> Self {
+        // Capture the peer before probing it. The pidfile may already name
+        // the successor by the time this connection is handed to its caller.
+        let pid = stream
+            .peer_cred()
+            .ok()
+            .filter(|cred| cred.uid() == nix::unistd::getuid().as_raw())
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok());
+        let started = pid.and_then(crate::procinfo::info).map(|info| info.start);
+        Self {
+            stream,
+            daemon: DaemonConnection {
+                socket: socket.to_path_buf(),
+                pid,
+                started,
+            },
+        }
+    }
+}
+
+static LAST_DAEMON: std::sync::Mutex<Option<DaemonConnection>> = std::sync::Mutex::new(None);
 
 /// The socket this process last connected to through
 /// [`ensure_daemon_running_at`], and the daemon that served it then.
-pub(crate) fn last_daemon() -> Option<(std::path::PathBuf, Option<u32>)> {
+pub(crate) fn last_daemon() -> Option<DaemonConnection> {
     LAST_DAEMON
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -543,19 +576,13 @@ pub(crate) fn last_daemon() -> Option<(std::path::PathBuf, Option<u32>)> {
 /// Whether daemon `pid` on `socket` is leaving: it exits within
 /// [`crate::patience::peer_patience`]. A daemon that is not leaving keeps its
 /// state, so a call it dropped is never sent again.
-pub(crate) async fn daemon_left(pid: u32, socket: &Path) -> bool {
-    let deadline = tokio::time::Instant::now() + crate::patience::peer_patience();
-    while crate::daemon_boot::is_live_shux_daemon(pid, socket) {
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "another process's exit has no event to wait on; poll its identity"
-        )]
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    true
+pub(crate) async fn daemon_left(pid: u32, socket: &Path, started: Option<u64>) -> bool {
+    crate::procinfo::wait_for_exit(pid, crate::patience::peer_patience(), || {
+        crate::daemon_boot::is_live_shux_daemon(pid, socket)
+            && started
+                .is_none_or(|start| crate::procinfo::info(pid).is_some_and(|p| p.start == start))
+    })
+    .await
 }
 
 /// The CLI this command speaks for: the one that handed it off to this
@@ -593,7 +620,7 @@ pub(crate) enum DaemonAnswer {
 pub(crate) async fn ask_daemon_version(
     socket_path: &Path,
 ) -> (DaemonAnswer, Option<usize>, Option<UnixStream>) {
-    let (mut stream, asked) = match ask_version(socket_path, false).await {
+    let (mut connection, asked) = match ask_version(socket_path, false).await {
         Ok(asked) => asked,
         Err(unanswered) => return (unanswered, None, None),
     };
@@ -607,13 +634,18 @@ pub(crate) async fn ask_daemon_version(
         return (DaemonAnswer::Unreadable, None, None);
     };
     let params = json!({ "include_scratch": true });
-    let listed = ask(&mut stream, "session-count", "session.list", params);
+    let listed = ask(
+        &mut connection.stream,
+        "session-count",
+        "session.list",
+        params,
+    );
     let sessions = match tokio::time::timeout(crate::patience::peer_patience(), listed).await {
         Ok(Asked::Result(r)) => r.get("sessions").and_then(|s| s.as_array()).map(Vec::len),
         _ => None,
     };
     // A count that never came back may still: that stream is spent.
-    let stream = sessions.is_some().then_some(stream);
+    let stream = sessions.is_some().then_some(connection.stream);
     (DaemonAnswer::Answered(dv), sessions, stream)
 }
 
@@ -623,18 +655,23 @@ pub(crate) async fn ask_daemon_version(
 async fn ask_version(
     socket_path: &Path,
     identify: bool,
-) -> Result<(UnixStream, Asked), DaemonAnswer> {
-    let mut stream = match probe_socket(socket_path).await {
-        Ok(stream) => stream,
+) -> Result<(Connected, Asked), DaemonAnswer> {
+    let mut connection = match probe_socket(socket_path).await {
+        Ok(stream) => Connected::new(socket_path, stream),
         Err(e) if nothing_listening(&e) => return Err(DaemonAnswer::Absent),
         Err(e) => return Err(DaemonAnswer::Unreachable(e)),
     };
     // Builds before 0.65 ignore these params.
     let params = if identify { client_build() } else { json!({}) };
-    let asked = ask(&mut stream, "version-check", "system.version", params);
+    let asked = ask(
+        &mut connection.stream,
+        "version-check",
+        "system.version",
+        params,
+    );
     match tokio::time::timeout(crate::patience::peer_patience(), asked).await {
         Err(_) => Err(DaemonAnswer::Unresponsive),
-        Ok(asked) => Ok((stream, asked)),
+        Ok(asked) => Ok((connection, asked)),
     }
 }
 
@@ -712,6 +749,7 @@ async fn stop_stale_daemon(socket: &Path) -> Result<(), ClientError> {
     let Some(pid) = crate::daemon_boot::our_live_daemon(socket) else {
         return Ok(());
     };
+    let started = crate::procinfo::info(pid).map(|info| info.start);
     // ESRCH means it is already gone, which the wait below sees too.
     if nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid as i32),
@@ -721,16 +759,8 @@ async fn stop_stale_daemon(socket: &Path) -> Result<(), ClientError> {
     {
         info!(pid, "Sent SIGTERM to stale daemon");
     }
-    let deadline = tokio::time::Instant::now() + crate::patience::peer_patience();
-    while crate::daemon_boot::is_live_shux_daemon(pid, socket) {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(ClientError::StaleDaemonAlive(pid));
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "another process's exit has no event to wait on; poll its identity"
-        )]
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    if !daemon_left(pid, socket, started).await {
+        return Err(ClientError::StaleDaemonAlive(pid));
     }
     Ok(())
 }
@@ -744,10 +774,10 @@ fn holder(socket: &Path) -> String {
 /// What a probe of the socket found.
 enum Probe {
     /// A daemon of this build answered on this connection.
-    Current(UnixStream),
+    Current(Connected),
     /// A daemon answered on this connection, but it is another build, or did
     /// not say which (`None`).
-    Stale(Option<DaemonVersion>, UnixStream),
+    Stale(Option<DaemonVersion>, Connected),
     /// Nothing is listening.
     Absent,
     /// It closed the connection before answering: probe again.
@@ -814,7 +844,7 @@ enum Verdict {
     /// It closed the connection before answering: probe again.
     Gone,
     /// It can serve this CLI, and keeps running: use this connection.
-    Serve(UnixStream),
+    Serve(Connected),
 }
 
 /// Asks the daemon of another build on `stream`, the connection that
@@ -831,7 +861,7 @@ enum Verdict {
 async fn verdict(
     socket: &Path,
     found: Option<DaemonVersion>,
-    mut stream: UnixStream,
+    mut connection: Connected,
     retire: bool,
 ) -> Result<Verdict, ClientError> {
     let refuse = |daemon, sessions, stoppable| {
@@ -850,7 +880,7 @@ async fn verdict(
     let unresponsive = || ClientError::DaemonUnresponsive(holder(socket), socket.to_path_buf());
     let servable = matches!(dv.compat(), Compat::Wire | Compat::Legacy064);
     if servable && (!retire || dv.is_newer_than_this_cli()) {
-        return Ok(Verdict::Serve(stream));
+        return Ok(Verdict::Serve(connection));
     }
     // An older CLI never swaps a newer daemon for itself, idle or not.
     if dv.is_newer_than_this_cli() {
@@ -862,7 +892,7 @@ async fn verdict(
             return Ok(Asked::Error(json!({ "code": METHOD_NOT_FOUND })));
         }
         let retire = ask(
-            &mut stream,
+            &mut connection.stream,
             "retire",
             shux_rpc::RETIRE_IF_IDLE,
             client_build(),
@@ -877,21 +907,26 @@ async fn verdict(
             let sessions = r.get("sessions").and_then(|n| n.as_u64());
             return match r.get("retired").and_then(|b| b.as_bool()) {
                 Some(true) => Ok(Verdict::Retiring),
-                _ if servable => Ok(Verdict::Serve(stream)),
+                _ if servable => Ok(Verdict::Serve(connection)),
                 Some(false) if sessions.is_some_and(|n| n > 0) => {
                     Err(refuse(Some(dv), sessions.map(|n| n as usize), ours()))
                 }
                 _ => Err(refuse(Some(dv), None, ours())),
             };
         }
-        Ok(_) if servable => return Ok(Verdict::Serve(stream)),
+        Ok(_) if servable => return Ok(Verdict::Serve(connection)),
         Ok(Asked::Error(e)) if e.get("code").and_then(|c| c.as_i64()) == Some(METHOD_NOT_FOUND) => {
         }
         Ok(_) => return Err(refuse(Some(dv), None, ours())),
     }
 
     let params = json!({ "include_scratch": true });
-    let listed = ask(&mut stream, "session-count", "session.list", params);
+    let listed = ask(
+        &mut connection.stream,
+        "session-count",
+        "session.list",
+        params,
+    );
     let sessions = match tokio::time::timeout(patience, listed).await {
         Err(_) => return Err(unresponsive()),
         Ok(Asked::Gone) => return Ok(Verdict::Gone),
@@ -944,7 +979,7 @@ fn unidentified(socket: &Path) -> ClientError {
 /// A daemon that stopped serving owns its socket until it exits: it drains its
 /// panes first, and holds the instance lock until it has. One whose socket was
 /// unlinked rebinds it, and is found by the next probe.
-async fn claim_socket(socket: &Path) -> Result<Option<UnixStream>, ClientError> {
+async fn claim_socket(socket: &Path) -> Result<Option<Connected>, ClientError> {
     let lock_path = daemon::instance_lock_path_for(socket)?;
     let mut deadline = tokio::time::Instant::now() + crate::patience::peer_patience();
     let mut stops = 0;
@@ -1041,13 +1076,12 @@ async fn acquire_start_lock(socket: &Path) -> Result<std::fs::File, ClientError>
 ///    that holds any, or cannot say, is refused
 /// 4. Spawn, and retry with exponential backoff until connected
 pub async fn ensure_daemon_running_at(socket_path: &Path) -> Result<UnixStream, ClientError> {
-    let stream = connect_at(socket_path).await?;
-    let pid = crate::daemon_boot::our_live_daemon(socket_path);
-    *LAST_DAEMON.lock().unwrap_or_else(|e| e.into_inner()) = Some((socket_path.to_path_buf(), pid));
+    let Connected { stream, daemon } = connect_at(socket_path).await?;
+    *LAST_DAEMON.lock().unwrap_or_else(|e| e.into_inner()) = Some(daemon);
     Ok(stream)
 }
 
-async fn connect_at(socket_path: &Path) -> Result<UnixStream, ClientError> {
+async fn connect_at(socket_path: &Path) -> Result<Connected, ClientError> {
     match probe_daemon(socket_path).await? {
         Probe::Current(stream) => {
             set_peer(None);
@@ -1099,7 +1133,7 @@ async fn connect_at(socket_path: &Path) -> Result<UnixStream, ClientError> {
     // Reap it: a long-lived client would otherwise keep a zombie. It may
     // still be on its way out, since the daemon can bind before it exits.
     std::thread::spawn(move || child.wait());
-    connected
+    connected.map(|stream| Connected::new(socket_path, stream))
 }
 
 /// The refusal [`ensure_daemon_running_at`] would return for `socket_path`, if

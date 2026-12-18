@@ -52,7 +52,8 @@ use the before/after de-flake procedure below.
 ## Synchronization and assertions
 
 - Wait for a condition with [shux-testkit](../../docs/testing.md#the-helpers-shux-testkit). A deadline bounds failure only. Never sleep, spin, add a retry, or extend a timeout or `BUDGET` to make a test pass.
-- Wait for the event under test. A held lock, a pidfile, a pending signal, or text midway through a frame does not prove the next operation happened. If the event has no observable acknowledgement, expose it through a `cfg(test)` latch.
+- Wait for the event under test. A held lock, a pidfile, a pending signal, or text midway through a frame does not prove the next operation happened. Unchanged output can mean a stream already closed. If the event has no observable acknowledgement, expose it through a test latch.
+- Before reading a new child's argv, memory, or file descriptors through `/proc`, `ps`, or another process probe, wait for the expected executable state or a readiness event emitted by the child after exec. A PID from `spawn` only identifies the child.
 - Assert the kernel, protocol, or application guarantee. Allow a buffered write or an in-flight frame when the contract permits it. An exact count belongs where the contract promises one.
 - Keep fixture work small and fixed. Match input size to the invariant. Prepare large inputs before arming a deadline and avoid CPU-heavy shell transforms in the wait.
 - A test that cannot run yet may carry `#[ignore = "<why>: see #N"]` for an open issue. Existing fixture generators carry `generator:` reasons. Intermittent failures need a root-cause fix.

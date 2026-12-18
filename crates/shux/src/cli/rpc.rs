@@ -157,7 +157,15 @@ pub async fn rpc_call(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcClientError> {
     let answer = checked_call(stream, method, &params).await;
-    let Some((socket, pid)) = crate::client::last_daemon() else {
+    if answer.is_ok() {
+        return answer;
+    }
+    let Some(crate::client::DaemonConnection {
+        socket,
+        pid,
+        started,
+    }) = crate::client::last_daemon()
+    else {
         return answer;
     };
     // Sent again only what provably never ran, and only to a daemon that
@@ -165,21 +173,18 @@ pub async fn rpc_call(
     // refusal; or, from a daemon that retired, a request it never dispatched
     // or never read. A request read and left unanswered is never resent: it
     // may have run. A watch or a wait was for that daemon, and ends with it.
-    let retired = pid.is_some_and(|pid| crate::kept_build::retired(&socket, pid));
+    let retired = pid.is_some_and(|pid| crate::kept_build::retired(&socket, pid, started));
     // To the daemon after it, once it has gone: probing it as it leaves
     // could reach it again.
     let gone = || async {
         match pid {
-            Some(pid) => crate::client::daemon_left(pid, &socket).await,
+            Some(pid) => crate::client::daemon_left(pid, &socket, started).await,
             None => true,
         }
     };
     let again = match resend(&answer, method, retired) {
         Resend::No => false,
-        Resend::Yes => {
-            gone().await;
-            true
-        }
+        Resend::Yes => gone().await,
         Resend::OnceGone => pid.is_some() && gone().await,
     };
     if !again {

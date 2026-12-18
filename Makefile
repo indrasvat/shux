@@ -960,7 +960,7 @@ check-test-sleeps: ## No raw sleeps in crates/*/tests, no waivers of the sleep b
 	@bash scripts/check-test-sleeps.sh
 
 .PHONY: check-test-timing
-check-test-timing: ## No timing in disguise in test code: the ast-grep rules in lint/ast-grep (the hook's check too)
+check-test-timing: ## Check test timing and production process-exit loops with ast-grep
 	@# ensure-ast-grep.sh prints where the pinned ast-grep is: a fresh install may
 	@# land off PATH, and a PATH change does not outlive its recipe line.
 	@bin="$$(bash scripts/ensure-ast-grep.sh)" && export PATH="$$bin:$$PATH" && \
