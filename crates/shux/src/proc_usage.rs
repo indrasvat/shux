@@ -350,6 +350,28 @@ mod tests {
         assert!(load.cpu_pct.is_some(), "{load:?}");
     }
 
+    /// A previous read up to `secs` back, on a start clock reading `clock`
+    /// with `per_sec` ticks a second: its age and its clock reading.
+    fn window_before(clock: u64, per_sec: u64, secs: u64) -> (std::time::Duration, u64) {
+        let ticks = (secs * per_sec).min(clock);
+        (
+            std::time::Duration::from_secs_f64(ticks as f64 / per_sec as f64),
+            clock - ticks,
+        )
+    }
+
+    /// Linux's start clock counts from boot: a host up for less than the
+    /// window (a fresh CI runner) still gets a read before the child.
+    #[test]
+    fn the_previous_read_is_never_before_boot() {
+        let (per_sec, up) = (100, 50 * 100);
+        let (window, was) = window_before(up, per_sec, 100);
+        assert_eq!(was, 0);
+        assert_eq!(window, std::time::Duration::from_secs(50));
+        let (window, was) = window_before(1_000 * per_sec, per_sec, 100);
+        assert_eq!((window.as_secs(), was), (100, 900 * per_sec));
+    }
+
     /// A process that started long after the previous read reads its own
     /// rate, over the time it has lived, not over the whole window.
     #[test]
@@ -361,15 +383,15 @@ mod tests {
         // SAFETY: sysconf has no preconditions.
         let per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
         let clock = crate::procinfo::start_clock().expect("a start clock");
-        let window = std::time::Duration::from_secs(100);
+        let (window, was) = window_before(clock, per_sec, 100);
         let mut s = Sampler {
             prev: Some((
-                // why: a previous-read instant handed in as data, 100 s back; only the child's own life is measured
+                // why: a previous-read instant handed in as data, up to 100 s back; only the child's own life is measured
                 // ast-grep-ignore: test-wall-clock-unit
                 Instant::now()
                     .checked_sub(window)
-                    .expect("an instant 100s ago"),
-                Some(clock - 100 * per_sec),
+                    .expect("an instant within uptime"),
+                Some(was),
             )),
             ..Sampler::default()
         };
