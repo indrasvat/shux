@@ -40,7 +40,7 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     };
     let instance_lock = Arc::new(instance_lock);
     // Held before an install can replace the path (see `kept_build`).
-    crate::kept_build::open_image();
+    crate::kept_build::open_image(&sock_path);
     // An outer terminal's OSC 7577 token is not ours to pass on: plugins,
     // status-bar commands and the share tunnel inherit this environment.
     // SAFETY: still single-threaded, after the fork and before any runtime.

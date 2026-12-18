@@ -119,7 +119,17 @@ fn private_dir(dir: &Path) -> Result<(), String> {
 
 /// Right after daemonizing: hold the binary this daemon runs, before an
 /// install can replace the path. On Linux the running image itself.
-pub(crate) fn open_image() {
+pub(crate) fn open_image(socket: &Path) {
+    let predecessor_receipt = build_file_for(socket).ok().and_then(|path| {
+        let record = read_record(&path)?;
+        let pid = u32::try_from(record["pid"].as_u64()?).ok()?;
+        let started = record["process_started"].as_u64()?;
+        (record["retiring"] == true).then(|| retirement_record(&path, pid, started))
+    });
+    let _ = SOCKET.set(BuildSocket {
+        path: socket.to_path_buf(),
+        predecessor_receipt,
+    });
     let exe = if cfg!(target_os = "linux") {
         Ok(PathBuf::from("/proc/self/exe"))
     } else {
@@ -179,6 +189,7 @@ pub(crate) fn keep(socket: &Path) {
     if let Ok(builds) = builds_dir() {
         remove_unused(&builds, SystemTime::now());
     }
+    remove_old_retirement_records(socket);
     write_build_file(socket);
 }
 
@@ -395,8 +406,13 @@ pub(crate) fn build_file_for(socket: &Path) -> Result<PathBuf, crate::daemon::Da
     Ok(crate::daemon::pid_file_path_for(socket)?.with_extension("build.json"))
 }
 
-/// The socket this daemon serves, once it keeps its build.
-static SOCKET: OnceLock<PathBuf> = OnceLock::new();
+/// The socket this daemon serves, recorded before it starts listening.
+struct BuildSocket {
+    path: PathBuf,
+    predecessor_receipt: Option<PathBuf>,
+}
+
+static SOCKET: OnceLock<BuildSocket> = OnceLock::new();
 
 /// Set once the daemon retires: its build file then outlives it, saying so.
 static RETIRING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -407,24 +423,83 @@ pub(crate) fn mark_retiring() {
     shux_rpc::server::mark_retiring();
     RETIRING.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Some(socket) = SOCKET.get() {
-        write_build_file(socket);
+        write_build_file(&socket.path);
     }
 }
 
-/// Whether daemon `pid`, now gone, retired from `socket`, as its build file
-/// says. A daemon that was stopped or crashed did not.
-pub(crate) fn retired(socket: &Path, pid: u32) -> bool {
-    read_build_file(socket).is_some_and(|f| f["pid"] == pid && f["retiring"] == true)
+fn retirement_record(build_file: &Path, pid: u32, started: u64) -> PathBuf {
+    build_file.with_extension(format!("retired-{pid}-{started}"))
+}
+
+/// A successor replaces the socket's build file. The former owner's record
+/// remains addressable by the peer identity captured on the old connection.
+pub(crate) fn retired(socket: &Path, pid: u32, started: Option<u64>) -> bool {
+    let matches = |f: serde_json::Value| {
+        f["pid"] == pid
+            && f["retiring"] == true
+            && started
+                .zip(f["process_started"].as_u64())
+                .is_none_or(|(expected, actual)| expected == actual)
+    };
+    started
+        .zip(build_file_for(socket).ok())
+        .and_then(|(started, path)| read_record(&retirement_record(&path, pid, started)))
+        .is_some_and(matches)
+        // Older daemons only wrote the shared record.
+        || read_build_file(socket).is_some_and(matches)
+}
+
+fn remove_old_retirement_records(socket: &Path) {
+    // Keep the predecessor's receipt throughout this successor's lifetime,
+    // even if retirement was published more than once or happened long ago.
+    let predecessor = SOCKET
+        .get()
+        .and_then(|socket| socket.predecessor_receipt.as_deref());
+    let Ok(build) = build_file_for(socket) else {
+        return;
+    };
+    let (Some(dir), Some(stem)) = (build.parent(), build.file_stem()) else {
+        return;
+    };
+    let prefix = format!("{}.retired-", stem.to_string_lossy());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, started)) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|n| n.split_once('-'))
+        else {
+            continue;
+        };
+        let path = entry.path();
+        if Some(path.as_path()) != predecessor
+            && pid.parse::<u32>().is_ok()
+            && started.parse::<u64>().is_ok()
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime.elapsed().is_ok_and(|age| age >= UNUSED_GRACE))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// The build file for `socket`: a regular file, never through a link, read
 /// only up to a size no build file reaches.
 fn read_build_file(socket: &Path) -> Option<serde_json::Value> {
+    read_record(&build_file_for(socket).ok()?)
+}
+
+fn read_record(path: &Path) -> Option<serde_json::Value> {
     use std::io::Read as _;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(build_file_for(socket).ok()?)
+        .open(path)
         .ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -440,10 +515,10 @@ fn write_build_file(socket: &Path) {
     // publish the other's half-written file.
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = SOCKET.set(socket.to_path_buf());
     let written = (|| {
-        use nix::fcntl::{OFlag, openat, renameat};
+        use nix::fcntl::{AtFlags, OFlag, openat, renameat};
         use nix::sys::stat::Mode;
+        use nix::unistd::linkat;
         use std::io::Write as _;
         let path = build_file_for(socket).map_err(|e| e.to_string())?;
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
@@ -457,8 +532,14 @@ fn write_build_file(socket: &Path) {
             .open(dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut answer = shux_rpc::server::version_answer();
-        answer["pid"] = std::process::id().into();
-        answer["retiring"] = RETIRING.load(std::sync::atomic::Ordering::SeqCst).into();
+        let pid = std::process::id();
+        let started = crate::procinfo::info(pid).map(|info| info.start);
+        let retiring = RETIRING.load(std::sync::atomic::Ordering::SeqCst);
+        answer["pid"] = pid.into();
+        if let Some(started) = started {
+            answer["process_started"] = started.into();
+        }
+        answer["retiring"] = retiring.into();
         answer["build"] = advertised();
         let mut tmp_name = name.to_os_string();
         tmp_name.push(format!(".{}.tmp", std::process::id()));
@@ -476,7 +557,16 @@ fn write_build_file(socket: &Path) {
         fs::File::from(tmp)
             .write_all(answer.to_string().as_bytes())
             .map_err(|e| e.to_string())?;
-        renameat(&dir, tmp_name.as_os_str(), &dir, name).map_err(|e| e.to_string())
+        renameat(&dir, tmp_name.as_os_str(), &dir, name).map_err(|e| e.to_string())?;
+        if let Some(started) = started.filter(|_| retiring) {
+            let record = retirement_record(&path, pid, started);
+            let record = record.file_name().expect("build file has a name");
+            match linkat(&dir, name, &dir, record, AtFlags::empty()) {
+                Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+                Err(err) => return Err(format!("could not keep the retirement record: {err}")),
+            }
+        }
+        Ok(())
     })();
     if let Err(e) = written {
         tracing::warn!(error = %e, "could not write the daemon's build file");
