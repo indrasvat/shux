@@ -53,6 +53,8 @@ env = {}
 
 The first PNG or heatmap loads the primary font on a background worker. The
 renderer loads fallback faces as it searches for a glyph the primary lacks.
+For standard-size cells, the bundled Noto Emoji and Noto Sans Symbols 2
+fallbacks can use pre-rendered bitmaps. Other cell sizes use the face's outlines.
 Text-only glances, captures, lists and watches leave fonts unloaded. When image
 requests stop for `snapshot.idle_seconds`, the daemon releases the renderer.
 The next image request builds it again.
@@ -60,8 +62,10 @@ The next image request builds it again.
 Set `fonts = "eager"` under `[snapshot]` to load every face at startup and keep
 it resident. Starting a macOS daemon in eager mode also uses the default system
 allocator policy. In lazy mode shux starts the daemon with Darwin's space-efficient
-malloc policy unless the caller set `MallocSpaceEfficient` explicitly. A bad font
-edit keeps the last valid font chain. The daemon logs
+malloc policy unless the caller set `MallocSpaceEfficient` explicitly.
+On Linux with glibc, lazy mode shares two malloc arenas unless the caller
+set `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES`. A bad font edit keeps the last
+valid font chain. The daemon logs
 the error and returns it on the next image request. With a bad startup font,
 the bundled chain is the fallback.
 

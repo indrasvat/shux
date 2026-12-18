@@ -67,6 +67,23 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     // SAFETY: still single-threaded, after the fork and before any runtime.
     unsafe { std::env::remove_var(crate::program_resume::TOKEN_VAR) };
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+        && shux_core::config::ConfigHandle::load_or_default(
+            &shux_core::config::default_config_path(),
+        )
+        .current()
+        .snapshot
+        .fonts
+            == shux_core::config::SnapshotFontLoading::Lazy
+    {
+        // Reuse freed pages across blocking workers as panes come and go.
+        // SAFETY: the daemon has not started threads and the value is valid
+        // for glibc's arena-limit setting.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
+
     // Step 2: Now we are the daemon process — create tokio runtime
     let rt = tokio::runtime::Runtime::new()?;
     let served = rt.block_on(async {
