@@ -20,18 +20,19 @@ import signal
 import subprocess
 import sys
 
+# Keep the fixture parent alive through SIGTERM so its existing wait reaps the child.
+signal.signal(signal.SIGTERM, lambda _signum, _frame: None)
 child = subprocess.Popen([sys.executable, "-c", "import threading; threading.Event().wait()"])
-def terminate(_signum, _frame):
-    child.wait()
-    raise SystemExit(143)
-signal.signal(signal.SIGTERM, terminate)
 print(child.pid, flush=True)
 child.wait()
+print("reaped child", flush=True)
 """],
         text=True, capture_output=True, timeout=10,
     )
     assert child.returncode == 124, child
-    pid = int(child.stdout.strip())
+    lines = child.stdout.splitlines()
+    assert lines[-1:] == ["reaped child"], f"fixture did not reap its own child: {child.stdout!r}"
+    pid = int(lines[0])
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
