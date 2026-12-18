@@ -260,7 +260,9 @@ id or URL.
 `not_answering`, `refused`), `why` when not live, the overview fields when it answered,
 and `build` (`older build 0.73.2`) for a daemon of another build; `rows` are the needs-you rows, naming their panes by `pane_id`.
 `--format plain` prints, per pane: `daemon instance session session_id window.pane
-pane_id state program quiet_s cpu_pct rss_bytes cwd`; daemons not read go to stderr.
+pane_id state program quiet_s cpu_pct rss_bytes cwd`; daemons not read go to stderr. A
+daemon of another build reports no quiet time or prompt: its shells read `unknown` and
+`quiet_s` is `-`, and the screen shows `state not read`.
 
 ## What this does not do
 

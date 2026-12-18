@@ -269,6 +269,11 @@ fn span(ms: u64) -> String {
     words::age(0, ms)
 }
 
+/// Read through an older or newer build, which reports no quiet or prompt.
+fn legacy(d: &Daemon) -> bool {
+    d.overview.as_deref().is_some_and(|o| o.legacy.is_some())
+}
+
 fn mem(bytes: u64) -> String {
     const K: f64 = 1024.0;
     let b = bytes as f64;
@@ -375,8 +380,15 @@ pub fn pane_state(d: &Daemon, p: &Pane, t: &Theme) -> (&'static str, Rgb, String
         return (
             "●",
             t.status_accent,
-            format!("running · quiet {}", span(p.quiet_ms)),
+            if legacy(d) {
+                "running".into()
+            } else {
+                format!("running · quiet {}", span(p.quiet_ms))
+            },
         );
+    }
+    if legacy(d) {
+        return ("○", t.status_muted, "state not read".into());
     }
     let last = p.last_command.as_ref().map(|c| {
         let text = c
@@ -532,10 +544,10 @@ fn tree_row(
             if w_n > 1 {
                 size = format!("{} · {size}", count(w_n, "window"));
             }
-            tags.push((
-                format!("{size} · quiet {}", span(s.quiet_ms())),
-                t.status_muted,
-            ));
+            if !legacy(d) {
+                size = format!("{size} · quiet {}", span(s.quiet_ms()));
+            }
+            tags.push((size, t.status_muted));
             for (text, colour) in tags {
                 if x + 3 >= text_end {
                     break;
@@ -821,7 +833,14 @@ fn detail(
             let mut rows = vec![
                 ("daemon", words::clean(&d.label)),
                 ("age", span(created)),
-                ("quiet", span(s.quiet_ms())),
+                (
+                    "quiet",
+                    if legacy(d) {
+                        "not read".into()
+                    } else {
+                        span(s.quiet_ms())
+                    },
+                ),
             ];
             if screen.all.here.is(s) {
                 rows.push(("you", "are here".into()));
@@ -1839,6 +1858,22 @@ mod tests {
         assert!(footer.contains("clear marks"), "{footer}");
         assert!(!footer.contains("detach 1 marked"), "{footer}");
         assert!(!footer.contains("kill 1 marked"), "{footer}");
+    }
+
+    /// A build without `daemon.overview` cannot say how long a pane was quiet
+    /// or whether its shell is at its prompt: neither is shown as if known.
+    #[test]
+    fn an_other_build_shows_no_quiet_or_prompt_it_never_reported() {
+        let mut d = daemon("i", vec![session("s", vec![pane("p", false, 0)], 0)]);
+        if let Some(ov) = d.overview.as_mut() {
+            ov.legacy = Some(Default::default());
+        }
+        let mut screen = all(vec![d]);
+        screen.all.toggled.insert("s".into());
+        let text = lines(&screen, 160, 34).join("\n");
+        assert!(!text.contains("quiet 0s"), "{text}");
+        assert!(!text.contains("at prompt"), "{text}");
+        assert!(text.contains("state not read"), "{text}");
     }
 
     /// Under a filter the header still says who is not answering, and how

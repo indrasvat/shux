@@ -1788,7 +1788,13 @@ pub fn print_everything_plain(screen: &crate::attention_screen::screen::Screen) 
         for s in &ov.sessions {
             for w in &s.windows {
                 for p in &w.panes {
-                    let state = everything::pane_state_word(p);
+                    let legacy = ov.legacy.is_some();
+                    let state = everything::pane_state_word(p, legacy);
+                    let quiet = if legacy {
+                        "-".into()
+                    } else {
+                        (p.quiet_ms / 1000).to_string()
+                    };
                     println!(
                         "{}\t{}\t{}\t{}\t{}.{}\t{}\t{state}\t{}\t{}\t{}\t{}\t{}",
                         words::clean(&d.label),
@@ -1799,7 +1805,7 @@ pub fn print_everything_plain(screen: &crate::attention_screen::screen::Screen) 
                         p.index,
                         p.id,
                         everything::pane_text(p),
-                        p.quiet_ms / 1000,
+                        quiet,
                         p.cpu_pct.map_or_else(|| "-".into(), |c| format!("{c:.1}")),
                         p.rss_bytes,
                         words::clean(&p.cwd),

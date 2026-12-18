@@ -247,7 +247,8 @@ is on the right.
   [`daemon.overview`](api.md#daemonoverview) tree. `--format plain` prints one line per
   pane: `daemon instance session session_id window.pane pane_id state program quiet_s
   cpu_pct rss_bytes cwd`, with `state` one of `needs_you`, `error`, `working`, `done`,
-  `running`, `idle`, `exited`. The JSON and plain forms only read; detach, stop and
+  `running`, `idle`, `exited`, or `unknown` (a shell on another build, which reports no
+  prompt state; its `quiet_s` is `-`). The JSON and plain forms only read; detach, stop and
   kill are on the screen, for a person, or the `client`/`daemon`/`session`/`window`/
   `pane` commands for a script.
 

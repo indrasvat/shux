@@ -1468,8 +1468,9 @@ pub fn pane_text(p: &Pane) -> String {
     s
 }
 
-/// One word for a pane's state, for scripts.
-pub fn pane_state_word(p: &Pane) -> &'static str {
+/// One word for a pane's state, for scripts. `legacy`: read through another
+/// build, which cannot say whether a shell is at its prompt.
+pub fn pane_state_word(p: &Pane, legacy: bool) -> &'static str {
     if p.exited.is_some() {
         return "exited";
     }
@@ -1480,7 +1481,11 @@ pub fn pane_state_word(p: &Pane) -> &'static str {
         Some("done") => return "done",
         _ => {}
     }
-    if p.runs_command() { "running" } else { "idle" }
+    match (p.runs_command(), legacy) {
+        (true, _) => "running",
+        (false, true) => "unknown",
+        (false, false) => "idle",
+    }
 }
 
 fn pane_item(p: &Pane, depth: u16) -> Item {
@@ -2141,6 +2146,13 @@ pub(super) mod tests {
             ov.legacy = Some(methods.iter().map(|m| ((*m).into(), Vec::new())).collect());
         }
         d
+    }
+
+    #[test]
+    fn a_shell_on_another_build_is_unknown_to_scripts_not_idle() {
+        let p = pane("p", false, 0);
+        assert_eq!(pane_state_word(&p, false), "idle");
+        assert_eq!(pane_state_word(&p, true), "unknown");
     }
 
     #[test]
