@@ -60,6 +60,7 @@ git init -q -b main
 git config user.email selftest@example.invalid
 git config user.name selftest
 cp "$here/flake-gate.sh" "$here/test-only-files.sh" scripts/
+printf 'loaded_run() { :; }\n' >scripts/loaded-run.sh
 cp "$spans" lint/ast-grep/
 # shellcheck disable=SC2016  # the stub prints its own environment when it runs
 printf '#!/usr/bin/env bash\necho "FILTER ${STRESS_COUNT}${STRESS_IGNORE_DEFAULT_FILTER:+ all}: $STRESS_FILTER"\n' \

@@ -1,3 +1,10 @@
+## [0.73.4](https://github.com/indrasvat/shux/compare/v0.73.3...v0.73.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* **test:** synchronize flaky fixtures and block shortcuts ([#369](https://github.com/indrasvat/shux/issues/369)) ([ee35c8f](https://github.com/indrasvat/shux/commit/ee35c8f0d8ec49d4cb51d6d89f05b8759bc4f606))
+
 ## [0.73.3](https://github.com/indrasvat/shux/compare/v0.73.2...v0.73.3) (2026-12-17)
 
 

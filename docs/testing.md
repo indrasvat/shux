@@ -191,3 +191,20 @@ make test-stress STRESS_FILTER='binary(<binary>)' STRESS_COUNT=200 STRESS_LOAD=1
 
 `STRESS_LOAD` starts that many `stress-ng` CPU hogs for the run; without
 `stress-ng` installed it refuses rather than running unloaded.
+
+### Loaded and repeated runs
+
+Agents start a loaded run or repeat the suite only when their orchestrator
+directs it. Use `make test-stress`, `make flake-gate`, or the guarded benchmark
+and soak targets. Route new repeated workloads through `scripts/loaded-run.py`
+or the `loaded_run` entry point in `scripts/loaded-run.sh`.
+
+These runs and the full pre-push suite share `/tmp/shux-loaded-run.lock` across
+worktrees. A competing run exits immediately with the holder's worktree, PID
+and elapsed time. The OS releases the lock when its last owner exits.
+
+Local repeated runs refuse when the one-minute load average exceeds the
+online core count. On macOS the runner reports and caps stress workers and
+nextest jobs at the core count. CI keeps its configured jobs and stress load
+and skips the load-average refusal. Stress workers run in a separate process
+group, which the runner stops on completion, failure, or interruption.

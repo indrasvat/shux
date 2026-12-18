@@ -105,8 +105,15 @@ reap_run_leaks() {
   fi
 }
 
+signal_status=0
+trap 'signal_status=129' HUP
+trap 'signal_status=130' INT
+trap 'signal_status=143' TERM
 cmd_status=0
 "$@" || cmd_status=$?
+if [ "${signal_status}" -ne 0 ]; then
+  cmd_status=${signal_status}
+fi
 
 if [ -s "${run_dir}/escaped-workspaces" ]; then
   while IFS= read -r workspace; do
