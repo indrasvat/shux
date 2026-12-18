@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use shux_core::event::EventData;
@@ -252,6 +252,7 @@ pub(crate) struct Inner {
     /// The last stream cut off: its session, and the terminal bytes it
     /// had begun and written.
     cutoff: StdMutex<Option<(SessionId, Cutoff)>>,
+    blocked_write: OnceLock<StdMutex<Option<tokio::sync::oneshot::Sender<Cutoff>>>>,
     clock: fn() -> Now,
     /// Wakes streams to recheck expiry when the clock moves other than by
     /// time passing; the 10 s check catches a wall clock that jumps.
@@ -345,6 +346,7 @@ impl Gateway {
                 shutdown,
                 sent: AtomicU64::new(0),
                 cutoff: StdMutex::default(),
+                blocked_write: OnceLock::new(),
                 clock,
                 clock_moved: tokio::sync::Notify::new(),
             }),
@@ -846,6 +848,19 @@ impl Gateway {
         lock(&self.inner.cutoff)
             .filter(|&(s, _)| s == session)
             .map(|(_, at)| at)
+    }
+
+    /// In-process test hook. Holds the next terminal write until the stream is cut off.
+    #[doc(hidden)]
+    pub fn block_next_terminal_write(&self) -> tokio::sync::oneshot::Receiver<Cutoff> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(
+            self.inner
+                .blocked_write
+                .set(StdMutex::new(Some(tx)))
+                .is_ok()
+        );
+        rx
     }
 
     /// The marker a tunnel being probed answers with at `host`.
