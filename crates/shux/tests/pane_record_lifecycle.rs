@@ -655,7 +655,12 @@ fn a_second_name_for_a_live_recording_is_refused(alias: impl Fn(&Path) -> PathBu
     let second = alias(&first);
     let mut rec = rig.record("alias-a", &a, &first);
     rig.type_line("alias-a", &a, &format!("printf '{COLOUR_PROBE}KE%s\\n' PT"));
-    rig.wait_text("alias-a", &a, "KEPT");
+    // The recorder writes asynchronously after the pane renders the output.
+    let original = shux_testkit::wait_for("KEPT written to the live recording", || {
+        std::fs::read(&first)
+            .ok()
+            .filter(|bytes| bytes.windows(4).any(|word| word == b"KEPT"))
+    });
 
     let out = rig.run(&[
         "pane",
@@ -674,10 +679,11 @@ fn a_second_name_for_a_live_recording_is_refused(alias: impl Fn(&Path) -> PathBu
         !out.status.success(),
         "a second recording of the same file was admitted"
     );
-    let raw = String::from_utf8_lossy(&std::fs::read(&first).expect("recording")).into_owned();
+    let raw = std::fs::read(&first).expect("recording");
     assert!(
-        raw.contains("KEPT"),
-        "the live recording's file was truncated: {raw:?}"
+        raw.starts_with(&original),
+        "the live recording's file was truncated: {:?}",
+        String::from_utf8_lossy(&raw)
     );
     rec.signal(nix::sys::signal::Signal::SIGINT);
     let (status, stdout) = rec.exits().expect("the first recording never ended");

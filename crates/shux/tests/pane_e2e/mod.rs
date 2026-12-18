@@ -156,6 +156,13 @@ impl Env {
         self.ok(&["pane", "capture", "-s", session, "-p", pane])
     }
 
+    /// Capture the text only after proving all three probe pens reached the pane.
+    #[track_caller]
+    pub fn capture_with_colour_probe(&self, session: &str, pane: &str) -> String {
+        self.assert_colour_probe(pane);
+        self.capture(session, pane)
+    }
+
     /// A path in the directory the panes run in.
     pub fn work(&self, name: &str) -> PathBuf {
         self.root.path().join("work").join(name)

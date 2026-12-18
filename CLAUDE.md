@@ -336,9 +336,10 @@ Unfillable cell → explicit callout. **Empty cells without explanation are gaps
 
 ## Review budget
 
-**At most 5 review rounds per PR, counted across every reviewer:** design council,
+**At most 5 local review rounds per PR, counted across every local reviewer:** design council,
 adversarial agents, simplification, implementation council, cold-context reviewers.
-Bot reviews and CI on the open PR are not rounds. The default spend:
+Then **at most 2 bot review rounds** on the open PR. CI runs do not count as review
+rounds. The default local spend:
 
 1. design council. A second design round, if the first does not converge, comes out of
    the same 5: the closure round is then the one dropped.
@@ -357,12 +358,12 @@ passes and 5 VT-gate re-audits; the last round's suggestion broke an existing te
   `make vt-neutrality`, at most twice; PASS is still required to merge, and the PR says
   what was re-run. A trivial-tier diff (*Gates*) has no gate agent, so it spends no
   gate round at all.
-- **Past the cap, fix only P0/P1**, judged by severity wherever it lands: a crash, a
+- **Past the local cap, fix only P0/P1 from local review**, judged by severity wherever it lands: a crash, a
   hang, data loss, a wrong result, a security hole. Each still ships with a test seen
   failing first, and opens no new review round. Everything else goes in the PR's
-  "Found, not fixed" list, and the user decides at merge. Bot review threads on the
-  open PR follow the same rule: every thread is answered and resolved, but only a
-  P0/P1 changes code.
+  "Found, not fixed" list, and the user decides at merge.
+- **Fix every real bot finding** and answer and resolve every bot thread. The
+  second bot round checks the fixes only.
 - **Skip the closure round when round 3 found no P0/P1.** Rounds 1–3 are not skippable.
 - **No follow-up issues are filed unasked**; "Found, not fixed" is the record.
 

@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# Run an external reviewer command with process-tree cleanup.
-#
-# This is for AI reviewer CLIs (dootsabha, claude, codex, agy, gemini) that may
-# spawn MCP servers or nested tools. It starts the command in its own process
-# group, applies a timeout without relying on GNU timeout, and kills any new
-# matching reviewer/MCP processes that survive.
-
+# Bound a reviewer and clean up the one process group this guard launches.
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -13,18 +7,7 @@ if [ "$#" -lt 3 ]; then
   exit 2
 fi
 
-label="$1"
-timeout_seconds="$2"
-shift 2
-
-case "${timeout_seconds}" in
-  ''|*[!0-9]*)
-    echo "agent review guard: timeout must be whole seconds, got: ${timeout_seconds}" >&2
-    exit 2
-    ;;
-esac
-
-python3 - "$label" "$timeout_seconds" "$@" <<'PY'
+program="$(cat <<'PY'
 import os
 import signal
 import subprocess
@@ -32,122 +15,65 @@ import sys
 import time
 
 
-LEAK_PATTERNS = (
-    "agy",
-    "claude -p",
-    "codex exec",
-    "dootsabha",
-    "gemini",
-    "firebase-tools@latest mcp",
-    "/firebase mcp",
-    "xcodebuildmcp",
-    "chrome-devtools-mcp",
-    "node ./mcp/server.cjs",
-    "antigravity_ide/out/mcp-server",
-    ".gemini/extensions",
-)
+def wait_until(pid: int, deadline: float) -> bool:
+    while True:
+        # Keep the leader's PID reserved until the last group signal.
+        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.05))
 
 
-def matching_pids() -> dict[int, str]:
-    result = subprocess.run(
-        ["ps", "-axo", "pid=,args="],
-        check=True,
-        text=True,
-        stdout=subprocess.PIPE,
-    )
-    matches: dict[int, str] = {}
-    own_pid = os.getpid()
-    for line in result.stdout.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        pid_text, _, args = stripped.partition(" ")
-        if not pid_text.isdigit():
-            continue
-        pid = int(pid_text)
-        if pid == own_pid:
-            continue
-        lowered = args.lower()
-        if "agent_review_guard.sh" in lowered:
-            continue
-        if any(pattern in lowered for pattern in LEAK_PATTERNS):
-            matches[pid] = args
-    return matches
+def signal_group(pgid: int, signum: int) -> None:
+    try:
+        os.killpg(pgid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # macOS may return EPERM once only the unreaped group leader remains.
+        if not os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT) or live_group_members(pgid):
+            raise
 
 
-def terminate_group(pid: int) -> None:
-    for sig, delay in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 0.0)):
-        try:
-            os.killpg(pid, sig)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            return
-        if delay:
-            deadline = time.monotonic() + delay
-            while time.monotonic() < deadline:
-                try:
-                    os.killpg(pid, 0)
-                except ProcessLookupError:
-                    return
-                except PermissionError:
-                    return
-                time.sleep(0.05)
-
-
-def terminate_pids(pids: list[int]) -> None:
-    for sig, delay in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 0.0)):
-        for pid in pids:
-            try:
-                os.kill(pid, sig)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                pass
-        if delay:
-            time.sleep(delay)
+def live_group_members(pgid: int) -> list[str]:
+    table = subprocess.check_output(["ps", "-axo", "pid=,pgid=,stat="], text=True)
+    members = []
+    for row in table.splitlines():
+        pid, group, state = row.split()
+        if int(group) == pgid and int(pid) != pgid and not state.startswith("Z"):
+            members.append(pid)
+    return members
 
 
 def main() -> int:
-    label = sys.argv[1]
-    timeout_seconds = int(sys.argv[2])
-    command = sys.argv[3:]
-
-    baseline = matching_pids()
-    proc = subprocess.Popen(command, preexec_fn=os.setsid)
-    timed_out = False
+    label, seconds, *command = sys.argv[1:]
+    if not seconds.isascii() or not seconds.isdecimal() or int(seconds) == 0:
+        print("agent review guard: timeout must be positive whole seconds", file=sys.stderr)
+        return 2
+    timeout = int(seconds)
+    proc = subprocess.Popen(command, start_new_session=True)
+    signal.signal(signal.SIGTERM, lambda sig, _frame: sys.exit(128 + sig))
     try:
-        proc.wait(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        terminate_group(proc.pid)
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            terminate_group(proc.pid)
-
-    after = matching_pids()
-    leaked = {
-        pid: args
-        for pid, args in after.items()
-        if pid not in baseline and pid != proc.pid
-    }
-    if leaked:
-        print(
-            f"agent review guard: {label} leaked reviewer/MCP process(es):",
-            file=sys.stderr,
-        )
-        for pid, args in sorted(leaked.items()):
-            print(f"  pid={pid} {args}", file=sys.stderr)
-        terminate_pids(sorted(leaked))
-        return 1
-
-    if timed_out:
-        print(f"agent review guard: {label} timed out after {timeout_seconds}s", file=sys.stderr)
-        return 124
-    return proc.returncode or 0
+        if not wait_until(proc.pid, time.monotonic() + timeout):
+            signal_group(proc.pid, signal.SIGTERM)
+            wait_until(proc.pid, time.monotonic() + 1.5)
+            print(f"agent review guard: {label} timed out after {timeout}s", file=sys.stderr)
+            return 124
+        remaining = live_group_members(proc.pid)
+        if remaining:
+            print(f"agent review guard: {label} left processes in its group: {', '.join(remaining)}", file=sys.stderr)
+            return 1
+    finally:
+        signal_group(proc.pid, signal.SIGKILL)
+        proc.wait()
+    assert proc.returncode is not None
+    return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
 PY
+)"
+exec python3 -c "${program}" "$@"
