@@ -109,7 +109,13 @@ impl Drop for ShuxHarness {
 #[test]
 fn idle_daemon_stays_below_fifteen_mib_after_text_only_glance() {
     let h = ShuxHarness::new();
-    let command = |args: &[&str]| h.snapshot_fixture().args(args).output().expect("run shux");
+    let command = |args: &[&str]| {
+        h.snapshot_fixture()
+            .env("SHUX_DAEMON_LOG", "")
+            .args(args)
+            .output()
+            .expect("run shux")
+    };
     let created = parse_rpc_output(
         "session.create",
         command(&[
@@ -252,7 +258,7 @@ fn renderer_reloads_font_bytes_and_rejects_an_invalid_edit() {
         "--",
         "/bin/sh",
         "-c",
-        "printf '\\033[?25lAAAA READY'; read -r hold",
+        "printf '\\033[?25lAAAA %s READY' \"${SHUX_DAEMON_LOG-unset}\"; read -r hold",
     ]);
     assert!(
         response.status.success(),
@@ -262,7 +268,7 @@ fn renderer_reloads_font_bytes_and_rejects_an_invalid_edit() {
     let created: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
     let pane = created["pane_id"].as_str().expect("pane id");
     assert!(
-        run(&["pane", "wait-for", "-p", pane, "--text", "READY"])
+        run(&["pane", "wait-for", "-p", pane, "--text", "unset READY"])
             .status
             .success()
     );
@@ -280,13 +286,20 @@ fn renderer_reloads_font_bytes_and_rejects_an_invalid_edit() {
         let frame: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
         frame["png_base64"].as_str().unwrap().to_owned()
     };
-    let original = png(snapshot());
     let log = || std::fs::read_to_string(h.runtime_dir().join("snapshot.log")).unwrap();
 
     std::fs::copy(assets.join("NotoSansMath-Regular.ttf"), &font).unwrap();
     write_config();
-    shux_testkit::wait_until("new font config to become active", || {
+    shux_testkit::wait_until("cold font config to become active", || {
         log().contains("snapshot font config active")
+    });
+    assert!(!log().contains("snapshot renderer built"));
+    let original = png(snapshot());
+
+    std::fs::copy(assets.join("JetBrainsMonoNerdFontMono-Regular.ttf"), &font).unwrap();
+    write_config();
+    shux_testkit::wait_until("warm font config to become active", || {
+        log().matches("snapshot font config active").count() == 2
     });
     let updated = png(snapshot());
     assert_ne!(updated, original, "the custom font was replaced in place");

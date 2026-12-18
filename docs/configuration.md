@@ -68,11 +68,13 @@ set `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES`.
 
 A bad font edit keeps the last valid font chain. The daemon logs the error and
 returns it on the next image request. With a bad startup font, the bundled chain
-is the fallback.
+is the fallback. If a fallback face fails when a glyph first needs it, the next
+image completion reports the failure. Later images use the remaining faces.
 
 For a canary, set `SHUX_DAEMON_LOG` to an absolute path before starting the
 daemon. The daemon appends diagnostics, including renderer builds, releases and
-font errors, to that file. New log files are private to the current user.
+font errors, to that file. New log files are private to the current user. The
+log setting applies only to the daemon that starts with it.
 
 ## Status bar
 

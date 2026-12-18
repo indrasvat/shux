@@ -1241,7 +1241,7 @@ fn start_daemon_process(socket_path: &Path) -> Result<std::process::Child, Clien
     // stderr. Let the launcher report that error to its caller.
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(if std::env::var_os("SHUX_DAEMON_LOG").is_some() {
+    cmd.stderr(if crate::daemon_boot::daemon_log_path().is_some() {
         std::process::Stdio::inherit()
     } else {
         std::process::Stdio::null()

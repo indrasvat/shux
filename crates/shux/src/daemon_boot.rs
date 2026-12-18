@@ -23,6 +23,14 @@ pub(crate) const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
 #[cfg(target_os = "macos")]
 pub(crate) const OWN_MALLOC_SPACE_EFFICIENT: &str = "SHUX_OWN_MALLOC_SPACE_EFFICIENT";
 
+const DAEMON_LOG: &str = "SHUX_DAEMON_LOG";
+
+pub(crate) fn daemon_log_path() -> Option<PathBuf> {
+    std::env::var_os(DAEMON_LOG)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn uses_lazy_snapshot_fonts() -> bool {
     use shux_core::config::{ConfigHandle, SnapshotFontLoading, default_config_path};
@@ -49,7 +57,7 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
         Some(p) => p,
         None => daemon::socket_path()?,
     };
-    let log_path = std::env::var_os("SHUX_DAEMON_LOG").map(PathBuf::from);
+    let log_path = daemon_log_path();
     if let Some(path) = &log_path {
         // Give the launcher the error before daemonize redirects stderr.
         open_daemon_log(path)?;
@@ -73,10 +81,13 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
             std::env::remove_var(OWN_MALLOC_SPACE_EFFICIENT);
         }
     }
-    // An outer terminal's OSC 7577 token is not ours to pass on: plugins,
-    // status-bar commands and the share tunnel inherit this environment.
+    // Panes and plugins must not reuse this daemon's log or an outer
+    // terminal's OSC 7577 token.
     // SAFETY: still single-threaded, after the fork and before any runtime.
-    unsafe { std::env::remove_var(crate::program_resume::TOKEN_VAR) };
+    unsafe {
+        std::env::remove_var(crate::program_resume::TOKEN_VAR);
+        std::env::remove_var(DAEMON_LOG);
+    }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if std::env::var_os("MALLOC_ARENA_MAX").is_none()

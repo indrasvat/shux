@@ -618,8 +618,8 @@ impl Rasterizer {
         embedded_fallback::glyph(cache, ch, self.cell_w, self.cell_h, span_w)
     }
 
-    /// Report a newly failed fallback once. A quarantined face stays out of
-    /// lookups and subsequent requests can use the remaining chain.
+    /// Take a fallback failure once per renderer. Concurrent renders share
+    /// this diagnostic, and the remaining chain serves subsequent requests.
     pub fn take_font_error(&self) -> Option<&RasterError> {
         self.fonts.slots.iter().find_map(|slot| {
             let error = slot.parsed.get()?.as_ref().err()?;

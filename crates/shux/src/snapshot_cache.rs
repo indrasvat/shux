@@ -310,6 +310,40 @@ fn trim_allocator() {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn reload_replaces_a_renderer_whose_build_is_still_pending() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let cancel = CancellationToken::new();
+        let cache =
+            SnapshotCache::start(ConfigHandle::load_or_default(config.path()), cancel.clone());
+        let (publish, pending) = watch::channel(None);
+        let original = {
+            let mut state = cache.state.lock().unwrap();
+            let original = build_renderer(&state.fonts, state.config.fonts).unwrap();
+            state.entry = Some(Entry {
+                build: pending,
+                marker: Arc::new(()),
+                idle_since: None,
+            });
+            original
+        };
+        let mut first = std::pin::pin!(cache.acquire());
+        assert!(futures::poll!(first.as_mut()).is_pending());
+
+        let mut next = Config::default();
+        next.appearance.font = Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../shux-raster/assets/NotoSansMath-Regular.ttf"),
+        );
+        cache.reload_config(Arc::new(next)).await;
+        publish.send_replace(Some(Ok(original.clone())));
+
+        assert!(Arc::ptr_eq(&first.await.unwrap().rasterizer, &original));
+        let current = cache.acquire().await.unwrap();
+        assert!(!Arc::ptr_eq(&current.rasterizer, &original));
+        cancel.cancel();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn eager_fonts_are_ready_at_start_and_survive_the_idle_deadline() {
         let file = tempfile::NamedTempFile::new().unwrap();
