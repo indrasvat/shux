@@ -112,6 +112,8 @@ pub enum Action {
     Detach,
     Stop,
     Kill,
+    /// `U`: `daemon upgrade --when-idle`; nothing ends.
+    Upgrade,
 }
 
 impl Action {
@@ -120,6 +122,7 @@ impl Action {
             Action::Detach => "Detach",
             Action::Stop => "Stop",
             Action::Kill => "Kill",
+            Action::Upgrade => "Upgrade",
         }
     }
 }
@@ -314,7 +317,12 @@ impl Screen {
         *last = read;
         if let Some(d) = self.daemons.iter_mut().find(|d| d.instance == instance) {
             match result {
-                Ok(ov) => {
+                Ok(mut ov) => {
+                    if ov.legacy.is_some() {
+                        ov.label.clone_from(&d.label);
+                        ov.pid = d.pid;
+                        ov.started_at_ms = d.started_at_ms;
+                    }
                     d.overview = Some(ov);
                     d.overview_fresh = true;
                     d.overview_why = None;
@@ -668,6 +676,7 @@ impl Screen {
             KeyCode::Char('D') => self.open_dialog(Action::Detach),
             KeyCode::Char('S') => self.open_dialog(Action::Stop),
             KeyCode::Char('K') => self.open_dialog(Action::Kill),
+            KeyCode::Char('U') => self.open_dialog(Action::Upgrade),
             KeyCode::Char('q') => return self.all_close(),
             KeyCode::Esc if !self.all.marks.is_empty() => {
                 self.all.marks.clear();
@@ -700,11 +709,15 @@ impl Screen {
         let Some(node) = self.all_selected() else {
             return;
         };
-        let Some(s) = node.session() else {
-            self.say("Space marks a session; move onto one".into());
-            return;
+        // A daemon's mark has no session: S or U then act on every one marked.
+        let key = match (node, node.session()) {
+            (Node::Daemon(d), _) => (d.instance.clone(), String::new()),
+            (_, Some(s)) => (node.daemon().instance.clone(), s.id.clone()),
+            (_, None) => {
+                self.say("Space marks a session or a daemon; move onto one".into());
+                return;
+            }
         };
-        let key = (node.daemon().instance.clone(), s.id.clone());
         if !self.all.marks.remove(&key) {
             self.all.marks.insert(key);
         }
@@ -875,13 +888,55 @@ impl Screen {
             .as_deref()
             .ok_or("Nothing is known about it yet")?;
         let label = words::clean(&d.label);
+        if action == Action::Upgrade {
+            if !matches!(node, Node::Daemon(_)) {
+                return Err(format!(
+                    "U upgrades a whole daemon; move to {label}'s row to upgrade it"
+                ));
+            }
+            return upgrade_dialog(d, ov, &self.all.here).map(|(items, consequence)| Dialog {
+                action,
+                title: format!(
+                    "Upgrade daemon {label}: {} → v{}",
+                    super::feed::build_word(&ov.version),
+                    env!("CARGO_PKG_VERSION")
+                ),
+                here: false,
+                items,
+                kept: Vec::new(),
+                consequence,
+                needs: None,
+                typed: String::new(),
+                scroll: 0,
+                room: 0,
+                width: 0,
+                seen: 0,
+                plans: vec![plan(action, d, Scope::Daemon, Ends::default())],
+            });
+        }
+        // A build that cannot do it is said before anything is confirmed.
+        if let Some(caps) = &ov.legacy {
+            let method = match (action, node) {
+                (Action::Detach, _) => Some("client.detach"),
+                (Action::Kill, Node::Pane(..)) => Some("pane.kill"),
+                (Action::Kill, Node::Window(..)) => Some("window.kill"),
+                (Action::Kill, _) => Some("session.kill"),
+                _ => None,
+            };
+            if let Some(m) = method.filter(|m| !caps.contains_key(*m)) {
+                return Err(format!(
+                    "{label} ({}) has no {m}: stop it (S) or upgrade it (U) instead",
+                    super::feed::build_word(&ov.version)
+                ));
+            }
+        }
         let whole = |s: &Session| (s.id.clone(), s.version);
         let (scope, sessions): (Scope, Vec<&Session>) = match (action, node) {
             (Action::Stop, Node::Daemon(_)) => (
                 Scope::Daemon,
                 ov.sessions.iter().chain(&ov.scratch).collect(),
             ),
-            (Action::Stop, _) => {
+            (Action::Stop | Action::Upgrade, _) => {
                 return Err(format!(
                     "S stops a whole daemon; move to {label}'s row to stop it"
                 ));
@@ -1013,9 +1068,122 @@ impl Screen {
         }
     }
 
+    /// Stop or upgrade every marked daemon: each listed with what it holds.
+    /// A stop of several needs `stop N` typed.
+    fn daemons_dialog(&self, action: Action) -> Result<Dialog, String> {
+        let mut plans = Vec::new();
+        let mut items = Vec::new();
+        let mut programs = 0;
+        let mut here = false;
+        for d in &self.daemons {
+            if !self
+                .all
+                .marks
+                .contains(&(d.instance.clone(), String::new()))
+            {
+                continue;
+            }
+            let label = words::clean(&d.label);
+            if let Some(why) = cannot_act(d) {
+                return Err(format!("{why}; nothing was done, Space unmarks it"));
+            }
+            let ov = d
+                .overview
+                .as_deref()
+                .ok_or_else(|| format!("Nothing is known about {label} yet"))?;
+            let (sub, ends) = if action == Action::Upgrade {
+                let (sub, _) = upgrade_dialog(d, ov, &self.all.here)
+                    .map_err(|why| format!("{why}; Space unmarks it"))?;
+                (sub, Ends::default())
+            } else {
+                let all = super::act::reached(Action::Stop, ov);
+                let sessions: Vec<&Session> = all.iter().collect();
+                here |= sessions.iter().any(|s| self.all.here.is(s));
+                let mut sub = self::items(Action::Stop, &Scope::Daemon, &sessions, &self.all.here);
+                if sub.is_empty() {
+                    sub.push(Item {
+                        depth: 0,
+                        text: "no sessions".into(),
+                        warn: false,
+                    });
+                }
+                (sub, ends(Action::Stop, &Scope::Daemon, &all))
+            };
+            programs += ends.panes.len();
+            items.push(Item {
+                depth: 0,
+                text: format!("daemon {label}  · {}", super::feed::build_word(&ov.version)),
+                warn: false,
+            });
+            items.extend(sub.into_iter().map(|i| Item {
+                depth: i.depth + 1,
+                ..i
+            }));
+            plans.push(plan(action, d, Scope::Daemon, ends));
+        }
+        let k = plans.len();
+        let s = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        let mine = env!("CARGO_PKG_VERSION");
+        let (title, consequence, needs) = match action {
+            Action::Upgrade => (
+                format!("Upgrade {} to v{mine}", s(k, "daemon")),
+                format!(
+                    "Nothing ends now. Each is replaced by v{mine} once its last session ends; one with no session is replaced now."
+                ),
+                None,
+            ),
+            _ => (
+                format!("Stop {}: {} end", s(k, "daemon"), s(programs, "program")),
+                "A stop is not a kill: every program ends now, and a daemon that saves its sessions brings them back the next time a shux command reaches it. To confirm, type:".into(),
+                Some(format!("stop {k}")),
+            ),
+        };
+        // The screen's own daemon goes last, so the others are done first.
+        let own = |p: &Plan| {
+            self.daemons.iter().any(|d| {
+                d.instance == p.instance
+                    && d.overview
+                        .iter()
+                        .flat_map(|o| o.sessions.iter())
+                        .any(|s| self.all.here.is(s))
+            })
+        };
+        plans.sort_by_key(own);
+        Ok(Dialog {
+            action,
+            title,
+            here,
+            items,
+            kept: Vec::new(),
+            consequence,
+            needs,
+            typed: String::new(),
+            scroll: 0,
+            room: 0,
+            width: 0,
+            seen: 0,
+            plans,
+        })
+    }
+
     fn bulk_dialog(&self, action: Action) -> Result<Dialog, String> {
-        if action == Action::Stop {
-            return Err("S stops one daemon; Esc clears the marks first".into());
+        let daemons_marked = self.all.marks.iter().any(|(_, s)| s.is_empty());
+        match action {
+            Action::Stop | Action::Upgrade if daemons_marked => {
+                return self.daemons_dialog(action);
+            }
+            Action::Stop | Action::Upgrade => {
+                return Err(format!(
+                    "{} acts on daemons: mark daemon rows, or Esc clears the marks",
+                    if action == Action::Stop { "S" } else { "U" }
+                ));
+            }
+            _ if daemons_marked => {
+                return Err(
+                    "Marked daemons take S (stop) or U (upgrade); Esc clears the marks".into(),
+                );
+            }
+            _ => {}
         }
         let mut plans = Vec::new();
         let mut items = Vec::new();
@@ -1178,12 +1346,54 @@ pub fn cannot_act(d: &Daemon) -> Option<String> {
         (Reach::Refused(why), ..) => {
             Some(format!("{label} cannot be trusted ({})", words::clean(why)))
         }
-        (_, _, Some(super::feed::TOO_OLD)) => Some(format!("{label} is {}", super::feed::TOO_OLD)),
+        // A build from before `attention.list` answers its overview only.
+        (_, true, _) if d.overview.as_ref().is_some_and(|o| o.legacy.is_some()) => None,
         (Reach::Checking, false, None) | (Reach::Live, false, None) => {
             Some(format!("{label} has not been read yet"))
         }
         _ => Some(format!("{label} is not answering")),
     }
+}
+
+/// What an upgrade of `d` lists, and what it says happens; why not, when it
+/// cannot be done from here.
+fn upgrade_dialog(
+    d: &Daemon,
+    ov: &crate::overview::Overview,
+    here: &Here,
+) -> Result<(Vec<Item>, String), String> {
+    use crate::client::semver;
+    let label = words::clean(&d.label);
+    let mine = env!("CARGO_PKG_VERSION");
+    match (semver(&ov.version), semver(mine)) {
+        (Some(a), Some(b)) if a > b => {
+            return Err(format!(
+                "{label} is a {}, newer than this shux (v{mine}): upgrade it from that build",
+                super::feed::build_word(&ov.version)
+            ));
+        }
+        (a, b) if ov.legacy.is_none() && (a.is_none() || a == b) => {
+            return Err(format!("{label} is already this build (v{mine})"));
+        }
+        _ => {}
+    }
+    let sessions: Vec<&Session> = ov.sessions.iter().collect();
+    let mut items = items(Action::Stop, &Scope::Daemon, &sessions, here);
+    let consequence = if items.is_empty() {
+        items.push(Item {
+            depth: 0,
+            text: "no sessions".into(),
+            warn: false,
+        });
+        format!(
+            "Nothing ends. {label} holds no session, so it is replaced now: the next shux command that reaches it starts v{mine}."
+        )
+    } else {
+        format!(
+            "Nothing ends now: every session listed keeps running. {label} is replaced by v{mine} once its last session ends; the next shux command after that starts it. To end them sooner, stop it (S)."
+        )
+    };
+    Ok((items, consequence))
 }
 
 /// An agent pane, or someone attached, or the session the screen is in.
@@ -1194,6 +1404,9 @@ fn protects(s: &Session, here: &Here) -> bool {
 /// What `action` on `scope` ends, read from `sessions`.
 pub fn ends(action: Action, scope: &Scope, sessions: &[Session]) -> Ends {
     let mut e = Ends::default();
+    if action == Action::Upgrade {
+        return e;
+    }
     for s in sessions {
         let whole = scope.has_session(&s.id);
         if action == Action::Detach {
@@ -1419,6 +1632,7 @@ fn title(
             )
         }
         (Action::Kill, _) => format!("Kill a pane of {}", name(0)),
+        (Action::Upgrade, _) => format!("Upgrade daemon {label}"),
     }
 }
 
@@ -1456,6 +1670,7 @@ fn consequence(
             "Gone for good: every session listed ends and is never restored. {label} keeps running; S stops it."
         ),
         (Action::Kill, _) => "Gone for good: it is not saved and never comes back.".into(),
+        (Action::Upgrade, _) => "Nothing ends now.".into(),
     }
 }
 
@@ -1579,6 +1794,8 @@ pub(super) mod tests {
             })),
             overview_fresh: true,
             overview_why: None,
+            pid: 0,
+            started_at_ms: 0,
         }
     }
 
@@ -1914,6 +2131,86 @@ pub(super) mod tests {
         assert_eq!(d.plans[0].scope, Scope::Daemon);
         assert!(d.consequence.contains("not a kill"), "{}", d.consequence);
         assert!(d.consequence.contains("come back"), "{}", d.consequence);
+    }
+
+    /// `d` as a daemon of `version` read through older calls that serve
+    /// `methods`.
+    fn other_build(mut d: Daemon, version: &str, methods: &[&str]) -> Daemon {
+        if let Some(ov) = d.overview.as_mut() {
+            ov.version = version.into();
+            ov.legacy = Some(methods.iter().map(|m| ((*m).into(), Vec::new())).collect());
+        }
+        d
+    }
+
+    #[test]
+    fn a_kill_its_build_cannot_do_is_refused_before_any_dialog_with_what_can() {
+        let d = daemon("i", vec![session("s", vec![pane("p", false, 0)], 0)]);
+        let mut screen = all(vec![other_build(d, "0.60.0", &["session.list"])]);
+        select(&mut screen, NodeId::Session("i".into(), "s".into()));
+        open(&mut screen, 'K');
+        assert!(screen.all.dialog.is_none());
+        let said = screen.flash().unwrap_or_default().to_owned();
+        assert!(
+            said.contains("older build 0.60.0") && said.contains("has no session.kill"),
+            "{said}"
+        );
+        assert!(said.contains("(S)") && said.contains("(U)"), "{said}");
+    }
+
+    #[test]
+    fn u_upgrades_an_older_build_when_idle_and_refuses_a_newer_one() {
+        let s = || vec![session("s", vec![pane("p", false, 0)], 0)];
+        let mut screen = all(vec![
+            other_build(daemon("old", s()), "0.1.0", &["session.list"]),
+            other_build(daemon("new", s()), "999.0.0", &["session.list"]),
+        ]);
+        select(&mut screen, NodeId::Daemon("old".into()));
+        open(&mut screen, 'U');
+        let d = screen.all.dialog.as_ref().expect("an upgrade dialog");
+        assert!(d.title.contains("older build 0.1.0"), "{}", d.title);
+        assert!(
+            d.consequence.starts_with("Nothing ends now"),
+            "{}",
+            d.consequence
+        );
+        assert_eq!(d.needs, None);
+        assert_eq!(d.plans[0].action, Action::Upgrade);
+        assert!(d.plans[0].ends.panes.is_empty(), "an upgrade ends nothing");
+        screen.all.dialog = None;
+        select(&mut screen, NodeId::Daemon("new".into()));
+        open(&mut screen, 'U');
+        assert!(screen.all.dialog.is_none());
+        let said = screen.flash().unwrap_or_default().to_owned();
+        assert!(said.contains("newer build 999.0.0"), "{said}");
+        assert!(!said.contains("too old"), "{said}");
+    }
+
+    #[test]
+    fn marked_daemons_stop_together_with_their_count_typed() {
+        let s = |n: &str| vec![session(n, vec![pane(&format!("{n}p"), false, 0)], 0)];
+        let mut screen = all(vec![
+            daemon("a", s("x")),
+            daemon("b", s("y")),
+            daemon("c", s("z")),
+        ]);
+        for i in ["a", "c"] {
+            select(&mut screen, NodeId::Daemon(i.into()));
+            screen.all_key(press(KeyCode::Char(' ')), 10);
+        }
+        open(&mut screen, 'K');
+        assert!(screen.all.dialog.is_none(), "K is for sessions");
+        open(&mut screen, 'S');
+        let d = screen.all.dialog.as_ref().expect("a bulk stop");
+        assert_eq!(d.title, "Stop 2 daemons: 2 programs end");
+        assert_eq!(d.needs.as_deref(), Some("stop 2"));
+        let stopped: Vec<&str> = d.plans.iter().map(|p| p.instance.as_str()).collect();
+        assert_eq!(stopped, ["a", "c"]);
+        assert!(
+            d.plans
+                .iter()
+                .all(|p| p.scope == Scope::Daemon && p.action == Action::Stop)
+        );
     }
 
     #[test]

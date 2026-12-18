@@ -25,6 +25,9 @@ pub struct Daemon {
     pub overview_fresh: bool,
     /// Why the latest try gave nothing.
     pub overview_why: Option<String>,
+    /// From its registry entry: an overview read through older calls has none.
+    pub pid: u32,
+    pub started_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,6 +600,8 @@ pub(crate) mod tests {
             overview: None,
             overview_fresh: false,
             overview_why: None,
+            pid: 0,
+            started_at_ms: 0,
         }
     }
 

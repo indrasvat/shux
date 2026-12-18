@@ -97,6 +97,8 @@ fn daemon(s: Scanned) -> Option<Daemon> {
             overview: None,
             overview_fresh: false,
             overview_why: None,
+            pid: e.pid,
+            started_at_ms: e.started_at,
         }),
         Scanned::Gone(_) => None,
         Scanned::Refused { name, why } => Some(Daemon {
@@ -110,6 +112,8 @@ fn daemon(s: Scanned) -> Option<Daemon> {
             overview: None,
             overview_fresh: false,
             overview_why: None,
+            pid: 0,
+            started_at_ms: 0,
         }),
     }
 }
@@ -477,29 +481,169 @@ pub async fn overview_once(
         *stream = Some(connect(socket).await.map_err(Lost::why)?);
     }
     let s = stream.as_mut().ok_or("no connection")?;
-    let reply = match call(s, "daemon.overview", json!({}), REQUEST).await {
-        Ok(v) => v,
-        Err(why) => {
-            *stream = None;
-            return Err(
-                if why.contains("Method not found") || why.contains("method_not_found") {
-                    TOO_OLD.into()
-                } else {
-                    why
-                },
-            );
-        }
-    };
-    let ov: crate::overview::Overview = serde_json::from_value(reply).map_err(|e| e.to_string())?;
-    if ov.instance != instance {
+    let read = overview_on(s, instance, REQUEST).await;
+    if read.is_err() {
         *stream = None;
-        return Err("another daemon now answers on its socket".into());
     }
-    Ok(Box::new(ov))
+    read.map(Box::new)
 }
 
-/// What a daemon from before `daemon.overview` says.
-pub const TOO_OLD: &str = "too old: run shux daemon upgrade --when-idle";
+/// A daemon's overview: `daemon.overview` where it has it, else what the
+/// calls of its own build tell.
+pub async fn overview_on(
+    s: &mut UnixStream,
+    instance: &str,
+    within: Duration,
+) -> Result<crate::overview::Overview, String> {
+    let ov: crate::overview::Overview = match call(s, "daemon.overview", json!({}), within).await {
+        Ok(reply) => serde_json::from_value(reply).map_err(|e| e.to_string())?,
+        Err(why) if why.contains("method_not_found") || why.contains("Method not found") => {
+            legacy_overview(s, instance, within).await?
+        }
+        Err(why) => return Err(why),
+    };
+    if ov.instance != instance {
+        return Err("another daemon now answers on its socket".into());
+    }
+    Ok(ov)
+}
+
+/// The tree of a build without `daemon.overview`, from `session.list`,
+/// `window.list`, `pane.list`, `client.list` and `daemon.workspace`, each
+/// asked only where `system.version` says it is served. A field a build
+/// cannot give stays empty; a session whose windows cannot be read is still
+/// listed.
+pub async fn legacy_overview(
+    s: &mut UnixStream,
+    instance: &str,
+    within: Duration,
+) -> Result<crate::overview::Overview, String> {
+    use crate::overview::{Client, Exited, Overview, Pane, Session, Window};
+    let ver = call(s, "system.version", json!({}), within).await?;
+    let caps: crate::overview::Caps =
+        serde_json::from_value(ver["capabilities"].clone()).unwrap_or_default();
+    let has = |m: &str| caps.contains_key(m);
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let listed = call(s, "session.list", json!({}), within).await?;
+    let clients = if has("client.list") {
+        call(s, "client.list", json!({}), within)
+            .await
+            .map(|v| v["clients"].as_array().cloned().unwrap_or_default())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut sessions = Vec::new();
+    for sv in listed["sessions"].as_array().into_iter().flatten() {
+        let id = text(&sv["id"]);
+        let mut windows = Vec::new();
+        let wl = if has("window.list") {
+            call(s, "window.list", json!({ "session_id": id }), within)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        for wv in wl.as_ref().and_then(Value::as_array).into_iter().flatten() {
+            let wid = text(&wv["id"]);
+            let pl = if has("pane.list") {
+                let params = json!({ "session_id": id, "window_id": wid });
+                call(s, "pane.list", params, within).await.ok()
+            } else {
+                None
+            };
+            let panes =
+                pl.as_ref()
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(i, pv)| Pane {
+                        id: text(&pv["id"]),
+                        version: pv["version"].as_u64().unwrap_or(0),
+                        index: i + 1,
+                        active: pv["is_focused"].as_bool().unwrap_or(false),
+                        cols: 0,
+                        rows: 0,
+                        program: pv["command"]
+                            .as_array()
+                            .map(|a| a.iter().map(text).collect::<Vec<_>>().join(" "))
+                            .unwrap_or_default(),
+                        foreground: None,
+                        foreground_job: None,
+                        cwd: text(&pv["cwd"]),
+                        running: false,
+                        quiet_ms: 0,
+                        last_command: None,
+                        exited: (!pv["exit_status"].is_null() || !pv["exit_signal"].is_null())
+                            .then(|| Exited {
+                                code: pv["exit_status"].as_i64().map(|c| c as i32),
+                                signal: pv["exit_signal"].as_i64().map(|c| c as i32),
+                            }),
+                        agent: None,
+                        resumes: None,
+                        recording: false,
+                        cpu_pct: None,
+                        rss_bytes: 0,
+                    })
+                    .collect();
+            windows.push(Window {
+                id: wid,
+                version: wv["version"].as_u64().unwrap_or(0),
+                index: wv["index"].as_u64().unwrap_or(0) as usize,
+                name: text(&wv["title"]),
+                active: wv["is_active"].as_bool().unwrap_or(false),
+                panes,
+            });
+        }
+        sessions.push(Session {
+            clients: clients
+                .iter()
+                .filter(|c| c["session_id"].as_str() == Some(id.as_str()))
+                .map(|c| Client {
+                    id: text(&c["id"]),
+                    cols: c["cols"].as_u64().unwrap_or(0) as u16,
+                    rows: c["rows"].as_u64().unwrap_or(0) as u16,
+                    read_only: c["read_only"].as_bool().unwrap_or(false),
+                    share: c["share"].as_bool().unwrap_or(false),
+                    attached_at_ms: 0,
+                })
+                .collect(),
+            id,
+            version: sv["version"].as_u64().unwrap_or(0),
+            name: text(&sv["name"]),
+            created_at_ms: sv["created_at"].as_u64().unwrap_or(0) * 1000,
+            windows,
+            scratch: false,
+        });
+    }
+    let restores = has("daemon.workspace")
+        && call(s, "daemon.workspace", json!({}), within)
+            .await
+            .is_ok_and(|w| w["state"] == "ok");
+    Ok(Overview {
+        instance: instance.to_owned(),
+        version: text(&ver["version"]),
+        now_ms: crate::attention::now_ms(),
+        restores,
+        sessions,
+        legacy: Some(caps),
+        ..Overview::default()
+    })
+}
+
+/// How a daemon of another build reads beside this one: `older build
+/// 0.73.2`, `newer build 0.74.0`, or `another build 0.73.3`.
+pub fn build_word(version: &str) -> String {
+    use crate::client::semver;
+    let mine = env!("CARGO_PKG_VERSION");
+    let v = super::words::clean(version);
+    match (semver(version), semver(mine)) {
+        (Some(a), Some(b)) if a < b => format!("older build {v}"),
+        (Some(a), Some(b)) if a > b => format!("newer build {v}"),
+        _ => format!("another build {v}"),
+    }
+}
 
 /// Reads the rows and sends them to the screen; the `seq` to watch from.
 async fn list(

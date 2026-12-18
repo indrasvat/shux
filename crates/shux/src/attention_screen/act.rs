@@ -38,14 +38,84 @@ fn silent(label: &str, why: &str) -> String {
 }
 
 async fn read_on(s: &mut UnixStream, instance: &str, label: &str) -> Result<Overview, String> {
-    let v = feed::call(s, "daemon.overview", json!({}), CALL)
+    feed::overview_on(s, instance, CALL)
         .await
-        .map_err(|why| silent(label, &why))?;
-    let ov: Overview = serde_json::from_value(v).map_err(|e| silent(label, &e.to_string()))?;
-    if ov.instance != instance {
-        return Err(format!("{label} has restarted since; nothing was done"));
+        .map_err(|why| match why.as_str() {
+            "another daemon now answers on its socket" => {
+                format!("{label} has restarted since; nothing was done")
+            }
+            _ => silent(label, &why),
+        })
+}
+
+/// `params` with only what a build of `caps` takes: `None` when it does not
+/// serve `method` at all.
+fn fit(caps: Option<&crate::overview::Caps>, method: &str, mut params: Value) -> Option<Value> {
+    let Some(caps) = caps else {
+        return Some(params);
+    };
+    let takes = caps.get(method)?;
+    if let Some(m) = params.as_object_mut() {
+        // A version nobody read (0) is no check at all.
+        m.retain(|k, v| takes.contains(k) && !(k == "expected_version" && v == 0));
     }
-    Ok(ov)
+    Some(params)
+}
+
+/// Runs this shux's own `daemon <verb>` against `socket`: the path every
+/// build honours, through its pidfile or its own upgrade call. Its JSON.
+async fn own_cli(socket: &std::path::Path, args: &[&str]) -> Result<Value, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this shux: {e}"))?;
+    let out = tokio::time::timeout(
+        STOP_WITHIN + CALL,
+        tokio::process::Command::new(exe)
+            .arg("--socket")
+            .arg(socket)
+            .args(["--format", "json", "daemon"])
+            .args(args)
+            .env_remove("SHUX_SOCKET")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "it did not finish in time; look again".to_string())?
+    .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(text.trim()).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let why = err
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or("no answer");
+        words::clean(why.trim())
+    })
+}
+
+/// Stops a daemon of another build with `daemon stop`, which signals the
+/// pid its pidfile names once that is a shux daemon on this socket, and
+/// waits for it to exit. `Ok(false)`: none was running.
+async fn stop_other_build(plan: &Plan, label: &str) -> Result<bool, String> {
+    let r = own_cli(&plan.socket, &["stop"])
+        .await
+        .map_err(|why| format!("{label} did not stop: {why}"))?;
+    match r["stopped"].as_bool() {
+        Some(true) => Ok(true),
+        Some(false) if r["reason"] == "not_running" => Ok(false),
+        _ => Err(format!("{label} did not stop; look again")),
+    }
+}
+
+/// `daemon upgrade --when-idle`: never ends a session.
+async fn upgrade(plan: &Plan, label: &str) -> Result<String, String> {
+    let r = own_cli(&plan.socket, &["upgrade", "--when-idle"])
+        .await
+        .map_err(|why| format!("{label} was not upgraded: {why}"))?;
+    let detail = words::clean(r["detail"].as_str().unwrap_or("no word on how it went"));
+    match r["done"].as_bool() {
+        Some(true) => Ok(format!("{label}: {detail}")),
+        _ => Err(format!("{label} was not upgraded: {detail}")),
+    }
 }
 
 /// Every session `action` can end: a stop ends scratch sessions too.
@@ -135,9 +205,24 @@ async fn run(plan: &Plan, s: &mut UnixStream, ov: &Overview) -> Result<String, S
             .map_or_else(|| id.to_owned(), |s| words::clean(&s.name))
     };
     let n = |k: usize, one: &str| format!("{k} {one}{}", if k == 1 { "" } else { "s" });
+    let caps = ov.legacy.as_ref();
+    // What its build cannot do is said, and nothing is sent.
+    let cannot = |method: &str| {
+        format!(
+            "{label} ({}) has no {method}: stop it (S) or upgrade it (U) instead",
+            feed::build_word(&ov.version)
+        )
+    };
+    let fit = |method: &str, params: Value| fit(caps, method, params).ok_or_else(|| cannot(method));
     match (plan.action, &plan.scope) {
+        (Action::Upgrade, Scope::Daemon) => upgrade(plan, &label).await,
         (Action::Stop, Scope::Daemon) => {
-            if !stop(s, plan, ov, &label).await? {
+            let stopped = if caps.is_some() {
+                stop_other_build(plan, &label).await?
+            } else {
+                stop(s, plan, ov, &label).await?
+            };
+            if !stopped {
                 return Ok(format!("{label} had already stopped"));
             }
             Ok(if ov.sessions.is_empty() {
@@ -156,7 +241,8 @@ async fn run(plan: &Plan, s: &mut UnixStream, ov: &Overview) -> Result<String, S
         (Action::Detach, _) => {
             let mut done = 0;
             for id in &plan.ends.clients {
-                match ask(s, "client.detach", json!({ "id": id })).await {
+                let params = fit("client.detach", json!({ "id": id }))?;
+                match ask(s, "client.detach", params).await {
                     Ok(_) => done += 1,
                     // Gone on its own meanwhile: what was asked holds.
                     Err(Failed::Refused { code, .. })
@@ -178,13 +264,13 @@ async fn run(plan: &Plan, s: &mut UnixStream, ov: &Overview) -> Result<String, S
             for (id, version) in ids {
                 let name = name_of(id);
                 let panes = pane_ids(ov.sessions.iter().filter(|s| s.id == *id), |_| true);
-                kill(
-                    s,
+                let params = fit(
                     "session.kill",
                     json!({ "id": id, "expected_version": version, "expected_panes": panes }),
-                )
-                .await
-                .map_err(|why| killed_then(&done, &name, &why))?;
+                )?;
+                kill(s, "session.kill", params)
+                    .await
+                    .map_err(|why| killed_then(&done, &name, &why))?;
                 done.push(name);
             }
             Ok(match done.as_slice() {
@@ -201,27 +287,25 @@ async fn run(plan: &Plan, s: &mut UnixStream, ov: &Overview) -> Result<String, S
         }
         (Action::Kill, Scope::Window(id, version)) => {
             let panes = pane_ids(&ov.sessions, |w| w.id == *id);
-            kill(
-                s,
+            let params = fit(
                 "window.kill",
                 json!({ "id": id, "expected_version": version, "expected_panes": panes }),
-            )
-            .await?;
+            )?;
+            kill(s, "window.kill", params).await?;
             Ok(format!(
                 "Killed the window ({})",
                 n(plan.ends.panes.len(), "pane")
             ))
         }
         (Action::Kill, Scope::Pane(id, version)) => {
-            kill(
-                s,
+            let params = fit(
                 "pane.kill",
                 json!({ "pane_id": id, "expected_version": version }),
-            )
-            .await?;
+            )?;
+            kill(s, "pane.kill", params).await?;
             Ok("Killed the pane".into())
         }
-        (Action::Stop, _) | (Action::Kill, Scope::Daemon) => Err(format!(
+        (Action::Stop | Action::Upgrade, _) | (Action::Kill, Scope::Daemon) => Err(format!(
             "Nothing was done: {:?} cannot act on that row",
             plan.action
         )),
@@ -365,10 +449,12 @@ mod tests {
                         let Some((result, hang_up)) = answer(conn, &method) else {
                             return;
                         };
-                        let reply = serde_json::to_vec(
-                            &json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }),
-                        )
-                        .expect("reply");
+                        // `{"error": …}` answers as an RPC error.
+                        let reply = match result.get("error") {
+                            Some(e) => json!({ "jsonrpc": "2.0", "id": req["id"], "error": e }),
+                            None => json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }),
+                        };
+                        let reply = serde_json::to_vec(&reply).expect("reply");
                         if s.write_all(&(reply.len() as u32).to_be_bytes())
                             .await
                             .is_err()
@@ -469,6 +555,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A build from before `daemon.overview`, answering as 0.73.4 did: its
+    /// calls take no `expected_panes`, and its sessions carry no version.
+    fn old_build(_: usize, method: &str) -> Option<(Value, bool)> {
+        let answer = match method {
+            "daemon.overview" => json!({ "error": {
+                "code": -32601, "message": "method_not_found",
+                "data": { "method": "daemon.overview" } } }),
+            "system.version" => json!({
+                "version": "0.70.1",
+                "capabilities": {
+                    "session.list": ["include_scratch"],
+                    "window.list": ["session_id"],
+                    "pane.list": ["session_id", "window_id"],
+                    "client.list": [],
+                    "session.kill": ["expected_version", "id", "name"],
+                    "daemon.workspace": [],
+                },
+            }),
+            "session.list" => json!({ "sessions": [{
+                "id": "s", "name": "w1", "created_at": 1_797_565_719u64, "attached": 1,
+                "window_count": 1, "windows": ["w"] }] }),
+            "window.list" => json!([{
+                "id": "w", "index": 1, "title": "bash", "is_active": true,
+                "pane_count": 2, "session_id": "s", "version": 2 }]),
+            "pane.list" => json!([
+                { "id": "p1", "command": ["bash", "-l"], "cwd": "/w", "exit_status": null,
+                  "exit_signal": null, "is_focused": false, "title": "bash", "version": 2,
+                  "window_id": "w" },
+                { "id": "p2", "command": ["sleep", "300"], "cwd": "/w", "exit_status": 0,
+                  "exit_signal": null, "is_focused": true, "title": "sleep", "version": 3,
+                  "window_id": "w" },
+            ]),
+            "client.list" => json!({ "clients": [{
+                "id": "c1", "session_id": "s", "cols": 80, "rows": 24,
+                "read_only": false, "share": false }] }),
+            "daemon.workspace" => json!({ "state": "ok" }),
+            _ => json!({}),
+        };
+        Some((answer, false))
+    }
+
+    /// A daemon of a build without `daemon.overview` is read through the
+    /// calls it has: its sessions, windows, panes and who is attached.
+    #[tokio::test]
+    async fn an_older_build_is_read_through_its_own_calls() {
+        let (_dir, socket, _seen) = fake(old_build);
+        let ov = read_overview(&socket, "A", "old")
+            .await
+            .expect("an older build's tree");
+        assert_eq!(ov.version, "0.70.1");
+        assert!(ov.restores, "its workspace is on");
+        let [s] = ov.sessions.as_slice() else {
+            panic!("one session: {ov:?}");
+        };
+        assert_eq!(
+            (s.name.as_str(), s.created_at_ms),
+            ("w1", 1_797_565_719_000)
+        );
+        assert_eq!(s.clients.len(), 1, "c1 is attached to it");
+        let programs: Vec<(&str, bool)> = s
+            .panes()
+            .map(|p| (p.program.as_str(), p.exited.is_some()))
+            .collect();
+        assert_eq!(programs, [("bash -l", false), ("sleep 300", true)]);
+        assert_eq!(
+            crate::attention_screen::feed::build_word(&ov.version),
+            "older build 0.70.1"
+        );
+    }
+
+    /// A kill on an older build sends only the params its build takes: an
+    /// unknown one would have it refuse the whole call.
+    #[tokio::test]
+    async fn an_older_build_is_killed_with_only_the_params_it_takes() {
+        let (_dir, socket, mut seen) = fake(old_build);
+        let ov = read_overview(&socket, "A", "old").await.expect("read");
+        let scope = Scope::Sessions(vec![("s".into(), 0)]);
+        let plan = Plan {
+            action: Action::Kill,
+            instance: "A".into(),
+            label: "old".into(),
+            socket,
+            runtime_dir: "/nonexistent".into(),
+            ends: ends(Action::Kill, &scope, &reached(Action::Kill, &ov)),
+            scope,
+        };
+        let said = run_all(&[plan]).await.expect("killed");
+        assert!(said.starts_with("Killed session w1"), "{said}");
+        let kills: Vec<Value> = drain(&mut seen)
+            .into_iter()
+            .filter(|s| s.method == "session.kill")
+            .map(|s| s.params)
+            .collect();
+        assert_eq!(kills, [json!({ "id": "s" })]);
     }
 
     fn hangs_up_on_detach(_: usize, method: &str) -> Option<(Value, bool)> {

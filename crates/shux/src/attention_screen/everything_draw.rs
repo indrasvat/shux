@@ -210,6 +210,7 @@ fn hidden_marks(screen: &Screen) -> usize {
         .iter()
         .filter_map(|n| match n {
             Node::Session(d, s) => Some((d.instance.as_str(), s.id.as_str())),
+            Node::Daemon(d) => Some((d.instance.as_str(), "")),
             _ => None,
         })
         .collect();
@@ -227,10 +228,7 @@ fn down(screen: &Screen) -> usize {
         .iter()
         .filter(|d| {
             matches!(d.reach, Reach::Silent | Reach::Refused(_))
-                || (!d.overview_fresh
-                    && d.overview_why
-                        .as_deref()
-                        .is_some_and(|w| w != super::feed::TOO_OLD))
+                || (!d.overview_fresh && d.overview_why.is_some())
         })
         .count()
 }
@@ -458,12 +456,14 @@ fn tree_row(
             let open =
                 d.overview.is_some() && !a.folded.contains(&d.instance) || !a.filter.is_empty();
             // Nothing to unfold where nothing was read.
-            let glyph = if d.overview.is_some() {
-                fold(open)
-            } else {
-                " "
+            let marked = a.marks.contains(&(d.instance.clone(), String::new()));
+            let (glyph, style) = match (marked, a.marks.is_empty(), d.overview.is_some()) {
+                (true, ..) => ("■", Style::fg(t.status_accent).bold()),
+                (false, false, _) => ("□", Style::fg(t.status_accent).bold()),
+                (_, _, true) => (fold(open), muted),
+                _ => (" ", muted),
             };
-            let mut x = cv.put(2, y, glyph, muted, text_end);
+            let mut x = cv.put(2, y, glyph, style, text_end);
             x = cv.put(
                 x + 1,
                 y,
@@ -632,15 +632,18 @@ fn daemon_state(d: &Daemon, now_ms: u64, t: &Theme) -> (String, Rgb) {
     }
     let Some(ov) = d.overview.as_deref() else {
         return match (&d.reach, d.overview_why.as_deref()) {
-            (_, Some(super::feed::TOO_OLD)) => (super::feed::TOO_OLD.into(), t.status_attention),
             (Reach::Silent, _) | (_, Some(_)) => ("not answering".into(), t.status_error),
             _ => ("reading…".into(), t.status_muted),
         };
     };
     let n = ov.sessions.len();
+    let version = if ov.legacy.is_none() && ov.version == env!("CARGO_PKG_VERSION") {
+        format!("v{}", words::clean(&ov.version))
+    } else {
+        super::feed::build_word(&ov.version)
+    };
     let facts = format!(
-        "v{} · up {} · {n} session{}",
-        words::clean(&ov.version),
+        "{version} · up {} · {n} session{}",
         span(ov.now_ms.saturating_sub(ov.started_at_ms)),
         if n == 1 { "" } else { "s" }
     );
@@ -1175,18 +1178,28 @@ fn footer_keys<'a>(screen: &Screen, detach: &'a str, kill: &'a str) -> Vec<(&'a 
         if can(Action::Kill) {
             keys.push(("K", kill, 0));
         }
+        if can(Action::Stop) {
+            keys.push(("S", "stop marked", 0));
+        }
+        if can(Action::Upgrade) {
+            keys.push(("U", "upgrade marked", 0));
+        }
     } else if let Some(node) = node {
         let live = cannot_act(node.daemon()).is_none();
         if live && !matches!(node, Node::Daemon(_)) {
             keys.push(("↵", "go", 0));
         }
-        if matches!(node, Node::Session(..)) {
-            keys.push(("␣", "mark", 3));
+        match node {
+            Node::Session(..) => keys.push(("␣", "mark", 3)),
+            // Marking daemons is rarer than folding them: it goes first.
+            Node::Daemon(_) => keys.push(("␣", "mark", 7)),
+            _ => {}
         }
         for (a, k, l) in [
             (Action::Detach, "D", "detach"),
             (Action::Stop, "S", "stop"),
             (Action::Kill, "K", "kill"),
+            (Action::Upgrade, "U", "upgrade"),
         ] {
             if can(a) {
                 keys.push((k, l, 0));
@@ -1267,7 +1280,7 @@ pub fn fit_to(d: &mut Dialog, w: u16, h: u16) {
 
 fn dialog(cv: &mut Canvas, d: &Dialog, t: &Theme, w: u16, h: u16) {
     let colour = match d.action {
-        Action::Detach => t.status_accent,
+        Action::Detach | Action::Upgrade => t.status_accent,
         Action::Stop => t.status_attention,
         Action::Kill => t.status_error,
     };
@@ -1845,11 +1858,13 @@ mod tests {
             down,
         ]);
         screen.all.marks.insert(("i".into(), "b".into()));
+        // A daemon mark on a row the filter keeps is not hidden.
+        screen.all.marks.insert(("i".into(), String::new()));
         screen.all.filter = "name-a".into();
         let header = lines(&screen, 160, 34).remove(0);
         assert!(header.contains("1 not answering"), "{header}");
         assert!(
-            header.contains("1 marked, 1 hidden by the filter"),
+            header.contains("2 marked, 1 hidden by the filter"),
             "{header}"
         );
         assert!(header.contains("filter: name-a"), "{header}");

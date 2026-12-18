@@ -299,6 +299,8 @@ mod tests {
             overview: None,
             overview_fresh: false,
             overview_why: None,
+            pid: 0,
+            started_at_ms: 0,
         };
         let held = holds_pane(&daemon, "p").await;
         assert!(
@@ -327,6 +329,8 @@ mod tests {
             overview: None,
             overview_fresh: false,
             overview_why: None,
+            pid: 0,
+            started_at_ms: 0,
         };
         let reading = tokio::spawn(read_everything(vec![daemon]));
         let both = tokio::task::spawn_blocking(move || {

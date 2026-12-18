@@ -1725,7 +1725,6 @@ fn everything_state(d: &crate::attention_screen::screen::Daemon) -> &'static str
     match (&d.reach, d.overview_fresh, d.overview_why.as_deref()) {
         (Reach::Refused(_), ..) => "refused",
         (_, true, _) => "live",
-        (_, false, Some(crate::attention_screen::feed::TOO_OLD)) => "too_old",
         _ => "not_answering",
     }
 }
@@ -1746,6 +1745,10 @@ pub fn everything_json(screen: &crate::attention_screen::screen::Screen) -> serd
             v["label"] = d.label.clone().into();
             v["socket"] = serde_json::json!(d.socket);
             v["state"] = state.into();
+            if let Some(ov) = d.overview.as_deref().filter(|o| o.legacy.is_some()) {
+                // Read through its own build's calls: fewer fields are known.
+                v["build"] = crate::attention_screen::feed::build_word(&ov.version).into();
+            }
             let why = match &d.reach {
                 Reach::Refused(why) => Some(why.clone()),
                 _ => d.overview_why.clone(),

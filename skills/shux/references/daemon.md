@@ -220,7 +220,7 @@ is on the right.
   shux has read holding its own terminal: a session with an exited pane, or a pane
   shux cannot read, is left unmarked; under a filter, only sessions it shows),
   `/` filters, `D` detaches,
-  `S` stops a daemon (daemon rows only), `K` kills the selected pane, window or session,
+  `S` stops a daemon (daemon rows only), `U` upgrades an older-build one, `K` kills the selected pane, window or session,
   every session of a selected daemon, or the marked sessions.
 - **Detach, stop and kill differ.** Detach lets terminals go and keeps every program.
   Stop ends a daemon's programs; its saved sessions come back on the next shux command
@@ -230,19 +230,26 @@ is on the right.
   the whole list has been on screen. A kill that reaches an agent pane, an attached
   session or your own session needs the session name typed; `S` and `K` on a daemon,
   its label; a bulk kill, `kill N`, and it keeps (and lists) protected sessions.
-- **Nothing is done on a daemon that is not answering, refused or too old.** Before
+- **Daemons of other builds are listed and acted on.** An older or newer release is
+  read through its own `session.list`/`window.list`/`pane.list`, and its row says
+  `older build X` or `newer build X`. `S` stops it (this binary's `daemon stop`), `U`
+  upgrades an older one (`daemon upgrade --when-idle`; nothing ends), and `D`/`K` send
+  only the parameters it accepts, or the footer says which call it lacks. `Space` on a
+  daemon row marks it; `S`/`U` then act on every marked daemon (`stop N` typed).
+  Releases from before the daemon registry (0.70.0 is one) never registered and are
+  not listed.
+- **Nothing is done on a daemon that is not answering or refused.** Before
   acting, each daemon is read again; if what would end differs from what was listed
   (a command or recording started counts), nothing is done. Kills carry `expected_version`.
 - **For scripts and agents:** `shux --format json attention --all` prints `{"view":
   "all", "daemons": [...], "rows": [...]}`: each daemon's `label`, `socket`, `state`
-  (`live`, `not_answering`, `refused`, `too_old`), `why`, and, when live, its
+  (`live`, `not_answering`, `refused`), `why`, `build` for another build, and, when live, its
   [`daemon.overview`](api.md#daemonoverview) tree. `--format plain` prints one line per
   pane: `daemon instance session session_id window.pane pane_id state program quiet_s
   cpu_pct rss_bytes cwd`, with `state` one of `needs_you`, `error`, `working`, `done`,
   `running`, `idle`, `exited`. The JSON and plain forms only read; detach, stop and
   kill are on the screen, for a person, or the `client`/`daemon`/`session`/`window`/
   `pane` commands for a script.
-- A daemon older than this view lists as `too_old` (`shux daemon upgrade --when-idle`).
 
 ## After an upgrade: keep working
 

@@ -1027,6 +1027,8 @@ mod tests {
                 overview: None,
                 overview_fresh: false,
                 overview_why: None,
+                pid: 0,
+                started_at_ms: 0,
             };
             let view = View {
                 theme: &Theme::DEFAULT,

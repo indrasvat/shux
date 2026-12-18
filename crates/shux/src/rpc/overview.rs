@@ -216,6 +216,7 @@ async fn read(
         },
         sessions,
         scratch,
+        legacy: None,
     };
     (overview, held)
 }

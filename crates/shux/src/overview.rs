@@ -19,7 +19,13 @@ pub struct Overview {
     /// `lens run` sessions: never in the tree, but a stop ends them too.
     #[serde(default)]
     pub scratch: Vec<Session>,
+    /// Read through the calls of a build without `daemon.overview`: each
+    /// method it serves, with the params it takes.
+    #[serde(skip)]
+    pub legacy: Option<Caps>,
 }
+
+pub type Caps = std::collections::BTreeMap<String, Vec<String>>;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Shares {

@@ -52,7 +52,7 @@ the obvious alternative and already means "next group" there.
     ▸ tests  ✕ make test failed  1 pane · quiet 4m      0.0%    7M │ quiet       24s
     ▸ agent  ◆ Trust this folder  2 panes · quiet 24s   0.0%  184M │ attached    nobody
   ▸ batch  not answering                                           │
-  ▸ billing  too old: run shux daemon upgrade --when-idle          │ WINDOWS AND PANES
+  ▸ billing  live · older build 0.73.2 · 1 session      0.0%    9M │ WINDOWS AND PANES
   ▾ hub  live · v0.74.0 · up 5m · 2 sessions            0.4%   75M │ 1 claude
     ▾ main  you are here  1 attached  ● running bash -lc …   40M   │   ◆ claude  Trust this folder
 ```
@@ -72,7 +72,7 @@ terminals get the tree alone) shows the selection:
 
 | Level | Shows |
 |---|---|
-| Daemon | label, then `live · v… · up … · N sessions`, `not answering`, `refused: why`, or `too old: run shux daemon upgrade --when-idle`; summed CPU and memory |
+| Daemon | label, then `live · v… · up … · N sessions`, `not answering`, `refused: why`, or, for a daemon of another shux build, `older build …` / `newer build …` in place of the version; summed CPU and memory |
 | Session | mark box while marking, name, `you are here`, `N attached`, `⇡ shared (N watching)`, its most pressing pane state, panes (and windows when more than one), `quiet …` |
 | Window | number, name, panes; folded: what its busiest pane runs |
 | Pane | number, state glyph, what it runs, one line of state, `⏺ rec` while recorded; CPU, memory |
@@ -115,6 +115,24 @@ Three actions, three keys, three words, and none is one keystroke from happening
 Killing a window's last pane kills the window; killing a session's last window kills
 the session. The dialog's title and list say which.
 
+### Daemons of other builds
+
+A daemon of an older or newer shux release is read through the calls it has
+(`session.list`, `window.list`, `pane.list`, `client.list`), so its sessions, windows
+and panes are listed; a field it cannot report is left blank, never the whole row. Its
+row says `older build 0.73.2` or `newer build 0.73.4` in place of the version.
+
+- `S` stops it with this binary's `shux daemon stop`, which checks the pidfile and the
+  process before signalling and waits for it to exit.
+- `U` (daemon rows, older builds) upgrades it: `shux daemon upgrade --when-idle`. Nothing
+  ends; the dialog lists its sessions and says the daemon is replaced once the last one
+  ends, or now when it holds none. A newer build is refused ("upgrade it from that
+  build"), and so is a daemon of this build.
+- `D` and `K` go through its own calls, sending only the parameters it accepts. When it
+  lacks one, the footer says so and offers `S` or `U`, and nothing opens.
+- Releases from before the daemon registry (0.70.0 is one) never registered, so the
+  view cannot list them.
+
 ### Every confirmation lists what ends
 
 Each action opens a modal dialog, coloured by action (detach accent, stop amber, kill
@@ -143,6 +161,7 @@ own, however long, asks for it to be typed exactly, and only `↵` after it conf
 | a kill reaching an agent pane (OSC 7501 app, or one a restart would resume), a session someone is attached to, or the session you are in | the session's name |
 | `S` or `K` on a daemon row | the daemon's label (with its pid when two daemons share a label) |
 | a bulk kill | `kill N`, N being the number of sessions |
+| a bulk stop of marked daemons | `stop N`, N being the number of daemons |
 
 ### You are inside it
 
@@ -163,13 +182,17 @@ in the prompt to be fixed. The header
 shows `N marked`; `Esc` clears marks, and so does leaving the view. With marks, `D` and
 `K` act on the marked sessions only, and the footer says so.
 
+`Space` on a daemon row marks the daemon. With daemons marked, `S` stops them all
+(type `stop N`) and `U` upgrades them all; the dialog lists each daemon, its build and
+its sessions, and the screen's own daemon goes last. `D` and `K` refuse daemon marks.
+
 A bulk kill never includes a protected session (agent pane, someone attached, yours):
 those are listed under "KEPT: protected, kill one at a time" and left alone. The dialog
 lists every marked session in full, daemon by daemon, before anything happens.
 
 ### Never on a daemon that is not answering
 
-`D`, `S`, `K` and `↵` on anything in a daemon that is not answering, refused, too old,
+`D`, `S`, `K` and `↵` on anything in a daemon that is not answering, refused,
 or not read yet say why in the footer ("batch is not answering; nothing was done") and
 open nothing.
 
@@ -234,8 +257,8 @@ id or URL.
 
 `shux attention --all --format json` prints `{"view": "all", "daemons": [...], "rows":
 [...]}`: one daemon per registry entry with `label`, `socket`, `state` (`live`,
-`not_answering`, `refused`, `too_old`), `why` when not live, and the overview fields
-when it answered; `rows` are the needs-you rows, naming their panes by `pane_id`.
+`not_answering`, `refused`), `why` when not live, the overview fields when it answered,
+and `build` (`older build 0.73.2`) for a daemon of another build; `rows` are the needs-you rows, naming their panes by `pane_id`.
 `--format plain` prints, per pane: `daemon instance session session_id window.pane
 pane_id state program quiet_s cpu_pct rss_bytes cwd`; daemons not read go to stderr.
 
