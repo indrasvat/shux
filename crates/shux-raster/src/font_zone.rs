@@ -74,6 +74,12 @@ impl SnapshotAllocator {
     /// # Safety
     /// The process must use `SnapshotAllocator` as its global allocator.
     pub unsafe fn enable_font_zones() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Backtrace and hook caches can outlive any font zone.
+            let _ = CURRENT.try_with(|zone| zone.set(ptr::null_mut()));
+            hook(info);
+        }));
         ENABLED.store(true, Ordering::Relaxed);
     }
 }

@@ -59,7 +59,7 @@ impl Deref for SnapshotRenderer {
 
 impl SnapshotRenderer {
     pub(crate) fn check_fonts(&self) -> Result<(), String> {
-        self.font_error().map_or(Ok(()), |error| {
+        self.take_font_error().map_or(Ok(()), |error| {
             tracing::warn!(%error, "snapshot renderer failed");
             Err(error.to_string())
         })
@@ -311,6 +311,40 @@ fn trim_allocator() {
     {
         // SAFETY: malloc_trim is thread-safe, and zero requests no retained padding.
         unsafe { libc::malloc_trim(0) };
+    }
+    #[cfg(target_os = "linux")]
+    discard_bundled_font_pages();
+}
+
+#[cfg(target_os = "linux")]
+fn discard_bundled_font_pages() {
+    // SAFETY: sysconf(_SC_PAGESIZE) has no pointer arguments or side effects.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let Ok(page) = usize::try_from(page) else {
+        return;
+    };
+    if page == 0 {
+        return;
+    }
+    for spec in shux_raster::DEFAULT_FALLBACK_FONT_SPECS {
+        let Some(bytes) = shux_raster::builtin_font_bytes(spec) else {
+            continue;
+        };
+        let base = bytes.as_ptr().addr();
+        let start = base.div_ceil(page) * page;
+        let end = (base + bytes.len()) / page * page;
+        if end > start {
+            // SAFETY: the entire range consists of page-aligned, read-only
+            // file-backed pages inside this embedded asset. A concurrent
+            // reader can still fault those same bytes back in.
+            unsafe {
+                libc::madvise(
+                    bytes.as_ptr().wrapping_add(start - base).cast_mut().cast(),
+                    end - start,
+                    libc::MADV_DONTNEED,
+                )
+            };
+        }
     }
 }
 

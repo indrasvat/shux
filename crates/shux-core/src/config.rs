@@ -62,7 +62,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SnapshotConfig {
     pub fonts: SnapshotFontLoading,
     pub idle_seconds: std::num::NonZeroU32,

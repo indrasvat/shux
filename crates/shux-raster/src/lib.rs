@@ -32,6 +32,7 @@
 //! via shaping, italics with a real italic face, OSC 8 hyperlink
 //! styling, RTL text, GPU acceleration.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use fontdue::{Font, FontSettings};
@@ -226,6 +227,20 @@ impl FontSource {
             Self::Custom(bytes) => bytes,
         }
     }
+
+    fn has_glyph(&self, ch: char) -> bool {
+        // Match fontdue's cmap lookup, including non-Unicode subtables.
+        // Resolving a character here avoids parsing unrelated outlines.
+        ttf_parser::Face::parse(self.bytes(), 0).is_ok_and(|face| {
+            face.tables().cmap.is_some_and(|cmap| {
+                cmap.subtables.into_iter().any(|table| {
+                    table
+                        .glyph_index(ch as u32)
+                        .is_some_and(|glyph| glyph.0 != 0)
+                })
+            })
+        })
+    }
 }
 
 fn invalid_substitution(table: ttf_parser::gsub::SubstitutionSubtable<'_>, count: u16) -> bool {
@@ -268,6 +283,7 @@ fn invalid_substitution(table: ttf_parser::gsub::SubstitutionSubtable<'_>, count
 struct FontSlot {
     source: Option<FontSource>,
     parsed: OnceLock<Result<ParsedFont, RasterError>>,
+    error_reported: AtomicBool,
 }
 
 impl FontSlot {
@@ -275,6 +291,7 @@ impl FontSlot {
         Self {
             source: None,
             parsed: OnceLock::from(Ok(font)),
+            error_reported: AtomicBool::new(false),
         }
     }
 
@@ -484,6 +501,7 @@ impl Rasterizer {
             .chain(fallbacks.iter().map(|source| FontSlot {
                 source: Some(source.clone()),
                 parsed: OnceLock::new(),
+                error_reported: AtomicBool::new(false),
             }))
             .collect();
         Self::from_chain(settings, FontChain { slots, storage })
@@ -536,6 +554,13 @@ impl Rasterizer {
     /// would spill across cell boundaries.
     fn font_for_char(&self, ch: char) -> (usize, &Font) {
         for (i, f) in self.fonts.slots.iter().enumerate() {
+            if f.parsed.get().is_none()
+                && f.source
+                    .as_ref()
+                    .is_some_and(|source| !source.has_glyph(ch))
+            {
+                continue;
+            }
             if let Ok(font) = f.font(&self.fonts.storage, self.settings)
                 && font.lookup_glyph_index(ch) != 0
             {
@@ -550,12 +575,13 @@ impl Rasterizer {
         )
     }
 
-    /// A fallback that failed during rendering must surface as a snapshot error.
-    pub fn font_error(&self) -> Option<&RasterError> {
-        self.fonts
-            .slots
-            .iter()
-            .find_map(|slot| slot.parsed.get()?.as_ref().err())
+    /// Report a newly failed fallback once. A quarantined face stays out of
+    /// lookups and subsequent requests can use the remaining chain.
+    pub fn take_font_error(&self) -> Option<&RasterError> {
+        self.fonts.slots.iter().find_map(|slot| {
+            let error = slot.parsed.get()?.as_ref().err()?;
+            (!slot.error_reported.swap(true, Ordering::Relaxed)).then_some(error)
+        })
     }
 
     /// Number of fonts in the fallback chain. Exposed for tests + the
@@ -1894,6 +1920,7 @@ mod tests {
             &[
                 FontSource::Bundled(MATH_FONT_BYTES),
                 FontSource::Bundled(FONT_BYTES),
+                FontSource::Bundled(MATH_FONT_BYTES),
                 FontSource::Bundled(EMOJI_FONT_BYTES),
             ],
         )
@@ -1912,6 +1939,12 @@ mod tests {
         assert_eq!(loaded(), 1);
         assert_eq!(rasterizer.font_for_char('\u{e0b0}').0, 1);
         assert_eq!(loaded(), 2, "the unused emoji face must remain unparsed");
+        assert_eq!(rasterizer.font_for_char('🦀').0, 3);
+        assert_eq!(
+            loaded(),
+            3,
+            "an earlier fallback without the glyph must stay unparsed"
+        );
     }
 
     /// Tofu-free assertion for common text-presentation glyphs used

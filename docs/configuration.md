@@ -220,7 +220,8 @@ that). On change:
    log a warning.
 2. Atomically swap the live snapshot.
 3. Notify all consumers. The render loop redraws with the new appearance.
-   Snapshot font edits are validated before the renderer switches font chains.
+   The daemon revalidates the configured font files, including files replaced
+   at the same path, before the renderer switches font chains.
    The status-bar runner tears down the old segments and respawns with the new list.
 
 Each attached client watches the same file for `[keys]` and `[keybindings]`,

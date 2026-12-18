@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::pane_io::{PaneIoState, PaneRevision};
@@ -32,6 +33,11 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
         Some(p) => p,
         None => daemon::socket_path()?,
     };
+    let log_path = std::env::var_os("SHUX_DAEMON_LOG").map(PathBuf::from);
+    if let Some(path) = &log_path {
+        // Give the launcher the error before daemonize redirects stderr.
+        open_daemon_log(path)?;
+    }
 
     // Step 1: Daemonize BEFORE tokio. The instance lock is held until this
     // function returns, which is after its socket and pidfile are removed.
@@ -51,18 +57,11 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     let served = rt.block_on(async {
         // The detached daemon's stdio is /dev/null. A private file can collect
         // diagnostics during a user-requested canary.
-        use std::os::unix::fs::OpenOptionsExt;
         use tracing_subscriber::fmt::writer::BoxMakeWriter;
-        let writer = std::env::var_os("SHUX_DAEMON_LOG")
-            .filter(|path| std::path::Path::new(path).is_absolute())
-            .and_then(|path| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(path)
-                    .ok()
-            })
+        let writer = log_path
+            .as_deref()
+            .map(open_daemon_log)
+            .transpose()?
             .map_or_else(
                 || BoxMakeWriter::new(std::io::stdout),
                 |file| BoxMakeWriter::new(std::sync::Mutex::new(file)),
@@ -180,6 +179,28 @@ pub fn run_daemon(socket_override: Option<PathBuf>) -> anyhow::Result<()> {
     served?;
 
     Ok(())
+}
+
+fn open_daemon_log(path: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    anyhow::ensure!(
+        path.is_absolute(),
+        "SHUX_DAEMON_LOG must be absolute: {}",
+        path.display()
+    );
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open SHUX_DAEMON_LOG {}", path.display()))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "SHUX_DAEMON_LOG must be a regular file: {}",
+        path.display()
+    );
+    Ok(file)
 }
 
 /// A process's argv. Exactly one variant is built per platform.
