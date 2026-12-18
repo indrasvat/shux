@@ -82,10 +82,17 @@ if [ -z "${XDG_STATE_HOME:-}" ]; then
   trap 'rm -rf "${private_state}"' EXIT
 fi
 
+signal_status=0
+trap 'signal_status=129' HUP
+trap 'signal_status=130' INT
+trap 'signal_status=143' TERM
 set +e
 "$@"
 cmd_status=$?
 set -e
+if [ "$signal_status" -ne 0 ]; then
+  cmd_status=$signal_status
+fi
 
 while IFS= read -r dir; do
   [ -n "${dir}" ] || continue

@@ -28,7 +28,9 @@ sys.exit(module['main']())
 
 class LoadedRunTest(unittest.TestCase):
     def setUp(self):
-        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        scratch = fixture.name
         self.lock = Path(scratch, "lock")
         self.first = Path(scratch, "first")
         self.second = Path(scratch, "second")
@@ -79,6 +81,12 @@ class LoadedRunTest(unittest.TestCase):
         self.env["CI"] = "true"
         ci = self.run_child("--", "echo", "ran", load=10.01)
         self.assertEqual(ci.stdout.strip(), "ran", ci.stderr)
+
+    def test_inherited_environment_without_the_fd_still_checks_load(self):
+        self.env["SHUX_LOADED_RUN_FD"] = "3"
+        result = self.run_child("--", "echo", "ran", load=99)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("exceeds 10 cores", result.stderr)
 
     def test_clamps_macos_jobs_and_load(self):
         self.env.update(STRESS_LOAD="20", NEXTEST_JOBS="80")

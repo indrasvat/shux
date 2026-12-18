@@ -26,7 +26,7 @@ set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 # shellcheck source=scripts/loaded-run.sh
 source "$root/scripts/loaded-run.sh"
-loaded_run -- "$@"
+loaded_run --allow-nested -- "$@"
 before_ref="${FLAKE_PROOF_BEFORE:-8ef34f8}"
 out="${FLAKE_REPLAY_OUT:-$root/.shux/out/flake-gate-replay}"
 recheck="${FLAKE_REPLAY_RECHECK:-}"

@@ -245,7 +245,7 @@ test: nextest-ready ## Run the whole workspace suite (same command CI runs)
 
 .PHONY: test-stress
 test-stress: ## Repeat tests to expose timing dependence (STRESS_COUNT, STRESS_FILTER, STRESS_LOAD)
-	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --load STRESS_LOAD -- bash -ec '\
+	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --allow-nested --load STRESS_LOAD -- bash -ec '\
 		bash scripts/ensure-nextest.sh; exec .shux/scripts/no_leak_guard.sh bash scripts/test-stress.sh'
 
 .PHONY: test-verbose
@@ -987,7 +987,7 @@ check-loaded-runs: ## Reject unguarded stress and suite repetitions and test the
 
 .PHONY: flake-gate
 flake-gate: ## Run the tests a branch adds or edits FLAKE_COUNT times, and those it reaches through helpers FLAKE_HELPER_COUNT times, under CPU load (BASE=<ref>, FLAKE_LOAD)
-	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --load FLAKE_LOAD -- bash -ec '\
+	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --allow-nested --load FLAKE_LOAD -- bash -ec '\
 		$(MAKE) --no-print-directory nextest-ready flake-gate-selftest; \
 		bin="$$(bash scripts/ensure-ast-grep.sh)"; export PATH="$$bin:$$PATH"; \
 		exec .shux/scripts/no_leak_guard.sh bash scripts/flake-gate.sh'

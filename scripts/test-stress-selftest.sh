@@ -15,7 +15,19 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/shux-stress-selftest.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/repo/scripts" "$work/repo/.config"
 cp "$script" "$work/repo/scripts/test-stress.sh"
-cp "$here/loaded-run.sh" "$here/loaded-run.py" "$work/repo/scripts/"
+cp "$here/loaded-run.sh" "$work/repo/scripts/"
+cp "$here/loaded-run.py" "$work/repo/scripts/loaded-run-real.py"
+# Exercise production supervision with an isolated lease for the fake workload.
+cat >"$work/repo/scripts/loaded-run.py" <<'EOF'
+from pathlib import Path
+import runpy
+import sys
+
+here = Path(__file__)
+main = runpy.run_path(str(here.with_name("loaded-run-real.py")))["main"]
+main.__globals__["LOCK_PATH"] = here.with_suffix(".lock")
+sys.exit(main())
+EOF
 printf '[profile.default]\nretries = 0\n' >"$work/repo/.config/nextest.toml"
 cat >"$work/bin/cargo" <<'EOF'
 #!/usr/bin/env bash

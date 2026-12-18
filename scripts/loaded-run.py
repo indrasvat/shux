@@ -28,7 +28,15 @@ class Refused(Exception):
 def holder(fd: int) -> str:
     try:
         pid, worktree, started = json.loads(os.pread(fd, 16_384, 0).splitlines()[0])
+        if not isinstance(pid, int) or pid <= 0:
+            raise ValueError("invalid holder PID")
         age = max(0, int(time.time() - started))
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return f"{worktree} (PID {pid} exited, a descendant still holds the lock after {age}s)"
+        except PermissionError:
+            pass
         return f"{worktree} (PID {pid}, held for {age}s)"
     except (IndexError, ValueError, TypeError):
         return "a run publishing its owner details"
@@ -43,7 +51,7 @@ def lease() -> Iterator[tuple[int, bool]]:
         parent = -1
         with suppress(ValueError, OSError):
             candidate = int(os.environ.get(FD_ENV, "-1"))
-            if os.path.samestat(os.fstat(candidate), os.fstat(fd)):
+            if candidate != fd and os.path.samestat(os.fstat(candidate), os.fstat(fd)):
                 fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 parent = candidate
         if parent >= 0:
@@ -105,6 +113,7 @@ def supervise(args: argparse.Namespace, fd: int, nested: bool, env: dict[str, st
 
     watcher = None
     child = None
+    finished = False
     try:
         if args.stress and int(env.get("STRESS_LOAD", "0")) > 0 and not interrupted:
             stress = shutil.which("stress-ng")
@@ -120,10 +129,16 @@ def supervise(args: argparse.Namespace, fd: int, nested: bool, env: dict[str, st
                 raise Refused("stress-ng could not start")
             env["SHUX_STRESS_PID"] = pid
         if not interrupted:
-            child = subprocess.Popen(args.command, env=env, pass_fds=(fd,), start_new_session=not nested)
+            if not args.allow_nested:
+                env.pop(FD_ENV)
+            child = subprocess.Popen(
+                args.command, env=env, pass_fds=(fd,) if args.allow_nested else (),
+                start_new_session=not nested,
+            )
             while not interrupted:
                 try:
                     status = child.wait(timeout=0.1)
+                    finished = status == 0 and not interrupted
                     return 128 - status if status < 0 else status
                 except subprocess.TimeoutExpired:
                     pass
@@ -135,17 +150,23 @@ def supervise(args: argparse.Namespace, fd: int, nested: bool, env: dict[str, st
             watcher.wait()
         if child is not None and child.returncode is None:
             # Nested supervisors and their workloads share the outer command
-            # group. Give them TERM so they can clean their own stress groups.
+            # group. Forward the original signal so child cleanup traps run.
+            sig = interrupted or signal.SIGTERM
             with suppress(ProcessLookupError):
                 if nested:
-                    os.kill(child.pid, signal.SIGTERM)
+                    os.kill(child.pid, sig)
                 else:
-                    kill_group(child, signal.SIGTERM)
+                    kill_group(child, sig)
             child.wait()
+        if finished and not nested:
+            # Only nesting entry points export the FD. Release it explicitly
+            # after they finish so a detached utility cannot keep a stale lease.
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--allow-nested", action="store_true", help="pass the lease to guarded subcommands")
     parser.add_argument("--pre-push", action="store_true", help="take the lock without a load check")
     parser.add_argument("--entry", help="shell script to enter once under the lease")
     parser.add_argument("--load", help="environment variable holding the requested CPU hog count")
