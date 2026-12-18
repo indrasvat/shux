@@ -295,21 +295,71 @@ mod tests {
         Child(child)
     }
 
+    /// A shell spinning on one core.
+    const BUSY: &[&str] = &["/bin/bash", "-c", "while :; do :; done"];
+
+    fn busy(group: i32) -> Child {
+        spawn(BUSY, group)
+    }
+
+    /// The executable `pid` runs.
+    fn exe(pid: i32) -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            // SAFETY: `buf` is as long as the size passed and outlives the call.
+            let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+            buf.truncate(usize::try_from(n).ok().filter(|&n| n > 0)?);
+            Some(std::path::PathBuf::from(String::from_utf8(buf).ok()?))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        }
+    }
+
+    /// The busy child is, once it runs, still the program it was spawned
+    /// as: macOS's `/bin/sh` execs the selected shell, and a read during that
+    /// exec sees the task's CPU time with no resident pages.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn the_busy_child_runs_the_program_it_was_spawned_as() {
+        let child = busy(0);
+        let pid = child.0.id() as i32;
+        shux_testkit::wait_for("the child to use 50ms of CPU", || {
+            usage(pid)
+                .is_some_and(|u| u.cpu_ns >= 50_000_000)
+                .then_some(())
+        });
+        let spawned = std::fs::canonicalize(BUSY[0]).expect("the spawned program");
+        let runs = exe(pid).and_then(|p| std::fs::canonicalize(p).ok());
+        assert_eq!(runs.as_deref(), Some(spawned.as_path()));
+    }
+
     /// A busy child in its own group reads as using CPU on the second read,
     /// and never on the first.
     #[test]
     fn a_busy_group_reads_as_busy_from_its_second_read() {
-        let child = spawn(&["sh", "-c", "while :; do :; done"], 0);
-        let group = vec![child.0.id() as i32];
+        let child = busy(0);
+        let pid = child.0.id() as i32;
+        let group = vec![pid];
         let mut s = Sampler::default();
         let first = s.sample(std::slice::from_ref(&group));
         assert_eq!(first[0].cpu_pct, None, "no previous read yet");
         assert!(first[0].rss_bytes > 0, "{first:?}");
-        // The loop runs until a later read sees some of its CPU time.
-        let busy = shux_testkit::wait_for("a busy loop to read as busy", || {
-            let load = s.sample(std::slice::from_ref(&group))[0];
-            load.cpu_pct.is_some_and(|p| p > 1.0).then_some(load)
+        // Whatever share of a core the scheduler gives it: once its CPU time
+        // has grown past the first read's, the next read is above zero.
+        let base = s
+            .last
+            .values()
+            .next()
+            .map(|&(ns, _)| ns)
+            .expect("a baseline");
+        shux_testkit::wait_for("the loop to use CPU after the first read", || {
+            usage(pid).is_some_and(|u| u.cpu_ns > base).then_some(())
         });
+        let busy = s.sample(std::slice::from_ref(&group))[0];
+        assert!(busy.cpu_pct.is_some_and(|p| p > 0.0), "{busy:?}");
         drop(child);
         assert!(busy.rss_bytes > 0, "{busy:?}");
         // Gone: nothing read, nothing remembered.
@@ -323,7 +373,7 @@ mod tests {
     #[test]
     fn a_job_brought_to_the_front_counts_only_from_then() {
         let lead = spawn(&["sleep", "600"], 0);
-        let job = spawn(&["sh", "-c", "while :; do :; done"], 0);
+        let job = busy(0);
         let job_pid = job.0.id() as i32;
         shux_testkit::wait_for("the job to use a second of CPU", || {
             usage(job_pid)
@@ -395,15 +445,23 @@ mod tests {
             )),
             ..Sampler::default()
         };
-        let busy = spawn(&["sh", "-c", "while :; do :; done"], 0);
-        let pid = busy.0.id() as i32;
-        shux_testkit::wait_for("the child to use 300ms of CPU", || {
-            usage(pid)
-                .is_some_and(|u| u.cpu_ns >= 300_000_000)
-                .then_some(())
+        let born = Instant::now();
+        let child = busy(0);
+        let pid = child.0.id() as i32;
+        let used = shux_testkit::wait_for("the child to use 300ms of CPU", || {
+            usage(pid).map(|u| u.cpu_ns).filter(|&ns| ns >= 300_000_000)
         });
         let load = s.sample(&[vec![pid]])[0];
-        // Over the whole window it would read well under 1%.
-        assert!(load.cpu_pct.is_some_and(|p| p > 5.0), "{load:?}");
+        // Its CPU over at most the time it lived (plus a start-clock tick
+        // either side), however small a share it got; over the window it
+        // would be `used` over 100 s.
+        // why: an upper bound on the child's life, so a slow run only lowers the floor
+        // ast-grep-ignore: test-wall-clock-unit
+        let life = born.elapsed() + std::time::Duration::from_millis(20);
+        let floor = used as f64 * 100.0 / life.as_nanos() as f64;
+        assert!(
+            load.cpu_pct.is_some_and(|p| p >= floor),
+            "{load:?} under {floor:.1}% ({used} ns over {life:?})"
+        );
     }
 }
