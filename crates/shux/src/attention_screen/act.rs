@@ -397,7 +397,7 @@ async fn stop(s: &mut UnixStream, plan: &Plan, ov: &Overview, label: &str) -> Re
 mod tests {
     use super::*;
     use crate::attention_screen::everything::tests::{pane, session};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     use tokio::sync::mpsc;
 
@@ -685,16 +685,40 @@ mod tests {
         let listener = UnixListener::bind(&socket).expect("bind");
         // A process that is the daemon for `socket` by its argv, and lives
         // until its stdin closes.
-        std::fs::write(dir.path().join("__daemon"), "read -r _\n").expect("script");
+        std::fs::write(
+            dir.path().join("__daemon"),
+            "printf 'ready\\n'; read -r _ || :\n",
+        )
+        .expect("script");
         let mut daemon = tokio::process::Command::new("sh")
-            .arg("__daemon")
-            .arg("--socket")
-            .arg(&socket)
+            .args([
+                "-c",
+                "IFS= read -r socket; exec /bin/sh __daemon --socket \"$socket\"",
+            ])
             .current_dir(dir.path())
             .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .expect("a daemon");
         let pid = daemon.id().expect("a pid");
+        // Withhold the socket from the launcher so the old immediate probe
+        // deterministically sees a process that has not execed the daemon.
+        assert!(!crate::daemon_boot::is_live_shux_daemon(pid, &socket));
+        daemon
+            .stdin
+            .as_mut()
+            .expect("launcher stdin")
+            .write_all(format!("{}\n", socket.display()).as_bytes())
+            .await
+            .expect("release the launcher");
+        let mut stdout = BufReader::new(daemon.stdout.take().expect("daemon stdout")).lines();
+        let ready = shux_testkit::Deadline::start()
+            .run(stdout.next_line())
+            .await
+            .expect("the fake daemon never reached its script")
+            .expect("read daemon stdout");
+        assert_eq!(ready.as_deref(), Some("ready"));
         assert!(crate::daemon_boot::is_live_shux_daemon(pid, &socket));
 
         let plan = plan(Action::Stop, Scope::Daemon, socket.clone());
@@ -736,7 +760,7 @@ mod tests {
         }
         log.send("daemon ends").expect("log");
         drop(daemon.stdin.take());
-        daemon.wait().await.expect("the daemon exits");
+        assert!(daemon.wait().await.expect("the daemon exits").success());
         assert_eq!(stopping.await.expect("joined"), Ok(true));
         let seen: Vec<_> = std::iter::from_fn(|| order.try_recv().ok()).collect();
         assert_eq!(seen, ["daemon ends", "stop ended"]);
