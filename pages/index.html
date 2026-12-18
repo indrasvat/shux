@@ -966,7 +966,8 @@
       <p class="hero-sub">
         A Rust terminal multiplexer with a JSON-RPC API and a built-in
         pixel snapshotter. Spawn panes. Type into them. Get back a PNG
-        of what they look like — and a pixel diff proving what changed. Keep <b>tmux</b> for your shell; use
+        of what they look like — and a pixel diff proving what changed.
+        One screen shows every session on every daemon you run. Keep <b>tmux</b> for your shell; use
         <b>shux</b> wherever another process — an agent, a CI job, a
         test — needs to operate the terminal.
       </p>
@@ -1147,6 +1148,7 @@ command = ["lazygit"]
           <li><span class="k">pane.record.*</span><span class="v">lossless raw PTY transcript</span></li>
           <li><span class="k">state.apply</span><span class="v">atomic batch of typed Ops</span></li>
           <li><span class="k">events.history</span><span class="v">sequenced, gap-detectable</span></li>
+          <li><span class="k">daemon.overview / daemon.stop</span><span class="v">every session, program and client; a stop that ends only what you saw</span></li>
         </ul>
         <p class="target" style="margin-top:var(--s-4)">All methods accept JSON in, return JSON out, on stdin/stdout.</p>
       </div>
@@ -1304,14 +1306,15 @@ k3v9q2xa  review  52m left · until 15:04 PST · 0 uses left  <span class="ok">1
 <section class="section" id="attention">
   <div class="wrap">
     <p class="eyebrow">attention, one keystroke</p>
-    <h2 class="measure">Every agent, every daemon.<br>One list of what needs you.</h2>
+    <h2 class="measure">Every agent, every daemon.<br>One place to see and run them all.</h2>
     <p class="lede" style="margin-top:var(--s-3)">
       <b>Prefix a</b> opens every pane, on every shux daemon you run, that is
       waiting on you, failed or finished: the agent's own question, the
       command that broke and its exit code, the pane's screen beside it.
       <b>Enter</b> takes you there, even when it lives in another daemon.
-      Press <b>a</b> and it shows everything else too: every daemon, session
-      and pane, what each runs, its CPU and memory, who is attached.
+      Press <b>a</b> for everything else: every daemon, session, window and
+      pane you have, what each runs, its CPU and memory, who is attached.
+      From there you jump to any of it, detach, stop or kill it.
     </p>
 
     <div class="share-grid">
@@ -1342,6 +1345,17 @@ done  hub › review  Refactor finished: 4 files changed, 212 tests pass  Claude
         <figcaption><span class="dot"></span> a real capture: two daemons, five panes, one queue.</figcaption>
       </figure>
     </div>
+
+    <figure class="share-shot" style="margin-top:var(--s-6)">
+      <div class="term">
+        <div class="term-bar">
+          <div class="pills"><span></span><span></span><span></span></div>
+          <div class="title"><b>Prefix a</b>, then <b>a</b></div>
+        </div>
+        <img src="/screenshots/attention-everything.png" alt="The shux attention screen's everything view: five daemons in one tree, each with its sessions, what every pane runs, CPU and memory; a frozen daemon marked not answering and an old one told to upgrade; on the right, the selected pane's failed make test and its screen" width="1800" height="340" loading="lazy" decoding="async">
+      </div>
+      <figcaption><span class="dot"></span> everything: every daemon you run, each session's programs, CPU and memory; a frozen daemon is marked, not waited on.</figcaption>
+    </figure>
   </div>
 </section>
 
@@ -1432,6 +1446,11 @@ done  hub › review  Refactor finished: 4 files changed, 212 tests pass  Claude
           <td data-label="if you'd reach for"><code>tmux</code> · <code>screen</code> · <code>byobu</code></td>
           <td data-label="for this job">Multiplex sessions / windows / panes</td>
           <td data-label="the shux call"><code>shux state apply spec.toml</code> · <code>shux session attach</code></td>
+        </tr>
+        <tr>
+          <td data-label="if you'd reach for"><code>tmux choose-tree</code> · <code>tmux ls</code></td>
+          <td data-label="for this job">See and manage every session, on every server</td>
+          <td data-label="the shux call"><b>Prefix a</b>, then <b>a</b> · <code>shux attention --all</code></td>
         </tr>
         <tr>
           <td data-label="if you'd reach for">iTerm2 (Python SDK / AppleScript)</td>
@@ -1526,6 +1545,7 @@ done  hub › review  Refactor finished: 4 files changed, 212 tests pass  Claude
           <li>Verify loop built in: settle detection, atomic glance, cell-exact diffs with heat maps.</li>
           <li><span><code>xterm-256color</code> compatibility for DA/DSR, DECRQM, XTGETTCAP, OSC palette queries, and synchronized output.</span></li>
           <li>Synchronous resize: the next snapshot sees the new dims, guaranteed.</li>
+          <li>One screen for every daemon you run, where <code>choose-tree</code> sees one server: jump anywhere, detach, stop or kill, and each confirm lists what ends.</li>
         </ul>
         <p class="respect">If you're shipping agents, building TUIs, or want headless visual regression, this is for you.</p>
       </div>
@@ -1543,7 +1563,7 @@ done  hub › review  Refactor finished: 4 files changed, 212 tests pass  Claude
 <section class="section">
   <div class="wrap">
     <p class="eyebrow">in the wild</p>
-    <h2 class="measure">Nine tabs. Real <code>pane.snapshot</code> outputs, no mockups.</h2>
+    <h2 class="measure">Ten tabs. Real <code>pane.snapshot</code> outputs, no mockups.</h2>
     <p class="lede" style="margin-top:var(--s-3); margin-bottom:var(--s-6)">
       No mockups. No "rendered in After Effects". Pick a tab to see
       what shux's rasterizer produces when an agent drives a real TUI.
@@ -1595,6 +1615,11 @@ done  hub › review  Refactor finished: 4 files changed, 212 tests pass  Claude
           <span class="g-dot"></span>
           <span class="g-name">Pixel + attribute coverage</span>
           <span class="g-meta">shux-raster</span>
+        </button>
+        <button role="tab" class="gallery-tab" data-i="9" aria-selected="false">
+          <span class="g-dot"></span>
+          <span class="g-name">Every daemon, one screen</span>
+          <span class="g-meta">attention · everything</span>
         </button>
       </div>
 
@@ -1720,6 +1745,20 @@ done  hub › review  Refactor finished: 4 files changed, 212 tests pass  Claude
             Cursor as an inverse cell. JetBrains Mono Regular bundled
             and rasterized in pure Rust via <code>fontdue</code>. No
             terminal emulator in the loop.
+          </figcaption>
+        </figure>
+
+        <figure class="gallery-panel" data-i="9" role="tabpanel" hidden>
+          <a class="zoom-link" href="/screenshots/attention-everything.png" rel="noopener" aria-label="open image at full size in a new tab">
+          <img src="/screenshots/attention-everything.png" alt="The shux attention screen's everything view: five daemons in one tree, each with its sessions, what every pane runs, CPU and memory; a frozen daemon marked not answering and an old one told to upgrade; on the right, the selected pane's failed make test and its screen" width="1800" height="340" loading="lazy"></a>
+          <figcaption>
+            <b>Every daemon, one screen.</b> <b>Prefix a</b>, then
+            <b>a</b>: each daemon you run, its sessions, windows and
+            panes, what each runs, CPU and memory. <kbd>Enter</kbd> goes
+            there; <kbd>D</kbd>, <kbd>S</kbd> and <kbd>K</kbd> detach,
+            stop or kill, and each asks first with the list of what
+            ends. A daemon that does not answer is marked and skipped,
+            never waited on.
           </figcaption>
         </figure>
       </div>
