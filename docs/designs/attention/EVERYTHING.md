@@ -143,7 +143,7 @@ share guest, size). Then the consequence in plain words, then the keys.
 
 - Lists longer than the dialog scroll inside it (`↑↓`, `PgUp`/`PgDn`; nothing jumps past the middle). **It cannot be
   confirmed until every line has been drawn in full**; a line too long for the dialog
-  goes on below it, indented, never cut. Until then its last line says
+  goes on below it, indented, broken between words, never cut. Until then its last line says
   "read the whole list before confirming". The "more below" marker has a row of its
   own, and pages turned while the terminal is too short to show a line count for
   nothing.

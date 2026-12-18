@@ -1767,6 +1767,45 @@ mod tests {
         assert!(screen.all.dialog.as_ref().is_some_and(Dialog::seen_all));
     }
 
+    /// A long command in the list wraps between words at every width: no
+    /// word, and no status like `· running now`, is broken across rows.
+    #[test]
+    fn what_ends_wraps_between_words() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let program = "python3 -m http.server 8731 --bind 127.0.0.1 --directory /srv/static/site";
+        let mut p = pane("p", false, 0);
+        p.program = program.into();
+        p.running = true;
+        let words: Vec<String> = format!("session name-s pane 1 {program} · running now")
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        for w in 40..=90 {
+            let mut screen = all(vec![daemon("i", vec![session("s", vec![p.clone()], 0)])]);
+            select(&mut screen, NodeId::Session("i".into(), "s".into()));
+            screen.all_key(KeyEvent::from(KeyCode::Char('K')), 10);
+            let d = screen.all.dialog.as_mut().expect("a dialog");
+            fit_to(d, w, 30);
+            let rows = d.rows_at(d.width);
+            let drawn: Vec<&str> = rows
+                .iter()
+                .flat_map(|r| r.text.split_whitespace())
+                .collect();
+            for word in &drawn {
+                assert!(
+                    words.iter().any(|x| x == word),
+                    "width {w}: {word:?} in {rows:?}"
+                );
+            }
+            let text: String = rows
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(text.contains("· running now"), "width {w}: {rows:?}");
+        }
+    }
+
     /// Rows read at one width say nothing about another: widening the screen
     /// mid-dialog does not count lines never drawn as read.
     #[test]

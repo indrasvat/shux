@@ -199,29 +199,28 @@ pub struct Dialog {
 
 impl Dialog {
     /// The list as rows `width` wide: a longer line goes on below, indented,
-    /// every character kept.
+    /// broken between words (inside one only when it alone is too wide),
+    /// every character but the spaces at a break kept.
     pub fn rows_at(&self, width: u16) -> Vec<Item> {
         let mut rows = Vec::new();
         for item in &self.items {
-            let (mut line, mut used, mut depth) = (String::new(), 0, item.depth);
-            for c in item.text.chars() {
-                let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16;
-                if width > 0 && !line.is_empty() && used + cw > width.saturating_sub(depth * 2) {
-                    rows.push(Item {
-                        depth,
-                        text: std::mem::take(&mut line),
-                        warn: item.warn,
-                    });
-                    (used, depth) = (0, item.depth + 1);
+            let (mut rest, mut depth) = (item.text.as_str(), item.depth);
+            loop {
+                let (head, tail) = if width == 0 {
+                    (rest, "")
+                } else {
+                    split_row(rest, width.saturating_sub(depth * 2))
+                };
+                rows.push(Item {
+                    depth,
+                    text: head.to_owned(),
+                    warn: item.warn,
+                });
+                if tail.is_empty() {
+                    break;
                 }
-                line.push(c);
-                used += cw;
+                (rest, depth) = (tail, item.depth + 1);
             }
-            rows.push(Item {
-                depth,
-                text: line,
-                warn: item.warn,
-            });
         }
         rows
     }
@@ -1466,6 +1465,31 @@ pub fn pane_text(p: &Pane) -> String {
         s = "shell".into();
     }
     s
+}
+
+/// The longest start of `s` fitting `room` columns, ending at a space when
+/// one is in it, and the rest without its leading spaces. Takes at least one
+/// character, so a row always moves on.
+fn split_row(s: &str, room: u16) -> (&str, &str) {
+    let (mut used, mut space) = (0u16, None);
+    for (i, c) in s.char_indices() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16;
+        if i > 0 && used + cw > room {
+            let at = if c == ' ' {
+                i
+            } else {
+                space
+                    .filter(|&sp| !s[..sp].trim_end().is_empty())
+                    .unwrap_or(i)
+            };
+            return (s[..at].trim_end(), s[at..].trim_start());
+        }
+        used += cw;
+        if c == ' ' {
+            space = Some(i);
+        }
+    }
+    (s, "")
 }
 
 /// One word for a pane's state, for scripts. `legacy`: read through another
