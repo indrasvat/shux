@@ -12,6 +12,11 @@ paths:
 This rule also applies to unit tests inside `src/` and the modules they load.
 See [Testing gates and de-flake evidence](../../docs/testing.md) for enforcement.
 
+Agents start a loaded run or repeated suite only when their orchestrator directs
+it. Use the [guarded entry points](../../docs/testing.md#loaded-and-repeated-runs),
+which share one machine lock with pre-push and refuse immediately on contention.
+New runners must take the same lock before starting the workload.
+
 ## Adding a test
 
 A test costs every later run of the suite and of the flake gate, so it has to

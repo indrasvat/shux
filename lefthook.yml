@@ -39,16 +39,6 @@ commit-msg:
 #                         rendering path costs nothing (issue #123).
 pre-push:
   commands:
-    ci-check:
-      run: make check-ci-job
-    test-shortcuts:
+    checked-suite:
       use_stdin: true
-      run: make check-test-shortcuts SHORTCUT_PRE_PUSH=1
-    vt-qa:
-      run: make check-vt-qa
-    test:
-      run: make test
-    test-doc:
-      run: make test-doc
-    deny:
-      run: make deny
+      run: make pre-push

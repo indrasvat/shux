@@ -15,6 +15,9 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/loaded-run.sh
+source "$REPO_ROOT/scripts/loaded-run.sh"
+loaded_run -- "$@"
 cd "${REPO_ROOT}"
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/.shux/out/issue-130}"
