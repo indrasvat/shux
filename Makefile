@@ -205,9 +205,37 @@ check-test-opt-out: ## Assert no integration test declares test = false (so make
 	@bash scripts/check-test-opt-out.sh
 
 .PHONY: check-test-inventory
-check-test-inventory: nextest-ready check-test-shortcuts ## Check shortcuts and assert tests still compile since BASE_REF, unless named in a TEST-MOVE:/TEST-RETIRE: trailer
+check-test-inventory: check-claude-rules check-test-retirement ## Verify contributor rules and nextest inventory (BASE_REF)
+
+.PHONY: check-test-retirement
+check-test-retirement: nextest-ready ## Assert tests still compile since BASE_REF, unless named in a TEST-MOVE:/TEST-RETIRE: trailer
 	@bash scripts/check-test-inventory-selftest.sh
 	@bash scripts/check-test-inventory.sh
+
+RULE_CHECK = uv run --script scripts/check-claude-rules.py
+RULE_CLIPPY = check-cli-print check-production-panic check-unwrap-reason check-unsafe-reason
+RULE_SOURCE = check-library-anyhow check-pane-lock check-literal-timeouts check-guard-shell check-shellcheck-reason check-skill-size
+RULE_GIT = check-topic-branch check-commit-form check-frozen-docs check-committed-pngs check-skill-update check-pr-form
+RULE_WARNINGS = check-comment-density check-cargo-color check-test-on-base
+
+.PHONY: check-claude-rules
+check-claude-rules: $(RULE_CLIPPY) $(RULE_SOURCE) $(RULE_GIT) $(RULE_WARNINGS) check-test-shortcuts check-colour-probes ## Enforce CLAUDE.md source, Git and PR rules
+
+.PHONY: $(RULE_CLIPPY)
+$(RULE_CLIPPY): check-rule-clippy
+	@$(RULE_CHECK) $(@:check-%=%) .shux/out/rule-clippy.json
+
+.PHONY: check-rule-clippy
+check-rule-clippy:
+	@uv run --script scripts/check-rule-clippy.py .shux/out/rule-clippy.json
+
+.PHONY: $(RULE_SOURCE) $(RULE_GIT) $(RULE_WARNINGS)
+$(RULE_SOURCE) $(RULE_GIT) $(RULE_WARNINGS):
+	@$(RULE_CHECK) $(@:check-%=%) $(if $(and $(filter check-commit-form,$@),$(MSG)),"$(MSG)")
+
+.PHONY: check-colour-probes
+check-colour-probes: nextest-ready ## Exercise the probe-enforcing daemon capture helper
+	@.shux/scripts/no_leak_guard.sh $(NEXTEST_RUN) -p shux --test pane_capture_e2e
 
 .PHONY: bench-test-suite
 bench-test-suite: nextest-ready setup-bench ## hyperfine A/B: legacy serial runner vs the parallel one
@@ -220,7 +248,7 @@ bench-edit-loop: nextest-ready ## Time the real loop: change code, run tests, re
 .PHONY: test-fallback
 test-fallback: ## Legacy serial runner (no nextest). Kept for hosts where nextest cannot run.
 	@echo "$(COLOR_YELLOW)▶ Legacy serial runner — this is the slow path, and it is NOT what CI runs.$(COLOR_RESET)"
-	@.shux/scripts/no_leak_guard.sh bash scripts/run-cargo-test.sh --workspace -- --test-threads=1
+	@.shux/scripts/no_leak_guard.sh bash scripts/run-cargo-test.sh --workspace
 
 .PHONY: install-tools
 install-tools: ## Install dev dependencies (nextest, llvm-cov, deny, hyperfine, lefthook)
@@ -878,8 +906,10 @@ check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-t
 
 .PHONY: pre-push
 pre-push: ## Hold the machine test lock across the full pre-push suite
-	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --pre-push -- $(MAKE) --no-print-directory \
-		check-loaded-runs check-ci-job check-test-shortcuts check-vt-qa test test-doc deny SHORTCUT_PRE_PUSH=1
+	@$(RULE_CHECK) push-refs
+	@env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_COMMON_DIR \
+		RULES_PRE_PUSH=1 NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --pre-push -- $(MAKE) --no-print-directory \
+		check-test-inventory check-loaded-runs check-ci-job check-vt-qa test test-doc deny SHORTCUT_HEAD=HEAD
 
 .PHONY: check
 check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards locally

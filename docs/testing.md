@@ -192,6 +192,41 @@ make test-stress STRESS_FILTER='binary(<binary>)' STRESS_COUNT=200 STRESS_LOAD=1
 `STRESS_LOAD` starts that many `stress-ng` CPU hogs for the run; without
 `stress-ng` installed it refuses rather than running unloaded.
 
+### Contributor rule checks
+
+`make check-claude-rules` runs the source, Git and PR checks. Both pre-push and
+CI invoke it through `make check-test-inventory`. The commit hook also checks
+the current branch and the proposed commit subject. On the first push, set
+`RULES_PR_BODY` to the absolute path of the intended PR description. For later
+pushes the hook can read the description from the open PR. CI reads the PR
+description in its GitHub event payload.
+
+- The Rust checks use Clippy for production print, panic, unwrap and unsafe
+  diagnostics. The separate pane-lock check covers direct expressions after
+  `let guard = io_state.lock().await` and before the guard's explicit drop in the
+  same block. Review calls hidden behind helpers and other lock shapes.
+- The duration check covers numeric literals in `Duration::new` and
+  `Duration::from_*` in crate sources. Put shared timeout constants in
+  `crates/shux/src/timeouts.rs` or explain the local choice with
+  `// timeout-allow: reason` on or immediately above the call.
+- Shell guards whose names contain `check` or `guard` in the two script
+  directories start with `set -euo pipefail`. An intentional `|| true` carries
+  `# mask-failure: reason`. ShellCheck directives carry an inline reason.
+- Newly committed PNGs live in `.shux/goldens/` or a `fixtures/` directory. The
+  adjacent `PNG-MANIFEST.tsv` names each file and its durable purpose, separated
+  by a tab.
+- The skill check watches the CLI, RPC, error and config definitions. When a
+  definition changes without affecting the skill, include
+  `Skill: no change needed, because …` in the PR description.
+- When an integration test changes, the base-test advisory asks for red-first
+  evidence. Set `RULES_BASE_TEST_LOG` to a normal-load nextest run log from the
+  base for a diagnostic based on its reported result. Read the failure to
+  confirm its cause.
+
+`lint/claude-rules-baseline.tsv` records existing source exceptions by rule,
+path and snippet hash, with one reason per occurrence. Remove an entry when
+fixing its source. A changed snippet needs to pass the same rule as new code.
+
 ### Loaded and repeated runs
 
 Agents start a loaded run or repeat the suite only when their orchestrator

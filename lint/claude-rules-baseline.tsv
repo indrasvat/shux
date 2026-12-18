@@ -1,0 +1,603 @@
+# rule	path	SHA-256 of the checked source snippet	reason
+# One occurrence per line. Remove an entry when its source is fixed.
+cli-print	crates/shux-ui/src/attach.rs	993e1e5018ba4fa9c4135194b3b9d95c572cda5bc7af790f700e8e5983118a62	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux-ui/src/client.rs	4d47fa6277157623e67e7f959c76b1fc52f6c8c537dfacb8feca67a335b2287c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux-ui/src/client.rs	558ebcb536908d899ca78290dae4098b5abfb98bab9853e88cae4aa8f1cd5977	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux-ui/src/client.rs	bdc84373df992d773cc5836007a72019ec4456674140ae8229fc7cda8cc9414a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux-ui/src/client.rs	db7121ece517df019c1926a7c088d1e8be591d19ce3b9c8be88cf87597e8f896	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/client.rs	a8e4bb411d27d02c0e78efd8390b19d629e58f909cfd2f8554b043706cabf3d7	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/client.rs	a8e4bb411d27d02c0e78efd8390b19d629e58f909cfd2f8554b043706cabf3d7	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/config.rs	0007bf72cfdf3ad4675e7fa6073041437a7febeb6af668ce7848816d5f07ea6a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/config.rs	08c60ccd31eaf56b9d06b23afee081a890ecab6f2974996a3c355a26b9738e3c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/config.rs	5c5b58474a15de3bac9ac02b942a816430489bf1f32a009c98d6ad89f8fa37cf	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/config.rs	7cd597e427207f67eb4dcf15ac2540f189d4a50a621991a8077eddee76bcf9cd	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/config.rs	b46888b4d4c168f6fbb9024117a163314d8223643b4e429143d1738c5d7c8316	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/events.rs	14701c24d57297333199519ef685a7b90b416741449a3739145ff6da1cf1d5ee	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/events.rs	cb0bd055e6a5b80677298314f0c19940ed09a3fc9055f58ee0a6d46100089067	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/events.rs	d8b5f92e9128101748924c0fe99dabeb65064b1b67014685b1c1e689f9f9f50a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/events.rs	e01da20efba89312d12b205ae29315c3dcda8282c835447e8bfc453024d07580	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	15250f18185761c0f59f1c66c9c25337c34d97d6fe7703520110681b9898f138	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	58970d021608fdd3a1cf7a7c6e2fa3958099f4dc82d1ac1823195171e1b3f593	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	58970d021608fdd3a1cf7a7c6e2fa3958099f4dc82d1ac1823195171e1b3f593	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	58970d021608fdd3a1cf7a7c6e2fa3958099f4dc82d1ac1823195171e1b3f593	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	58970d021608fdd3a1cf7a7c6e2fa3958099f4dc82d1ac1823195171e1b3f593	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	58970d021608fdd3a1cf7a7c6e2fa3958099f4dc82d1ac1823195171e1b3f593	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	58970d021608fdd3a1cf7a7c6e2fa3958099f4dc82d1ac1823195171e1b3f593	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	58970d021608fdd3a1cf7a7c6e2fa3958099f4dc82d1ac1823195171e1b3f593	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/lens.rs	d1d9d9fef5c6281934f209d91aaa5e762b6fca12d5cd83339dee8688a46f928a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	0d79e8ebd9e5504f9621eb736783f30a61bf1179f7e5ab0ced366ad07cfd89a8	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	27eb6fdcce27d55f4fff769b7637de9324ba0f33a79f68f0a1afdb9d26800813	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	356bedcb95a2c22853422ec7ddf05bf8354f0c5ad237384381111cd5f24ee70f	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	3824874f86950f3904b1b257bb468acbd4c0135a8a94813956db86c8bfcd3e48	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	40b0618009d08da9d995ea16a3801db4de9a66fb5ff32358ab08f7a772d6cb5f	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	49ed3e5abc5e974032168b41032a01df80cbcb2eaa276efab8ecd5a96d2c2a31	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	6ff85502fbffdcccfaaaee20b327ffe81b4fca7c5e7dd1f1291e4c410084bada	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	77096b0c996f28967b6f6f3148ed3710be631a18209c17a141a9c66ab2129834	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	7d56eaf49ade5454a0c23413c2c4ddf2cb8b9f57e4d198766f20205986aa2375	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/pane.rs	ef0dce612c2eb6973e9e3890e63a1dec308f112053af077bfb457383908833ed	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	03ee34ce5850d9343c75f4436706707789e73f0b6daa1fcad7e54d2929a8cb56	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	05c2aba34360b41f3cf2a1cc8e90b332bccbe37f1201c69cf4298b83d00cc876	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	0abb09efbf7c54d0f8e9d558900d18b4e16acf4294c2f0a6db2a53998d5d176b	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	0ace3873d370eecc525bb08e2637b283bcf1a7c80ffd88a2973fb0d2dc74ba2e	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	1663ef48d849ecbb226e8b8429dc46613a3d4d21b5c980bdfc6a7d0f5f33cace	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	17a8687b445574f5e2c221c91aa46cf6802e64eff63cc09b0ce557884873bc25	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	18d6f9be38ab5bd012f8ca4371a7abc0d7d86090288acfcdf0d54cd28a99895b	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	1f18d64acb6be62714c16fd262341a4fbffadb596a01eadf033ca222c4ff09a6	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	279d7960d19f776d48a85373c8703be04d707cb8950b4224c1587a0a323e7ce8	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	41016f615adc12465feae4d0d1175962620623ac3222364c97dbf04f7ba3a805	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	5644023f7dbcf1e6dd12e8d76d5f603091dc8f139fd749563f94dd31de78ae61	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	683df33621732b9f8aa48b792d17d7f4ad0f913678ce797bb044f71fd12ee46e	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	6dcd88b5e4e6d56ffc24e6f63a6e79613aeca3206969deb406d7ed89474b1942	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	766efe9c0b5c72367c01c03ef1d9a3460342f4c38692222f90bd841fe41b0c82	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	77085f6230479547575d53fcf013a497c5465afae4e27cbd0e8aaf2d7b1a73e1	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	7b4fa58d69fc6d21be675679a270ae3ee968e9c602f3dc9ab6fa6f84d55fd70d	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	91970da0b66217c8e79448bb0db6d714011550be8fbfdbce901c6b88fd0f2b6b	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	936fe7e350bd11c2a05392697e415d7e5327a1f6dc5b5a3d490b42a1026bd114	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	94388ad5b3e876256e5758564620100cf016f9c32883d58c68e2a620ff121cc3	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	986a08b979a6dd70721f45da4a4db547674db64d3f77012867a677e0470ee958	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	9a32a4ff5ec17088ceba2127682b21b1221c44a51fa1f58030b84e1e940873a1	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	9ca747e1fe8476b43eca51d7a6692a086ca4cce96e420401b838fad033afe61f	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	aaf53420e5d746914a749860e350c88dc957e9813edc7039855cb8a6ae685ff0	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	d22b90b38b1eb2bd21e0bb1c64ea93559dd0db87ed64f5cf931b14ae6f360890	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	d66e0fa5d4cbb78c37a45cea7ff5df31c5a723c415d7d220010c3d39a5165ab5	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	d785d6c96c27116bf5c7838b64bb3c75a19cd1f51ea2c5b119f90ec5111e4889	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	d8aaa311bec59565cb5bb08e47b67eca1cad55875f4fe14d03df3e85c127dade	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	e5a79d6b1d95587c668d9d9348c749f01959119a337c781f31ab69cf5d30b0c2	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	e819db559a6c53284d7676bd9af89666290d202b664f93ded177c7b4e7fa0062	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	e97662f654e90e8c98f8e967ea276e81d3f5823d31881140d6a5c31a8d1f1f76	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	f20199fde707c59aedfcc8962168d48bf4029d00f8674c72902d448ee2148fd4	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/plugin.rs	f39050ccecff1117a435c73f96adeab8e5dbeebf3bad9ab2a16655bf2d8898fc	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/program_status.rs	13e87bed94e08cac57e7ffbbfc7eb856fe0496452dd6a08f201af6dc5e2679e2	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/program_status.rs	13e87bed94e08cac57e7ffbbfc7eb856fe0496452dd6a08f201af6dc5e2679e2	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/resolve.rs	076d8d4dc276f7c37746a9de6dab8f9446b212ac6f3c5f77a91964103492410e	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/resume.rs	440de5b3659e138d4bc5ba13802edf0cc7657d65069c45be13678b5e07f2ca71	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/resume.rs	e8db7e19ac1faee85ec4450cd486c2d794cee7f4665c8f8405e6e33c0ad92fea	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	0d79e8ebd9e5504f9621eb736783f30a61bf1179f7e5ab0ced366ad07cfd89a8	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	3824874f86950f3904b1b257bb468acbd4c0135a8a94813956db86c8bfcd3e48	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	60dddc12d269a5ac897864d09fda08165a92acfb4ec4d0278dcfdb1297adb7c0	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	6ff85502fbffdcccfaaaee20b327ffe81b4fca7c5e7dd1f1291e4c410084bada	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	b0bfb55d900f31fd0c092d5f309eb36b66d0b35f749fee81832996094278f6ca	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	c57fc0b483df4c862f225a4c88b0b4b9842347c316564ae6089f07444e42372c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	cd22817fa2bd167ff3f786f391a04128dab2dea2b796ef4a2b9047756b85ced1	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	d269d5c7b543120279cb249b53398638146f2f6c9653d95004fae01e2b8cd982	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	dc1b1e22b08dfcf63451d3923e0941b3c62f2c37bf44fbce132d52634064141f	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/session.rs	e51a6037b8e4194c74d4a303dfac082ab6196603194e8f35cdca50865890ebda	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/share.rs	e00291b91f6dd01aeea000a1c9dbf77fc8eb02d075ae8e0751b419dfd53bf6e4	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	07323bb41675eed0bc13bcc6eea2cd4b551fb493e0aaaedc7bed2ad8e5a83b9a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	145e5ce2cb7115f58ac040842fa0c42038979f2d283c24d49b0b9cccae0223d5	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	17c4ff91aa4b789e7d4d40fe1558bff622af774680022b5d063ec9bf1590e732	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	223089ccb2f54ed424480976b1db22358822da63c56a79f811ce8433521b55db	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	51f2924966b00425e61f3028f85519dd075e8db2d70fa9896cb3e94ff383c6da	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	54d71602136773a0b969cc4d233e129957a2031ca200413f01325fce7159f286	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	58cb2e320f2e70b0fb25239457475be9527c4398b643f039db3de5c0ad97af9e	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	60b43e377848a31c22777691643c874459cbea7a0df30259ebb1fc34f97fa565	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	76ce81857566f43219ab50abc20ab8d9a6dfa61e8742d4876b931e57a1b036d9	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	87dc17e1ef1ae1bb7b642fd7558b76e18c4a2b9cca0b1c3d6f595bc16ff1422f	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	c854f2dabbfb2ab9ad7d267fe0e86dd5383264fd94c24571d365948d4b4b9638	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	dfb82445cf5e7582457ebc7a1cf59522401696a7a8b660d7b1644588f6ec45a7	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/state.rs	fc69aabbfd677f2228851006229d00d21af4cf5cb3939db93fe81c36eb22c758	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/system.rs	179c47b48b6ee0222a8f53434efda7dfec5cf69a829b98607f3e30c07791c838	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/system.rs	1f9b52823cf90a16ac7a9dd14721aee955d2fd5575b71f2afd618e181deae130	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/system.rs	57e0da1d44224c584c69697e92e03b545b14627e6574118d2793580583ccf5e0	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/system.rs	57e0da1d44224c584c69697e92e03b545b14627e6574118d2793580583ccf5e0	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/system.rs	58970d021608fdd3a1cf7a7c6e2fa3958099f4dc82d1ac1823195171e1b3f593	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/system.rs	8c84c45ff6aecf63dee73e5ff8edd31aa1c0f6b8e19b66c2eb7cd2ebb67f8b13	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/system.rs	8c84c45ff6aecf63dee73e5ff8edd31aa1c0f6b8e19b66c2eb7cd2ebb67f8b13	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/window.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/window.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/window.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/window.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/window.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/window.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/cli/window.rs	414d11513824f04ca346aff1ce35fcba522b676a4caa50dd90b8aab78481ba37	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	005a68eed77f670f83c739c9e8fc64869c1d37d62605416e6e9a13b6edc2ee33	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	1b478623a8435dac1d4e73974f5855a591d5406250b21208127aaf0822118281	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	25bbc25d460b47f1b4bf129dbddc5326438d01aa4fb46ed812ec153be674c10a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	3078be6cafd1cba9414edfe7b1e4436babbb6956c0647662e801afd32d51604b	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	3ca946dca1d6f5c0cb8d1e71775bbb1f54a1f6d9596e15b548d587f1503833a2	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	9a7f03a36a5bcbaba4c69828eaee10eab88600ee83cb6039532bcfb0e9eadd7a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	a7d61a75beb28aff61cd281df20d18576fde89ed36715542c9d0c859ec81c8a5	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	b9f315501fe109f80f4e6a8b5a545452ae2764e758230e893589327686f9e811	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	e78f499ff761d951b0db21ed8fe8e9497286defa32a2b873c8294ef4f9db1d1d	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/daemon_boot.rs	ee338fd441fa9d165e8b3d4fc9b79599e2f8cd541fdedff8067a7a9738ad024d	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/dispatch.rs	18705bdd0a77f662699a1f18a9937204ad777a232e7c35c80b406737428b8776	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/dispatch.rs	2b67289f6269e281008bd7f7154dbc88f3342c4aec1978060b9a74d30cf3b3cf	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/dispatch.rs	4416efff8d306a1c80c74ade33adb3ba4c08915f6812b2db27f86d9dc3ba20e7	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/dispatch.rs	82c0b25817f43dde0b02a8362f46d6e10d4df903c8b0b6dbb79202485cbe69ae	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/dispatch.rs	ccb0229a0ae825ffebae09ea82bc149a2e654a727f46fbf968a6ae66c7f73ded	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/dispatch.rs	dc2f66bb1c70e83c14794288c10c9105ea548a7daf2ac02c7ad16acaa5c9da5a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/dispatch.rs	e469607582b0abd4c1430203402a54efdd2634ecea137bd8b83e89ac4971b60a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	092f25cfb05e53679760699a6ff02c0e945e95b401df111461d92d29f566c355	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	43542f8f990912c84e7427fcb294b02b39e086485abba3d4f88a2c47a80c95bb	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	4366f139d637f9f19d94a8edfa94403383d81a32b53e3432a4e14c65e6e79a35	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	5a69eb7f093573a084472911d52da879a2deda09ec1db6e4184957a947f156d7	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	60f0a1477a561f19c571f8e39fb7ae16e024c48d6edccfa4fe47da8cf3eeb915	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	79f76f198acb8e517670f14feb4cfe2eb88b598d53a41d0b203b19acee610e23	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	b00ab4df7e790afc4d38a89c3acb6c96bce25c02727fa66080e49ba74bd0d95a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	b9785f4bc33fbe37ba920c94d02262ff5128f06160da821bf75e387ed20ddd1e	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	d44915b69cd832e769b14da637be6fe996c88710c1d48c74ffdf45e34aa058a4	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	e489dc88aa8271595c6dfb160b3cad86cad1419e108e0c3d23cf8ac5b1ac650b	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/driver.rs	f61eced5cfd25bf6c65fbe66b6d2a6cb1323ee503ec61770ea0adcffb79c660c	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/heat.rs	d44915b69cd832e769b14da637be6fe996c88710c1d48c74ffdf45e34aa058a4	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/init.rs	0c562deef4543e4ff07fde3940e3e03e97b32fb946245f714f1af35b81a0429a	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/init.rs	112bb8028ce76b8838d715c343c1a5586a31233f269c27b64a1163e99911307d	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/init.rs	16cff73fedad06bd0c44cc9ab65b5c5bf684f21abf6c565742e43955867fb2a2	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/init.rs	1fd3dfecd8c4e694a1af09caf1393631b35156ddf0d8c15a6bd18d1aeacdee44	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/init.rs	4f59f1d849d3d236ef4428611c61d47c698f47db909f9b0ef9d8e20e148b2c51	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	5d0abb4c20596ae147da0b1c940fbefdfd54ec19978209c3bd7be09a25f637b3	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	758e2e99e31a21794380958d134fc079e150064ef4bab6c228e41597c5782659	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	7d1ad0eda06755a30952ab22c4eaf2203af7e78afe06efd4914e5b3781e200c1	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	92c00c240e3108f21b13498e5615de70016024ab54953bddefb905758183a2f5	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	9b67f7b76dc979316dfc2b01244031d48e2f7058372fe5eb5046fa9d94b1cd4d	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	a1c70fb84f0a6378ce232d1069aaf871660b66f7c9c8b50c118b6dcf01ca0267	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	ab265871f47024a4ef65612dfd5238bcae23a902527548789db01e09393fa69d	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	cb3c24efe9831280e028d36f04eb7da7289fdee586bbedde6b9441d8346854d7	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	f22b31de19d9dbd7df7bf1413c0e12105e1e073bf75df95f97bba12d38326309	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	f28fd9a899abb963a114d9ed4b58bb1c0e5524891b51e58b54a6c93608a31f9e	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	f77969a7886e045b68544a4283bd0db43a631746864a2bef5895bf6825627cc4	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/gate/review.rs	ff247f90d5cf3a3a7c1688e5f1b565a4faf68da54e1265ef77f7386310a6e329	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/main.rs	78459687aa4f0bf7bc2b86fa95d02cbbc9c458e21777356a4924f4be6b7bd5b4	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+cli-print	crates/shux/src/resume_report.rs	9fb2c924a20d5509c4975c7f99a1140ce6a6beb693add5ba40446983b6af5314	Existing output stays byte-for-byte compatible until the call migrates to style.rs.
+guard-shell	.shux/scripts/agent_review_guard_selftest.sh	382fd3e468c91ca9f3c2c1353727176ca7c666d05f982929b19b170c58c2f975	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/agent_review_guard_selftest.sh	3929d14aeebc7b2ce0c9838ec57a756f94d09e2d81582ab6affd248bf6be99ae	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/build_skew_check.sh	4c03a0619312d9d7e5d3b25c9ef4da2fbcde1be01196342a5077f6c70eb3a2cd	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/build_skew_check.sh	a330cc67dee2f9ef680ff1334c694e9bf0f1235fc926bd7bd5254d4b90915b09	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/build_skew_check.sh	b374fbb262fa1be2cf7cff9eee43d02eb6eb5b989304535ba159f3599325178a	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/conductor_status_check.sh	60eb82a7bb44ae3af10eb51f0a78c1c9586beb348fa47fe658eb326eef724d39	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/conductor_status_check.sh	aeea56fc72fc9798c6081ddfde402540cd13bf55e4ea3726791d45698afa7070	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/conductor_status_check.sh	f64ca1a4e8c456cb479ade0241826b4c7c779d781fa938bf9a4d2ad45e9ce0a7	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/gui_terminal_check.sh	2cccf773c57b856c48b9b8823775af0ddd9263c41912e0ee4b4afe83670ed5ba	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/gui_terminal_check.sh	426cc4546f56cf17c90718cc74b3a9b03c8d23e5c8e32412a4093c63ee9d7cea	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/gui_terminal_check.sh	620a83d736bbaf7a1a0afe8d476ccd13a2b1c0176b514f72e0051c3116a13f32	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/gui_terminal_check.sh	6c06ec06bf1f310cafb66f3c2368b46460729ca78c1dfbc26d1f969024306097	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/gui_terminal_check.sh	75cdfc1959d638c9a062798eee1e5994f2abab58d59eeb2315603bfa1dbdbd8c	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/gui_terminal_check.sh	75cdfc1959d638c9a062798eee1e5994f2abab58d59eeb2315603bfa1dbdbd8c	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/gui_terminal_check.sh	791ea3f493ae0c2900181f1de9329ea74e70b98c82d53759d164094aee6316b4	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/gui_terminal_check.sh	7e168c5a521f9954a31b23a1e506954dde311ada3d826388223cc51f4aa45c3b	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/gui_terminal_check.sh	8d4475344438f01204cdc370d41efd2013d5938d1b59caafe1090b7d70a63039	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/gui_terminal_check.sh	a04ae566be9feb37b321e030d52e0fae8e388f93e7428510b7298856c71a8099	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/gui_terminal_check.sh	e34fb6d74c45373a261e70ddeaf751bce37f8b916ba1f55b19637f0bdba9a3d1	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/gui_terminal_check.sh	ed6ffeb3c8b771fab79e08d526ec3068044f6f7d078f212b3dd0760859a9f19d	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_117_richtui_check.sh	25f147490d3f0463e66042d047e57e25fb88e921d29182e1d92f9c724e8b43fe	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/issue_117_richtui_check.sh	25f147490d3f0463e66042d047e57e25fb88e921d29182e1d92f9c724e8b43fe	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/issue_117_richtui_check.sh	260c4c7c1454f73f2e5e6b7689f1e88be9037c7ab0dd41d647ffa6d8d9f5f13a	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_117_richtui_check.sh	93a2d8ae2f451e400ff2a4aaf0113caaa53a6b26a4471c7d5d962fbc2ff1703d	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_117_richtui_check.sh	9f6a94c463e02af6c2eaf1e9d0bf14de4aada1a19a84f0f9fc713726b5f15cb8	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_122_mutation_check.sh	7eeb24bb752482853bf04beddc144fdb6668cd93443fbeb31c570e00737484c2	Existing guard bootstrap retained pending a portability and strict-mode audit.
+guard-shell	.shux/scripts/issue_135_mutation_check.sh	346a67136513359a612e43f00ffd5da6c64c24fbe1594fa4031d25aa9db60db5	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_135_mutation_check.sh	7af6f2cdfabc79f32843766fd6569656ba3e36409d8050f215e56231e464adcb	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_135_mutation_check.sh	da620f2cc291e141916247bda2f527958bf9436c4122ea270047214fc0e29dd2	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mouse_check.sh	252b519931ae499f34988859e4e986071ff9ebb5887a84370c2abfcc1b05ca28	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mouse_check.sh	9839805be4d67e8092128d14ec9858d8e735cd1ac207dfcc4f941d3eda75d78d	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mouse_check.sh	9f6a94c463e02af6c2eaf1e9d0bf14de4aada1a19a84f0f9fc713726b5f15cb8	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mouse_check.sh	b35311b76eb01d2f6b98d35ef52afdd45c3994a33ea1222694651db64e1bd0c2	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mouse_check.sh	b4728ae0f1f83e2fed474f26d41ab80552c5b113ce2a90b1248a7f35c01efa7f	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mutation_check.sh	89a76aeb6afaff0ac4857935b37e641721cc0a1f3edd07299747c83f7d703766	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mutation_check.sh	b31848bb4a2a76c7c67718f012027ee588ff9127d0546f32724c0a944149a46a	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mutation_check.sh	d24dbd1add097a3c52f19dbddeacfede24b3cfdc4acfc549e801946c7bd0437b	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mutation_check.sh	d36c9e521effdec5bae80b55a56b23655b53e1935670bd28cdced228a3e7480c	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_mutation_check.sh	effe57fefad485858137aa0943563b11866ae0259174208517a5ded79eaa949f	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_richtui_check.sh	25f147490d3f0463e66042d047e57e25fb88e921d29182e1d92f9c724e8b43fe	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/issue_174_richtui_check.sh	5be8266b41f28e6879f3ee1f6ca2e13e5016967ddf985b43d3576ea4069f28be	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_richtui_check.sh	9f6a94c463e02af6c2eaf1e9d0bf14de4aada1a19a84f0f9fc713726b5f15cb8	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_richtui_check.sh	acca011d83f7e621182d707d0f2e8bb89608eb1f5d6ea92f727060dcede47a29	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_snapshot_style_check.sh	9f6a94c463e02af6c2eaf1e9d0bf14de4aada1a19a84f0f9fc713726b5f15cb8	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_snapshot_style_check.sh	a158df485478ef4d69b63739b7ba1975aa9ac19acec5dba9e6520bcf85b7fc81	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/issue_174_winsize_check.sh	5900a530587a4ba92a28d49d50d6a5f584f857f657d0d9c76d0307e1c02d02d7	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_winsize_check.sh	620a83d736bbaf7a1a0afe8d476ccd13a2b1c0176b514f72e0051c3116a13f32	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_174_winsize_check.sh	9f6a94c463e02af6c2eaf1e9d0bf14de4aada1a19a84f0f9fc713726b5f15cb8	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_70_lossless_record_check.sh	164915d4e681a43e07e5cf6e2d4b61dd9fb77111d0ff8744ada44251f7f92a70	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/issue_70_lossless_record_check.sh	2d5c59c06f085763d44a0f6c0b7c264e54faf99d269c32c982245c8910199b3c	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	099af75d14c379465764ea268c35e017914abaf6b0128d6254cc861fc7cf3d8e	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	099af75d14c379465764ea268c35e017914abaf6b0128d6254cc861fc7cf3d8e	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	099af75d14c379465764ea268c35e017914abaf6b0128d6254cc861fc7cf3d8e	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	329b08962deba32b04ef4d186fc4199ef599c381b602a448be4ca0fe3fefd8e1	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	5bb4f8e99f2e32bcd6800c463f4446c90126a4255419f0d6a6f3c150d42dc3b6	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	6346920697fc3cd937fbb7994ce63d6835d14495278b0e89b08fd3de6ce8731c	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	68c8ad9e8ee11163e63515a67e1f4bee920cbf9cfae715809fcb1dabe3bcae80	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	768e1a95a0d28a8e79eb6567caff6a6488aa8ea21633e0642a4595d21963bce0	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	76f2ae475b97843ce30d9105fcdcef825bddd8b94651acc84d818604fcab939e	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	870b62cd329fd1b0318068c497d9198b155552b9f31fa15993f75e3766af9edf	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	96a932c7884dfcc57ef372708ad0a47fd08799bc3fd3d335eceedbd2da02d7af	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	96a932c7884dfcc57ef372708ad0a47fd08799bc3fd3d335eceedbd2da02d7af	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	994d334962b51b4068cba17937e58b2611e3e2590c44f47cbaa0d5a73b54326a	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	9f5cfc414e1d33a669f58b8c4b7f02808c09c8ff28c2c160fde5e10fb9fcb232	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	a09b24f35e5da4e36433d709fb6d890fe7637e152edc61670aa1e52a34880261	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	a2326cf325ed6f4f6eeb00508b20b5cc6d6440f39ca56e95d75b46a70415584c	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	b4f642de40468d75efec0658715e8e435168dcdf04db5a735556add5ee5e364b	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	cd618177be1db4bd56291fe8f5a482ee7e869faae2ba5f175da46e2775de43d6	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	dcb4c4c14ec566f241396d3c219ea35bb9884a3029efbb742eef751b70cd13d1	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	e081bfc921e4ea9fac39c18116475492991769d93dd62f6900a3b1f40c36f2be	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	e7b86b2daf9d6e6c42056bc21b3a02dd9216b307757a7372df22c1b17fe421f1	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/leak_guard_selftest.sh	f62dec8ec6dd86876faf4c50018fa0713b13461aa2efd3bc0dba0714d279901d	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	.shux/scripts/no_leak_guard.sh	3eef08830fac3236b7e0c6322be2f612016ae1d18f09cf54c0152099815d209f	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/no_leak_guard.sh	4afbfa4933fbccd4616fb004e37df8afdb4b28a8d2f34fc71619cf6317e31405	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/no_leak_guard.sh	7a9467e5b5a857373d723ab03f7b5efcd4e2e7667a56ce2a1d1583dfa831ab0e	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/no_leak_guard.sh	dfe67d22af22eca082a093045edb8aa567147facb4aabc2174dc5e8c9d3c8757	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/no_leak_guard.sh	e582b0bca923160215daf38f4fc9def2a77c29257305eed18e83fd01a7546035	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/no_leak_guard.sh	ea11e5166d4a1bea9d81c720d55dac5c25606362d107950d0b38339d0614457e	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	.shux/scripts/sync_output_dos_check.sh	3937b45c799b8188ca111f2cb6074c154267bf4f83c0cd985bbd4e3819460665	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-ci-parity.sh	3f927924d4a885a781c506a7fdcd7e7be5b2a8818e54f584642cfdc0ff6e33bd	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-gate-docs.sh	422391ac669c461c1208b37a0581d7d1ff8e025bda58f19595afc33714a20cba	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-gate-docs.sh	758532cd43e7fc575906531c197966bcca7e1dfa60de703b4dcb8a7aef2bfde8	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-gate-docs.sh	ade93440ec64f31abef13f72be2b9b9a499510fae357486f50d0ac948ac10c55	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-lens-frozen.sh	9ba9e0ca551ac45c4cad989b66ee156387ff9c17317ad53e5c4ddea6d5dbabf3	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-lens-frozen.sh	fee3a9288356bb925ed026dbe98092719acbd68f9fc45494af14e2572476412c	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-target-hygiene-selftest.sh	c02ee54a9edeab4227b778473849c2c391757605f52cd26aaf595ca2a7acad79	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-test-inventory.sh	1c878a1cd0eaded6fc6a4b2470b13ea2f118d7577bff1fe0b198373143dd0410	Existing best-effort teardown tolerates already-absent resources.
+guard-shell	scripts/check-test-inventory.sh	fe0c4fc67786971ed25e926d1f9aaa4e83b3df3a8c784f64ec7d6e56dbde2673	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-test-timing.sh	3c9d10179fb238d55473275a2b7358d655826d7ba3595065956544b37e0bf6fd	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-tui-qa.sh	3d8364e3c314c3f040c584eaec6a87113ae4917681cb0cba1a2f6bded73ed710	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-vt-corpus-scratch-selftest.sh	401810f9f6c0b39683084b4361ff4988181c051b086795fe167ac3af5442375b	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-vt-qa.sh	1f48022b4abb510a79bbcdab5f387b427aa0a4aeb956985296c077ffd68b5815	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-vt-qa.sh	3910931abe0c71b4c309c07f30434256adbf4125c7d19643006dae0cf8e27c33	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/check-vt-qa.sh	bc2f287f3281ef19290692459eea404c710578798723fcc1ae3b1a31ceae776c	Existing shell status handling is preserved pending a separate guard-by-guard audit.
+guard-shell	scripts/disk-check-hook.sh	7eeb24bb752482853bf04beddc144fdb6668cd93443fbeb31c570e00737484c2	Existing guard bootstrap retained pending a portability and strict-mode audit.
+guard-shell	scripts/disk-check-selftest.sh	8c511eda5f6cdcac607badd6c0d9f55c4b6fcf6307bb2027818de48e2b351738	Existing guard bootstrap retained pending a portability and strict-mode audit.
+library-anyhow	crates/shux-ui/Cargo.toml	c1dc916819e3f87ae935b259af3a452ff9122fcc57d4dd40d1ec5c16fe88b9a6	shux-ui exposes existing anyhow return types to the CLI; migrating them changes its error contract.
+literal-timeouts	crates/shux-core/src/bus.rs	401c128b8f5fc3869068a3ec844e89988ac9c8e6c90f947b2ff512bf6b23b0eb	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/bus.rs	419d67e05da452abd2efea0175f2add6506571859423274d1ff72f9823d4e44f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/bus.rs	ba1a60c6cbbd39147e61e33cd6f6cb36cac84ccd046ae68126d4d4e817a781ca	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/bus.rs	c2cd72c9c0a6780e39c534f38f2e8e88aec03fdce82871f32079b53c62a6297f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/config.rs	ac37ffaf565d4dc27270ed3dc5017dcda30b8f640a948ad48f35373e4c39f3f9	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/daemon.rs	8960e64e4c775c6184e857b7ba8e4a8ad47a63c2ee4064deeb8e71469074b35b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/daemon.rs	9ac8f924226e5c30e0b1c8d40916b3b0cdc87136ef8efefda98bf61d08c53d03	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/daemon.rs	9d0f85dec1258c37fb7c07651ccdfe543d698a237d9d12143ebded0b37d20391	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/daemon.rs	f0f4353812842b65d8ff220073b6fc595303e68e7aab331d0056a87fd6f5f8f9	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	210b12f57da9075bd4101ea1d04b000d278e98829bb1ec65fcf7aa69aae119b7	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	64ff6a77558b98ef7802573b0d9f6a1e615958ff915af024efe93424ad3d65d5	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	64ff6a77558b98ef7802573b0d9f6a1e615958ff915af024efe93424ad3d65d5	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	7cccf1f021df969d4e95581480d84b5ab9a7d251fc406e0cbf8662eddba1cde8	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	8f07a029d86511ae1d09d17a9152ee9155f8fd33cec84d1fac5db5e0e895c60b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	8f07a029d86511ae1d09d17a9152ee9155f8fd33cec84d1fac5db5e0e895c60b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	8f07a029d86511ae1d09d17a9152ee9155f8fd33cec84d1fac5db5e0e895c60b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	b27553bb010c0b4d5cb83b076fa8a29db173323dc55d5b9237af6fe854d57796	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-core/src/graph.rs	e12325bae7ba22f8cde821260219f87be9e75f7a4caf2873c8f1979c2b69509b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-plugin/src/lib.rs	464a670c60b219b07283ba66dc427890ed6c2bbddc5e14b09409634e3185047f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-plugin/src/lib.rs	7daf93c7ac46b1a0628430c6730df855cc8ec1a39800c11d8deacb94333153e6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-plugin/src/lib.rs	855cc4dd1d9f922cb8e34393e9cae9cac527067f45747fa7e25f28d8e609c03c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-plugin/src/lib.rs	8e7e01092c69bbad07080fdffd4c02fb6d5f2d2f15e470f746212422d481ec82	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-plugin/src/lib.rs	b1bd2dcc8139682c863051cef146b270a31d421f113d9bca223a1c8072dd4c54	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-plugin/src/lib.rs	c3d13da2d6b7fa9c751cfd33f144e6682adf4f00645143a1fa7e53a067951b46	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-plugin/src/lib.rs	d5ce0e933c64b2e6a7ac377bc6afe8aee52566916d4ab90ac04d715de0d393fe	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	16446d60767dd07cf5e79136bd0cceb3e4d1cb9d9fa3406c4612bfd425a8024e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	19cc1b2511b339f1e1435e523b221b966320f9b9f8bf86dd90b46e32650d748f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	1dd081208846472f278a7682fb3016627d65e2401e71ab071dd63922eee842e7	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	226f9b86b4f2ca767625ec767d7ccb2c3028a6177366821355189dd94dc35a72	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	226f9b86b4f2ca767625ec767d7ccb2c3028a6177366821355189dd94dc35a72	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	2896d324fc55c82951b673d59347e4969285f4c5a7fc55caf251919575759af6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	2896d324fc55c82951b673d59347e4969285f4c5a7fc55caf251919575759af6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	2896d324fc55c82951b673d59347e4969285f4c5a7fc55caf251919575759af6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	2896d324fc55c82951b673d59347e4969285f4c5a7fc55caf251919575759af6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	2896d324fc55c82951b673d59347e4969285f4c5a7fc55caf251919575759af6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	2896d324fc55c82951b673d59347e4969285f4c5a7fc55caf251919575759af6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	2a25a16749b4c553d201fca1159fdd9b4df5f3ac3d095763b5df1f2a27bd5de9	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	4bf7dd31e50061119ee3fb08b62b66040d3092f725d82d0fdd3279ad8a60e94c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	4bf7dd31e50061119ee3fb08b62b66040d3092f725d82d0fdd3279ad8a60e94c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	681ffc462fc51aa477406e23282a2bbca92765feee8746295bccbc211ba78aa3	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	76d002119a53dac3b7789a3686a096ff9f5dbdb23ece19183fdf8531e207c140	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	76d002119a53dac3b7789a3686a096ff9f5dbdb23ece19183fdf8531e207c140	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	90a4cefa90b14b86438398cf2ef99c2f712dc42641140d4a48991fa1c5c688c7	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	a6ba0e8a2ce7a484b43f7aa072b16c4c7efdad594a4f40d95075d2c14a2a1127	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	a6ba0e8a2ce7a484b43f7aa072b16c4c7efdad594a4f40d95075d2c14a2a1127	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	b2d6eef6083217b6ce616d0db6728f4a66d45adf2dfc3fcd88071fc16d3b9d04	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	baada997352036f7ad51b22d883ccbdbfc7c424844814cde4094bbf2a777b047	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	c3fcaf3c4809bffac4581b39cf1fe545be045f052743aabc127e4c6f4ff6d003	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	c3fcaf3c4809bffac4581b39cf1fe545be045f052743aabc127e4c6f4ff6d003	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	d713cea17eefac8259d30e76d9c35c9863f79637669aaa55c6e6a668c1dd5873	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	ee4ab676d4e601602e450f1ab39e25feb88768b7046d4b7ca54181eaf9e08146	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	fe963aac5ac14e3b43809a3a30837f08e64f7bb8536a2c6c9e2f1bd17c3fb336	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/command.rs	ff5ceaf30a50cf326b685d48370d691e6be2881f9bf8dbe09258a7c4784ac090	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/handle.rs	88c1d0ea7593f8b83e108846283db3c2663d82d99e78b29017d681f348d405ee	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/handle.rs	8b3f51b8e155648210bfe8d73fa944b8dc94bb7f0b592780ad2f7920a6e86693	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/handle.rs	8b3f51b8e155648210bfe8d73fa944b8dc94bb7f0b592780ad2f7920a6e86693	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/handle.rs	8b3f51b8e155648210bfe8d73fa944b8dc94bb7f0b592780ad2f7920a6e86693	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/handle.rs	a6dff3d760ef1f7c85ecf08381b414a8f7b735c02bfec56e071fd3c27fa1bc0e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/handle.rs	f6f7ea3ea4846f3f6ce3f2db23050bfdf9efcabadabe0253f44b246c38a7aae6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/handle.rs	faa771a63d46bd0ed8afb2d35068a07360cfcfce85daa197a8e28442559d3579	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/process_group.rs	4cad119e99fa6b8c1450aa229129b6d3bf62c241228d1818b437f880925959b1	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/process_group.rs	7fb4ef532d905c55f69017c8e69900de44cf6453a4c8c5ee86d1d33b2414e280	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-pty/src/process_group.rs	cfadd59c6de8b9fd091106ae63af2907297cfb310d19e537c6268ba8ea055a74	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/router.rs	5e95f03276f5a5dcab0d8c842e3d47f30cb4da966da9082cc596ac7052c3de6e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	4bd4bcd1140edaebc7078c348dae6d7efdfef2274a3bfaef9b5e0d83f0c974d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	b35e3d141f2c0fe1e1b84185737b45a3462009bac2e357407c91d63f6ac7ddc1	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	bdb00ae1aa6c1c9634f8afd1f384753fcc75a141ba9ef1ece35cde64c1604ffe	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	bdb00ae1aa6c1c9634f8afd1f384753fcc75a141ba9ef1ece35cde64c1604ffe	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	bdb00ae1aa6c1c9634f8afd1f384753fcc75a141ba9ef1ece35cde64c1604ffe	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/server.rs	f8d1df99642026dfe08ebefd464f6abd466467a3c75c374f296706a1fe245842	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-rpc/src/uds.rs	ac8592ef783ae57f0125b268b5ffb5dd14753e67326ebd81de17baaceab331f9	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-testkit/src/lib.rs	1decbe40bb1915353263a43b5caa400534850551361de1bb35f4a8cc25e87663	Keep the existing test or test-fixture duration stable pending a constants migration.
+literal-timeouts	crates/shux-testkit/src/lib.rs	23d4407f03259ff6305dce99b12c63bee152932052b8115890aff5a944baacb2	Keep the existing test or test-fixture duration stable pending a constants migration.
+literal-timeouts	crates/shux-testkit/src/lib.rs	5b0de03d53e2cb3747b658cad8e40232c3d42efa23e0581a297fac616a871161	Keep the existing test or test-fixture duration stable pending a constants migration.
+literal-timeouts	crates/shux-testkit/src/lib.rs	91366af11ff991c726615536e07ee123548c21a870675164e93138634b3002a3	Keep the existing test or test-fixture duration stable pending a constants migration.
+literal-timeouts	crates/shux-testkit/src/lib.rs	997fecc2cd7321b72b73398123bec959f09558f92a4d59d94e4b124bc1a01056	Keep the existing test or test-fixture duration stable pending a constants migration.
+literal-timeouts	crates/shux-ui/src/attach.rs	4b708d387495d5967496c985c730e00318440a4f32e881a5fd336db84baf944d	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-ui/src/attach.rs	a1bd9f3f77d572e42f49f7f1920f7a77dd26a488d67a3726c963553cdc68573f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-ui/src/attach.rs	cf9df924efaa5952bdc3457cddd3e6a4d95f5e7ab7c375ffdae047ea1d621022	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-ui/src/attention.rs	02d6c972c99b6b5d22ab5a5fa9085725577e9715103e6c8f296f72d45e07d8d6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux-ui/src/terminal.rs	bc55b298af31277afb2478ae4a0d912a7003bc3f9088f492630911a6e6c8d1b1	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	1bdb10307fb879f961c70b0a27331ee0e5489009dc75fde5033dc2598a4888f2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	1d7e0e031674fb0816197968e265f3ead1b74c2507718d1bc4e1d6b46720a4cf	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	31c67ee8fa24742942d5571ab22ba81044779b2778678cf2c8424b6f440c892f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	4a89e80844064a27d41c3032df4b36ade31de0a5aaee2127d4d968abee8f3fd5	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	57f1b9d31730ddefd6ff4d594145acf5d4837298b34373f33452ff9a160da61e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	5c54c2e734f788f8038b845d769e6c41005f3b016a9040e3694612bf6073390d	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	5c54c2e734f788f8038b845d769e6c41005f3b016a9040e3694612bf6073390d	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6178bfdbdf7ce89281c1c9788386254f36bd5099e3e379d8083f728493082378	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6490864c6794d9e14fb208bce09a6977588ab7a4cd266b0a29522ff94d4f54d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6490864c6794d9e14fb208bce09a6977588ab7a4cd266b0a29522ff94d4f54d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6490864c6794d9e14fb208bce09a6977588ab7a4cd266b0a29522ff94d4f54d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6490864c6794d9e14fb208bce09a6977588ab7a4cd266b0a29522ff94d4f54d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6490864c6794d9e14fb208bce09a6977588ab7a4cd266b0a29522ff94d4f54d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6490864c6794d9e14fb208bce09a6977588ab7a4cd266b0a29522ff94d4f54d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6490864c6794d9e14fb208bce09a6977588ab7a4cd266b0a29522ff94d4f54d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6490864c6794d9e14fb208bce09a6977588ab7a4cd266b0a29522ff94d4f54d0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	6700abb217b1f92917a888da3fbb6f4238f71f94a30c7cef4746888f64b47b3a	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	76060963486626ee1d21bc387d072b6b92491880bbea971899bc5e7907f7a1fc	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	76060963486626ee1d21bc387d072b6b92491880bbea971899bc5e7907f7a1fc	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	77088d799648e1760ddba508f952d68f1ab4536ada3c252128dc7395f4ea59a6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	a4315a5ff299a2dfdf2e25f8379c8e1ae9412f81ad64fc72ecd534722f891e44	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	a48768d0d8333d720a0f8dc9390c9671fd1af83b5d2714eb985c30eb122ce53a	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	af510229cf55430bace2064af9e808107102e24ce421b1080bce9d7328ff6a3b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	b779542a32811b34634ced910e49207d89394923304835744aa025c556a9ce2c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	ba2174463e1d1a2576e8914b2badda37f279315383ac3590f25095e61dd783b2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	bbd87b731fcee5275e1007e376d31678f1b87c178428642ff4d9b408f30fd4ce	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	d4985be39a9841ca328b2c0c852acf2c8a570f784f75b85d17e9587cad20e160	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	ed4c648c594a04cda67b12c51b600a43b27717dcf4057f88f7bcf6032d1268e2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	ef0c9d24d49727430ca7a630f56e8d96c28f7710b3e246b964f311baee8303ad	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	ef0c9d24d49727430ca7a630f56e8d96c28f7710b3e246b964f311baee8303ad	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	f46c61aff9b7058aa41ab1a651e31e894359024c60ae6456f00a72f22292646f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	f46c61aff9b7058aa41ab1a651e31e894359024c60ae6456f00a72f22292646f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	f46c61aff9b7058aa41ab1a651e31e894359024c60ae6456f00a72f22292646f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attach.rs	f46c61aff9b7058aa41ab1a651e31e894359024c60ae6456f00a72f22292646f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/act.rs	0ad1953d42bd6f9cc96da3c563c15b8563efcf6647ebb0ff6ce29de3404210d4	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/act.rs	229271371e69f6cc0f690c4effd6b2f192f7ade0d19483bd06c2f9c1737e1e3c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/act.rs	3a8b59698c8cb22e2a0d35cc53e9cdcb246381b8626c73a7839e64508458682e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/feed.rs	102f248110d938cdb526e0faa2eb240e3e2ecdfa2902c198c16fc4a864c8c81e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/feed.rs	23da9a5895edf0f7807d5a7c2aecb3afd02d31732b9253f03dd7bd116f830392	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/feed.rs	2cf67de32efd6ae687df35a8cc6874ce0c7450dadae17becd0e53ccde9a3973c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/feed.rs	5111df54dc912c338294c8689111bef7d8c634d156ea572eb4e3ccb17d7efb49	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/feed.rs	a7e5a25a33aceeae4fc8deb6f2cf925dd1653ca87a55cfa61b089fa751c33244	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/feed.rs	b607f2d160901503647f44c96781803c6f6f7d681cb06d74f32528d94227c861	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/feed.rs	cbf43f87d1a0b2c06d6c29c255a6903d7061199a4dac7a92cdffe4ed49a80723	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/feed.rs	eab2a49aae2006b97d8865286c75735e96d7241ce5e62b1d8e979c9891133a9c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/mod.rs	3755f7cd090bbc2f40b9b0490e521f81373e0fc803e06d5774d33549c6f12253	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/mod.rs	474ab0e5791fabde2258f6686222377b4c5422eeb4e92b7708a83eb12cdca821	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/mod.rs	ff09d4260a89a22efec09351cc1cb22db1882f3213409d24447f50e966aa5065	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/standalone.rs	0bac09754ad344a86c5a2097307757f61c82a24aaa5917ff4020907b07fe2c0e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/standalone.rs	ca3fb305b673b1358918444ffec0d354cff800372d5418a9ab3179826d64233f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/attention_screen/standalone.rs	cf9df924efaa5952bdc3457cddd3e6a4d95f5e7ab7c375ffdae047ea1d621022	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/cli/share.rs	c8822623d56cfb991ed7e2611f0a49f1ff917637b939ce8226c228ce06c5b088	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	176bddbb54f959513a328406af8b3cd29abc688330963c1a428360e154dbc3df	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	229271371e69f6cc0f690c4effd6b2f192f7ade0d19483bd06c2f9c1737e1e3c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	2ad9eed2922c3dce3ece7168e998815a0f6ad767103eb9522de49e7df21b1dd6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	2d71615b1aa4b28820b0d5110d6f244c03eb7f6491c5a259e427284ae241846e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	46bcdf63ef60dccce7aafa99360b3e525f1709c9d2afeb86a5bbb9bacebe484f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	5f9d15bb8e4912f8ecba4e942ba034780c0e09057b19a938aa22725d49e9343f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	721636300555780291c472b56375f3301356d3b987fae4e31d61ff54df7d0e18	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	8c4779c9871c5d5d08b4617f9d9c500f81150914cdfbf32e605c22b15f95a9e2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	9d0f85dec1258c37fb7c07651ccdfe543d698a237d9d12143ebded0b37d20391	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/client.rs	ff4f545fed559781d87bd89d7f0ae74961e5abab8a4d3e28c049a9f17984544e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/clients.rs	019e72d3fef5bae7190b4a6a25fb58276e33a8c38cc9b0f18edb0cffd34bfa46	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/clients.rs	576f0dca45358a772207fc3c6437bfd977a01be84268d4c96873d42ed0a7ba12	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/clients.rs	cdd27861aba18b961b86f752358f2a77af9e8fe01a060e9889ec277ab5ad67a0	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/daemon_boot.rs	02ac953162691f2bbda484455bb101eb96f7735c840bc531ba7e8d35656e7a09	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/daemon_boot.rs	35f9e23259c3613421becf5312bea9a074020023f864852272b1bda27a02d1a6	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/daemon_boot.rs	3d5815373692ceedff4e8f01edadc5f48e027f4beb9ca1623899358ad7b15ec5	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/daemon_boot.rs	846af2a137018a97fdad76b38ddad41fdcfe9760c56d79600bbb9cd5705f8031	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/daemon_boot.rs	bedd803500c63e8e54def3a68640613107ba5e1dd38069dc9acc1dacb68f1b38	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/daemon_boot.rs	e91411e3fd0b901136e4ee96f144ce6c1a4e1bc12f182c7bb52cd6d91f8b5489	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/dispatch.rs	526d0140068d6d9719468c2e3dbba54335add0d9944561652a79534eb523663e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/gate/runner.rs	609ce87efaba0822d72a3bfb8c9a8e924c3ab82c2369f3a7ebb2570537ca35fa	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/kept_build.rs	5ba52863a9ec1d053cccb2cbf9408f8bf15158ef32b941df31ea85c0466659af	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/lens_scratch.rs	68f81cb4e96e512cfbbc24efd5165e121c2c7296a088cd32675ed8a112713662	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/lens_scratch.rs	68f81cb4e96e512cfbbc24efd5165e121c2c7296a088cd32675ed8a112713662	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/lens_scratch.rs	7b7fcbc333d2e65ab76a2459112746a5daa5a606dd314d0cdd55e02e64056182	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/lens_scratch.rs	8c4779c9871c5d5d08b4617f9d9c500f81150914cdfbf32e605c22b15f95a9e2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/lens_scratch.rs	9d0f85dec1258c37fb7c07651ccdfe543d698a237d9d12143ebded0b37d20391	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/lens_scratch.rs	eb503e122670dc3044a3384f090b58242a026bd2a1b8278171e736ac261465bd	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_history.rs	cb20a88af092eaeecb96b762fc218801d68bd2564850be2114926ea26d2fc49e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_io.rs	31598af44ea464ae248404a365639583913e0e74521ebb7c8622a4c705c35c91	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_io.rs	53424b838e38ec577f35621b3b65ba0cdbad8e33238773d09d5b30d651087c51	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_io.rs	779cb7bb6d6265c9a23614346212cb072ad57af78d965f3708a32a7b303f1f6d	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_io.rs	f60b60a23e907204dc66ab2b03d25001e64999ab069fa71790b85bc861f79e25	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record.rs	0941a4ddb608fbeee2db6e67609935e254ed99d5f846e07e632b3a53be06c870	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record.rs	1d5e9d510dbd291f975cb54d4cc65b359c4019296bf02be619ff8c97a636c859	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record.rs	ba8bd7e2eedf2db9aa843b2c401d5210d34556acc4c6ed30d674d9778ffa38a3	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record.rs	c0f143bea58cd34ae03a5989b4bfbbc0d196b502d87d7a043938c26d18ebc3c2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record.rs	ccc5513acc9858eabfbf6c967c37b7ff36e0ab86e3fbd4b2749cbe61dbe3b5a9	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record.rs	d79420b09d2f6d917ccdbfeb7621fbb9196d09cdcd327676fb3d6766bc4b7295	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record.rs	d79420b09d2f6d917ccdbfeb7621fbb9196d09cdcd327676fb3d6766bc4b7295	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record.rs	de96247591cff7d6d8f3c078dd10753fa8e4bd3d3fc2da2c2cfe0796ce7295f2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record_fuzz.rs	c02bf0ad482e98574df4d9162c397ca73de49aff00b397b24a76dd17f8cf8cac	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_record_fuzz.rs	e9d94c999fa879aeda79b292b3963855f40c4a786aadfc35f7ea1148795b9e2e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_spawn.rs	12627a79ba826602f3170d51e40ae09c6a8a45ddffae0e71522bc669d135e486	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_spawn.rs	6e054d30e2d80b165d3fdcc012965cb4b84def8522d3e21b4774a7aaf1c70325	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/pane_spawn.rs	f44a66f49f04bed8ede7117e02046e00d2cdf296d29bc45e78a5f171e8a3234b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/patience.rs	616d4289c65e8eab6376a867455636907b4ae0e7af6b0c5b759ddd177a7a1f81	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/proc_usage.rs	d15aaae7e9ae83a1b52a43a4943fda2e941a21ccab4d82e20c15e85eeaedfe86	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/procinfo.rs	5d01c631f4c25c8e37702161ca1fad557be4f55ddd5f46ad83ecfe95cb8b14db	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/program_status.rs	4dcc0a8d120f1c7d7b52e6f198b06cf0de113dbfbeab50ee762b2b5347969ed7	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/program_status.rs	4dd861f7c651dc46b8b73fcaf75b177feb27110bd23795989da7505000a94643	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/program_status.rs	652743a3b128823b492343af2b206e3408b5e1bc421c5f3b95bc291781cc2ed3	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/program_status.rs	70f76d64ebe46cd4cec44b4b69518c3595acc6f272f07d44190ec5e7b1555261	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/program_status.rs	7e0fdc7a0c4abf625872e6ac94f3c12f9e43f2f4c44455e3fe23420654020780	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/program_status.rs	868777fec38ae67bea5c4dce20ea4a09f8cbce4598f13e9d02ea9bd4cb926e61	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/program_status.rs	9e6e04b4b8df2bd0e88a1f5a2bf5fcfb24466d81a727b6f7c7858c1acb6b7325	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/program_status.rs	f2eaf87e20cc8c0933ce854b52996cf17f2120a937af4bc1c436f2bcab333039	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/registry.rs	115a0e8523a548b80ffbce152836feeb595bf1df3d5756149719bf8ffea56e60	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/registry.rs	5c4127d85ee297040e28f5c861849cf9a3db4effa97a9eda81d552bd8a3b3f95	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/registry.rs	b69e43677a4e4295d91daeca2bd29dac8d93f6d9b64b680e27a1e32ec92ddcca	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/registry.rs	e45c9255143c7edeaf03acf43d197eca468efd99f70f27f4a1bc245ebf1f3216	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/resume_restore.rs	529df0b3db65c0e019e4646e5383eba487cf04199fc9a7a91d7fd2260ab15f39	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/rpc/pane_io.rs	34eeadf5facf0bd4620f5baf878582d85b31621dd9f43a624feb9252f4f01596	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/rpc/pane_io.rs	526fb814387f3f88bec1f12cafc98fb6bb676bf1a3334c5caf379787148b918f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/rpc/pane_io.rs	f4cb308fa051028d644a15331a1cd8930f4d6995bbcfeea32a58db75c34cb2ec	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/rpc/program_status.rs	c1f789f68432058df0abafaaca4e2a251cfe986caffd4501e74117b1b70427c1	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/rpc/wait_exit.rs	a9f0d6fe24c1a21da46acd8bae2e9e1acd3b4534948c70fed6ece1c35897ba86	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/session_meta.rs	f78c1a8e5d970854234f38c20b90e5a1c9da16a51ab5c8e5971f5311e5a51e60	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/settle.rs	2b816153378600c9563161b3e725159bf20a257dbe20f386d2456371e358cc90	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	352fbcf28155bc84654be2a2f1616c6aba2aa3a9320d6b023750cfcb56f83dcb	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	7b7d56b119ac8c9fe0c50a18839d24db6b610025c1cf75d349a289a4fec40757	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	996a40e41867c7d085c7f3db219e2b57c1157615b573a80ca3f270d87d1d60c3	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	9975336851cc97af9f9a079891b884f67e1fec6c6082390c578d6ba4a1a43098	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	9d78a1f58d7fb9d34cdfc4510b480e59be91fe9ec1794355134b4e7fc8db89a2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	e26bd2351ae6e6aaddaa54ae79d4063a32d45db8cb62eb413ffbe1e5263d707d	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	e26bd2351ae6e6aaddaa54ae79d4063a32d45db8cb62eb413ffbe1e5263d707d	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	fc9c791a77109597029232d445d4dd80e0068244629e8735f9bf4120fc3e4231	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/grants.rs	fc9c791a77109597029232d445d4dd80e0068244629e8735f9bf4120fc3e4231	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/http.rs	0ac10b02038d366d15c17c8489814a41b74030c25352e7303e7fa2c3fc7a1925	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/http.rs	953bbb4b18474abc2dc44a79fe22627706b3c29d62791c92f452b2aa92a702e2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/http.rs	beff48e06a5d40af893b9d922850595201e0316878ae6d7730161519bbd2968f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/http.rs	d698ee41cc34359b17bce15bad2465ceec55f9c6de6e6662f9076763d65765da	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/mod.rs	001a59b1e9d477210a968fd3f8a8fec17779a4e14ef168e32e442a9d536fdba2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/mod.rs	76ffe87c8a328c77c150d27c1f8792ca4f465daa005b52b694c3df09af767888	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/mod.rs	d49e110eea6abd5283e4582744f88ec16afc3c9e1854cedb3f3bba3cc6fe7bd2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/mod.rs	d9b42767874aaa97afb4199cd1c293dee35633f245f2004274d6d050c83d053e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/stream.rs	000804128644352c59e90ebb1e5468df72ac69ada2ca3b01b3acc10a95478e1d	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/stream.rs	05c8422835b49e9feac96336d62595c7106e52bfee6192fe096be78329c24c0c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/stream.rs	31c67ee8fa24742942d5571ab22ba81044779b2778678cf2c8424b6f440c892f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/stream.rs	78736eb35337404e78b07d5426fc89cd64f54e60cf69be5e964a282a3510dd76	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/stream.rs	91b4442b0085c13cbfa2e1ddf44fafd0327f8fec57fb584633d188cd8c7fe03e	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/stream.rs	ea8d08f261c3972e1eb85f7cd508690596d75597cff503a0b85f8f6d630b4066	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/stream.rs	f38ce2626354bc9ea864d6f9d3a46dbc01b9271b678a7cbb388746b35576b858	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/tunnel.rs	016aaf3ed95ce060df60be9aa538086407f0312181300f3ad6eb11d9aa4e1360	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/tunnel.rs	519c1f0752ae6e48c22cfd352c7b9c5d724776d7a5f12a2d0081af67c39a2fdb	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/tunnel.rs	612023d0dd4c96df21268c5fdb02660baa9d674dc03cb6330790a2c39ca5c604	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/tunnel.rs	73f478fdea8615d68555fd68ce4107c08899ca51d3922de64cba08f79e281ec1	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/tunnel.rs	bfbb778c188a091f00bbe3576f83a1f8fd1bc724eb98a7f617bed0d0bb2f32fd	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/tunnel.rs	c0f7df0977a37afe76c3032e1b63b346bf21a713bc569e31ac12c5db112444e2	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/tunnel.rs	d8e398c1892839e389b60ed3b5fca0e72d215c2eb34ff636d5be2f95755731d8	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/tunnel.rs	e7d24074bafdc045fbfe365d5044a625fc347aeae78efd6e308131282cad7a88	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/share/wire.rs	f9c9aa5df869f928f3f2ed038457c19fb9f673bf32907cca8c97eabf7662cca7	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/snapshot.rs	1f51076d847e3ed5f6871b381ab07d1ebbbea40b70727f58c6d88cd0f7d2df9b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/snapshot.rs	bafaf55e320448ada08f38b776ee9874f791f1a56833f69ae2b32f83b0b129a4	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/snapshot_cache.rs	8960e64e4c775c6184e857b7ba8e4a8ad47a63c2ee4064deeb8e71469074b35b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/snapshot_cache.rs	8960e64e4c775c6184e857b7ba8e4a8ad47a63c2ee4064deeb8e71469074b35b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/snapshot_cache.rs	8960e64e4c775c6184e857b7ba8e4a8ad47a63c2ee4064deeb8e71469074b35b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/statusbar_build.rs	0698b109034c5835674d7bf50b587f7cc8b82f913624ff7bc145092a1607b8bf	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/statusbar_build.rs	ec4ea559bb257fb0b9803ad5f53440f8e5a352b1ab95d5480f5b6c694cb585e4	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/statusbar_runner.rs	229271371e69f6cc0f690c4effd6b2f192f7ade0d19483bd06c2f9c1737e1e3c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/statusbar_runner.rs	d5ce0e933c64b2e6a7ac377bc6afe8aee52566916d4ab90ac04d715de0d393fe	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/statusbar_runner.rs	f9677e1946d17da49ceda1f8f67b903bdca48a0c75b08c2b1967a1636c6994d5	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	0b5698b41e976daa219daeb5a11d1156699173cbc6721f0425ec6c8b7ef35d71	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	10874e0da3d48d807378f896d4fd4ee1638ace510ae6f135e8a18c549ca36c82	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	1355504c077094d8889793231a2d53e0f2b73009f0b869ae2880d915fbb6eeaa	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	141b0ece2e4ebde54821cf272980a3a0975ec77389d4bd0bcf27490dfdedaf9c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	141b0ece2e4ebde54821cf272980a3a0975ec77389d4bd0bcf27490dfdedaf9c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	141b0ece2e4ebde54821cf272980a3a0975ec77389d4bd0bcf27490dfdedaf9c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	141b0ece2e4ebde54821cf272980a3a0975ec77389d4bd0bcf27490dfdedaf9c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	141b0ece2e4ebde54821cf272980a3a0975ec77389d4bd0bcf27490dfdedaf9c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	141b0ece2e4ebde54821cf272980a3a0975ec77389d4bd0bcf27490dfdedaf9c	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	295a983e2365443129d993cda6164b7f7930b27e5934176db94aef6f3be9e2dd	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	2b5eb47760c7f78a649fe85a8daf28e9ff73b36f2e22100420412f92179e025a	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	366c594e030fff28fe43b452a8180d205310bc4b40c4d38ac16270eb31fafc5d	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	5422646cbf77e1655fd6f5e07e09a44af986a1fa92faa7b6073cc50cecd90304	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	565da86b6fd006cf8bd9a236a66bd77a09ef57430ef281542cb2b985492a5b35	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	8960e64e4c775c6184e857b7ba8e4a8ad47a63c2ee4064deeb8e71469074b35b	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	9ac8272489a7eaab52421c1aac8dad5b05632fbc1c135413b2bb8a0eff701309	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	9e0015efcdec74b43b3f7a8461a43f5c84a57c13a5f69a012f2d78ee405effce	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	a0cf6e18acdfc21071bb4ee01af04003a8a6eb87b9af93ce336a13c4c93dbfdc	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	bc2c6a8e5bc0d903f002fdd774d73191ceecc81ee0a2261d3e6f8823dc48620f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	d4a15a2ab8f9d1442632c40123c16976c44cbfbafe8cd37b074f4ccf04489c1a	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	d9d4af83ea3fd61ed64c1202c73ef8686e017f633dba711faf9281aced9222ce	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	e9ba571c5816b9767ef30f5313b86f11726ff771881651ebdd75df754043fb2f	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	f3fe4ad4be39d5c95e780d141a1ed440f5f50ae98877751577f71616988c11bc	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/workspace.rs	fa843160ef521aa3734d8f2e9892ab77f01ec7715ee77c1b478958ed29816f39	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/write_progress.rs	a8bc8bbcf4072329947b5c8c415140ba9c5c07afa7c0e78c938ec9cd65836e65	Keep this existing duration at its call site until timing constants can move together.
+literal-timeouts	crates/shux/src/write_progress.rs	b7ed14ca6dd103182585a8f942c42edc22bbb19a695866cb73c7a50a450f4fcf	Keep this existing duration at its call site until timing constants can move together.
+pane-lock	crates/shux/src/attach.rs	3631d8f7c7f38cd6bd9a99b86896161470a2a64ca278f68fd99b545069e09c0c	Keep this existing lock scope pending a separate review of scheduling and state order.
+pane-lock	crates/shux/src/attach.rs	ad8607c149272fa987b33fb17818455d8c5f9a788bd4df1030dc9fe73825719b	Keep this existing lock scope pending a separate review of scheduling and state order.
+pane-lock	crates/shux/src/attach.rs	bb02f67fa8fa6b4151afc22bdd877175e3fb918844bdafb6350b11b02e036cf8	Keep this existing lock scope pending a separate review of scheduling and state order.
+pane-lock	crates/shux/src/attach.rs	bfdc4db5b5248d9a07e07d919d9eccae90c0ea53542ee63f20f74f40840797c0	Keep this existing lock scope pending a separate review of scheduling and state order.
+pane-lock	crates/shux/src/attach.rs	bfdc4db5b5248d9a07e07d919d9eccae90c0ea53542ee63f20f74f40840797c0	Keep this existing lock scope pending a separate review of scheduling and state order.
+pane-lock	crates/shux/src/attach.rs	bfdc4db5b5248d9a07e07d919d9eccae90c0ea53542ee63f20f74f40840797c0	Keep this existing lock scope pending a separate review of scheduling and state order.
+pane-lock	crates/shux/src/attach.rs	bfdc4db5b5248d9a07e07d919d9eccae90c0ea53542ee63f20f74f40840797c0	Keep this existing lock scope pending a separate review of scheduling and state order.
+pane-lock	crates/shux/src/attach.rs	bfdc4db5b5248d9a07e07d919d9eccae90c0ea53542ee63f20f74f40840797c0	Keep this existing lock scope pending a separate review of scheduling and state order.
+production-panic	crates/shux-core/src/persist.rs	2fd9dd6593de1833097f040d8ff43c00a461eaccc688a0caab3237e19d65f20b	Existing invariant failure stays visible pending an error-propagation migration.
+production-panic	crates/shux-rpc/src/router.rs	3eff48e0bd8985c99a9ff6adccb521d4b0ebe85477f69a78f573ed027eb00785	Existing invariant failure stays visible pending an error-propagation migration.
+production-panic	crates/shux-rpc/src/router.rs	9c70d7b5a7aa7b01dc9cfe6b849d033508b1bc54f84911bf44e25a9c082b9ca9	Existing invariant failure stays visible pending an error-propagation migration.
+production-panic	crates/shux-testkit/src/lib.rs	36c4d3384d1691b03b8ab826b6635aa44ae591f21de57c8a2cacabe66118a61a	Dev-only testkit deliberately panics when a test deadline expires.
+production-panic	crates/shux-testkit/src/lib.rs	9e50077d827affd085c940c8f887e2a1fe5ce381519925ae2a8bcb947f266c2d	Dev-only testkit deliberately panics when a test deadline expires.
+production-panic	crates/shux-vt/src/history.rs	9c55634c438161d3e8517989bfc194228174225521fff5a87e58f17e1ae13e74	Existing invariant failure stays visible pending an error-propagation migration.
+shellcheck-reason	.shux/scripts/issue_125_evidence.sh	0cf4c08eeb73931f64148dd5193fbd11384dbed2d060bff8c5f4817399cea40f	Existing directive uses a source override for a runtime-resolved include.
+shellcheck-reason	.shux/scripts/issue_135_evidence.sh	0cf4c08eeb73931f64148dd5193fbd11384dbed2d060bff8c5f4817399cea40f	Existing directive uses a source override for a runtime-resolved include.
+shellcheck-reason	.shux/scripts/leak_guard_selftest.sh	ffda52d0ad83f0610bd7abbd698831d6ceb0cb215df4ea336fcc64597984430f	Existing directive uses a source override for a runtime-resolved include.
+shellcheck-reason	.shux/scripts/no_leak_guard.sh	ffda52d0ad83f0610bd7abbd698831d6ceb0cb215df4ea336fcc64597984430f	Existing directive uses a source override for a runtime-resolved include.
+shellcheck-reason	.shux/scripts/proc_scope_selftest.sh	ffda52d0ad83f0610bd7abbd698831d6ceb0cb215df4ea336fcc64597984430f	Existing directive uses a source override for a runtime-resolved include.
+shellcheck-reason	.shux/scripts/reap_daemons.sh	ffda52d0ad83f0610bd7abbd698831d6ceb0cb215df4ea336fcc64597984430f	Existing directive uses a source override for a runtime-resolved include.
+shellcheck-reason	.shux/scripts/reap_pid_reuse_selftest.sh	ffda52d0ad83f0610bd7abbd698831d6ceb0cb215df4ea336fcc64597984430f	Existing directive uses a source override for a runtime-resolved include.
+shellcheck-reason	scripts/prune.sh	3f0e5771411cd4e6bbf630a82cd56d5c67aba301d2d260df452c8b7afd3a1943	Existing directive uses a source override for a runtime-resolved include.
+shellcheck-reason	scripts/prune.sh	6b66f651b1d95baf912baf13ec6c4f8760dac1f469ceea9053e362ff3016fcb4	Existing directive uses a source override for a runtime-resolved include.
+unsafe-reason	crates/shux-pty/src/handle.rs	b0ffb8ce6b6ca32511ce663f11c377d0a835e4428e462fd04dee082a6227d099	Existing FFI block retained pending a dedicated safety-contract audit.
+unsafe-reason	crates/shux-pty/src/handle.rs	e6c8ee78402525ab53898f395ce3a5870bc2d33f9433a5818f947d19a43d34be	Existing FFI block retained pending a dedicated safety-contract audit.
+unsafe-reason	crates/shux/src/lens_scratch.rs	b80a58a5c20c3efefa66cc15fc3b19a11276b1f2f565be5e040c0b121c94e432	Existing FFI block retained pending a dedicated safety-contract audit.
+unsafe-reason	crates/shux/src/pane_cwd.rs	c557d6df58adcae347e29105e6c44637f9aa14b490677839236d6c26fec68c30	Existing FFI block retained pending a dedicated safety-contract audit.
+unsafe-reason	crates/shux/src/procinfo.rs	2caa44f7c22da9d1a6ce847b244a8f1bfbc291088e46ef94388a5424b5a0961d	Existing FFI block retained pending a dedicated safety-contract audit.
+unsafe-reason	crates/shux/src/procinfo.rs	2caa44f7c22da9d1a6ce847b244a8f1bfbc291088e46ef94388a5424b5a0961d	Existing FFI block retained pending a dedicated safety-contract audit.
+unsafe-reason	crates/shux/src/share/tunnel.rs	e6c8ee78402525ab53898f395ce3a5870bc2d33f9433a5818f947d19a43d34be	Existing FFI block retained pending a dedicated safety-contract audit.
+unsafe-reason	crates/shux/src/workspace.rs	813f9ffcb8004f01afea621986180499835406cfdf5087063298cdd592119ac6	Existing FFI block retained pending a dedicated safety-contract audit.
+unwrap-reason	crates/shux-core/src/graph.rs	797c4f1c34c2934a27f68f060360dd7ca4d9d79ab4de7b8ca0d79fd63a23446f	Existing unwrap retained to keep the current error path in this policy change.
+unwrap-reason	crates/shux-core/src/layout.rs	e7a32b245022ed22f4c1baeab7d0f3b5c1b5e1cc3475aef674ffc5c0df3922a6	Existing unwrap retained to keep the current error path in this policy change.
+unwrap-reason	crates/shux/src/gate/scenario.rs	006be702b4dc50bc3bfe1ff89bb9378a19b3a86ef7428965cc46b478248b876e	Existing unwrap retained to keep the current error path in this policy change.
+unwrap-reason	crates/shux/src/rpc/pane_io.rs	7cb79e7776c8c1a64cac552e1ac8bb08b112e3d57070c50d7f8df9081636f1dc	Existing unwrap retained to keep the current error path in this policy change.
