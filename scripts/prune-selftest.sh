@@ -9,9 +9,9 @@
 # roots under one mktemp dir; nothing outside it is a candidate.
 set -euo pipefail
 
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
-  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_PREFIX GIT_QUARANTINE_PATH
-while IFS= read -r var; do unset "${var}"; done < <(env | sed -n 's/^\(PRUNE_[A-Z_]*\)=.*/\1/p')
+# Git hooks inherit config overrides as well as repository paths.
+for var in "${!GIT_@}" "${!PRUNE_@}"; do unset "$var"; done
+export GIT_ALLOW_PROTOCOL=file
 unset SHUX_NEUTRALITY_CACHE
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
