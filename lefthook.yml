@@ -5,6 +5,8 @@
 pre-commit:
   parallel: true
   commands:
+    topic-branch:
+      run: make check-topic-branch RULES_COMMIT=1
     fmt-check:
       glob: "*.rs"
       run: make fmt-check
@@ -20,6 +22,8 @@ pre-commit:
 # cannot access the message. `{1}` is the commit-message file path.
 commit-msg:
   commands:
+    conventional:
+      run: make check-commit-form MSG="{1}"
     lens-frozen:
       run: make check-lens-frozen MSG={1}
 

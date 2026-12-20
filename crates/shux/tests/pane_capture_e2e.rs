@@ -29,14 +29,31 @@ fn a_capture_keeps_every_grapheme_cluster_whole() {
          \\U0001f468\\u200d\\U0001f4bb \\U0001f1fa\\U0001f1f8 GRAPH' + 'EMES-DONE\\n')\n",
     );
     env.wait_for("graph", &pane, "GRAPHEMES-DONE");
-    env.assert_colour_probe(&pane);
-    let text = env.capture("graph", &pane);
+    let text = env.capture_with_colour_probe("graph", &pane);
     for cluster in ["e\u{0301}", "🛠\u{fe0f}", "👍🏽", "👨\u{200d}💻", "🇺🇸"] {
         assert!(
             text.contains(cluster),
             "capture split or lost {cluster:?}:\n{text}"
         );
     }
+}
+
+#[test]
+fn the_capture_helper_rejects_probe_words_without_the_basic_pen() {
+    let mut env = Env::new(80, 24);
+    let uncoloured_basic = COLOUR_PROBE.replace("\\033[34m", "");
+    let pane = env.pane_running(
+        "missing-colour",
+        &format!("printf '{uncoloured_basic} %s%s\\n' PROBE -DONE"),
+    );
+    env.wait_for("missing-colour", &pane, "PROBE-DONE");
+    assert!(env.capture("missing-colour", &pane).contains("BASIC"));
+    let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.capture_with_colour_probe("missing-colour", &pane)
+    }))
+    .expect_err("capture accepted the probe without its basic pen");
+    let message = error.downcast_ref::<String>().expect("panic message");
+    assert!(message.starts_with("basic probe:"), "{message}");
 }
 
 /// The program asks for the cursor position, the synchronized-output mode and

@@ -196,7 +196,10 @@ def duration_calls(nodes: list[SgNode]) -> dict[tuple[str, str], list[tuple[Deci
 
 def shell_shortcut(node: SgNode) -> str | None:
     words = [child.text().strip("'\"") for child in node.named_children() if child.kind() != "variable_assignment"]
-    while words and words[0] in {"sudo", "command", "env", "exec", "rtk", "proxy"}:
+    while words and (
+        words[0] in {"sudo", "command", "env", "exec", "rtk", "proxy"}
+        or words[0].endswith("/no_leak_guard.sh")
+    ):
         words.pop(0)
     end = words.index("--") if "--" in words else len(words)
     if not words:
@@ -207,6 +210,19 @@ def shell_shortcut(node: SgNode) -> str | None:
     ):
         return f"argv-wide process matching: {' '.join(words)}"
     start = 2 if len(words) > 1 and words[1].startswith("+") else 1
+    cargo_test = command == "cargo" and (
+        words[start:start + 1] == ["test"] or words[start:start + 2] == ["nextest", "run"]
+    )
+    fallback = command == "run-cargo-test.sh" or (
+        command == "bash" and len(words) > 1 and words[1].endswith("/run-cargo-test.sh")
+    )
+    if cargo_test or fallback:
+        args = words[start:]
+        serial = re.compile(r"--test-threads=1|-j=?1|--jobs=1")
+        if any(serial.fullmatch(arg) for arg in args) or any(
+            flag in {"--test-threads", "-j", "--jobs"} and count == "1" for flag, count in zip(args, args[1:])
+        ):
+            return f"serial Cargo test flag: {' '.join(words)}"
     if command == "cargo" and words[start:start + 2] == ["nextest", "run"]:
         args = words[start + 2:end]
         if any(re.fullmatch(r"--retries=0*[1-9][0-9]*", arg) for arg in args) or any(
@@ -254,7 +270,7 @@ def rust_scans(source: str, whole: bool, kit: bool) -> tuple[dict, Counter[str],
             problems[f"hand-rolled wait: {location(node)}: {compact}"] += 1
         elif WAIT_CALL.search(node.text()) or re.search(r"\bsleep(?:_until)?\s*\(", node.text()):
             warnings[f"review possible polling loop in {location(node)}: {node.text().splitlines()[0].strip()}"] += 1
-    for node in calls:
+    for node in find(root, "call_expression"):
         text = node.text()
         if re.match(r'(?:std::process::)?Command::new\(\s*"(?:[^"]*/)?(?:pgrep|pkill)"\s*\)', text):
             parent = node.parent()
@@ -366,7 +382,7 @@ def check(base: str, head: str | None, file: str | None) -> bool:
             old, new = source(merge_base, old_path), source(head, path)
             errors, warnings = compare_rust(path, old, new, whole)
             records.extend(new_ignores(path, old, new))
-        elif path == "Makefile" or (path.endswith(".sh") and path.startswith(SHELL_DIRS)):
+        elif path == "Makefile" or path.endswith(".sh"):
             errors = sorted(unsafe_commands(path, source(head, path)) - unsafe_commands(path, source(merge_base, old_path)))
             warnings = []
         else:
@@ -426,6 +442,11 @@ def self_test() -> None:
     assert unsafe_commands("Makefile", "NEXTEST_RUN = cargo +stable nextest run --retries=1")
     assert unsafe_commands("Makefile", "test:\n\t@cargo nextest run --retries \\\n\t 1")
     assert not unsafe_commands("scripts/test.sh", 'cargo nextest run --retries 0 -- --retries 1\necho "cargo nextest run --retries 1"')
+    assert unsafe_commands("scripts/test.sh", "cargo test -- --test-threads=1")
+    assert unsafe_commands("scripts/test.sh", "cargo nextest run -j 1")
+    assert not unsafe_commands("scripts/test.sh", "cargo build -j 1")
+    assert unsafe_commands("Makefile", "\t@.shux/scripts/no_leak_guard.sh bash scripts/run-cargo-test.sh --workspace -- --test-threads=1")
+    assert not unsafe_commands("scripts/test.sh", "cargo nextest run -j 8")
     assert not unsafe_commands("scripts/test.sh", 'cargo nextest run --retries $N 1\ncargo nextest run "--retries 1"')
     print("  ✓ rejects a positive nextest --retries flag")
     assert not new_ignores("test.rs", '#[ignore = "see #1"]\nfn t() {}', '\n#[ignore = "see #1"]\nfn t() {}')
