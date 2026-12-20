@@ -984,44 +984,93 @@ fn deleting_the_session_ends_its_viewers_and_links() {
 
 #[test]
 fn a_stalled_renderer_never_holds_more_than_the_window_and_is_dropped() {
-    let _ = dirs();
-    runtime().block_on(async {
+    use futures::TryStreamExt;
+    use shux::share::wire::{ACK_DEADLINE, MAX_COLS, MAX_ROWS, WINDOW};
+    use tungstenite::Message;
+
+    async fn ping_reply(viewer: &mut Viewer) -> Message {
+        let deadline = shux_testkit::Deadline::start();
+        // The peer may already be closing. Read its reply even if the write fails.
+        let _ = deadline
+            .run(viewer.ws.send(Message::Ping(Bytes::new())))
+            .await
+            .expect("ping write stalled");
+        let mut replies = viewer
+            .ws
+            .by_ref()
+            .try_filter(|frame| std::future::ready(!frame.is_text()));
+        deadline
+            .run(replies.next())
+            .await
+            .flatten()
+            .expect("no Pong or Close after Ping")
+            .expect("read the Ping reply")
+    }
+
+    let d = dirs();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
         let rig = Rig::start("stall").await;
-        // A wide pane full of coloured scrolling lines: far more than the
-        // window within the ack deadline.
-        let flood = serde_json::json!([
+        // A full redraw of alternating truecolors needs more than one window.
+        // Paint it at the host's size before the viewer's ACK clock starts.
+        let row = "\x1b[38;2;255;0;0mA\x1b[38;2;0;0;255mB".repeat(usize::from(MAX_COLS / 2 - 1));
+        let rows = format!("{row}\r\n").repeat(usize::from(MAX_ROWS - 1));
+        let frame = d.work.path().join("stall-frame.ansi");
+        std::fs::write(&frame, format!("\x1b[2J\x1b[H{rows}\x1b[0mFRAME PAINTED"))
+            .expect("write the frame fixture");
+        let paint = serde_json::json!([
             "sh",
             "-c",
-            "i=0; while :; do i=$((i+1)); printf \"\\033[3%dmTICK %s %0200d\\033[0m\\n\" $((i%7+1)) $i 0; done"
+            "IFS= read -r start && cat \"$1\"; exec cat",
+            "paint",
+            frame
         ]);
-        let (session, _) = rig.session("flooded", flood).await;
-        let mut host = Host::attach(&rig, "flooded", 240, 101).await;
-        host.draws("TICK").await;
+        let (session, _) = rig.session("flooded", paint).await;
+        let mut host = Host::attach(&rig, "flooded", MAX_COLS, MAX_ROWS + 1).await;
+        host.key(b"paint\n").await;
+        host.draws("FRAME PAINTED").await;
         let (id, secret) = rig.link(&session, |_| {});
         let r = rig.redeem(&id, &secret).await;
         let cookie = r.cookie(&id);
-        let mut stalled = Viewer::connect(rig.addr, &id, &cookie, ORIGIN, 240, 100)
+        let mut stalled = Viewer::connect(rig.addr, &id, &cookie, ORIGIN, MAX_COLS, MAX_ROWS)
             .await
             .unwrap();
         stalled.acks = false;
-        assert_eq!(stalled.ends().await.as_deref(), Some("lagging"));
-        let window = shux::share::wire::WINDOW;
+        while stalled.received < WINDOW {
+            assert!(
+                stalled.step().await,
+                "the viewer closed after {} bytes, before filling its window",
+                stalled.received
+            );
+        }
+        assert_eq!(stalled.received, WINDOW);
+
+        // A Pong fences the open stream without returning any terminal credit.
+        // After the deadline the next Ping must see Close, even on an idle socket.
+        tokio::time::pause();
+        tokio::time::advance(ACK_DEADLINE / 2).await;
+        tokio::time::resume();
         assert!(
-            stalled.received <= window,
-            "{} bytes reached a viewer that acknowledged none",
-            stalled.received
+            matches!(ping_reply(&mut stalled).await, Message::Pong(_)),
+            "the full window did not stay open before the ACK deadline"
         );
-        // Not vacuous: the stream filled the window before it was dropped.
+        tokio::time::pause();
+        tokio::time::advance(ACK_DEADLINE / 2).await;
+        tokio::time::resume();
         assert!(
-            stalled.received > window - shux::share::wire::CHUNK as u64,
-            "only {} bytes were sent; the window was never reached",
-            stalled.received
+            matches!(ping_reply(&mut stalled).await, Message::Close(Some(close)) if close.reason == "lagging"),
+            "expected a lagging disconnect at the ACK deadline"
         );
-        // It comes back to a whole screen.
-        let mut back = Viewer::connect(rig.addr, &id, &cookie, ORIGIN, 80, 24)
+        drop(stalled);
+
+        let mut back = Viewer::connect(rig.addr, &id, &cookie, ORIGIN, MAX_COLS, MAX_ROWS)
             .await
             .unwrap();
-        assert!(back.draws("TICK").await);
+        assert!(back.draws("FRAME PAINTED").await);
+        assert!(back.received > WINDOW, "the redraw fits in one window");
         rig.stop().await;
     });
 }
