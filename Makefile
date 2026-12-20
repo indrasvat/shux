@@ -558,12 +558,15 @@ prune: ## Report regenerable disk use (idle worktrees' builds, caches, stale scr
 disk-check: ## Warn, never fail, when free disk is below SHUX_DISK_MIN_GIB (default 40); HOOK=session|stop for Claude Code hooks
 	@bash scripts/disk-check.sh $(if $(HOOK),--hook $(HOOK))
 
-.PHONY: check-prune
+.PHONY: check-prune check-prune-env
 # PRUNE_BASH=/bin/bash runs both under macOS's Bash 3.2, as CI's macOS job does.
 PRUNE_BASH ?= bash
 check-prune: ## Prove make prune keeps dirty/unpushed/in-use trees and removes the safe set; prove disk-check warns (PRUNE_BASH)
 	@$(PRUNE_BASH) scripts/disk-check-selftest.sh
-	@$(PRUNE_BASH) scripts/prune-selftest.sh
+	@$(MAKE) --no-print-directory check-prune-env
+
+check-prune-env: ## Run the prune self-test with a local decoy for inherited Git push configuration
+	@bash scripts/check-prune-git-env.sh $(PRUNE_BASH)
 
 .PHONY: test-conductor
 test-conductor: build ## Conductor reads program status where a pane reports it, and scrapes only where it does not
