@@ -29,6 +29,16 @@ use serde::{Deserialize, Serialize};
 /// daemon would ignore fails closed instead of attaching writable.
 pub const ATTACH_PROTOCOL_VERSION: u32 = 2;
 
+pub const MAX_VIEWPORT_DIMENSION: u16 = 1000;
+
+/// The viewport dimensions that the daemon can compose for an attach.
+pub fn clamp_viewport(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        cols.clamp(2, MAX_VIEWPORT_DIMENSION),
+        rows.clamp(2, MAX_VIEWPORT_DIMENSION),
+    )
+}
+
 /// Initial handshake from client. Sent as a single framed JSON object on
 /// connection open.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +86,9 @@ pub enum AttachReady {
         /// for it and does not see it here must not run.
         #[serde(default)]
         read_only: bool,
+        /// The daemon sends `Resized` before the complete frame for a resize.
+        #[serde(default)]
+        resize_sync: bool,
     },
     Error {
         code: String,
@@ -108,10 +121,13 @@ pub enum AttachServerFrame {
     /// Heartbeat (no-op) — keeps the connection alive in case the user is
     /// idle and we want to detect a dead client.
     Ping,
-    /// The renders that follow are drawn for a `cols`x`rows` grid. Sent only
-    /// to the share gateway's in-process viewer, between the last byte drawn
-    /// for the old size and the first drawn for the new one.
-    Resized { cols: u16, rows: u16 },
+    /// The next update redraws the entire viewport at this size.
+    Resized {
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
+    },
 }
 
 /// Frames sent from client to daemon.
@@ -129,7 +145,12 @@ pub enum AttachClientFrame {
         more: bool,
     },
     /// Host terminal was resized.
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
+    },
     /// Client-handled keybinding.
     Action {
         kind: ActionKind,
@@ -352,6 +373,7 @@ mod tests {
             protocol: ATTACH_PROTOCOL_VERSION,
             plain: false,
             read_only: false,
+            resize_sync: false,
         };
         let s = serde_json::to_string(&ok).unwrap();
         assert!(s.contains("\"kind\":\"ok\""));

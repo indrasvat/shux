@@ -228,6 +228,18 @@ manual rerun after an edit.
 path and snippet hash, with one reason per occurrence. Remove an entry when
 fixing its source. A changed snippet needs to pass the same rule as new code.
 
+### Attach frame integrity
+
+`make test-frame-integrity` runs the real attach client and tmux under a PTY. It
+requires uv, tmux, and vim, and writes replayable timestamped byte logs under
+`.shux/out/frame-integrity/`. Set `FRAME_INTEGRITY_BIN` to compare an existing
+build. Add `FRAME_INTEGRITY_ARGS=--smoke` to exercise synchronized framing with
+a small fixture, or pass `--replay` to check an existing capture.
+The gate reports terminal setup and teardown separately from attach drawing.
+tmux runs the same visual and idle checks, and its unsynchronized draw bytes
+are reported. On macOS the gate waits for load below 8 and no stress workers
+before starting each flood under the loaded-run lock.
+
 ### Loaded and repeated runs
 
 Agents start a loaded run or repeat the suite only when their orchestrator

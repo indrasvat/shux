@@ -24,6 +24,7 @@ pub struct Connected {
     pub(crate) here: Here,
     /// The size the hello reported.
     pub(crate) size: (u16, u16),
+    pub(crate) resize_sync: bool,
 }
 
 pub enum Outcome {

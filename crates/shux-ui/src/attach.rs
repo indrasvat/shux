@@ -33,7 +33,7 @@ use tokio_util::codec::Framed;
 
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, ActionArgs, ActionKind, AttachClientFrame, AttachHello, AttachReady,
-    AttachServerFrame, MouseButton, MouseKind,
+    AttachServerFrame, MouseButton, MouseKind, clamp_viewport,
 };
 use shux_rpc::create_codec;
 
@@ -239,6 +239,7 @@ pub(crate) async fn handshake(
             protocol,
             plain: got_plain,
             read_only: got_read_only,
+            resize_sync,
             ..
         } => {
             let asked = ClientConfig {
@@ -258,6 +259,7 @@ pub(crate) async fn handshake(
                     session_name,
                 },
                 size: (cols, rows),
+                resize_sync,
             }))
         }
         AttachReady::Error { code, message } => {
@@ -322,7 +324,7 @@ async fn open_attention<K, St>(
     keys: &mut Keys,
     config: &ClientConfig,
     here: &Here,
-    last_size: &mut ((u16, u16), Option<(u16, u16)>),
+    last_size: &mut ReportedSize,
     switch: &mut Option<Connected>,
 ) -> Result<Option<ExitReason>>
 where
@@ -375,8 +377,9 @@ where
     if ended.is_some() {
         return Ok(ended);
     }
-    // The terminal may have changed size while the screen had it.
-    report_size(sink, last_size).await?;
+    // Resume at a fresh full frame, since the modal can have consumed the
+    // start of an update or left a diff that depends on frames it discarded.
+    report_size(sink, last_size, true).await?;
     let redraw = AttachClientFrame::Action {
         kind: ActionKind::Redraw,
         args: ActionArgs::default(),
@@ -432,10 +435,19 @@ async fn run_loop(
     switch: &mut Option<Connected>,
 ) -> Result<ExitReason> {
     // The cell's pixels are first said just below, with the size.
-    let mut last_size = (conn.size, None);
+    let mut last_size = ReportedSize {
+        dimensions: conn.size,
+        cell_pixels: None,
+        sequence: conn.resize_sync.then_some(0),
+    };
+    let mut accepted_resize = last_size.sequence;
+    let mut pending_geometry = None;
+    let mut show_attention = false;
+    let mut multipart = false;
     let here = conn.here.clone();
     let (mut sink, mut stream) = (&mut conn.framed).split();
     let mut stdout = tokio::io::stdout();
+    let mut pending = None;
     let mut prefix_active = false;
     // True once we've sent a PrefixTapped frame for this attach.
     // One-shot — no need to spam the wire on every prefix-arm.
@@ -456,7 +468,7 @@ async fn run_loop(
     }
     send_prefix(&mut sink, &keys.0).await;
     // A resize that landed before the signal watch saw it still converges.
-    report_size(&mut sink, &mut last_size).await?;
+    report_size(&mut sink, &mut last_size, false).await?;
     // Backstop for a size change no signal announced.
     let mut size_check = tokio::time::interval(Duration::from_secs(5));
     size_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -465,7 +477,34 @@ async fn run_loop(
     let written_frame = &input.written;
 
     loop {
+        if let Some((sequence, len)) = pending_geometry
+            && pending
+                .as_ref()
+                .is_some_and(|(bytes, _): &(Bytes, _)| bytes.len() == len)
+            && sequence != last_size.sequence
+        {
+            pending = None;
+            pending_geometry = None;
+            multipart = false;
+        }
+        if show_attention && !multipart && pending.is_none() {
+            show_attention = false;
+            if let Some(end) = open_attention(
+                &mut sink,
+                &mut stream,
+                key_rx,
+                config,
+                &here,
+                &mut last_size,
+                switch,
+            )
+            .await?
+            {
+                return Ok(end);
+            }
+        }
         tokio::select! {
+            biased;
             () = &mut reload_listener => {
                 reload_listener = Box::pin(reload.notified());
                 let prefix = keys.0.clone();
@@ -473,54 +512,6 @@ async fn run_loop(
                     bindings = next;
                     if keys.0 != prefix {
                         send_prefix(&mut sink, &keys.0).await;
-                    }
-                }
-            }
-
-            // Server -> terminal.
-            frame = stream.next() => {
-                let buf = match frame {
-                    Some(Ok(b)) => b,
-                    // A hang-up mid-frame is the daemon letting this client go;
-                    // only data it cannot read is a protocol error.
-                    Some(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-                        return Ok(ExitReason::Error(format!("framing error: {e}")));
-                    }
-                    Some(Err(_)) => return Ok(ExitReason::ConnectionLost),
-                    None => return Ok(ExitReason::ConnectionLost),
-                };
-                let parsed: AttachServerFrame = match serde_json::from_slice(&buf) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "client: bad server frame");
-                        continue;
-                    }
-                };
-                match parsed {
-                    AttachServerFrame::Render { data, frame } => {
-                        let bytes = match BASE64.decode(data.as_bytes()) {
-                            Ok(b) => b,
-                            Err(_) => continue,
-                        };
-                        let written = stdout.write_all(&bytes).await.is_ok()
-                            && stdout.flush().await.is_ok();
-                        if let (true, Some(frame)) = (written, frame) {
-                            written_frame.wrote(frame);
-                        }
-                    }
-                    AttachServerFrame::Bell => {
-                        stdout.write_all(b"\x07").await.ok();
-                    }
-                    AttachServerFrame::Notice { text: _ } | AttachServerFrame::Resized { .. } => {}
-                    AttachServerFrame::DetachAck => return Ok(ExitReason::Detached),
-                    AttachServerFrame::SessionEnded { reason } if reason == "removed" => {
-                        return Ok(ExitReason::Removed);
-                    }
-                    AttachServerFrame::SessionEnded { .. } => return Ok(ExitReason::SessionEnded),
-                    AttachServerFrame::Ping => {
-                        let _ = sink
-                            .send(Bytes::from(serde_json::to_vec(&AttachClientFrame::Pong)?))
-                            .await;
                     }
                 }
             }
@@ -556,14 +547,7 @@ async fn run_loop(
                             }
                             if let Some(target) = bindings.resolve_prefix(key) {
                                 if *target == BindingTarget::Attention {
-                                    let end = open_attention(
-                                        &mut sink, &mut stream, key_rx, config, &here,
-                                        &mut last_size, switch,
-                                    )
-                                    .await?;
-                                    if let Some(end) = end {
-                                        return Ok(end);
-                                    }
+                                    show_attention = true;
                                     continue;
                                 }
                                 send_binding_target(&mut sink, target, event_frame).await?;
@@ -594,14 +578,7 @@ async fn run_loop(
                         // Bare-key Tier-1 actions (Alt+key etc.).
                         if let Some(target) = bindings.resolve_root(key) {
                             if *target == BindingTarget::Attention {
-                                let end = open_attention(
-                                    &mut sink, &mut stream, key_rx, config, &here,
-                                    &mut last_size, switch,
-                                )
-                                .await?;
-                                if let Some(end) = end {
-                                    return Ok(end);
-                                }
+                                show_attention = true;
                                 continue;
                             }
                             send_binding_target(&mut sink, target, event_frame).await?;
@@ -617,7 +594,7 @@ async fn run_loop(
                             sink.send(Bytes::from(payload)).await.ok();
                         }
                     }
-                    Event::Resize(..) => report_size(&mut sink, &mut last_size).await?,
+                    Event::Resize(..) => {}
                     Event::Mouse(m) => {
                         // Translate crossterm's MouseEvent into our protocol
                         // shape and forward. The daemon decides what each
@@ -672,38 +649,145 @@ async fn run_loop(
                 }
             }
 
-            _ = resized.recv() => report_size(&mut sink, &mut last_size).await?,
-            _ = size_check.tick() => report_size(&mut sink, &mut last_size).await?,
+            _ = resized.recv() => report_size(&mut sink, &mut last_size, true).await?,
+            _ = size_check.tick() => report_size(&mut sink, &mut last_size, false).await?,
+            result = flush_screen(&mut stdout, &mut pending, written_frame), if pending.is_some() => {
+                result?;
+                pending_geometry = None;
+            }
+
+            // Server -> terminal.
+            frame = stream.next(), if pending.is_none() => {
+                let buf = match frame {
+                    Some(Ok(b)) => b,
+                    // A hang-up mid-frame is the daemon letting this client go;
+                    // only data it cannot read is a protocol error.
+                    Some(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        return Ok(ExitReason::Error(format!("framing error: {e}")));
+                    }
+                    Some(Err(_)) => return Ok(ExitReason::ConnectionLost),
+                    None => return Ok(ExitReason::ConnectionLost),
+                };
+                let parsed: AttachServerFrame = match serde_json::from_slice(&buf) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "client: bad server frame");
+                        continue;
+                    }
+                };
+                match parsed {
+                    AttachServerFrame::Render { data, frame } => {
+                        let bytes = match BASE64.decode(data.as_bytes()) {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        };
+                        let clipboard = frame.is_none() && bytes.starts_with(b"\x1b]52;");
+                        if last_size.sequence.is_some() && !multipart && !clipboard {
+                            // The host may have resized before its signal or
+                            // event reached this loop. An old-size diff cannot
+                            // repair a terminal that has already moved its rows.
+                            if TerminalGuard::size()? != last_size.dimensions {
+                                report_size(&mut sink, &mut last_size, false).await?;
+                            }
+                            if accepted_resize != last_size.sequence {
+                                continue;
+                            }
+                            pending_geometry = Some((accepted_resize, bytes.len()));
+                        }
+                        let bytes = if clipboard {
+                            [b"\x1b[?2026h".as_slice(), &bytes, b"\x1b[?2026l"].concat()
+                        } else {
+                            bytes
+                        };
+                        // Finish an update already started, even if the host
+                        // resizes between its parts. Dropping a continuation
+                        // can leave the terminal in a partial escape sequence.
+                        if !bytes.is_empty() {
+                            multipart = frame.is_none() && !bytes.ends_with(b"\x1b[?2026l");
+                        }
+                        pending = Some((Bytes::from(bytes), frame));
+                    }
+                    AttachServerFrame::Bell => {
+                        pending = Some((Bytes::from_static(b"\x1b[?2026h\x07\x1b[?2026l"), None));
+                    }
+                    AttachServerFrame::Resized { cols, rows, sequence } => {
+                        let (wanted_cols, wanted_rows) = last_size.dimensions;
+                        if sequence == last_size.sequence && (cols, rows) == clamp_viewport(wanted_cols, wanted_rows) {
+                            accepted_resize = sequence;
+                        }
+                    }
+                    AttachServerFrame::Notice { text: _ } => {}
+                    AttachServerFrame::DetachAck => return Ok(ExitReason::Detached),
+                    AttachServerFrame::SessionEnded { reason } if reason == "removed" => {
+                        return Ok(ExitReason::Removed);
+                    }
+                    AttachServerFrame::SessionEnded { .. } => return Ok(ExitReason::SessionEnded),
+                    AttachServerFrame::Ping => {
+                        let _ = sink
+                            .send(Bytes::from(serde_json::to_vec(&AttachClientFrame::Pong)?))
+                            .await;
+                    }
+                }
+            }
         }
     }
+}
+
+// The pending bytes advance even if input interrupts the write. Keep reading
+// keys and resizes while the terminal is blocked, and leave later frames in
+// the socket until this one has reached the terminal.
+async fn flush_screen(
+    out: &mut tokio::io::Stdout,
+    pending: &mut Option<(Bytes, Option<u64>)>,
+    written: &WrittenFrame,
+) -> std::io::Result<()> {
+    if let Some((bytes, frame)) = pending {
+        out.write_all_buf(bytes).await?;
+        out.flush().await?;
+        if let Some(frame) = frame {
+            written.wrote(*frame);
+        }
+        *pending = None;
+    }
+    Ok(())
+}
+
+struct ReportedSize {
+    dimensions: (u16, u16),
+    cell_pixels: Option<(u16, u16)>,
+    sequence: Option<u64>,
 }
 
 /// Send the terminal's size if it differs from the last one sent. Read here
 /// rather than taken from the event, so a late event cannot report a stale size.
 /// The cell's pixel size goes with it, when the terminal reports one: a font
 /// change moves it and no column.
-async fn report_size<K>(
-    sink: &mut K,
-    (last_size, last_cell): &mut ((u16, u16), Option<(u16, u16)>),
-) -> Result<()>
+async fn report_size<K>(sink: &mut K, reported: &mut ReportedSize, signal: bool) -> Result<()>
 where
     K: futures::Sink<Bytes> + Unpin,
     K::Error: std::error::Error + Send + Sync + 'static,
 {
     let size = TerminalGuard::size().context("terminal size")?;
-    if size != *last_size {
+    // Several SIGWINCHes can collapse into one after A -> B -> A. Even
+    // at the same dimensions the host may have moved or clipped its cells.
+    if size != reported.dimensions || (signal && reported.sequence.is_some()) {
         let (cols, rows) = size;
-        let frame = serde_json::to_vec(&AttachClientFrame::Resize { cols, rows })?;
+        reported.sequence = reported.sequence.map(|seq| seq + 1);
+        let frame = serde_json::to_vec(&AttachClientFrame::Resize {
+            cols,
+            rows,
+            sequence: reported.sequence,
+        })?;
         sink.send(Bytes::from(frame)).await.context("send resize")?;
-        *last_size = size;
+        reported.dimensions = size;
     }
     let cell = cell_pixels();
-    if let Some((width, height)) = cell.filter(|_| cell != *last_cell) {
+    if let Some((width, height)) = cell.filter(|_| cell != reported.cell_pixels) {
         let frame = serde_json::to_vec(&AttachClientFrame::CellPixels { width, height })?;
         sink.send(Bytes::from(frame))
             .await
             .context("send cell pixels")?;
-        *last_cell = cell;
+        reported.cell_pixels = cell;
     }
     Ok(())
 }

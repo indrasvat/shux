@@ -1324,6 +1324,29 @@ impl VirtualTerminal {
         self.presented_history_grid().evicted()
     }
 
+    /// The history's column-reflow generation, for a held viewport.
+    pub fn presented_reflow_generation(&self) -> u64 {
+        self.presented_history_grid().reflow_generation()
+    }
+
+    /// Retain recent reflow mappings while a view holds this handle.
+    pub fn hold_presented_reflow(&self) -> std::sync::Arc<()> {
+        self.presented_history_grid().hold_reflow()
+    }
+
+    /// Remap a saved position through recent resizes. `row` is the saved row
+    /// index plus the eviction count at the time.
+    pub fn remap_presented_position(
+        &self,
+        generation: u64,
+        row: u64,
+        col: usize,
+    ) -> Option<(usize, usize)> {
+        self.presented_history_grid()
+            .remap_position(generation, row, col)
+            .filter(|&(row, _)| row < self.presented_total_lines())
+    }
+
     /// One line of the presented frame by absolute index, counting history
     /// from 0. The companion to [`VirtualTerminal::presented_total_lines`].
     pub fn presented_row(&self, abs: usize) -> Option<&Row> {
@@ -4906,6 +4929,24 @@ mod tests {
 
         assert!(!vt.is_alternate_screen());
         assert_eq!(compact_capture(&vt), "primary-wrap");
+    }
+
+    #[test]
+    fn alternate_screen_resize_does_not_move_rows_into_history() {
+        let mut vt = VirtualTerminal::new(4, 8);
+        vt.enter_alternate_screen();
+        vt.process(b"first\r\nsecond\r\nthird\r\nfourth");
+
+        vt.resize(2, 8);
+        assert_eq!(vt.grid().scrollback_len(), 0);
+        assert_eq!(vt.grid().visible_row(0)[0].ch, 'f');
+        assert_eq!(vt.grid().visible_row(1)[0].ch, 's');
+
+        vt.resize(4, 8);
+        assert_eq!(vt.grid().visible_row(0)[0].ch, 'f');
+        assert_eq!(vt.grid().visible_row(1)[0].ch, 's');
+        assert!(vt.grid().visible_row(2).is_blank());
+        assert!(vt.grid().visible_row(3).is_blank());
     }
 
     #[test]

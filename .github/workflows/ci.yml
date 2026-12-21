@@ -124,6 +124,26 @@ jobs:
       - name: The installer fails loudly when the agent skill does not install
         run: make check-installer
 
+  attach-frame-integrity:
+    name: Attach frame integrity
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+      - name: Install terminal fixtures
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends tmux vim
+      - name: Check synchronized updates and replay the terminal scenarios
+        run: make test-frame-integrity
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: failure()
+        with:
+          name: attach-pty-recordings
+          path: .shux/out/frame-integrity/*.jsonl
+          include-hidden-files: true
+
   frozen-guard:
     name: Lens frozen-path guard
     if: github.event_name == 'pull_request'

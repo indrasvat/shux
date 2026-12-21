@@ -237,8 +237,8 @@ struct CursorAnchor {
 /// Which rows a canvas row shrink drops from the bottom.
 #[derive(Debug, Clone, Copy)]
 enum RowTrim {
-    /// Default-blank rows: the alternate screen, which its app redraws.
-    Blank,
+    /// The alternate screen keeps the top-left corner and has no history.
+    Canvas,
     /// Rows without content (by [`is_padding`]) below this absolute row, if any.
     BelowContent(Option<usize>),
 }
@@ -774,6 +774,26 @@ pub struct Grid {
     /// Times the scrollback was cleared (ED 3, RIS), so a saved copy of it
     /// can be replaced at once.
     clears: u64,
+    // Short history of row mappings for viewports across coalesced resizes.
+    reflows: VecDeque<std::sync::Arc<RowReflow>>,
+    reflow_generation: u64,
+    reflow_readers: std::sync::Arc<()>,
+}
+
+#[derive(Debug)]
+struct RowReflow {
+    source_start: u64,
+    target_start: u64,
+    rows: Vec<Option<MappedRow>>,
+    wrapped_width: Vec<u16>,
+    cols: usize,
+}
+
+#[derive(Debug)]
+struct MappedRow {
+    row: std::num::NonZeroU32,
+    col: u16,
+    source_cols: u16,
 }
 
 impl Clone for Grid {
@@ -789,6 +809,9 @@ impl Clone for Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
+            reflows: self.reflows.clone(),
+            reflow_generation: self.reflow_generation,
+            reflow_readers: self.reflow_readers.clone(),
         }
     }
 }
@@ -963,6 +986,9 @@ impl Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
+            reflows: VecDeque::new(),
+            reflow_generation: self.reflow_generation,
+            reflow_readers: std::sync::Arc::default(),
         }
     }
 }
@@ -985,6 +1011,9 @@ impl Grid {
             placements: Vec::new(),
             placed_bytes: 0,
             clears: 0,
+            reflows: VecDeque::new(),
+            reflow_generation: 0,
+            reflow_readers: std::sync::Arc::default(),
         }
     }
 
@@ -1158,6 +1187,9 @@ impl Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
+            reflows: VecDeque::new(),
+            reflow_generation: self.reflow_generation,
+            reflow_readers: std::sync::Arc::default(),
         }
     }
 
@@ -1567,7 +1599,7 @@ impl Grid {
     /// Resize without column reflow. This is used for fixed-canvas alternate
     /// screen buffers where fullscreen apps redraw after SIGWINCH.
     pub fn resize_canvas(&mut self, new_rows: usize, new_cols: usize) {
-        self.resize_canvas_trimming(new_rows, new_cols, RowTrim::Blank);
+        self.resize_canvas_trimming(new_rows, new_cols, RowTrim::Canvas);
     }
 
     fn resize_canvas_trimming(&mut self, new_rows: usize, new_cols: usize, trim: RowTrim) {
@@ -1583,13 +1615,13 @@ impl Grid {
         // Handle row resize.
         if new_rows < self.rows {
             // Shrinking: remove excess visible rows from the bottom.
-            // Blank rows at the bottom are discarded; non-blank rows are kept
-            // as scrollback (they remain in the VecDeque and scrollback_len grows).
+            // The primary screen keeps content as scrollback. In the
+            // alternate canvas the new bottom is a clip, not a scroll.
             let excess = self.rows - new_rows;
             let mut removed = 0;
             while removed < excess
                 && self.raw.back().is_some_and(|back| match trim {
-                    RowTrim::Blank => back.is_blank(),
+                    RowTrim::Canvas => true,
                     RowTrim::BelowContent(floor) => {
                         floor.is_none_or(|floor| self.raw.len() - 1 > floor)
                             && !row_has_content(back)
@@ -1606,7 +1638,11 @@ impl Grid {
         } else if new_rows > self.rows {
             // Growing: pull lines from scrollback or add empty lines.
             let lines_needed = new_rows - self.rows;
-            let from_scrollback = lines_needed.min(self.scrollback_len());
+            let from_scrollback = if matches!(trim, RowTrim::Canvas) {
+                0
+            } else {
+                lines_needed.min(self.scrollback_len())
+            };
             // Lines from scrollback are already in the VecDeque -- we just
             // expand the "visible" window by adjusting self.rows.
             let new_lines = lines_needed - from_scrollback;
@@ -1632,11 +1668,16 @@ impl Grid {
         let mut anchors = Vec::with_capacity(points.len());
         let mut logical_lines = Vec::new();
         let mut current = LogicalLine::default();
+        let track_reflow = std::sync::Arc::strong_count(&self.reflow_readers) > 1;
+        let mut old_rows = Vec::new();
         // Where the old viewport began, to find where history ends after reflow.
         let mut viewport_top = (0, 0);
 
         for (abs_row, row) in self.raw.iter().enumerate() {
             let cells = row.reflow_cells();
+            if track_reflow {
+                old_rows.push((logical_lines.len(), current.read_width, cells.len() as u16));
+            }
             if abs_row == old_scrollback_len {
                 viewport_top = (logical_lines.len(), current.read_width);
             }
@@ -1710,6 +1751,50 @@ impl Grid {
             dropped_rows += 1;
         }
 
+        if track_reflow {
+            let source_start = self.evicted;
+            let kept = dropped_rows..dropped_rows + reflowed.len();
+            let rows = old_rows
+                .into_iter()
+                .map(|(line, offset, source_cols)| {
+                    let (row, col, _) = line_ranges[line].position_for_offset(offset, false);
+                    if !kept.contains(&row) {
+                        return None;
+                    }
+                    let row =
+                        std::num::NonZeroU32::new(u32::try_from(row - dropped_rows + 1).ok()?)?;
+                    Some(MappedRow {
+                        row,
+                        col: col as u16,
+                        source_cols,
+                    })
+                })
+                .collect();
+            let wrapped_width = reflowed
+                .iter()
+                .map(|row| {
+                    if row.wrapped {
+                        row.reflow_cells().len() as u16
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            if self.reflows.len() == 8 {
+                self.reflows.pop_front();
+            }
+            self.reflows.push_back(std::sync::Arc::new(RowReflow {
+                source_start,
+                target_start: source_start + dropped_rows as u64,
+                rows,
+                wrapped_width,
+                cols: new_cols,
+            }));
+        } else {
+            self.reflows.clear();
+        }
+        self.reflow_generation += 1;
+
         self.evicted = self.evicted.saturating_add(dropped_rows as u64);
         self.raw = reflowed;
         self.rows = new_rows;
@@ -1728,6 +1813,49 @@ impl Grid {
             let p = &mut points[point];
             (p.row, p.col, p.past_glyph) = (row, col, past_glyph && on_screen);
         }
+    }
+
+    pub(crate) fn reflow_generation(&self) -> u64 {
+        self.reflow_generation
+    }
+
+    pub(crate) fn hold_reflow(&self) -> std::sync::Arc<()> {
+        self.reflow_readers.clone()
+    }
+
+    /// Translate a position held before a resize, including changes to its
+    /// logical line's wrapping and eviction from either geometry.
+    pub(crate) fn remap_position(
+        &self,
+        generation: u64,
+        mut row: u64,
+        mut col: usize,
+    ) -> Option<(usize, usize)> {
+        let count = usize::try_from(self.reflow_generation.checked_sub(generation)?).ok()?;
+        let start = self.reflows.len().checked_sub(count)?;
+        for reflow in self.reflows.iter().skip(start) {
+            let index = usize::try_from(row.checked_sub(reflow.source_start)?).ok()?;
+            let mapped = reflow.rows.get(index)?.as_ref()?;
+            let mut target = usize::try_from(mapped.row.get() - 1).ok()?;
+            col = usize::from(mapped.col) + col.min(usize::from(mapped.source_cols));
+            while let Some(&width) = reflow.wrapped_width.get(target) {
+                let width = usize::from(width);
+                if width == 0 || col < width {
+                    break;
+                }
+                col -= width;
+                target += 1;
+            }
+            if target >= reflow.wrapped_width.len() {
+                return None;
+            }
+            row = reflow.target_start + target as u64;
+            col = col.min(reflow.cols - 1);
+        }
+        usize::try_from(row.checked_sub(self.evicted)?)
+            .ok()
+            .filter(|&row| row < self.raw.len())
+            .map(|row| (row, col.min(self.cols.saturating_sub(1))))
     }
 
     fn visible_cursor_from_abs(&self, abs_row: usize, col: usize) -> (usize, usize) {
@@ -2793,7 +2921,7 @@ mod tests {
         for r in 0..4 {
             restructured.visible_row_mut(r)[0].ch = 'X';
         }
-        restructured.resize_canvas(2, 8);
+        restructured.resize(2, 8);
         restructured.clear_scrollback();
         assert!(restructured.evicted() > 0, "the base really moved");
 

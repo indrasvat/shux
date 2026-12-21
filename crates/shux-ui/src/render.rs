@@ -21,7 +21,7 @@ use crate::vt_convert;
 /// Abstraction over crossterm terminal output. Queues commands and
 /// flushes them in a single synchronized batch.
 pub struct RenderBackend<W: Write> {
-    out: W,
+    out: FrameOutput<W>,
     /// Track the last style we emitted to avoid redundant style changes.
     last_fg: Option<Option<CtColor>>,
     last_bg: Option<Option<CtColor>>,
@@ -30,6 +30,29 @@ pub struct RenderBackend<W: Write> {
     last_underline_color: Option<Option<CtColor>>,
     last_hyperlink: Option<Option<String>>,
     plain: bool,
+}
+
+struct FrameOutput<W> {
+    inner: W,
+    // None means direct output, Some(false) means an empty frame.
+    frame: Option<bool>,
+}
+
+impl<W: Write> Write for FrameOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !bytes.is_empty() && self.frame == Some(false) {
+            self.inner.queue(BeginSynchronizedUpdate)?;
+            self.frame = Some(true);
+        }
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.frame.is_none() {
+            self.inner.flush()?;
+        }
+        Ok(())
+    }
 }
 
 /// A plain client's frame without the zero-width characters that reorder or
@@ -172,7 +195,10 @@ fn named_color_index(color: CtColor) -> Option<u8> {
 impl<W: Write> RenderBackend<W> {
     pub fn new(out: W) -> Self {
         Self {
-            out,
+            out: FrameOutput {
+                inner: out,
+                frame: None,
+            },
             last_fg: None,
             last_bg: None,
             last_attrs: None,
@@ -190,28 +216,49 @@ impl<W: Write> RenderBackend<W> {
     /// Borrow the underlying writer (used for inspecting captured bytes
     /// during tests; production code should not need this).
     pub fn inner(&self) -> &W {
-        &self.out
+        &self.out.inner
     }
 
     /// Mutably borrow the underlying writer. Useful when the writer is a
     /// drainable buffer (e.g., `Vec<u8>`) and the daemon's attach loop
     /// wants to take and ship the bytes after a render cycle.
     pub fn inner_mut(&mut self) -> &mut W {
+        &mut self.out.inner
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        debug_assert!(self.out.frame.is_none());
+        self.out.frame = Some(false);
+    }
+
+    pub(crate) fn end_frame(&mut self) -> io::Result<()> {
+        if self.out.frame.take() == Some(true) {
+            self.out.inner.queue(EndSynchronizedUpdate)?;
+            self.out.inner.flush()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn frame_writer(&mut self) -> &mut impl Write {
         &mut self.out
     }
 
-    /// Render a list of dirty cells to the terminal. Uses synchronized
-    /// output (Mode 2026) to prevent tearing.
+    /// Render a list of dirty cells as a standalone synchronized update.
+    pub fn render_diff(&mut self, dirty: &[DirtyCell]) -> io::Result<()> {
+        self.begin_frame();
+        self.render_cells(dirty)?;
+        self.end_frame()
+    }
+
+    /// Emit cells into a frame whose cursor and images may also change.
     ///
     /// The cells should be sorted by (row, col) for optimal cursor
     /// movement, but this method works correctly regardless of order.
-    pub fn render_diff(&mut self, dirty: &[DirtyCell]) -> io::Result<()> {
+    pub(crate) fn render_cells(&mut self, dirty: &[DirtyCell]) -> io::Result<()> {
         if dirty.is_empty() {
             return Ok(());
         }
 
-        // Begin synchronized update to prevent flicker
-        self.out.queue(BeginSynchronizedUpdate)?;
         // Autowrap off while drawing: a frame composed for a wider host than
         // this one clips at its edge instead of wrapping onto the next row.
         self.out.write_all(b"\x1b[?7l")?;
@@ -248,12 +295,6 @@ impl<W: Write> RenderBackend<W> {
         self.out.queue(ResetColor)?;
         self.out.write_all(b"\x1b[?7h")?;
 
-        // End synchronized update
-        self.out.queue(EndSynchronizedUpdate)?;
-
-        // Flush everything in one write
-        self.out.flush()?;
-
         // Reset tracked style state (we just reset colors)
         self.last_fg = None;
         self.last_bg = None;
@@ -267,7 +308,7 @@ impl<W: Write> RenderBackend<W> {
     /// Render a full frame (not diff-based). Used for initial render
     /// or after terminal resize.
     pub fn render_full(&mut self, width: u16, height: u16, cells: &[RenderCell]) -> io::Result<()> {
-        self.out.queue(BeginSynchronizedUpdate)?;
+        self.begin_frame();
 
         for row in 0..height {
             self.out.queue(MoveTo(0, row))?;
@@ -286,8 +327,7 @@ impl<W: Write> RenderBackend<W> {
 
         self.clear_hyperlink()?;
         self.out.queue(ResetColor)?;
-        self.out.queue(EndSynchronizedUpdate)?;
-        self.out.flush()?;
+        self.end_frame()?;
 
         self.last_fg = None;
         self.last_bg = None;

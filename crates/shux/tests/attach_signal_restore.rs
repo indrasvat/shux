@@ -716,6 +716,7 @@ async fn a_signal_during_the_restore_ends_a_client_whose_terminal_stopped_readin
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: false,
         read_only: false,
+        resize_sync: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -814,6 +815,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: false,
         read_only: false,
+        resize_sync: true,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -828,7 +830,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
             .expect("the client never reported the size it was resized to")
             .expect("the client hung up")
             .expect("read frame");
-        if let Ok(AttachClientFrame::Resize { cols, rows }) = serde_json::from_slice(&frame) {
+        if let Ok(AttachClientFrame::Resize { cols, rows, .. }) = serde_json::from_slice(&frame) {
             assert_eq!((cols, rows), (120, 40));
             break;
         }
@@ -846,19 +848,55 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
         let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
         assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
     }
-    loop {
+    let sequence = loop {
         let frame = deadline
             .run(framed.next())
             .await
             .expect("the client never reported its final size")
             .expect("the client hung up")
             .expect("read frame");
-        if let Ok(AttachClientFrame::Resize { cols, rows }) = serde_json::from_slice(&frame)
+        if let Ok(AttachClientFrame::Resize {
+            cols,
+            rows,
+            sequence: Some(sequence),
+        }) = serde_json::from_slice(&frame)
             && (cols, rows) == (140, 50)
         {
-            break;
+            break sequence;
         }
+    };
+
+    let render = |frame, marker| AttachServerFrame::Render {
+        data: BASE64.encode(format!("\x1b[?2026h{marker}\x1b[?2026l")),
+        frame: Some(frame),
+    };
+    for frame in [
+        render(1, "OLD-GEOMETRY"),
+        AttachServerFrame::Resized {
+            cols: 140,
+            rows: 50,
+            sequence: Some(sequence - 1),
+        },
+        render(2, "INTERMEDIATE-GEOMETRY"),
+        AttachServerFrame::Resized {
+            cols: 140,
+            rows: 50,
+            sequence: Some(sequence),
+        },
+        render(3, "CURRENT-GEOMETRY"),
+    ] {
+        framed
+            .send(Bytes::from(serde_json::to_vec(&frame).unwrap()))
+            .await
+            .expect("send frame");
     }
+    assert!(poll_until(BUDGET, || find(
+        &client.seen(),
+        b"CURRENT-GEOMETRY"
+    )));
+    let seen = client.seen();
+    assert!(!find(&seen, b"OLD-GEOMETRY"));
+    assert!(!find(&seen, b"INTERMEDIATE-GEOMETRY"));
 }
 
 /// A daemon that drops the client mid-frame (as it does a viewer released
@@ -887,6 +925,7 @@ async fn a_connection_cut_mid_frame_is_reported_as_lost() {
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: false,
         read_only: false,
+        resize_sync: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -937,6 +976,7 @@ async fn plain_unconfirmed_by_the_daemon_fails_without_touching_the_terminal() {
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: false,
         read_only: false,
+        resize_sync: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))

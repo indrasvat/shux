@@ -283,7 +283,9 @@ impl<W: Write> RenderCompositor<W> {
                 color: None,
             },
         });
+        self.backend.begin_frame();
         self.render_dirty_and_cursor(&dirty, target_cursor)?;
+        self.backend.end_frame()?;
 
         let render_time = render_start.elapsed();
 
@@ -371,21 +373,18 @@ impl<W: Write> RenderCompositor<W> {
         self.cursor_hidden = hidden;
     }
 
-    /// Put a showing terminal cursor back where the last frame left it.
-    /// Bytes written after a frame (an overlay) move it, and the next frame
-    /// only moves it when the pane's cursor moved.
-    pub fn restore_cursor(&mut self) -> io::Result<()> {
-        match self.terminal_cursor {
-            Some((x, y)) => self.backend.set_cursor(x, y),
-            None => Ok(()),
-        }
-    }
-
     /// Force a full redraw on the next render pass. Call this after
     /// events that may have corrupted the terminal state (e.g., a
     /// child process writing directly to the terminal).
     pub fn force_redraw(&mut self) {
         self.force_full_redraw = true;
+    }
+
+    /// The terminal may have discarded a full frame, including image data.
+    pub fn redraw_after_drop(&mut self) {
+        self.force_redraw();
+        self.images.invalidate();
+        self.cursor_state_known = false;
     }
 
     fn render_dirty_and_cursor(
@@ -408,7 +407,7 @@ impl<W: Write> RenderCompositor<W> {
             self.cursor_state_known = true;
         }
 
-        self.backend.render_diff(dirty)?;
+        self.backend.render_cells(dirty)?;
 
         if let Some(target) = target_cursor {
             if self.terminal_cursor_visual != Some(target.visual) {
@@ -466,6 +465,15 @@ impl<W: Write> RenderCompositor<W> {
     /// `render_frame` for any window with more than one pane (or one pane
     /// inside a layout). Honors zoom state and the configured border style.
     pub fn render_multi_pane(&mut self, frame: MultiPaneFrame<'_>) -> io::Result<RenderStats> {
+        self.render_multi_pane_with(frame, |_| {})
+    }
+
+    /// Lay chrome into the retained grid before diffing or writing anything.
+    pub fn render_multi_pane_with(
+        &mut self,
+        frame: MultiPaneFrame<'_>,
+        overlay: impl FnOnce(&mut FrameBuffer),
+    ) -> io::Result<RenderStats> {
         let frame_start = Instant::now();
         let compose_start = Instant::now();
 
@@ -605,6 +613,7 @@ impl<W: Write> RenderCompositor<W> {
             }
         }
 
+        overlay(&mut self.buffer);
         let compose_time = compose_start.elapsed();
 
         // 5. Diff + render.
@@ -639,12 +648,13 @@ impl<W: Write> RenderCompositor<W> {
                 })
             });
         let target_cursor = target_cursor.filter(|_| !self.cursor_hidden);
+        self.backend.begin_frame();
         self.render_dirty_and_cursor(&dirty, target_cursor)?;
         // Pictures go out AFTER the cells: a terminal that treats an image as a
         // cell attachment erases the slice under any later text write.
         if self
             .images
-            .emit(self.backend.inner_mut(), &placements, full_redraw)?
+            .emit(self.backend.frame_writer(), &placements, full_redraw)?
         {
             // The emit CUPs to each picture and leaves the cursor there; put it
             // back rather than dropping the tracking. Only when there is
@@ -653,6 +663,7 @@ impl<W: Write> RenderCompositor<W> {
                 self.backend.set_cursor(t.x, t.y)?;
             }
         }
+        self.backend.end_frame()?;
 
         let render_time = render_start.elapsed();
         self.buffer.swap();

@@ -1,0 +1,612 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.14"
+# dependencies = ["pyte==0.8.2"]
+# ///
+"""Record and independently replay a real multiplexer attach client."""
+
+import argparse
+import base64
+from collections.abc import Callable
+from contextlib import suppress
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from typing import BinaryIO
+
+import pyte
+
+
+BEGIN = b"\x1b[?2026h"
+END = b"\x1b[?2026l"
+TICK = 1 / 60
+HOLD = 3.0
+FLOOD_BYTES = 40 * 1024 * 1024
+FLOOD_HELD = (20, 0.05)
+FLOOD_LIVE = (64, 0.005)
+
+
+class Screen(pyte.Screen):
+    def report_device_status(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def scroll_up(self, count: int = 1, *, private: bool = False) -> None:
+        if not private:
+            self.scroll_region(count or 1)
+
+    def scroll_down(self, count: int = 1, *tracking: int, private: bool = False) -> None:
+        if not tracking and not private:
+            self.scroll_region(-(count or 1))
+
+    def scroll_region(self, offset: int) -> None:
+        top, bottom = self.margins or (0, self.lines - 1)
+        rows = range(top, bottom + 1)
+        for row in rows if offset > 0 else reversed(rows):
+            source = row + offset
+            if top <= source <= bottom and source in self.buffer:
+                self.buffer[row] = self.buffer[source]
+            else:
+                self.buffer.pop(row, None)
+        self.dirty.update(rows)
+
+
+class ByteStream(pyte.ByteStream):
+    # pyte 0.8.2 lacks CSI S/T, which tmux uses to scroll a margin region.
+    csi = pyte.ByteStream.csi | {"S": "scroll_up", "T": "scroll_down"}
+    events = pyte.ByteStream.events | {"scroll_up", "scroll_down"}
+
+
+class Replay:
+    """Delay presentation during sync, even when a delimiter spans PTY reads."""
+
+    def __init__(self, cols: int, rows: int, inspect: Callable[[float, tuple[str, ...], str], None]) -> None:
+        self.screen = Screen(cols, rows)
+        self.stream = ByteStream(self.screen)
+        self.inspect = inspect
+        self.pending = b""
+        self.sync = False
+        self.frames: list[float] = []
+        self.startup_outside = 0
+        self.outside = 0
+        self.next_tick = 0.0
+        self.bad_delimiters = 0
+        self.visible = tuple(self.screen.display)
+
+    def advance(self, t: float) -> None:
+        while self.next_tick < t:
+            if not self.sync:
+                self.visible = tuple(self.screen.display)
+            self.inspect(self.next_tick, self.visible, "sample")
+            self.next_tick += TICK
+
+    def feed(self, t: float, data: bytes) -> None:
+        self.advance(t)
+        buf = self.pending + data
+        while buf:
+            index = buf.find(b"\x1b[?2026")
+            if index < 0:
+                index = len(buf)
+                for size in range(min(len(buf), len(BEGIN) - 1), 0, -1):
+                    if BEGIN.startswith(buf[-size:]):
+                        index -= size
+                        break
+            if index:
+                self.feed_cells(buf[:index])
+                buf = buf[index:]
+            if len(buf) < len(BEGIN):
+                break
+            if buf.startswith(BEGIN):
+                self.bad_delimiters += self.sync
+                self.sync = True
+                buf = buf[len(BEGIN):]
+            elif buf.startswith(END):
+                self.bad_delimiters += not self.sync
+                self.sync = False
+                self.frames.append(t)
+                self.visible = tuple(self.screen.display)
+                self.inspect(t, self.visible, "ESU")
+                buf = buf[len(END):]
+            else:
+                self.feed_cells(buf[:1])
+                buf = buf[1:]
+        self.pending = buf
+
+    def feed_cells(self, data: bytes) -> None:
+        if not self.sync:
+            if self.frames:
+                self.outside += len(data)
+            else:
+                self.startup_outside += len(data)
+        self.stream.feed(data)
+
+    def resize(self, t: float, cols: int, rows: int) -> None:
+        self.advance(t)
+        self.screen.resize(lines=rows, columns=cols)
+
+
+class AttachPty:
+    def __init__(self, argv: list[str], env: dict[str, str], log: BinaryIO, cols: int, rows: int) -> None:
+        self.start = time.monotonic()
+        self.log = log
+        self.cols, self.rows = cols, rows
+        self.queries = b""
+        self.pid, self.fd = os.forkpty()
+        if self.pid == 0:
+            try:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+                os.execvpe(argv[0], argv, env)
+            except OSError as error:
+                os.write(2, str(error).encode())
+                os._exit(127)
+
+    def record(self, kind: str, **fields: object) -> None:
+        self.log.write((json.dumps({"t": time.monotonic() - self.start, "kind": kind, **fields}) + "\n").encode())
+
+    def send(self, data: bytes) -> None:
+        os.write(self.fd, data)
+        self.record("input", data=base64.b64encode(data).decode())
+
+    def resize(self, cols: int, rows: int) -> None:
+        self.cols, self.rows = cols, rows
+        self.record("size", cols=cols, rows=rows)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def read_for(self, seconds: float) -> None:
+        expires = time.monotonic() + seconds
+        while (remaining := expires - time.monotonic()) > 0:
+            self.read(remaining)
+
+    def phase(self, label: str) -> None:
+        self.record("phase", label=label)
+
+    def read(self, timeout: float) -> bytes:
+        if not select.select([self.fd], [], [], timeout)[0]:
+            return b""
+        try:
+            data = os.read(self.fd, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            raise RuntimeError("attach client closed unexpectedly") from error
+        if not data:
+            raise RuntimeError("attach client closed unexpectedly")
+        self.record("output", data=base64.b64encode(data).decode())
+        parts = {
+            b"\x1b[c": b"\x1b[?62;22c",
+            b"\x1b[0c": b"\x1b[?62;22c",
+            b"\x1b[?u": b"\x1b[?0u",
+            b"\x1b[6n": f"\x1b[{self.rows};1R".encode(),
+        }
+        for request, response in parts.items():
+            if request in self.queries + data and not request in self.queries:
+                self.send(response)
+        self.queries = (self.queries + data)[-max(map(len, parts)) + 1:]
+        return data
+
+    def wait_for(self, marker: bytes, deadline: float = 8) -> bytes:
+        buf = bytearray()
+        expires = time.monotonic() + deadline
+        while marker not in buf:
+            remaining = expires - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"attach never displayed {marker!r}: {bytes(buf[-160:])!r}")
+            buf.extend(self.read(remaining))
+        return bytes(buf)
+
+    def close(self) -> None:
+        try:
+            with suppress(ProcessLookupError):
+                os.kill(self.pid, signal.SIGTERM)
+        finally:
+            os.close(self.fd)
+            os.waitpid(self.pid, 0)
+
+    def detach(self) -> None:
+        self.phase("teardown")
+        self.send(b"\x02d")
+        deadline = time.monotonic() + 8
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not select.select([self.fd], [], [], remaining)[0]:
+                break
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                return
+            if not data:
+                return
+            self.record("output", data=base64.b64encode(data).decode())
+        raise RuntimeError("attach client did not detach")
+
+
+def command(argv: list[str], env: dict[str, str]) -> None:
+    print("▶", subprocess.list2cmdline(argv), flush=True)
+    subprocess.run(argv, env=env, check=True, timeout=15)
+
+
+def build_log(start: Path) -> None:
+    # Count printable log bytes, independently of terminal styling. Keep the
+    # held rows inside the existing history cap, then accelerate the live
+    # split workload. Both rates keep feeding the attach throughout.
+    print("frame-ready", flush=True)
+    fd = os.open(start, os.O_RDONLY)
+    try:
+        if os.read(fd, 1) != b"1":
+            raise RuntimeError("missing flood start signal")
+    finally:
+        os.close(fd)
+    written, line = 0, 0
+    fast = start.with_name("live-rate")
+    color, reset = b"\x1b[38;2;125;180;220m", b"\x1b[0m"
+    while written < FLOOD_BYTES:
+        now = time.monotonic()
+        batch = bytearray()
+        count, interval = FLOOD_LIVE if fast.exists() else FLOOD_HELD
+        for _ in range(count):
+            line += 1
+            text = f"B{line:08d}  Compiling shux::terminal::pane_{line % 17:02d} (release target)".encode()
+            written += len(text) + 1
+            batch.extend(color + text + reset + b"\n")
+        sys.stdout.buffer.write(batch)
+        sys.stdout.buffer.flush()
+        # Pace the workload itself, independent of the frame under test.
+        time.sleep(max(0, interval - (time.monotonic() - now)))
+    print(f"frame-done-{written}", flush=True)
+    sys.stdin.read()
+
+
+def resize_sweep(client: AttachPty) -> None:
+    for offset in (*range(2, 16, 2), *range(14, -2, -2)):
+        client.resize(110 - offset, 42 - offset // 2)
+        client.read_for(1 / 30)
+    for cols, rows in ((76, 25), (135, 47), (110, 42)):
+        client.resize(cols, rows)
+        client.read_for(0.12)
+
+
+def flood_scenarios(client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path) -> None:
+    mouse_up = b"\x1b[<64;11;8M"
+    mouse_down = b"\x1b[<65;11;8M"
+    prefix = b"\x02"
+    client.wait_for(b"frame-ready")
+    with (area / "start").open("wb") as start:
+        start.write(b"1")
+    client.phase("live")
+    client.wait_for(b"Compiling")
+    if product == "tmux":
+        command([*argv, "display-message", "-d", "500", "frame-toast"], env)
+        client.wait_for(b"frame-toast")
+
+    client.phase("wheel")
+    for direction in (mouse_up, mouse_down, mouse_up):
+        for _ in range(8):
+            client.send(direction)
+            client.read_for(0.04)
+    client.send(b"q")
+    client.phase("copy")
+    client.send(prefix + b"[")
+    for direction in (b"\x1b[5~", b"\x1b[6~", b"\x1b[5~"):
+        for _ in range(3):
+            client.send(direction)
+            client.read_for(0.08)
+    client.phase("held")
+    client.read_for(HOLD)
+    client.phase("resize-copy")
+    resize_sweep(client)
+    client.phase("resize-copy-settled")
+    client.read_for(2 * TICK)
+    client.send(b"q")
+
+    client.phase("resize-live")
+    resize_sweep(client)
+    client.phase("help")
+    client.send(prefix + b"?")
+    help_text = b"Pane focus" if product == "shux" else b"bind-key"
+    output = client.wait_for(help_text)
+    if product == "shux" and END not in output.split(help_text, 1)[1]:
+        client.wait_for(END)
+    client.read_for(2 * TICK)
+    client.send(b"q")
+
+    client.phase("menu")
+    if product == "shux":
+        for event in (b"\x1b[<0;10;5M", b"\x1b[<32;22;5M", b"\x1b[<0;22;5m"):
+            client.send(event)
+            client.read_for(0.04)
+        client.send(b"\x1b[<2;12;5M")
+        output = client.wait_for(b"Clear")
+        if END not in output.split(b"Clear", 1)[1]:
+            client.wait_for(END)
+        client.read_for(2 * TICK)
+        client.send(b"\x1b")
+    else:
+        command([*argv, "display-menu", "-T", "frame-menu", "Dismiss", "d", ""], env)
+        client.wait_for(b"frame-menu")
+        client.read_for(2 * TICK)
+        client.send(b"q")
+
+    client.phase("split")
+    text = area / "frame-vim"
+    with text.open("w") as output:
+        for i in range(10_000):
+            output.write(f"V{i:05d}  frame integrity in vim\n")
+    second = 'stty -echo; printf "split-ready\\n"; read -r msg; printf "%s\\n" "$msg"; read -r again; exec vim -Nu NONE -i NONE -n -R "$1"'
+    split = ["pane", "split", "-s", "frames", "-d", "vertical", "--"] if product == "shux" else ["split-window", "-h", "-t", "frames"]
+    command([*argv, *split, "/bin/sh", "-c", second, "frame", str(text)], env)
+    client.wait_for(b"split-ready")
+    (area / "live-rate").touch()
+    client.send(b"split-typed\r")
+    client.wait_for(b"split-typed")
+    client.send(b"vim\r")
+    client.phase("vim")
+    client.wait_for(b"V00000")
+    for key in (b"\x06", b"\x06", b"\x02"):
+        client.send(key)
+        client.read_for(0.12)
+    resize_sweep(client)
+    client.phase("drain")
+    client.send(b":qa!\r")
+    client.wait_for(b"frame-done-", deadline=150)
+    client.resize(132, 42)
+    client.read_for(0.3)
+    client.phase("idle")
+    client.read_for(HOLD)
+
+
+def capture(binary: str, product: str, log_path: Path, smoke: bool) -> None:
+    cols, rows = (100, 32) if smoke else (110, 42)
+    with tempfile.TemporaryDirectory(prefix="shx-fr-", dir="/tmp") as runtime:
+        area = Path(runtime)
+        if smoke:
+            workload = ["/bin/sh", "-c", "stty -echo; printf 'frame-ready\\n'; read -r msg; printf '%s\\n' \"$msg\"; read -r hold"]
+        else:
+            os.mkfifo(area / "start")
+            workload = [sys.executable, str(Path(__file__).resolve()), "--flood", str(area / "start")]
+        env = os.environ | {
+            "XDG_RUNTIME_DIR": runtime,
+            "XDG_CONFIG_HOME": runtime,
+            "XDG_STATE_HOME": runtime,
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "SHUX_GRAPHICS": "off",
+        }
+        for key in ("SHUX_SOCKET", "SHUX_PANE_ID", "TMUX"):
+            env.pop(key, None)
+        if product == "shux":
+            config = area / "shux"
+            config.mkdir()
+            (config / "config.toml").write_text('[keys]\nprefix = "ctrl-b"\n[program_status]\nenabled = false\n')
+            create = [binary, "session", "create", "frames", "-d", "--", *workload]
+            attach = [binary, "session", "attach", "frames"]
+            cleanup = [[binary, "session", "kill", "frames"], [binary, "daemon", "stop"]]
+            server = [binary]
+        else:
+            config = area / "tmux.conf"
+            config.write_text("set -g mouse on\nset -g status-interval 0\nset -g status-right ''\nset -g history-limit 5000\nbind-key ? list-keys\n")
+            server = ["tmux", "-S", f"{runtime}/tmux", "-f", str(config)]
+            create = [*server, "new-session", "-d", "-s", "frames", *workload]
+            attach = [*server, "-T", "sync", "attach-session", "-t", "frames"]
+            cleanup = [[*server, "kill-server"]]
+        command(create, env)
+        try:
+            with log_path.open("wb") as log:
+                client = AttachPty(attach, env, log, cols, rows)
+                try:
+                    client.record("size", cols=cols, rows=rows)
+                    if smoke:
+                        client.wait_for(b"frame-ready")
+                        client.send(b"frame-live\r")
+                        output = client.wait_for(b"frame-live")
+                        if product == "shux" and END not in output.split(b"frame-live", 1)[1]:
+                            client.wait_for(END)
+                        client.send(b"\x02r" if product == "shux" else b"\x02\x0c")
+                        client.wait_for(END)
+                    else:
+                        flood_scenarios(client, product, server, env, area)
+                    client.record("end")
+                    client.detach()
+                finally:
+                    client.close()
+        finally:
+            for argv in cleanup:
+                command(argv, env)
+
+
+def check(path: Path, product: str, smoke: bool) -> list[str]:
+    phase = "startup"
+    seen: set[str] = set()
+    checks: set[str] = set()
+    held: set[tuple[tuple[int, int], ...]] = set()
+    viewport: dict[str, set[int]] = {"wheel": set(), "copy": set(), "vim": set()}
+    torn: dict[str, tuple[str, float, tuple[int, int], tuple[int, int]]] = {}
+    blank: dict[str, float] = {}
+    flood = 0
+
+    def inspect(t: float, rows: tuple[str, ...], reason: str) -> None:
+        nonlocal flood
+        text = "\n".join(rows)
+        for token in ("frame-ready", "frame-live", "split-typed"):
+            if token in text:
+                seen.add(token)
+        if smoke:
+            return
+        if match := re.search(r"frame-done-(\d+)", text):
+            flood = max(flood, int(match[1]))
+        numbers = tuple(
+            (y, int(match[1]))
+            for y, row in enumerate(rows)
+            if (match := re.search(r"\bB(\d{8})\b", row))
+        )
+        if phase in ("wheel", "copy") and numbers:
+            viewport[phase].add(numbers[0][1])
+        if phase == "vim":
+            vim_rows = tuple(
+                (y, int(match[1]))
+                for y, row in enumerate(rows)
+                if (match := re.search(r"\bV(\d{5})\b", row))
+            )
+            if vim_rows:
+                viewport[phase].add(vim_rows[0][1])
+            elif viewport[phase]:
+                blank.setdefault(phase, round(t, 3))
+            for (ya, a), (yb, b) in zip(vim_rows, vim_rows[1:]):
+                if not 0 < b - a <= yb - ya:
+                    torn.setdefault(reason, (phase, round(t, 3), (ya, a), (yb, b)))
+                    break
+        if phase in ("wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split"):
+            if not numbers:
+                blank.setdefault(phase, round(t, 3))
+            for (ya, a), (yb, b) in zip(numbers, numbers[1:]):
+                if not 0 < b - a <= yb - ya:
+                    torn.setdefault(reason, (phase, round(t, 3), (ya, a), (yb, b)))
+                    break
+        copy_visible = "COPY" in text if product == "shux" else re.search(r"\[\d+/\d+\]", text) is not None
+        if phase == "held":
+            held.add(numbers)
+        if phase == "resize-copy-settled" and copy_visible and numbers:
+            checks.add("resized-copy-view")
+        if phase in ("copy", "held") and copy_visible:
+            checks.add("copy-mode")
+        if phase == "help" and ("Pane focus" if product == "shux" else "bind-key") in text:
+            checks.add("help")
+        if phase == "menu" and ("Clear" if product == "shux" else "frame-menu") in text:
+            checks.add("menu")
+        if ("welcome to shux" if product == "shux" else "frame-toast") in text:
+            checks.add("toast")
+
+    replay = None
+    ended = False
+    teardown_bytes = 0
+    window_bytes: dict[str, int] = {"idle": 0, "held": 0}
+    with path.open("rb") as records:
+        for raw in records:
+            record = json.loads(raw)
+            t = record["t"]
+            if replay is None:
+                if record["kind"] != "size":
+                    return [f"{product}: capture must begin with its PTY dimensions"]
+                replay = Replay(record["cols"], record["rows"], inspect)
+            elif record["kind"] == "size":
+                replay.resize(t, record["cols"], record["rows"])
+            elif record["kind"] == "output":
+                data = base64.b64decode(record["data"])
+                if ended:
+                    teardown_bytes += len(data)
+                    continue
+                if phase in window_bytes:
+                    window_bytes[phase] += len(data)
+                replay.feed(t, data)
+            elif record["kind"] == "phase":
+                replay.advance(t)
+                phase = record["label"]
+            elif record["kind"] == "end":
+                replay.advance(t)
+                ended = True
+
+    required = {"frame-ready", "frame-live"} if smoke else {"frame-ready", "split-typed"}
+    if replay is None or not ended or not replay.frames or not required.issubset(seen):
+        return [f"{product}: incomplete capture: {sorted(seen)}"]
+    print(f"{product}: {len(replay.frames)} ESUs, {replay.outside} bytes outside sync", flush=True)
+    print(f"{product}: terminal setup {replay.startup_outside} B outside sync, teardown {teardown_bytes} B", flush=True)
+    errors = []
+    if replay.bad_delimiters or replay.sync or replay.pending:
+        errors.append(f"{product}: unbalanced synchronized updates")
+    if product == "shux" and replay.outside:
+        errors.append(f"{product}: {replay.outside} bytes outside synchronized updates")
+    if smoke:
+        return errors
+    first, peak = 0, 0
+    for i, t in enumerate(replay.frames):
+        while replay.frames[first] <= t - 1:
+            first += 1
+        peak = max(peak, i - first + 1)
+    print(
+        f"{product}: {flood:,} flood bytes, {peak} ESUs/s, held {window_bytes['held']} B and "
+        f"{len(held)} views, idle {window_bytes['idle']} B",
+        flush=True,
+    )
+    if flood < FLOOD_BYTES:
+        errors.append(f"{product}: fewer than {FLOOD_BYTES:,} fixture bytes reached the pane")
+    if product == "shux" and peak > 62:
+        errors.append(f"{product}: {peak} frames in a one-second window")
+    if len(held) != 1 or not next(iter(held), ()):
+        errors.append(f"{product}: held viewport moved or never showed the build log")
+    if window_bytes["held"] > 64_000:
+        errors.append(f"{product}: wrote {window_bytes['held']} B during held scroll")
+    if window_bytes["idle"]:
+        errors.append(f"{product}: wrote {window_bytes['idle']} B during idle")
+    if torn:
+        errors.append(f"{product}: mixed rows first seen at {torn}")
+    if blank:
+        errors.append(f"{product}: expected content went blank at {blank}")
+    for task, tops in viewport.items():
+        if len(tops) < 2:
+            errors.append(f"{product}: {task} did not visibly scroll")
+    for missing in sorted({"copy-mode", "resized-copy-view", "toast", "help", "menu"} - checks):
+        errors.append(f"{product}: {missing} never appeared")
+    return errors
+
+
+def wait_for_flood_slot(max_load: float) -> None:
+    deadline = time.monotonic() + 300
+    while True:
+        active = subprocess.run(["pgrep", "-xl", "stress-ng(-.*)?"], check=False)
+        load = os.getloadavg()[0]
+        print(f"▶ Flood preflight: one-minute load {load:.2f}, limit {max_load:g}", flush=True)
+        if active.returncode == 1 and load < max_load:
+            return
+        if active.returncode not in (0, 1) or time.monotonic() >= deadline:
+            raise RuntimeError("machine load or active stress workers prevented this run")
+        time.sleep(15)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shux")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--flood", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--smoke", action="store_true", help="exercise only basic updates and wire framing")
+    parser.add_argument("--replay", action="store_true", help="check existing recordings")
+    parser.add_argument("--product", choices=("shux", "tmux"), action="append")
+    parser.add_argument("--max-load", type=float, default=8 if sys.platform == "darwin" else None,
+                        help="wait for the one-minute load to fall below this limit (macOS default: 8)")
+    args = parser.parse_args()
+    if args.flood:
+        build_log(args.flood)
+        return 0
+    if args.out is None or (not args.replay and args.shux is None):
+        parser.error("--out and --shux are required for recording")
+    args.out.mkdir(parents=True, exist_ok=True)
+    errors = []
+    for product in args.product or ("shux", "tmux"):
+        path = args.out / f"{product}.jsonl"
+        if not args.replay:
+            try:
+                if not args.smoke and args.max_load is not None:
+                    wait_for_flood_slot(args.max_load)
+                capture(args.shux, product, path, args.smoke)
+            except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+                errors.append(f"{product}: {exc}")
+                continue
+        errors.extend(check(path, product, args.smoke))
+    for error in errors:
+        print(f"\033[31m✗ {error}\033[0m")
+    if not errors:
+        print("\033[32m✓ Frame integrity\033[0m")
+    return bool(errors)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

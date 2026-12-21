@@ -1,21 +1,11 @@
-//! Static keybinding cheat sheet rendered as an ANSI overlay.
-//!
-//! M1 slice of task 033 — discoverability without the full
-//! KeybindingRegistry / command palette stack the spec calls for. The
-//! entries here mirror what `shux-ui::attach::key_to_prefix_action`
-//! and `key_to_bare_action` actually map today, so the overlay never
-//! lies about the live behavior.
-//!
-//! Activated by `prefix + ?` (mapped to `ActionKind::ToggleHelp`),
-//! dismissed by Escape or `q`. The daemon-side render loop calls
-//! `render_help_overlay_into` after the multipane render completes
-//! and before the frame is shipped to the client.
-
-use std::io::Write as _;
+//! Static keybinding and welcome overlays composed into the attach frame.
 
 use unicode_width::UnicodeWidthStr;
 
-use shux_core::theme::{Rgb, Theme};
+use shux_core::theme::Theme;
+
+use crate::buffer::FrameBuffer;
+use crate::copy_mode::tile_style;
 
 /// One row in the overlay: the displayable key combo + the action
 /// description. Both are static strings keyed off what the input map
@@ -213,175 +203,113 @@ const VIEWER_SECTIONS: &[Section] = &[
     },
 ];
 
-/// Append ANSI bytes that draw a centered rounded box with the cheat
-/// sheet over `cols × rows`, naming `prefix_label` as the prefix. Caller
-/// is responsible for forcing a full redraw on the next frame so the cells
-/// UNDER the overlay come back when the user dismisses it.
-///
-/// The function never panics on small terminals — if the box would
-/// not fit, it falls back to a single-line "<prefix> + ? for help"
-/// hint at the top so users still get a discoverability cue.
-pub fn render_help_overlay_into(
-    buf: &mut Vec<u8>,
-    cols: u16,
-    rows: u16,
-    theme: &Theme,
-    prefix_label: &str,
-) {
-    let title = format!(" shux — keybindings (prefix = {prefix_label}) ");
-    render_sheet(buf, cols, rows, theme, prefix_label, &title, SECTIONS);
-}
-
-/// The sheet a read-only client sees: it says so, and lists only what works
-/// for it. Splits, kills, resizes, windows and focus are another client's.
-pub fn render_viewer_help_overlay_into(
-    buf: &mut Vec<u8>,
-    cols: u16,
-    rows: u16,
-    theme: &Theme,
-    prefix_label: &str,
-) {
-    let title = format!(" shux — read-only (prefix = {prefix_label}) ");
-    render_sheet(
-        buf,
-        cols,
-        rows,
-        theme,
-        prefix_label,
-        &title,
-        VIEWER_SECTIONS,
-    );
-}
-
-fn render_sheet(
-    buf: &mut Vec<u8>,
-    cols: u16,
-    rows: u16,
-    theme: &Theme,
-    prefix_label: &str,
-    title: &str,
-    sections: &[Section],
-) {
-    let cols = cols as usize;
-    let rows = rows as usize;
+pub fn compose_help(buf: &mut FrameBuffer, theme: &Theme, prefix_label: &str, read_only: bool) {
+    let (title, sections) = if read_only {
+        (
+            format!(" shux — read-only (prefix = {prefix_label}) "),
+            VIEWER_SECTIONS,
+        )
+    } else {
+        (
+            format!(" shux — keybindings (prefix = {prefix_label}) "),
+            SECTIONS,
+        )
+    };
+    let body = build_body_lines(sections);
+    let title_width = display_width(&title);
+    let inner_width = body
+        .iter()
+        .map(|line| display_width(line))
+        .max()
+        .unwrap_or(0)
+        .max(title_width)
+        .max(40);
+    let width = inner_width + 6;
+    let height = body.len() + 4;
+    let (cols, rows) = (usize::from(buf.width()), usize::from(buf.height()));
+    let border = tile_style(theme.status_accent, theme.status_bg, false);
     if cols < 8 || rows < 4 {
         return;
     }
-
-    // Lay out the body lines once so we know the box dimensions.
-    let body_lines = build_body_lines(sections);
-    let inner_w = body_lines
-        .iter()
-        .map(|s| display_width(s))
-        .max()
-        .unwrap_or(0);
-    let title_w = display_width(title);
-    let inner_w = inner_w.max(title_w).max(40);
-
-    // 2-cell horizontal padding inside the border, plus 1 cell each
-    // side for the border itself = +6 total width.
-    let box_w = inner_w + 6;
-    let box_h = body_lines.len() + 4; // top border, blank, body, blank, bottom border? we use 2 borders + body
-
-    // If it doesn't fit, render a single-line hint instead.
-    if box_w + 2 > cols || box_h + 2 > rows {
-        write_hint_line(buf, cols, theme, prefix_label);
+    if width + 2 > cols || height + 2 > rows {
+        let hint = format!(" {prefix_label} + ?  for help ");
+        let w = display_width(&hint);
+        if w + 2 <= cols {
+            buf.paint_row(((cols - w) / 2) as u16, 0, w as u16, &hint, &border);
+        }
         return;
     }
 
-    let x0 = (cols - box_w) / 2;
-    let y0 = (rows - box_h) / 2;
+    let width = width as u16;
+    let x = (buf.width() - width) / 2;
+    let y = (buf.height() - height as u16) / 2;
+    let title_pad = inner_width + 4 - title_width;
+    let left = title_pad / 2;
+    let top = format!(
+        "╭{}{title}{}╮",
+        "─".repeat(left),
+        "─".repeat(title_pad - left)
+    );
+    buf.paint_row(x, y, width, &top, &border);
 
-    let bg = theme.status_bg;
-    let fg = theme.status_fg;
-    let accent = theme.status_accent;
-
-    // Helper: emit the SGR + position + payload for one row.
-    let put = |buf: &mut Vec<u8>, row: usize, text: String| {
-        // Move cursor to (row, x0+1) — ANSI is 1-based.
-        let _ = write!(buf, "\x1b[{};{}H", row + 1, x0 + 1);
-        // Reset, then style for this row.
-        buf.extend_from_slice(b"\x1b[0m");
-        buf.extend_from_slice(text.as_bytes());
-    };
-
-    let bg_seq = sgr_bg(bg);
-    let fg_seq = sgr_fg(fg);
-    let accent_seq = sgr_fg(accent);
-    let dim_seq = b"\x1b[2m";
-    let reset = b"\x1b[0m";
-
-    // Top border with title centered.
-    {
-        let mut line = String::new();
-        line.push_str(&bg_seq);
-        line.push_str(&accent_seq);
-        line.push('╭');
-        let title_pad = (inner_w + 4).saturating_sub(title_w);
-        let left = title_pad / 2;
-        let right = title_pad - left;
-        line.push_str(&"─".repeat(left));
-        line.push_str(title);
-        line.push_str(&"─".repeat(right));
-        line.push('╮');
-        line.push_str(&String::from_utf8_lossy(reset));
-        put(buf, y0, line);
+    let normal = tile_style(theme.status_fg, theme.status_bg, false);
+    let mut dim = normal.clone();
+    dim.attrs.dim = true;
+    let footer = "  Esc or q to dismiss";
+    for (index, line) in body.iter().map(String::as_str).chain([footer]).enumerate() {
+        let row = y + index as u16 + 1;
+        buf.paint_row(x, row, 1, "│", &border);
+        let style = if index == body.len() { &dim } else { &normal };
+        let text = if index == body.len() {
+            line.to_owned()
+        } else {
+            format!("  {line}")
+        };
+        buf.paint_row(x + 1, row, width - 2, &text, style);
+        buf.paint_row(x + width - 1, row, 1, "│", &border);
     }
+    let bottom = format!("╰{}╯", "─".repeat(usize::from(width - 2)));
+    buf.paint_row(x, y + body.len() as u16 + 2, width, &bottom, &border);
+}
 
-    // Body lines.
-    for (idx, body) in body_lines.iter().enumerate() {
-        let mut line = String::new();
-        line.push_str(&bg_seq);
-        line.push_str(&accent_seq);
-        line.push('│');
-        line.push_str(&String::from_utf8_lossy(reset));
-        line.push_str(&bg_seq);
-        line.push_str(&fg_seq);
-        line.push_str("  ");
-        line.push_str(body);
-        let pad = inner_w.saturating_sub(display_width(body));
-        line.push_str(&" ".repeat(pad));
-        line.push_str("  ");
-        line.push_str(&String::from_utf8_lossy(reset));
-        line.push_str(&bg_seq);
-        line.push_str(&accent_seq);
-        line.push('│');
-        line.push_str(&String::from_utf8_lossy(reset));
-        put(buf, y0 + 1 + idx, line);
+pub fn compose_welcome_toast(buf: &mut FrameBuffer, theme: &Theme, prefix: &str, nerd_fonts: bool) {
+    let icon = if nerd_fonts { '\u{f489}' } else { '◆' };
+    let lines = [
+        format!(" {icon} welcome to shux "),
+        String::new(),
+        format!("prefix is {prefix}"),
+        String::new(),
+        format!("{prefix} ?    open help (every shortcut)"),
+        format!("{prefix} d    detach (session keeps running)"),
+        format!("{prefix} |    split vertical"),
+        String::new(),
+        " press any key to dismiss ".to_string(),
+    ];
+    let width = lines
+        .iter()
+        .map(|line| display_width(line))
+        .max()
+        .unwrap_or(0) as u16
+        + 4;
+    let height = lines.len() as u16 + 2;
+    if buf.width() < width || buf.height() < height {
+        return;
     }
-
-    // Footer: one blank line then dismiss hint, then bottom border.
-    {
-        let mut line = String::new();
-        line.push_str(&bg_seq);
-        line.push_str(&accent_seq);
-        line.push('│');
-        line.push_str(&String::from_utf8_lossy(reset));
-        line.push_str(&bg_seq);
-        line.push_str(&String::from_utf8_lossy(dim_seq));
-        line.push_str(&fg_seq);
-        let hint = "  Esc or q to dismiss";
-        line.push_str(hint);
-        let pad = (inner_w + 4).saturating_sub(display_width(hint));
-        line.push_str(&" ".repeat(pad));
-        line.push_str(&String::from_utf8_lossy(reset));
-        line.push_str(&bg_seq);
-        line.push_str(&accent_seq);
-        line.push('│');
-        line.push_str(&String::from_utf8_lossy(reset));
-        put(buf, y0 + 1 + body_lines.len(), line);
+    let x = (buf.width() - width) / 2;
+    let y = (buf.height() - height) / 2;
+    let border = tile_style(theme.status_accent, theme.status_bg, false);
+    let title = tile_style(theme.status_accent, theme.status_bg, true);
+    let body = tile_style(theme.status_muted, theme.status_bg, false);
+    let rule = "─".repeat(usize::from(width - 2));
+    buf.paint_row(x, y, width, &format!("╭{rule}╮"), &border);
+    for (index, line) in lines.iter().enumerate() {
+        let row = y + index as u16 + 1;
+        let style = if index == 0 { &title } else { &body };
+        buf.paint_row(x, row, 1, "│", &border);
+        buf.paint_row(x + 1, row, width - 2, &format!(" {line}"), style);
+        buf.paint_row(x + width - 1, row, 1, "│", &border);
     }
-
-    {
-        let mut line = String::new();
-        line.push_str(&bg_seq);
-        line.push_str(&accent_seq);
-        line.push('╰');
-        line.push_str(&"─".repeat(inner_w + 4));
-        line.push('╯');
-        line.push_str(&String::from_utf8_lossy(reset));
-        put(buf, y0 + 2 + body_lines.len(), line);
-    }
+    buf.paint_row(x, y + height - 1, width, &format!("╰{rule}╯"), &border);
 }
 
 fn build_body_lines(sections: &[Section]) -> Vec<String> {
@@ -413,30 +341,6 @@ fn build_body_lines(sections: &[Section]) -> Vec<String> {
     out
 }
 
-fn write_hint_line(buf: &mut Vec<u8>, cols: usize, theme: &Theme, prefix_label: &str) {
-    let hint = format!(" {prefix_label} + ?  for help ");
-    let hint_w = display_width(&hint);
-    if hint_w + 2 > cols {
-        return;
-    }
-    let x = (cols - hint_w) / 2 + 1;
-    let _ = write!(
-        buf,
-        "\x1b[1;{x}H{}{}{}\x1b[0m",
-        sgr_bg(theme.status_bg),
-        sgr_fg(theme.status_accent),
-        hint,
-    );
-}
-
-fn sgr_fg(c: Rgb) -> String {
-    format!("\x1b[38;2;{};{};{}m", c.r, c.g, c.b)
-}
-
-fn sgr_bg(c: Rgb) -> String {
-    format!("\x1b[48;2;{};{};{}m", c.r, c.g, c.b)
-}
-
 fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
@@ -445,17 +349,23 @@ fn display_width(s: &str) -> usize {
 mod tests {
     use super::*;
 
+    fn help(cols: u16, rows: u16, prefix: &str) -> FrameBuffer {
+        let mut frame = FrameBuffer::new(cols, rows);
+        compose_help(&mut frame, &Theme::DEFAULT, prefix, false);
+        frame
+    }
+
+    fn text(frame: &FrameBuffer) -> String {
+        frame.diff().iter().map(|cell| cell.cell.ch).collect()
+    }
+
     /// 37 rows is the overlay's minimum and nothing pinned it: a section that
     /// grows silently drops everyone on a 37-38 row terminal to the one-line
     /// fallback hint. If this fails, shrink the section, don't raise the bound.
     #[test]
     fn the_overlay_still_fits_the_smallest_terminal_it_always_has() {
         const MIN_ROWS: u16 = 37;
-        let render = |rows: u16| {
-            let mut buf = Vec::new();
-            render_help_overlay_into(&mut buf, 120, rows, &Theme::DEFAULT, "^Sp");
-            String::from_utf8_lossy(&buf).into_owned()
-        };
+        let render = |rows: u16| text(&help(120, rows, "^Sp"));
         // A row from the LAST section -- proves the whole table rendered.
         assert!(
             render(MIN_ROWS).contains("Scroll wheel"),
@@ -470,24 +380,17 @@ mod tests {
 
     #[test]
     fn renders_into_buffer_for_reasonable_size() {
-        let mut buf = Vec::new();
-        // 100×40 is comfortably larger than the box: 4 sections + the
-        // copy-mode block grow the body to ~22 lines, plus title and
-        // chrome.
-        render_help_overlay_into(&mut buf, 100, 40, &Theme::DEFAULT, "^Sp");
-        let s = String::from_utf8_lossy(&buf);
+        let s = text(&help(100, 40, "^Sp"));
         assert!(s.contains("Pane focus"), "missing 'Pane focus' section");
         assert!(s.contains("Copy mode"), "missing 'Copy mode' section");
         assert!(s.contains("Esc or q"), "missing dismiss hint");
         assert!(s.contains("Prefix a"), "missing the attention screen");
-        assert!(s.contains("\x1b["), "missing ANSI escape sequences");
+        assert!(s.contains('╭'), "missing border");
     }
 
     #[test]
     fn falls_back_to_hint_for_tiny_terminal() {
-        let mut buf = Vec::new();
-        render_help_overlay_into(&mut buf, 30, 5, &Theme::DEFAULT, "^Sp");
-        let s = String::from_utf8_lossy(&buf);
+        let s = text(&help(30, 5, "^Sp"));
         // Tiny: should only emit the single-line hint, no section title.
         assert!(!s.contains("Pane focus"));
         assert!(s.contains("for help"));
@@ -495,11 +398,7 @@ mod tests {
 
     #[test]
     fn the_overlay_and_its_fallback_name_the_prefix_they_are_given() {
-        let render = |cols, rows| {
-            let mut buf = Vec::new();
-            render_help_overlay_into(&mut buf, cols, rows, &Theme::DEFAULT, "^B");
-            String::from_utf8_lossy(&buf).into_owned()
-        };
+        let render = |cols, rows| text(&help(cols, rows, "^B"));
         let full = render(120, 40);
         assert!(
             full.contains("keybindings (prefix = ^B)"),
@@ -517,9 +416,7 @@ mod tests {
 
     #[test]
     fn produces_no_output_when_terminal_too_small() {
-        let mut buf = Vec::new();
-        render_help_overlay_into(&mut buf, 4, 2, &Theme::DEFAULT, "^Sp");
-        assert!(buf.is_empty());
+        assert!(help(4, 2, "^Sp").diff().is_empty());
     }
 
     #[test]
@@ -532,10 +429,18 @@ mod tests {
     }
 
     #[test]
-    fn sgr_helpers_emit_truecolor_sequences() {
-        let fg = sgr_fg(Rgb::new(255, 128, 0));
-        assert_eq!(fg, "\x1b[38;2;255;128;0m");
-        let bg = sgr_bg(Rgb::new(0, 0, 0));
-        assert_eq!(bg, "\x1b[48;2;0;0;0m");
+    fn hint_uses_themes_truecolor() {
+        let frame = help(30, 5, "^B");
+        let hint = frame.diff();
+        let expected = tile_style(
+            Theme::DEFAULT.status_accent,
+            Theme::DEFAULT.status_bg,
+            false,
+        );
+        assert!(hint.iter().any(|cell| cell.cell.ch == '?'));
+        assert!(
+            hint.iter()
+                .all(|cell| cell.cell.fg == expected.fg && cell.cell.bg == expected.bg)
+        );
     }
 }

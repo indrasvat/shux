@@ -140,6 +140,7 @@ pub(crate) struct KittyEmitter {
     enabled: bool,
     live: Vec<Live>,
     next_id: u32,
+    resend_pixels: bool,
     /// One of the client's cells in pixels, as its terminal reported it.
     cell_px: Option<(u32, u32)>,
 }
@@ -158,6 +159,10 @@ impl KittyEmitter {
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.resend_pixels = true;
     }
 
     /// Emit whatever this frame changed, and report whether it wrote anything.
@@ -196,7 +201,9 @@ impl KittyEmitter {
         // with the same pixels, else, once every key has claimed its own, any
         // left over with the same pixels, as when a picture moves under no
         // placement id or the one stacked before it goes.
-        let same = |l: &Live, k: &Keyed| Arc::ptr_eq(&l.image, &k.placement.image);
+        let resend_pixels = std::mem::take(&mut self.resend_pixels);
+        let same =
+            |l: &Live, k: &Keyed| !resend_pixels && Arc::ptr_eq(&l.image, &k.placement.image);
         let mut held: Vec<Option<Live>> = want
             .iter()
             .map(|(k, _)| {
@@ -372,11 +379,8 @@ fn place(
 /// and scrolls the whole screen for an image at the bottom margin. `q=2` so the
 /// host's `OK` never lands in the client's key decoder.
 ///
-/// A negative `z` puts the picture UNDER text: the client writes copy mode,
-/// the help sheet and the welcome toast into the frame after the compositor
-/// has emitted images, and at the default z=0 kitty draws a placement above
-/// them. From [`Z_FLOOR`] up it still draws above the cell BACKGROUND, so a
-/// picture is not hidden by the blank cells it covers.
+/// A negative `z` puts the picture under the frame's text. From [`Z_FLOOR`]
+/// up it still draws above cell backgrounds.
 fn keys(p: &Placed, z: i32) -> String {
     let (x, y, w, h) = p.src;
     let (c, r) = p.cells;
