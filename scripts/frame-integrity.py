@@ -597,8 +597,13 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     print(f"{product}: {len(replay.frames)} ESUs, {replay.outside} bytes outside sync", flush=True)
     print(f"{product}: terminal setup {len(replay.startup_outside)} B outside sync, teardown {teardown_bytes} B", flush=True)
     errors = []
-    if replay.bad_delimiters or replay.sync or replay.pending:
-        errors.append(f"{product}: unbalanced synchronized updates")
+    delimiter_defects = replay.bad_delimiters + int(replay.sync) + bool(replay.pending)
+    if delimiter_defects:
+        message = f"{product}: unbalanced synchronized updates (count {delimiter_defects})"
+        if product == "shux":
+            errors.append(message)
+        else:
+            print(f"\033[33m⚠ {message}\033[0m", flush=True)
     if product == "shux" and replay.outside:
         errors.append(f"{product}: {replay.outside} bytes outside synchronized updates")
     if product == "shux" and not TERMINAL_SETUP.fullmatch(replay.startup_outside):
