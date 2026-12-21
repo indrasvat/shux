@@ -70,13 +70,17 @@ impl ClientViewport {
         sequence: Option<u64>,
         received: tokio::time::Instant,
     ) {
-        self.redraw_after = self
-            .last_request
-            .filter(|request| {
-                sequence.is_some() && received.duration_since(*request) < RESIZE_BURST
-            })
-            .map(|_| received + RESIZE_BURST);
-        self.last_request = sequence.map(|_| received);
+        // The client can discover a size just before SIGWINCH reports it.
+        // A second receipt of that size does not start or extend a burst.
+        if sequence.is_none() || dimensions != self.dimensions {
+            self.redraw_after = self
+                .last_request
+                .filter(|request| {
+                    sequence.is_some() && received.duration_since(*request) < RESIZE_BURST
+                })
+                .map(|_| received + RESIZE_BURST);
+            self.last_request = sequence.map(|_| received);
+        }
         self.dimensions = dimensions;
         self.sequence = sequence;
     }
@@ -5767,10 +5771,24 @@ mod tests {
         );
 
         let pulse = fixture.io_state.lock().await.render_pulse.clone();
+        size.lock()
+            .await
+            .resized((102, 24), Some(2), tokio::time::Instant::now());
+        pulse.bump();
+        let duplicate = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await;
+        assert!(matches!(
+            duplicate,
+            Ok(Some(AttachServerFrame::Resized {
+                sequence: Some(2),
+                ..
+            }))
+        ));
+        let _ = recv_render_text(&mut rx).await;
+
         tokio::time::advance(Duration::from_millis(20)).await;
         size.lock()
             .await
-            .resized((117, 27), Some(2), tokio::time::Instant::now());
+            .resized((117, 27), Some(3), tokio::time::Instant::now());
         pulse.bump();
         let premature = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await;
         assert!(
@@ -5779,7 +5797,7 @@ mod tests {
         );
         size.lock()
             .await
-            .resized((114, 26), Some(3), tokio::time::Instant::now());
+            .resized((114, 26), Some(4), tokio::time::Instant::now());
         pulse.bump();
         let premature = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await;
         assert!(
@@ -5791,7 +5809,7 @@ mod tests {
             Some(Some(AttachServerFrame::Resized {
                 cols: 114,
                 rows: 26,
-                sequence: Some(3)
+                sequence: Some(4)
             }))
         ));
         let _ = recv_render_text(&mut rx).await;
