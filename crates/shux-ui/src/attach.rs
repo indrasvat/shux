@@ -13,21 +13,24 @@
 //! mouse are restored on any exit (panic, error, signal, detach, session
 //! end).
 
-use std::io::IsTerminal;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton as CtMouseButton,
     MouseEventKind,
 };
 use futures::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
+use tokio::io::unix::AsyncFd;
 use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
 
@@ -448,7 +451,7 @@ async fn run_loop(
     let mut multipart = false;
     let here = conn.here.clone();
     let (mut sink, mut stream) = (&mut conn.framed).split();
-    let mut stdout = tokio::io::stdout();
+    let mut output = ScreenOutput::open();
     let mut pending: Option<(Bytes, Option<u64>)> = None;
     let mut prefix_active = false;
     // True once we've sent a PrefixTapped frame for this attach.
@@ -479,10 +482,12 @@ async fn run_loop(
     let written_frame = &input.written;
 
     loop {
-        if let Some((sequence, len)) = pending_geometry
-            && pending
+        let unstarted = pending_geometry.filter(|&(_, len)| {
+            pending
                 .as_ref()
                 .is_some_and(|(bytes, _)| bytes.len() == len)
+        });
+        if let Some((sequence, _)) = unstarted
             && sequence != last_size.sequence
         {
             pending = None;
@@ -505,6 +510,7 @@ async fn run_loop(
                 return Ok(end);
             }
         }
+        let expected_size = unstarted.map(|_| last_size.dimensions);
         let paints_frame = pending.as_ref().is_some_and(|(_, frame)| frame.is_some());
         tokio::select! {
             biased;
@@ -659,12 +665,14 @@ async fn run_loop(
                 report_size(&mut sink, &mut last_size, force_same_size).await?;
             }
             _ = size_check.tick() => report_size(&mut sink, &mut last_size, false).await?,
-            result = flush_screen(&mut stdout, &mut pending, written_frame), if pending.is_some() => {
-                result?;
-                if paints_frame {
+            result = flush_screen(&mut output, &mut pending, written_frame, expected_size), if pending.is_some() => {
+                pending_geometry = None;
+                if !result? {
+                    multipart = false;
+                    report_size(&mut sink, &mut last_size, true).await?;
+                } else if paints_frame {
                     written_resize = accepted_resize;
                 }
-                pending_geometry = None;
             }
 
             // Server -> terminal.
@@ -748,19 +756,88 @@ async fn run_loop(
 // keys and resizes while the terminal is blocked, and leave later frames in
 // the socket until this one has reached the terminal.
 async fn flush_screen(
-    out: &mut tokio::io::Stdout,
+    out: &mut ScreenOutput,
     pending: &mut Option<(Bytes, Option<u64>)>,
     written: &WrittenFrame,
-) -> std::io::Result<()> {
+    expected_size: Option<(u16, u16)>,
+) -> io::Result<bool> {
     if let Some((bytes, frame)) = pending {
-        out.write_all_buf(bytes).await?;
-        out.flush().await?;
-        if let Some(frame) = frame {
+        let painted = out
+            .write_frame(bytes, || match expected_size {
+                Some(size) => Ok(TerminalGuard::size()? == size),
+                None => Ok(true),
+            })
+            .await?;
+        if painted && let Some(frame) = frame {
             written.wrote(*frame);
         }
         *pending = None;
+        return Ok(painted);
     }
-    Ok(())
+    Ok(true)
+}
+
+enum ScreenOutput {
+    Tty(AsyncFd<File>),
+    Stdout(tokio::io::Stdout),
+}
+
+impl ScreenOutput {
+    fn open() -> Self {
+        Self::open_tty(io::stdout()).unwrap_or_else(|_| Self::Stdout(tokio::io::stdout()))
+    }
+
+    fn open_tty(fd: impl AsFd) -> io::Result<Self> {
+        let path = nix::unistd::ttyname(fd)?;
+        // Reopen the terminal so nonblocking output leaves the inherited
+        // descriptor and the user's shell flags alone.
+        let tty = OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
+            .open(path)?;
+        // SAFETY: File keeps the reopened descriptor valid until AsyncFd drops.
+        let fd = unsafe { AsyncFd::register_with_interest(tty, tokio::io::Interest::WRITABLE) }?;
+        Ok(Self::Tty(fd))
+    }
+
+    async fn write_frame(
+        &mut self,
+        bytes: &mut Bytes,
+        size_matches: impl Fn() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        match self {
+            Self::Tty(tty) => {
+                let mut started = false;
+                while !bytes.is_empty() {
+                    let mut ready = tty.writable().await?;
+                    // Recheck after waiting for room. Once a byte reaches
+                    // the terminal, finish the synchronized update.
+                    if !started && !size_matches()? {
+                        return Ok(false);
+                    }
+                    match ready.try_io(|fd| Ok(nix::unistd::write(fd.get_ref(), bytes)?)) {
+                        Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(Ok(written)) => {
+                            started = true;
+                            bytes.advance(written);
+                        }
+                        Ok(Err(err)) if err.kind() != io::ErrorKind::Interrupted => {
+                            return Err(err);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Self::Stdout(stdout) => {
+                if !bytes.is_empty() && !size_matches()? {
+                    return Ok(false);
+                }
+                stdout.write_all_buf(bytes).await?;
+                stdout.flush().await?;
+            }
+        }
+        Ok(true)
+    }
 }
 
 struct ReportedSize {
@@ -1002,6 +1079,20 @@ impl WrittenFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_queued_frame_cannot_start_at_the_previous_size() {
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let mut queued = Bytes::from_static(b"\x1b[?2026h\x1b[2;9Hstale\x1b[?2026l");
+        let size_matches = || Ok(false);
+        let written = output
+            .write_frame(&mut queued, size_matches)
+            .await
+            .expect("check queued frame against the new size");
+        assert!(!written, "the stale diff started writing after resize");
+        assert!(queued.ends_with(b"stale\x1b[?2026l"));
+    }
 
     #[test]
     fn an_empty_no_color_asks_for_colour() {

@@ -376,29 +376,6 @@ fn drew_every_probe(seen: &[u8]) -> bool {
         .all(|probe| find(seen, probe))
 }
 
-/// Whether a thread of `pid` sits in a write to its stdout or stderr: the
-/// terminal stopped reading and the PTY is full.
-#[cfg(target_os = "linux")]
-fn blocked_writing_to_terminal(pid: u32) -> bool {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return false;
-    };
-    tasks.flatten().any(|task| {
-        let syscall = match std::fs::read_to_string(task.path().join("syscall")) {
-            Ok(syscall) => syscall,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                panic!("cannot see where pid {pid} is blocked (ptrace_scope?): {e}")
-            }
-            Err(_) => String::new(),
-        };
-        let mut fields = syscall.split_whitespace();
-        let nr = fields.next().and_then(|n| n.parse::<i64>().ok());
-        let fd = fields.next();
-        matches!(nr, Some(n) if n == nix::libc::SYS_write || n == nix::libc::SYS_writev)
-            && matches!(fd, Some("0x1" | "0x2"))
-    })
-}
-
 fn assert_signal_restores_terminal(sig: Signal) {
     let h = Harness::new();
     let session = format!("sig-{}", sig.as_str().to_ascii_lowercase());
@@ -626,13 +603,11 @@ async fn a_client_whose_session_ends_is_hung_up_on() {
     .await;
 }
 
-/// Whether output the terminal has not read is queued behind the PTY.
-#[cfg(not(target_os = "linux"))]
-fn blocked_writing_to_terminal(slave: &OwnedFd) -> bool {
-    let mut queued: nix::libc::c_int = 0;
-    // SAFETY: TIOCOUTQ writes one int through a pointer to a live local.
-    let ok = unsafe { nix::libc::ioctl(slave.as_raw_fd(), nix::libc::TIOCOUTQ, &mut queued) };
-    ok == 0 && queued > 0
+/// Whether the terminal stopped reading and the PTY has no room for writes.
+fn output_backed_up(slave: &OwnedFd) -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let mut fds = [PollFd::new(slave.as_fd(), PollFlags::POLLOUT)];
+    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|ready| ready == 0)
 }
 
 /// A terminal that stops reading (a stalled ssh, a hung emulator) leaves the
@@ -649,12 +624,8 @@ fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
 
     // Stop reading and let the client's output back up behind the PTY.
     client.stop_reading();
-    #[cfg(target_os = "linux")]
-    let backed_up = || blocked_writing_to_terminal(client.child.id());
-    #[cfg(not(target_os = "linux"))]
-    let backed_up = || blocked_writing_to_terminal(&client._slave);
     assert!(
-        poll_until(BUDGET, backed_up),
+        poll_until(BUDGET, || output_backed_up(&client._slave)),
         "the client never blocked on its terminal; this test proves nothing"
     );
     kill(Pid::from_raw(client.child.id() as i32), Signal::SIGTERM).expect("signal attach");
