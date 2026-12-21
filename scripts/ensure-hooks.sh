@@ -3,8 +3,9 @@
 # have its git hooks installed".
 #
 # Usage:
-#   ./scripts/ensure-hooks.sh            # install them if missing (best effort)
-#   ./scripts/ensure-hooks.sh --check    # verify only; fail if missing
+#   ./scripts/ensure-hooks.sh             # install on session start, warn if Lefthook is unavailable
+#   ./scripts/ensure-hooks.sh --install   # install and report any failure
+#   ./scripts/ensure-hooks.sh --check     # verify only; fail if missing
 #
 # Exit codes:
 #   0 = installed, or deliberately skipped
@@ -20,7 +21,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-MODE="${1:---install}"
+MODE="${1:---try-install}"
 
 # ── The CI guard. This is the only one; do not add another. ─────────────────
 #
@@ -37,20 +38,21 @@ if [[ -n "${CI:-}" ]]; then
     exit 0
 fi
 
-if ! command -v lefthook >/dev/null 2>&1; then
-    if [[ "${MODE}" == "--check" ]]; then
-        echo "✗ lefthook is not installed, so this checkout has no git hooks." >&2
-        echo "  Run: make install-tools && make hooks" >&2
-        exit 2
-    fi
-    # Best-effort install path: say so and carry on. `--check` is the gate, and
-    # it will fail loudly, so nothing is silently masked by this.
-    echo "! lefthook not found — git hooks NOT installed. Run: make install-tools" >&2
-    exit 0
+if ! lefthook_bin="$(make -s --no-print-directory lefthook-path)"; then
+    echo "! could not install pinned Lefthook. Run: make hooks" >&2
+    [[ "${MODE}" == "--try-install" ]] && exit 0
+    exit 2
 fi
 
 if [[ "${MODE}" == "--check" ]]; then
-    if lefthook check-install >/dev/null 2>&1; then
+    if "$lefthook_bin" check-install >/dev/null; then
+        hooks_dir="$(git rev-parse --git-path hooks)"
+        for hook in pre-commit commit-msg pre-push; do
+            if ! grep -Fq 'scripts/lefthook-env.sh' "$hooks_dir/$hook"; then
+                echo "✗ git hook $hook does not load the checkout's Lefthook pin. Run: make hooks" >&2
+                exit 1
+            fi
+        done
         echo "✓ git hooks installed"
         exit 0
     fi
@@ -60,5 +62,5 @@ if [[ "${MODE}" == "--check" ]]; then
     exit 1
 fi
 
-lefthook install >/dev/null
+"$lefthook_bin" install >/dev/null
 echo "✓ git hooks installed"

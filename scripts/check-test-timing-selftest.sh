@@ -16,12 +16,18 @@ done
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/shux-timing-selftest.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+ast_grep="$(make -s --no-print-directory -C "$repo" ast-grep-path)"
 fresh() { # a clean copy of the guard, its config and rules, and no sources
     rm -rf "${work:?}/tree"
     mkdir -p "$work/tree/scripts" "$work/tree/crates/k/tests" "$work/tree/crates/k/src"
-    cp "$here/check-test-timing.sh" "$here/test-only-files.sh" "$work/tree/scripts/"
+    cp "$here/check-test-timing.sh" "$here/check-tool-versions.mk" "$here/test-only-files.sh" "$work/tree/scripts/"
     cp "$repo/sgconfig.yml" "$work/tree/"
     cp -R "$repo/lint" "$work/tree/"
+    ln -s "$ast_grep" "$work/tree/ast-grep"
+    cat >"$work/tree/Makefile" <<'MAKE'
+ast-grep-path:
+	@printf '%s\n' "$(CURDIR)/ast-grep"
+MAKE
     # This tree has none of the repo's test-only src files.
     local r
     for r in "$work/tree/lint/ast-grep/rules/"*.yml; do
@@ -279,7 +285,10 @@ t 'fn ok() {}'
 mkdir -p "$work/bin"
 printf '#!/bin/sh\necho "ast-grep 0.1.0"\n' >"$work/bin/ast-grep"
 chmod +x "$work/bin/ast-grep"
-expect 1 "the wrong ast-grep version fails" env PATH="$work/bin:$PATH" bash "$work/tree/scripts/check-test-timing.sh"
+expect 0 "hook mode ignores a different ast-grep on PATH" \
+    bash -c "$(declare -f hook_payload); hook_payload '$work/tree/crates/k/tests/t.rs' | PATH='$work/bin:$PATH' bash '$work/tree/scripts/check-test-timing.sh' --hook"
+ln -sfn "$work/bin/ast-grep" "$work/tree/ast-grep"
+expect 1 "the wrong checkout-local ast-grep version fails" guard
 expect 0 "hook mode skips a non-Rust edit without needing ast-grep" \
     bash -c "$(declare -f hook_payload); hook_payload '$work/tree/sgconfig.yml' | PATH='$work/bin:$PATH' bash '$work/tree/scripts/check-test-timing.sh' --hook"
 expect 2 "hook mode fails a Rust edit when ast-grep is wrong" \

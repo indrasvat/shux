@@ -1,6 +1,8 @@
 # lefthook.yml — git hooks for shux
-# Install: lefthook install (or: make hooks)
+# Install with make hooks.
 # All commands use Makefile targets — never raw cargo/script invocations.
+
+rc: scripts/lefthook-env.sh
 
 pre-commit:
   parallel: true

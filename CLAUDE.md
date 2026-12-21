@@ -404,7 +404,7 @@ diff. `docs/tasks/NNN-*.md` are a frozen archive: read them for history, don't a
 | Decision | Rationale |
 |---|---|
 | Cargo workspace, separate crates | Clean boundaries, parallel compilation, independent testing |
-| `rust-toolchain.toml` pins stable | PRD requires stable; reproducible builds |
+| `rust-toolchain.toml` pins an exact stable release | Local checks and CI use the same rustc, Clippy, and rustfmt |
 | Hand-rolled JSON-RPC (not jsonrpsee) | jsonrpsee lacks native UDS; matches Zellij |
 | cargo-nextest over `cargo test` | Better output, parallelism, JUnit XML, retries |
 | VecDeque grid (not alacritty_terminal) | alacritty_terminal too coupled; PRD §15.2 |
