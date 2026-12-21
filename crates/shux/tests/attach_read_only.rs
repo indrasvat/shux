@@ -327,6 +327,7 @@ async fn a_real_read_only_attach_sends_its_panes_nothing() {
             cols: 50,
             rows: 15,
             sequence: None,
+            written_frame: None,
         })
         .await;
     viewer.send(&AttachClientFrame::Detach).await;

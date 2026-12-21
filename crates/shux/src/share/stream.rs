@@ -454,7 +454,12 @@ async fn serve(
                 resize_at = None;
                 if let Some(want) = pending_resize.take().map(|w| fit(w, host.as_ref())).filter(|&w| w != size) {
                     size = want;
-                    let frame = AttachClientFrame::Resize { cols: want.0, rows: want.1, sequence: None };
+                    let frame = AttachClientFrame::Resize {
+                        cols: want.0,
+                        rows: want.1,
+                        sequence: None,
+                        written_frame: None,
+                    };
                     if !send_attach(&mut attach, &frame).await {
                         return Exit::Attach;
                     }

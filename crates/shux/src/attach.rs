@@ -60,6 +60,7 @@ struct ClientViewport {
     dimensions: (u16, u16),
     sequence: Option<u64>,
     resize_quiet_until: Option<tokio::time::Instant>,
+    written_frame: Option<u64>,
 }
 
 impl ClientViewport {
@@ -84,6 +85,7 @@ fn client_viewport(dimensions: (u16, u16)) -> ClientSize {
         dimensions,
         sequence: None,
         resize_quiet_until: None,
+        written_frame: None,
     }))
 }
 
@@ -1625,7 +1627,7 @@ async fn run_attach_loop(
                             }
                         }
                     }
-                    AttachClientFrame::Resize { cols, rows, sequence } => {
+                    AttachClientFrame::Resize { cols, rows, sequence, written_frame } => {
                         let received = tokio::time::Instant::now();
                         let (cols, rows) = clamp_viewport(cols, rows);
                         let mut viewport = client_size.lock().await;
@@ -1651,6 +1653,7 @@ async fn run_attach_loop(
                             reconcile_session(&graph, &io_state, &config, session.session_id).await;
                         }
                         viewport.resized((cols, rows), sequence, received);
+                        viewport.written_frame = written_frame;
                         drop(viewport);
                         own_redraw.notify_one();
                         if !read_only {
@@ -2073,6 +2076,7 @@ async fn run_render_loop(
     let mut next_resize_paint: Option<tokio::time::Instant> = None;
     let mut frame_number: u64 = 0;
     let mut last_resize = None;
+    let mut last_image_change = None;
 
     // Welcome toast: lazily-initialised first-render instant. Stays
     // None until the first render iteration where we actually start
@@ -2262,6 +2266,7 @@ async fn run_render_loop(
                 dimensions: *size,
                 sequence: None,
                 resize_quiet_until: None,
+                written_frame: None,
             },
             None => client_viewport,
         };
@@ -2308,7 +2313,13 @@ async fn run_render_loop(
         let resize_sequence = viewport.sequence != last_resize;
         if resize_sequence {
             last_resize = viewport.sequence;
-            compositor.redraw_after_drop();
+            if last_image_change
+                .is_some_and(|frame| viewport.written_frame.is_none_or(|written| written < frame))
+            {
+                compositor.redraw_after_drop();
+            } else {
+                compositor.redraw_after_resize();
+            }
         }
         if (resized || resize_sequence)
             && out_tx
@@ -2641,6 +2652,9 @@ async fn run_render_loop(
                 });
             }
             frame_number += 1;
+            if compositor.image_cache_changed() {
+                last_image_change = Some(frame_number);
+            }
             last_shown = Some(shown.clone());
             if !send_frame(&out_tx, &session, frame_number, shown, bytes).await {
                 break;
@@ -5892,9 +5906,9 @@ mod tests {
         let size = client_viewport((100, 30));
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &size).await;
         {
+            let mut session = session.lock().await;
             let state = fixture.io_state.lock().await;
             let vt = state.vts.get(&pane).expect("copy pane");
-            let mut session = session.lock().await;
             let cm = session.copy_mode.as_mut().expect("copy mode");
             shux_ui::copy_mode_key(b"g", cm, vt);
             shux_ui::copy_mode_key(b"g", cm, vt);
@@ -7362,6 +7376,7 @@ mod tests {
                     cols: 100,
                     rows: 30,
                     sequence: None,
+                    written_frame: None,
                 })
                 .expect("resize json"),
             ))
@@ -13387,6 +13402,7 @@ mod tests {
             cols: 90,
             rows: 30,
             sequence: None,
+            written_frame: None,
         })
         .await;
         settled().await;
@@ -14685,6 +14701,7 @@ mod tests {
             cols: 80,
             rows: 24,
             sequence: None,
+            written_frame: None,
         })
         .await;
         assert!(
@@ -15143,6 +15160,7 @@ mod tests {
                 cols: 60,
                 rows: 20,
                 sequence: None,
+                written_frame: None,
             })
             .await;
         viewer
@@ -15150,6 +15168,7 @@ mod tests {
                 cols: 150,
                 rows: 45,
                 sequence: None,
+                written_frame: None,
             })
             .await;
         // What it keeps: its own help, copy mode and redraw.
@@ -15869,6 +15888,7 @@ mod tests {
                     cols: 60 + n,
                     rows: 20,
                     sequence: None,
+                    written_frame: None,
                 })
                 .await;
         }
@@ -15877,6 +15897,7 @@ mod tests {
             cols: 133,
             rows: 33,
             sequence: None,
+            written_frame: None,
         })
         .await;
         let first = tokio::time::timeout(shux_testkit::BUDGET, events.recv())

@@ -187,8 +187,7 @@ impl<W: Write> RenderCompositor<W> {
     /// forces a full redraw on the next render pass.
     pub fn resize(&mut self, width: u16, height: u16) {
         self.buffer.resize(width, height);
-        self.force_full_redraw = true;
-        self.cursor_state_known = false;
+        self.redraw_after_resize();
         self.terminal_cursor_visual = None;
     }
 
@@ -382,9 +381,19 @@ impl<W: Write> RenderCompositor<W> {
 
     /// The terminal may have discarded a full frame, including image data.
     pub fn redraw_after_drop(&mut self) {
-        self.force_redraw();
+        self.redraw_after_resize();
         self.images.invalidate();
+    }
+
+    /// Repaint the screen and image placements while reusing cached pixels.
+    pub fn redraw_after_resize(&mut self) {
+        self.force_redraw();
         self.cursor_state_known = false;
+    }
+
+    /// The last composed frame added or deleted data in the host image cache.
+    pub fn image_cache_changed(&self) -> bool {
+        self.images.cache_changed()
     }
 
     fn render_dirty_and_cursor(

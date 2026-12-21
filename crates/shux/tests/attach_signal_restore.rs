@@ -830,6 +830,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
             cols,
             rows,
             sequence: Some(sequence),
+            ..
         }) = serde_json::from_slice(&frame)
             && (cols, rows) == (140, 50)
         {
@@ -977,8 +978,14 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
             cols: 114,
             rows: 27,
             sequence: Some(sequence),
+            written_frame,
         }) = serde_json::from_slice(&frame)
         {
+            assert_eq!(
+                written_frame,
+                Some(3),
+                "a partial update is not acknowledged"
+            );
             break sequence;
         }
     };

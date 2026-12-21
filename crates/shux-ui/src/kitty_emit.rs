@@ -142,6 +142,7 @@ pub(crate) struct KittyEmitter {
     next_id: u32,
     free_ids: Vec<u32>,
     resend_pixels: bool,
+    cache_changed: bool,
     /// One of the client's cells in pixels, as its terminal reported it.
     cell_px: Option<(u32, u32)>,
 }
@@ -166,6 +167,10 @@ impl KittyEmitter {
         self.resend_pixels = true;
     }
 
+    pub(crate) fn cache_changed(&self) -> bool {
+        self.cache_changed
+    }
+
     /// Emit whatever this frame changed, and report whether it wrote anything.
     /// `replace_all` re-issues every placement even when nothing moved, for a
     /// frame that repainted the whole screen: the host may have dropped its
@@ -176,6 +181,7 @@ impl KittyEmitter {
         placements: &[Keyed],
         replace_all: bool,
     ) -> io::Result<bool> {
+        self.cache_changed = false;
         let mut spent = 0usize;
         let want: Vec<(&Keyed, Placed)> = placements
             .iter()
@@ -203,6 +209,7 @@ impl KittyEmitter {
                 let id = HOST_ID_BASE.wrapping_add(n);
                 delete(out, id)?;
                 self.free_ids.push(id);
+                self.cache_changed = true;
                 wrote = true;
             }
         }
@@ -261,6 +268,7 @@ impl KittyEmitter {
                         placed,
                         z,
                     });
+                    self.cache_changed = true;
                     wrote = true;
                 }
             }
@@ -270,6 +278,7 @@ impl KittyEmitter {
         for gone in was {
             delete(out, gone.host_id)?;
             self.free_ids.push(gone.host_id);
+            self.cache_changed = true;
             wrote = true;
         }
         Ok(wrote)

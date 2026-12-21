@@ -150,6 +150,10 @@ pub enum AttachClientFrame {
         rows: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<u64>,
+        /// Last numbered frame fully written by this attach. When absent,
+        /// the daemon may need to restore the terminal's saved image data.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        written_frame: Option<u64>,
     },
     /// Client-handled keybinding.
     Action {

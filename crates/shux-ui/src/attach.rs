@@ -442,6 +442,7 @@ async fn run_loop(
         dimensions: conn.size,
         cell_pixels: None,
         sequence: conn.resize_sync.then_some(0),
+        written_frame: None,
     };
     let mut accepted_resize = last_size.sequence;
     let mut written_resize = None;
@@ -672,6 +673,7 @@ async fn run_loop(
                         }
                         if paints_frame {
                             written_resize = accepted_resize;
+                            last_size.written_frame = written_frame.current();
                         }
                     }
                     result => {
@@ -979,6 +981,7 @@ struct ReportedSize {
     dimensions: (u16, u16),
     cell_pixels: Option<(u16, u16)>,
     sequence: Option<u64>,
+    written_frame: Option<u64>,
 }
 
 /// Send the terminal's size if it differs from the last one sent. Read here
@@ -1000,6 +1003,7 @@ where
             cols,
             rows,
             sequence: reported.sequence,
+            written_frame: reported.written_frame,
         })?;
         sink.send(Bytes::from(frame)).await.context("send resize")?;
         reported.dimensions = size;
