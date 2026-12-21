@@ -30,6 +30,7 @@ import pyte
 
 BEGIN = b"\x1b[?2026h"
 END = b"\x1b[?2026l"
+REFRESH = b"\x02r"
 TICK = 1 / 60
 HOLD = 3.0
 FLOOD_BYTES = 40 * 1024 * 1024
@@ -37,6 +38,8 @@ FLOOD_HELD = (20, 0.05)
 FLOOD_LIVE = (64, 0.005)
 COPY_SIZE = (104, 40)
 FINAL_SIZE = (132, 45)
+BUILD_ROW = re.compile(r"\bB(\d{8})\b")
+VIM_ROW = re.compile(r"\bV(\d{5})\b")
 TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1006|2004)h|\x1b\[>3u)*")
 BUILD_VIEW_PHASES = {
     "wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split", "vim", "vim-resize", "drain",
@@ -291,6 +294,31 @@ def resize_sweep(client: AttachPty) -> None:
         client.read_for(0.12)
 
 
+def scroll_view(
+    client: AttachPty, pattern: re.Pattern[str], moves: list[tuple[bytes, int]],
+) -> None:
+    # The flood can paint unrelated frames between a key and its response.
+    # Wait for the affected view's row to move, using the same VT as replay.
+    replay = Replay(client.cols, client.rows, lambda *args: None)
+
+    def wait_for_top(previous: int, direction: int) -> int:
+        expires = time.monotonic() + 8
+        while (remaining := expires - time.monotonic()) > 0:
+            replay.feed(0, client.read(remaining))
+            rows = replay.visible if replay.sync else tuple(replay.screen.display)
+            if numbers := numbered_rows(rows, pattern):
+                top = numbers[0][1]
+                if (top - previous) * direction > 0:
+                    return top
+        raise RuntimeError(f"view {pattern.pattern} did not move from row {previous}")
+
+    client.send(REFRESH)
+    top = wait_for_top(-1, 1)
+    for key, direction in moves:
+        client.send(key)
+        top = wait_for_top(top, direction)
+
+
 def flood_scenarios(
     client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path, max_load: float | None,
 ) -> None:
@@ -316,11 +344,8 @@ def flood_scenarios(
     client.send(b"q")
     client.phase("copy")
     client.send(prefix + b"[")
-    for key in (b"\x1b[5~",) * 3 + (b"\x1b[6~",) * 3 + (b"\x1b[5~",) * 2:
-        client.send(key)
-        client.read_for(0.08)
-    client.send(b"\x1b[5~")
-    client.wait_for(END)
+    copy_up, copy_down = (b"\x1b[5~", -1), (b"\x1b[6~", 1)
+    scroll_view(client, BUILD_ROW, [copy_up] * 3 + [copy_down] * 3 + [copy_up] * 3)
     client.phase("held")
     client.read_for(HOLD)
     client.phase("resize-copy")
@@ -375,9 +400,7 @@ def flood_scenarios(
     client.send(b"vim\r")
     client.phase("vim")
     client.wait_for(b"V00000")
-    for key in (b"\x06", b"\x06", b"\x15"):
-        client.send(key)
-        client.read_for(0.12)
+    scroll_view(client, VIM_ROW, [(b"\x06", 1), (b"\x06", 1), (b"\x15", -1)])
     client.phase("vim-resize")
     resize_sweep(client)
     client.phase("drain")
@@ -438,7 +461,7 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: fl
                         output = client.wait_for(b"frame-live")
                         if product == "shux" and END not in output.split(b"frame-live", 1)[1]:
                             client.wait_for(END)
-                        client.send(b"\x02r" if product == "shux" else b"\x02\x0c")
+                        client.send(REFRESH)
                         client.wait_for(END)
                     else:
                         flood_scenarios(client, product, server, env, area, max_load)
@@ -479,8 +502,6 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     vim_tops: list[int] = []
     torn: dict[str, tuple[str, float, tuple[int, int], tuple[int, int]]] = {}
     blank: dict[str, float] = {}
-    build_pattern = re.compile(r"\bB(\d{8})\b")
-    vim_pattern = re.compile(r"\bV(\d{5})\b")
     flood = 0
     replay = None
     resized_copy_tops: set[int] = set()
@@ -495,11 +516,11 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
             return
         if match := re.search(r"frame-done-(\d+)", text):
             flood = max(flood, int(match[1]))
-        numbers = numbered_rows(rows, build_pattern)
+        numbers = numbered_rows(rows, BUILD_ROW)
         if phase in ("wheel", "copy") and numbers:
             viewport[phase].add(numbers[0][1])
         if phase in ("vim", "vim-resize"):
-            vim_rows = numbered_rows(rows, vim_pattern)
+            vim_rows = numbered_rows(rows, VIM_ROW)
             if vim_rows:
                 top = vim_rows[0][1]
                 if phase == "vim" and (not vim_tops or vim_tops[-1] != top):
