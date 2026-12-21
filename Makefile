@@ -85,9 +85,9 @@ export UV_PYTHON_INSTALL_DIR := $(abspath $(CHECK_BIN)/python)
 .PHONY: rust-ready
 rust-ready:
 	@"$(RUSTUP_BIN)/rustup" toolchain install "$(RUSTUP_TOOLCHAIN)" --no-update --no-self-update \
-		$$(awk -F '"' '/^(components|targets) = / { \
-			flag = ($$1 ~ /^components/) ? "--component" : "--target"; \
-			for (i = 2; i <= NF; i += 2) printf "%s %s ", flag, $$i \
+		$$(awk -F ' = ' '/^(components|targets) = / { \
+			gsub(/[][ "]/, "", $$2); \
+			printf "%s %s ", ($$1 == "components" ? "--component" : "--target"), $$2 \
 		}' rust-toolchain.toml) >&2
 
 $(CHECK_BIN)/cargo-nextest $(CHECK_BIN)/cargo-deny $(CHECK_BIN)/ast-grep $(CHECK_BIN)/shellcheck $(CHECK_BIN)/cargo-llvm-cov $(CHECK_BIN)/lefthook $(CHECK_BIN)/uv:
