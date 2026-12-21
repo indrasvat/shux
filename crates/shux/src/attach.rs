@@ -3141,8 +3141,8 @@ fn copy_mode_over(
 
 /// The pane's VT, with `cm` counted against it, while copy mode maps: focus
 /// on its pane, drawn in `rect`, on the screen its view began on. A held
-/// viewport follows its rows through resize. An untouched view can reopen
-/// on the resized pane and a selection cannot cross the old grid.
+/// viewport follows its rows through resize. A selection cannot cross the
+/// old grid.
 fn resolve_copy_mode<'s>(
     cm: &mut shux_ui::CopyModeState,
     active: PaneId,
@@ -3152,18 +3152,8 @@ fn resolve_copy_mode<'s>(
 ) -> Option<&'s shux_vt::VirtualTerminal> {
     let vt = state.vts.get(&cm.pane).filter(|_| cm.pane == active)?;
     let rect = rect?;
-    if !cm.view.maps(rect, vt) {
-        if !cm.view.on_screen_of(vt) {
-            return None;
-        }
-        let view = PaneViewport::of(rect, vt, now_ns);
-        if cm.is_untouched() {
-            let wheel = cm.wheel_initiated;
-            *cm = shux_ui::CopyModeState::enter(cm.pane, view, shux_ui::Drawn::of(vt), vt)?;
-            cm.wheel_initiated = wheel;
-        } else if !cm.reshape(view, vt) {
-            return None;
-        }
+    if !cm.view.maps(rect, vt) && !cm.reshape(PaneViewport::of(rect, vt, now_ns), vt) {
+        return None;
     }
     cm.rebase(vt);
     Some(vt)
@@ -8663,12 +8653,48 @@ mod tests {
 
     /// A resize under an open copy view names other cells than it showed: the
     /// next frame ends a copy mode with a selection and brings the pane back to
-    /// its live view. One nothing was done in yet opens again over the new grid.
+    /// its live view. With no selection, copy mode follows the resized grid.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_open_copy_view_past_its_history_is_brought_back() {
         for selecting in [true, false] {
             copy_mode_across_a_resize(selecting).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_held_copy_view_with_evicted_rows_stays_at_the_history_edge_on_resize() {
+        let fixture = attach_fixture().await;
+        let pane = fixture.first_pane;
+        let mut io = fixture.io_state.lock().await;
+        let config = shux_vt::GridConfig {
+            max_scrollback: 8,
+            ..shux_vt::GridConfig::default()
+        };
+        let mut vt = shux_vt::VirtualTerminal::with_config(4, 40, config);
+        for line in 0..10 {
+            vt.process(format!("line-{line}\r\n").as_bytes());
+        }
+        let mut cm = copy_mode_on(pane, Rect::new(0, 0, 40, 4), &vt);
+        shux_ui::copy_mode_key(b"g", &mut cm, &vt);
+        shux_ui::copy_mode_key(b"g", &mut cm, &vt);
+        assert_eq!(cm.view.top, 0);
+
+        for line in 10..22 {
+            vt.process(format!("line-{line}\r\n").as_bytes());
+        }
+        assert!(cm.view.rebased_intact(&vt).is_none());
+        io.vts.insert(pane, vt);
+        for cols in [30, 36] {
+            io.vts.get_mut(&pane).expect("pane").resize(4, cols);
+            let rect = Rect::new(0, 0, cols as u16, 4);
+            assert!(
+                resolve_copy_mode(&mut cm, pane, Some(rect), 0, &io).is_some(),
+                "resize closed the held view when its previous top row had been evicted",
+            );
+            assert_eq!(cm.view.top, 0, "resize jumped ahead of the oldest row");
+        }
+        drop(io);
+        fixture.stop();
     }
 
     async fn copy_mode_across_a_resize(selecting: bool) {
@@ -10521,7 +10547,7 @@ mod tests {
     }
 
     /// A resize lands under a copy mode nothing was done in yet: the wheel
-    /// reopens it over the new grid, as a key does, rather than ending it.
+    /// uses the view over the new grid, as a key does.
     #[tokio::test]
     async fn the_wheel_reopens_an_untouched_copy_mode_as_a_key_does() {
         let fixture = attach_fixture().await;

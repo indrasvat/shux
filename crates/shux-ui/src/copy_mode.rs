@@ -319,17 +319,16 @@ impl CopyModeState {
         self.keep_cursor_in_view();
     }
 
-    /// Keep a scrolled viewport on the same content after a resize. An
-    /// active selection still belongs to the old grid and cannot be reused.
+    /// Keep a scrolled viewport on the same content after a resize. When the
+    /// top was evicted, start at the oldest row still present. An active
+    /// selection belongs to the old grid.
     pub fn reshape(&mut self, entry: PaneViewport, vt: &VirtualTerminal) -> bool {
         if self.anchor.is_some() || self.search.is_some() || !self.view.on_screen_of(vt) {
             return false;
         }
         let old = self.view;
         let [top, entry_anchor, cursor] = vt.presented_reflow_anchors(&self.reflow_anchors);
-        let Some((top, anchor_col)) = top else {
-            return false;
-        };
+        let (top, anchor_col) = top.unwrap_or((0, 0));
         let (entry_top, entry_anchor_col) = entry_anchor.unwrap_or((top, anchor_col));
         let (cursor_row, cursor_col) = cursor.unwrap_or((top, anchor_col));
         let col = old
@@ -353,17 +352,6 @@ impl CopyModeState {
     /// The cursor's position in the slice.
     pub fn cursor_local(&self) -> (u16, u16) {
         self.view.local(self.cursor).unwrap_or((0, 0))
-    }
-
-    /// Nothing done in it yet: no selection, search or move off where it
-    /// opened, so opening it again elsewhere loses nothing.
-    pub fn is_untouched(&self) -> bool {
-        let v = &self.view;
-        self.anchor.is_none()
-            && self.search.is_none()
-            && self.last_search.is_none()
-            && (v.top, v.col) == (v.entry_top, v.entry.col_offset)
-            && self.cursor == (v.col, v.top)
     }
 
     /// Start a selection at the cursor: an evicted one no longer stands in.
