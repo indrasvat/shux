@@ -10,7 +10,7 @@ make hooks           # install lefthook git hooks
 make build           # debug build
 ```
 
-Requires Rust 1.93+ (stable). Pinned via `rust-toolchain.toml`.
+Requires rustup. It installs the release and components from `rust-toolchain.toml`.
 
 ## Make targets
 
@@ -106,20 +106,12 @@ Failures block the commit/push. The VT QA check reads the diff: it demands a
 `.shux/qa/<scope>/` report only when the change touches VT rendering, and costs
 nothing otherwise.
 
-## Toolchain skew (gotcha)
+## Check tool versions
 
-CI uses `dtolnay/rust-toolchain@stable` which tracks the latest stable
-release. `rust-toolchain.toml` pins **1.93**, so local runs older. New
-clippy lints introduced after 1.93 (e.g. `unnecessary_sort_by` in 1.95)
-won't fire locally but DO fail CI.
-
-If you hit a CI clippy failure that didn't reproduce locally, install the
-latest stable and re-run:
-
-```bash
-rustup install stable
-cargo +stable clippy --workspace --all-targets -- -D warnings
-```
+Local checks and CI read `rust-toolchain.toml` for Rust, Clippy, and rustfmt.
+Make installs the versions in `scripts/check-tool-versions.mk` under
+`.local/check-tools/`. Run `make tools-pin-check` to verify the checkout's
+tools and exercise the checks with decoy tools first on PATH.
 
 ## Where work is tracked
 

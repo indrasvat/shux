@@ -42,8 +42,7 @@ ci_checks="$(awk '
   check && /^  [^ ]/ { exit }
   check && /^        run: / {
     sub(/^        run: /, "")
-    if ($0 == "cargo fmt --all -- --check") print "fmt-check"
-    else if ($0 == "sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends shellcheck") next
+    if ($0 == "cargo --version") next
     else if (/^make [a-z0-9-]+$/) print $2
     else { print "No local Make equivalent for CI Check command: " $0 > "/dev/stderr"; exit 1 }
   }

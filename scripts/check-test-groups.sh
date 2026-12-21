@@ -173,7 +173,7 @@ def _word_bounded(text, index, length):
 
 
 def union_operands(text):
-    """Spans of every union operand in `text`, at EVERY nesting depth.
+    r"""Spans of every union operand in `text`, at EVERY nesting depth.
 
     ONE pass over the original string, tracking depth, quotes, `/regex/` and
     backslash escapes together, recording absolute spans. The previous version

@@ -51,13 +51,9 @@ jobs:
           # guard needs the base branch present to diff against. A shallow
           # clone has no merge base and the guard fails loud rather than open.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      # After the cache: it restores ~/.cargo/bin, which can hold an unpinned nextest.
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32  # v2.88.0
-        with:
-          tool: nextest@0.9.133  # the pin in scripts/ensure-nextest.sh
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
       - name: Install jq
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends jq
       # Order matters: judge the diff before anything in this job writes to the
@@ -91,17 +87,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
-        with:
-          components: clippy, rustfmt
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Tool provenance
+        run: make tools-pin-check
       - name: Format check
-        run: cargo fmt --all -- --check
+        run: make fmt-check
       - name: Clippy
         run: make clippy
       - name: No raw sleeps in tests
         run: make check-test-sleeps
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
       - name: No timing in disguise in tests
         run: make check-test-timing
       - name: Every ignored test names an open issue
@@ -113,8 +109,6 @@ jobs:
       # The guards, leak checks and evidence harnesses are all shell. A defect
       # there does not fail loudly the way a test does — it makes a guard quietly
       # stop guarding, which is the failure mode this repo can least afford.
-      - name: Install shellcheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends shellcheck
       - name: Shellcheck every tracked script
         run: make shellcheck
       - name: make prune keeps what is in use and removes the safe set
@@ -181,13 +175,9 @@ jobs:
           # needs the history to find one. A shallow clone would make it fail
           # closed, which is correct but useless.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      # The lens suites compare goldens with .claude/automations/pixel_verify.py, a uv script.
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32  # v2.88.0
-        with:
-          tool: nextest@0.9.133  # the pin in scripts/ensure-nextest.sh
 
       # The merge-base test list, published by main's own CI run (step at the
       # end of this job). Exact key, no `restore-keys`: a prefix fallback could
@@ -250,7 +240,7 @@ jobs:
       # is what took PR CI from ~7m20s to ~11m30s (issue #157).
       - name: Publish test-inventory baseline
         if: github.event_name == 'push'
-        run: bash scripts/check-test-inventory.sh --write-baseline
+        run: make test-inventory-baseline
 
       - name: Save test-inventory baseline
         if: github.event_name == 'push'
@@ -271,7 +261,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: Install jq + file
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends jq file
@@ -284,6 +275,8 @@ jobs:
         run: cargo build -p shux
       - name: Run end-to-end smoke (happy path)
         run: SHUX="$PWD/target/debug/shux" .shux/scripts/no_leak_guard.sh bash .shux/scripts/smoke.sh
+      - name: Select pinned Python for integration tests
+        run: make -s python-tools-path >> "$GITHUB_PATH"
       - name: Run integration regressions (12 deterministic scenarios)
         run: SHUX="$PWD/target/debug/shux" .shux/scripts/no_leak_guard.sh bash .shux/scripts/integration.sh
 
@@ -298,7 +291,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: Install jq
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends jq
@@ -326,11 +320,8 @@ jobs:
   # detects rustup on PATH via `command -v rustup`, skips its curl
   # install, and we end up with no working cargo.
   #
-  # Fix: pin CARGO_HOME and RUSTUP_HOME into `runner.temp` and run
-  # rustup-init into that isolated location BEFORE dtolnay runs. dtolnay
-  # then finds OUR rustup on PATH, installs the stable toolchain into
-  # our isolated dirs, and everything works without touching the broken
-  # Homebrew install or any stale ~/.rustup state on the image.
+  # Give rustup-init job-local CARGO_HOME and RUSTUP_HOME. The isolated Cargo
+  # proxy installs the toolchain from rust-toolchain.toml on first use.
   macos:
     name: macOS (test + smoke)
     if: github.event_name != 'schedule'
@@ -341,22 +332,12 @@ jobs:
       # and install rustup-init there. Sidesteps the broken Homebrew rustup
       # at /opt/homebrew/bin AND any stale ~/.rustup state. We promote
       # CARGO_HOME/RUSTUP_HOME via $GITHUB_ENV so all subsequent steps
-      # (dtolnay/rust-toolchain, Swatinem/rust-cache, nextest, cargo build)
+      # (the toolchain, Swatinem/rust-cache, nextest, cargo build)
       # use the same isolated location.
       - name: Install isolated rustup
-        shell: bash
-        run: |
-          export CARGO_HOME="$RUNNER_TEMP/cargo"
-          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused \
-            -fsSL https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
-        with:
-          components: clippy
+        run: bash scripts/install-ci-rustup.sh
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: Clippy (macOS cfg)
         # Linux clippy never sees cfg(target_os = "macos") code, so a sleep or
@@ -364,13 +345,7 @@ jobs:
         # natively: ring's build compiles C for the target, which a Linux host
         # cannot do for macOS.
         run: make check-darwin
-      # The lens suites compare goldens with .claude/automations/pixel_verify.py, a uv script.
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32  # v2.88.0
-        with:
-          tool: nextest@0.9.133  # the pin in scripts/ensure-nextest.sh
-      # `make check` runs this guard on macOS too, where /bin/bash is 3.2. After
-      # the toolchain steps: the Makefile asks rustc and cargo for their versions.
+      # `make check` runs this guard on macOS too, where /bin/bash is 3.2.
       - name: Actions pinned to commits (Bash 3.2)
         run: |
           /bin/bash --version | head -1
@@ -399,6 +374,8 @@ jobs:
         run: cargo build -p shux
       - name: End-to-end smoke (happy path)
         run: SHUX="$PWD/target/debug/shux" .shux/scripts/no_leak_guard.sh bash .shux/scripts/smoke.sh
+      - name: Select pinned Python for integration tests
+        run: make -s python-tools-path >> "$GITHUB_PATH"
       - name: Integration regressions (12 deterministic scenarios)
         run: SHUX="$PWD/target/debug/shux" .shux/scripts/no_leak_guard.sh bash .shux/scripts/integration.sh
 
@@ -421,13 +398,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
+      - name: Install isolated rustup
+        if: runner.os == 'macOS'
+        run: bash scripts/install-ci-rustup.sh
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32  # v2.88.0
-        with:
-          tool: nextest@0.9.133  # the pin in scripts/ensure-nextest.sh
-      # The lens binaries it can select launch pixel_verify.py through uv.
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
       - name: Install stress-ng
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends stress-ng
@@ -466,18 +442,11 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
-        with:
-          components: llvm-tools-preview
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version && rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      # The lens suites compare goldens with .claude/automations/pixel_verify.py, a uv script.
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32  # v2.88.0
-        with:
-          tool: cargo-llvm-cov
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32  # v2.88.0
-        with:
-          tool: nextest@0.9.133  # the pin in scripts/ensure-nextest.sh
+      - name: Select pinned coverage tools
+        run: make -s coverage-tools-path >> "$GITHUB_PATH"
 
       # Instrumented builds run several times slower than the uninstrumented
       # ones the `slow-timeout` in .config/nextest.toml was sized against, so
@@ -518,15 +487,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable branch
-      # The release binary, not cargo-deny-action: that Docker action pulls its
-      # base image from Docker Hub on every run, and fails when Docker Hub
-      # throttles the runners.
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32  # v2.88.0
-        with:
-          tool: cargo-deny@0.20.2  # the pin in scripts/ensure-deny.sh
-      # The arguments cargo-deny-action v2.1.1 passed.
-      - run: cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
+      - run: make deny
 
   # Beta-toolchain clippy — forward-looking lint pass. `continue-on-error`
   # alone makes it non-blocking, so it runs EVERYWHERE, PRs included.
