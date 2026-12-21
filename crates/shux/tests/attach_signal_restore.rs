@@ -914,13 +914,59 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
             rows: 50,
             sequence: Some(sequence),
         },
-        render(3, "CURRENT-GEOMETRY"),
+        AttachServerFrame::Ping,
     ] {
         framed
             .send(Bytes::from(serde_json::to_vec(&frame).unwrap()))
             .await
-            .expect("send frame");
+            .expect("acknowledge resize without painting");
     }
+    loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("no pong after resize acknowledgement")
+            .expect("the client hung up")
+            .expect("read frame");
+        if matches!(serde_json::from_slice(&frame), Ok(AttachClientFrame::Pong)) {
+            break;
+        }
+    }
+
+    let pixels = nix::pty::Winsize {
+        ws_xpixel: 1400,
+        ..pixels
+    };
+    // SAFETY: TIOCSWINSZ only reads `pixels`, which outlives the call.
+    let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &pixels) };
+    assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("the client never processed the pixel resize after acknowledgement")
+            .expect("the client hung up")
+            .expect("read frame");
+        match serde_json::from_slice(&frame).expect("parse client frame") {
+            AttachClientFrame::CellPixels { width, height } => {
+                assert_eq!((width, height), (10, 19));
+                break;
+            }
+            AttachClientFrame::Resize { sequence: next, .. } => {
+                panic!(
+                    "the pixel resize invalidated acknowledged but unpainted receipt {sequence} with {next:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    framed
+        .send(Bytes::from(
+            serde_json::to_vec(&render(3, "CURRENT-GEOMETRY")).unwrap(),
+        ))
+        .await
+        .expect("send current geometry");
     assert!(poll_until(BUDGET, || find(
         &client.seen(),
         b"CURRENT-GEOMETRY"

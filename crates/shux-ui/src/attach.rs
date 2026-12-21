@@ -441,6 +441,7 @@ async fn run_loop(
         sequence: conn.resize_sync.then_some(0),
     };
     let mut accepted_resize = last_size.sequence;
+    let mut written_resize = None;
     let mut pending_geometry = None;
     let mut show_attention = false;
     let attention_available = config.attention.is_some() && !config.read_only;
@@ -448,7 +449,7 @@ async fn run_loop(
     let here = conn.here.clone();
     let (mut sink, mut stream) = (&mut conn.framed).split();
     let mut stdout = tokio::io::stdout();
-    let mut pending = None;
+    let mut pending: Option<(Bytes, Option<u64>)> = None;
     let mut prefix_active = false;
     // True once we've sent a PrefixTapped frame for this attach.
     // One-shot — no need to spam the wire on every prefix-arm.
@@ -481,7 +482,7 @@ async fn run_loop(
         if let Some((sequence, len)) = pending_geometry
             && pending
                 .as_ref()
-                .is_some_and(|(bytes, _): &(Bytes, _)| bytes.len() == len)
+                .is_some_and(|(bytes, _)| bytes.len() == len)
             && sequence != last_size.sequence
         {
             pending = None;
@@ -504,6 +505,7 @@ async fn run_loop(
                 return Ok(end);
             }
         }
+        let paints_frame = pending.as_ref().is_some_and(|(_, frame)| frame.is_some());
         tokio::select! {
             biased;
             () = &mut reload_listener => {
@@ -651,14 +653,17 @@ async fn run_loop(
             }
 
             _ = resized.recv() => {
-                // A pending resize already includes a full redraw. A second
-                // signal for the same cells must not invalidate that frame.
-                let force_same_size = accepted_resize == last_size.sequence;
+                // An acknowledged resize still needs its full frame on the
+                // terminal. A second same-cell signal must leave it pending.
+                let force_same_size = written_resize == last_size.sequence;
                 report_size(&mut sink, &mut last_size, force_same_size).await?;
             }
             _ = size_check.tick() => report_size(&mut sink, &mut last_size, false).await?,
             result = flush_screen(&mut stdout, &mut pending, written_frame), if pending.is_some() => {
                 result?;
+                if paints_frame {
+                    written_resize = accepted_resize;
+                }
                 pending_geometry = None;
             }
 
