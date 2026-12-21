@@ -315,16 +315,7 @@ jobs:
       # (the toolchain, Swatinem/rust-cache, nextest, cargo build)
       # use the same isolated location.
       - name: Install isolated rustup
-        shell: bash
-        run: |
-          export CARGO_HOME="$RUNNER_TEMP/cargo"
-          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused \
-            -fsSL https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+        run: bash scripts/install-ci-rustup.sh
       - name: Select the toolchain from rust-toolchain.toml
         run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
@@ -334,8 +325,7 @@ jobs:
         # natively: ring's build compiles C for the target, which a Linux host
         # cannot do for macOS.
         run: make check-darwin
-      # `make check` runs this guard on macOS too, where /bin/bash is 3.2. After
-      # the toolchain steps: the Makefile asks rustc and cargo for their versions.
+      # `make check` runs this guard on macOS too, where /bin/bash is 3.2.
       - name: Actions pinned to commits (Bash 3.2)
         run: |
           /bin/bash --version | head -1
@@ -388,6 +378,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
+      - name: Install isolated rustup
+        if: runner.os == 'macOS'
+        run: bash scripts/install-ci-rustup.sh
       - name: Select the toolchain from rust-toolchain.toml
         run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3

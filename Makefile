@@ -68,18 +68,27 @@ include scripts/check-tool-versions.mk
 override RUSTUP_TOOLCHAIN := $(shell awk -F '"' '/^channel = / {print $$2}' rust-toolchain.toml)
 export RUSTUP_TOOLCHAIN
 CHECK_BIN := .local/check-tools/$(NEXTEST_VERSION)-$(DENY_VERSION)-$(AST_GREP_VERSION)-$(SHELLCHECK_VERSION)-$(LLVM_COV_VERSION)-$(LEFTHOOK_VERSION)-$(UV_VERSION)-$(PYTHON_VERSION)
-RUSTUP_BIN := $(shell bin="$(or $(CARGO_HOME),$(HOME)/.cargo)/bin"; \
+CARGO_HOME_BIN := $(or $(CARGO_HOME),$(HOME)/.cargo)/bin
+RUSTUP_BIN := $(shell bin="$(CARGO_HOME_BIN)"; \
 	if [ -x "$$bin/rustup" ]; then printf '%s\n' "$$bin"; \
 	elif rustup=$$(command -v rustup); then dirname "$$rustup"; fi)
 ifeq ($(RUSTUP_BIN),)
 $(error rustup is required to select the release in rust-toolchain.toml. Install it from https://rustup.rs/)
 endif
 # Cargo prefers its home bin if absent from PATH. List it after the pinned tools.
-override PATH := $(abspath $(CHECK_BIN)):$(RUSTUP_BIN):$(PATH)
+override PATH := $(abspath $(CHECK_BIN)):$(RUSTUP_BIN):$(CARGO_HOME_BIN):$(PATH)
 export PATH
 export CARGO := $(RUSTUP_BIN)/cargo
 export UV_PYTHON := $(PYTHON_VERSION)
 export UV_PYTHON_INSTALL_DIR := $(abspath $(CHECK_BIN)/python)
+
+.PHONY: rust-ready
+rust-ready:
+	@"$(RUSTUP_BIN)/rustup" toolchain install "$(RUSTUP_TOOLCHAIN)" --no-update --no-self-update \
+		$$(awk -F '"' '/^(components|targets) = / { \
+			flag = ($$1 ~ /^components/) ? "--component" : "--target"; \
+			for (i = 2; i <= NF; i += 2) printf "%s %s ", flag, $$i \
+		}' rust-toolchain.toml)
 
 $(CHECK_BIN)/cargo-nextest $(CHECK_BIN)/cargo-deny $(CHECK_BIN)/ast-grep $(CHECK_BIN)/shellcheck $(CHECK_BIN)/cargo-llvm-cov $(CHECK_BIN)/lefthook $(CHECK_BIN)/uv:
 	@bash scripts/install-check-tool.sh "$(@F)" "$@"
@@ -140,13 +149,13 @@ help: ## Show this help message
 # ══════════════════════════════════════════════════════════════════════════════
 
 .PHONY: build
-build: ## Build all crates (debug)
+build: rust-ready ## Build all crates (debug)
 	@echo "$(COLOR_BLUE)▶ Building $(BINARY_NAME) (debug)...$(COLOR_RESET)"
 	@"$(CARGO)" build --workspace
 	@echo "$(COLOR_GREEN)✓ Built target/debug/$(BINARY_NAME)$(COLOR_RESET)"
 
 .PHONY: release
-release: ## Build optimized binary
+release: rust-ready ## Build optimized binary
 	@echo "$(COLOR_BLUE)▶ Building $(BINARY_NAME) (release)...$(COLOR_RESET)"
 	@"$(CARGO)" build --release
 	@echo "$(COLOR_GREEN)✓ Built target/release/$(BINARY_NAME)$(COLOR_RESET)"
@@ -159,7 +168,7 @@ install: release ## Install to ~/.local/bin
 	@echo "$(COLOR_GREEN)✓ Installed to ~/.local/bin/$(BINARY_NAME)$(COLOR_RESET)"
 
 .PHONY: nextest-ready
-nextest-ready: $(CHECK_BIN)/cargo-nextest python-ready
+nextest-ready: rust-ready $(CHECK_BIN)/cargo-nextest python-ready
 
 .PHONY: setup-nextest
 setup-nextest: nextest-ready ## Install pinned cargo-nextest
@@ -187,7 +196,7 @@ check-ci-parity: nextest-ready ## Compare local checks with CI's Check job and r
 check-ci-job: check-ci-parity $(CI_CHECK_TARGETS) ## Run the same checks as CI's Check job
 
 .PHONY: check-darwin
-check-darwin: ## Clippy the workspace for macOS — catches cfg-gated code a Linux build never sees
+check-darwin: rust-ready ## Clippy the workspace for macOS — catches cfg-gated code a Linux build never sees
 	@# Needs the -Dwarnings above: dead cfg-gated items are warnings, so without
 	@# it this printed the defect and reported success.
 	@# Native only: ring's build script compiles C for the target, and a Linux
@@ -267,14 +276,14 @@ check-colour-probes: nextest-ready ## Exercise the probe-enforcing daemon captur
 
 .PHONY: bench-test-suite
 bench-test-suite: nextest-ready setup-bench ## hyperfine A/B: legacy serial runner vs the parallel one
-	@PATH="$${CARGO_HOME:-$$HOME/.cargo}/bin:$$PATH" bash .shux/scripts/bench_test_suite.sh
+	@bash .shux/scripts/bench_test_suite.sh
 
 .PHONY: bench-edit-loop
 bench-edit-loop: nextest-ready ## Time the real loop: change code, run tests, repeat
-	@PATH="$${CARGO_HOME:-$$HOME/.cargo}/bin:$$PATH" bash .shux/scripts/bench_edit_loop.sh
+	@bash .shux/scripts/bench_edit_loop.sh
 
 .PHONY: test-fallback
-test-fallback: ## Legacy serial runner (no nextest). Kept for hosts where nextest cannot run.
+test-fallback: rust-ready ## Legacy serial runner (no nextest). Kept for hosts where nextest cannot run.
 	@echo "$(COLOR_YELLOW)▶ Legacy serial runner — this is the slow path, and it is NOT what CI runs.$(COLOR_RESET)"
 	@.shux/scripts/no_leak_guard.sh bash scripts/run-cargo-test.sh --workspace
 
@@ -298,7 +307,7 @@ test: nextest-ready ## Run the whole workspace suite (same command CI runs)
 .PHONY: test-stress
 test-stress: python-ready ## Repeat tests to expose timing dependence (STRESS_COUNT, STRESS_FILTER, STRESS_LOAD)
 	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --allow-nested --load STRESS_LOAD -- bash -ec '\
-		$(MAKE) --no-print-directory nextest-ready; exec .shux/scripts/no_leak_guard.sh bash scripts/test-stress.sh'
+		"$(MAKE_COMMAND)" --no-print-directory nextest-ready; exec .shux/scripts/no_leak_guard.sh bash scripts/test-stress.sh'
 
 .PHONY: test-verbose
 test-verbose: nextest-ready ## Run tests with output visible
@@ -655,7 +664,7 @@ test-copy-mode: nextest-ready ## Run focused copy-mode and copy-overlay tests
 	@echo "$(COLOR_GREEN)✓ Copy-mode tests passed$(COLOR_RESET)"
 
 .PHONY: test-doc
-test-doc: ## Run doc tests
+test-doc: rust-ready ## Run doc tests
 	@echo "$(COLOR_BLUE)▶ Running doc tests...$(COLOR_RESET)"
 	@"$(CARGO)" test --workspace --doc
 	@echo "$(COLOR_GREEN)✓ Doc tests passed$(COLOR_RESET)"
@@ -885,7 +894,7 @@ test-gauntlet-all: ## Run the whole task-084 gauntlet SERIALLY (6 cells; long). 
 
 .PHONY: check-lens-frozen
 .PHONY: check-fuzz-lock
-check-fuzz-lock: ## fuzz/Cargo.lock records the workspace crates at the workspace version
+check-fuzz-lock: rust-ready ## fuzz/Cargo.lock records the workspace crates at the workspace version
 	@bash scripts/sync-fuzz-lock.sh --check
 
 .PHONY: sync-fuzz-lock
@@ -900,7 +909,7 @@ check-lens-frozen: ## Enforce the lens frozen-path test-integrity trailer (§16.
 # ══════════════════════════════════════════════════════════════════════════════
 
 .PHONY: clippy
-clippy: ## Run clippy linter
+clippy: rust-ready ## Run clippy linter
 	@echo "$(COLOR_BLUE)▶ Running clippy...$(COLOR_RESET)"
 	@# CLIPPY_CONF_DIR: clippy reads the NEAREST clippy.toml and does not merge,
 	@# so a crate-local one would silently drop the root's sleep ban.
@@ -914,7 +923,7 @@ clippy-beta: ## Run clippy on the beta toolchain, as CI's advisory job does (nee
 	@echo "$(COLOR_GREEN)✓ Clippy (beta) passed$(COLOR_RESET)"
 
 .PHONY: fmt-check
-fmt-check: ## Check formatting (no changes)
+fmt-check: rust-ready ## Check formatting (no changes)
 	@echo "$(COLOR_BLUE)▶ Checking formatting...$(COLOR_RESET)"
 	@"$(CARGO)" fmt --all -- --check
 	@echo "$(COLOR_GREEN)✓ Formatting OK$(COLOR_RESET)"
@@ -923,7 +932,7 @@ fmt-check: ## Check formatting (no changes)
 lint: clippy fmt-check ## Run clippy + rustfmt check
 
 .PHONY: fmt
-fmt: ## Format all code
+fmt: rust-ready ## Format all code
 	@echo "$(COLOR_BLUE)▶ Formatting code...$(COLOR_RESET)"
 	@"$(CARGO)" fmt --all
 	@echo "$(COLOR_GREEN)✓ Formatting complete$(COLOR_RESET)"
@@ -991,7 +1000,7 @@ check-vt-qa-pregate: python-ready ## Run the VT QA evidence + governance checks 
 	@VT_QA_STAGE=pregate bash scripts/check-vt-qa.sh
 
 .PHONY: check-build-rerun
-check-build-rerun: ## A build with nothing changed compiles nothing (build-script rerun paths are stable, worktrees included)
+check-build-rerun: rust-ready ## A build with nothing changed compiles nothing (build-script rerun paths are stable, worktrees included)
 	@bash scripts/check-build-rerun.sh
 
 .PHONY: vt-neutrality
@@ -1028,7 +1037,7 @@ check-loaded-runs: python-ready ## Reject unguarded stress and suite repetitions
 .PHONY: flake-gate
 flake-gate: python-ready ## Run the tests a branch adds or edits FLAKE_COUNT times, and those it reaches through helpers FLAKE_HELPER_COUNT times, under CPU load (BASE=<ref>, FLAKE_LOAD)
 	@NEXTEST_JOBS=$(NEXTEST_JOBS) $(LOADED_RUN) --allow-nested --load FLAKE_LOAD -- bash -ec '\
-		$(MAKE) --no-print-directory nextest-ready flake-gate-selftest; \
+		"$(MAKE_COMMAND)" --no-print-directory nextest-ready flake-gate-selftest; \
 		exec .shux/scripts/no_leak_guard.sh bash scripts/flake-gate.sh'
 
 .PHONY: flake-gate-proof
@@ -1051,6 +1060,10 @@ shellcheck: $(CHECK_BIN)/shellcheck ## shellcheck every tracked shell script (th
 tools-pin-check: nextest-ready deny-ready $(CHECK_BIN)/ast-grep $(CHECK_BIN)/shellcheck
 	@bash scripts/tools-pin.test.sh "$(abspath $(CHECK_BIN))" "$(RUSTUP_BIN)"
 	@bash scripts/tool-recipes.test.sh
+
+.PHONY: cargo-nextest-version
+cargo-nextest-version:
+	@"$(CARGO)" nextest --version
 
 .PHONY: check-tools-path python-tools-path ast-grep-path lefthook-path
 check-tools-path: nextest-ready
@@ -1145,7 +1158,7 @@ hooks-run: ## Run pre-commit hook manually
 	@bash scripts/run-lefthook.sh run pre-commit
 
 .PHONY: doc
-doc: ## Build documentation
+doc: rust-ready ## Build documentation
 	@echo "$(COLOR_BLUE)▶ Building docs...$(COLOR_RESET)"
 	@"$(CARGO)" doc --workspace --no-deps --document-private-items
 	@echo "$(COLOR_GREEN)✓ Docs built: target/doc/$(COLOR_RESET)"
@@ -1162,7 +1175,7 @@ clean: ## Clean build artifacts
 # ══════════════════════════════════════════════════════════════════════════════
 
 .PHONY: release-build
-release-build: ## Build host-target release binary into target/<triple>/release/
+release-build: rust-ready ## Build host-target release binary into target/<triple>/release/
 	@echo "$(COLOR_BLUE)▶ Building release binary for host...$(COLOR_RESET)"
 	@HOST_TRIPLE=$$(rustc -vV | awk '/^host:/{print $$2}'); \
 		"$(CARGO)" build --release --bin shux --target $${HOST_TRIPLE} && \

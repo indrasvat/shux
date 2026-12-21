@@ -31,7 +31,13 @@ done
 require_path cargo "$rustup_bin/cargo"
 require_path rustc "$rustup_bin/rustc"
 require_version "$(rustc --version | awk '{print $2}')" "$rust"
-require_version "$(cargo nextest --version | awk 'NR == 1 {print $2}')" "$NEXTEST_VERSION"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/bin"
+printf '#!/bin/sh\nprintf "cargo-nextest decoy\\n"\nexit 97\n' >"$scratch/bin/cargo-nextest"
+chmod +x "$scratch/bin/cargo-nextest"
+nextest=$(make --no-print-directory -s CARGO_HOME="$scratch" cargo-nextest-version)
+require_version "$(awk 'NR == 1 {print $2}' <<<"$nextest")" "$NEXTEST_VERSION"
 require_version "$(cargo-deny --version | awk '{print $2}')" "$DENY_VERSION"
 require_version "$(ast-grep --version | awk '{print $2}')" "$AST_GREP_VERSION"
 require_version "$(shellcheck --version | awk '/^version:/ {print $2}')" "${SHELLCHECK_VERSION#v}"

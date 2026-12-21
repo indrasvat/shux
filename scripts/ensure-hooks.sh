@@ -46,6 +46,13 @@ fi
 
 if [[ "${MODE}" == "--check" ]]; then
     if "$lefthook_bin" check-install >/dev/null; then
+        hooks_dir="$(git rev-parse --git-path hooks)"
+        for hook in pre-commit commit-msg pre-push; do
+            if ! grep -Fq 'scripts/lefthook-env.sh' "$hooks_dir/$hook"; then
+                echo "✗ git hook $hook does not load the checkout's Lefthook pin. Run: make hooks" >&2
+                exit 1
+            fi
+        done
         echo "✓ git hooks installed"
         exit 0
     fi

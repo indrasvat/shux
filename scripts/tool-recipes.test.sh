@@ -23,7 +23,7 @@ for tool in cargo shellcheck cargo-deny; do
   printf '#!/bin/sh\nprintf "PATH: %%s\\n" "${0##*/}" >>"$PIN_TEST_LOG"\nexit 97\n' >"$tmp/path/$tool"
   chmod +x "$tmp/path/$tool"
 done
-touch "$tmp/rustup/bin/rustup"
+printf '#!/bin/sh\n' >"$tmp/rustup/bin/rustup"
 # shellcheck disable=SC2016 # variables expand when the stub runs
 printf '#!/bin/sh\ntest "$RUSTUP_TOOLCHAIN" = "$EXPECTED_RUST" || exit 1\nprintf "pinned: cargo %%s\\n" "$*" >>"$PIN_TEST_LOG"\n' >"$tmp/rustup/bin/cargo"
 for tool in shellcheck cargo-deny; do
