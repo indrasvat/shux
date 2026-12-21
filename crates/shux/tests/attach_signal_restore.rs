@@ -866,6 +866,37 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
         }
     };
 
+    // The emulator can report pixel geometry again after the cell resize.
+    // The original resize still awaits its full frame. CellPixels fences
+    // the signal without letting the daemon acknowledge the resize yet.
+    let pixels = nix::pty::Winsize {
+        ws_row: 50,
+        ws_col: 140,
+        ws_xpixel: 1260,
+        ws_ypixel: 950,
+    };
+    // SAFETY: TIOCSWINSZ only reads `pixels`, which outlives the call.
+    let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &pixels) };
+    assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("the client never processed the pixel resize")
+            .expect("the client hung up")
+            .expect("read frame");
+        match serde_json::from_slice(&frame).expect("parse client frame") {
+            AttachClientFrame::CellPixels { width, height } => {
+                assert_eq!((width, height), (9, 19));
+                break;
+            }
+            AttachClientFrame::Resize { sequence: next, .. } => {
+                panic!("the pixel resize replaced pending receipt {sequence} with {next:?}");
+            }
+            _ => {}
+        }
+    }
+
     let render = |frame, marker| AttachServerFrame::Render {
         data: BASE64.encode(format!("\x1b[?2026h{marker}\x1b[?2026l")),
         frame: Some(frame),

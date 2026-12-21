@@ -650,7 +650,12 @@ async fn run_loop(
                 }
             }
 
-            _ = resized.recv() => report_size(&mut sink, &mut last_size, true).await?,
+            _ = resized.recv() => {
+                // A pending resize already includes a full redraw. A second
+                // signal for the same cells must not invalidate that frame.
+                let force_same_size = accepted_resize == last_size.sequence;
+                report_size(&mut sink, &mut last_size, force_same_size).await?;
+            }
             _ = size_check.tick() => report_size(&mut sink, &mut last_size, false).await?,
             result = flush_screen(&mut stdout, &mut pending, written_frame), if pending.is_some() => {
                 result?;
