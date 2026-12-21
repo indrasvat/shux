@@ -1,4 +1,4 @@
-//! Resource bounds on alternate-screen switching (issue #106).
+//! Resource bounds on alternate-screen switching and column reflow.
 //!
 //! `ESC[?1049h` / `ESC[?1049l` is eight bytes a pane chooses to emit. The
 //! switch runs inside the daemon-wide `PaneIoState` mutex, so whatever those
@@ -225,6 +225,34 @@ fn retained_buffers_do_not_grow_with_toggle_count() {
         (large_per - small_per).abs() < 1.0,
         "bytes per toggle moved from {small_per} at 100 toggles to {large_per} at 1000; \
          the retired-buffer slot is behaving like a growing cache"
+    );
+}
+
+#[test]
+fn column_reflow_allocates_maps_only_for_tracked_lines() {
+    const HISTORY: usize = 5_000;
+    let mut vt = VirtualTerminal::new(33, 139);
+    let line = "\x1b[1;97mB00000001\x1b[0m \x1b[32mINFO\x1b[0m linking release target crc_0042 =============================>\r\n";
+    vt.process(line.repeat(HISTORY + 50).as_bytes());
+    assert_eq!(vt.grid().scrollback_len(), HISTORY);
+    let origin = vt.presented_evicted() + 4_800;
+    let held = vt.track_presented_reflow([(origin, 0), (origin + 2, 0), (origin + 3, 10)]);
+
+    arm();
+    vt.resize(27, 120);
+    let calls = disarm().calls;
+
+    // Budget for copying, rebuilding and padding each row, plus fixed
+    // buffers and the position maps for the few lines we follow.
+    let budget = (HISTORY * 3 + 256) as u64;
+    assert!(
+        calls <= budget,
+        "reflow made {calls} allocations, budget {budget}"
+    );
+    let top = (origin - vt.presented_evicted()) as usize;
+    assert_eq!(
+        vt.presented_reflow_anchors(&held),
+        [Some((top, 0)), Some((top + 2, 0)), Some((top + 3, 10))]
     );
 }
 

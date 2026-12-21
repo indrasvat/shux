@@ -1766,15 +1766,26 @@ impl Grid {
         }
 
         let mut reflowed = VecDeque::new();
+        // Only the viewport, cursors and held readers need cell positions.
+        let mut track_line = vec![false; logical_lines.len()];
+        track_line[viewport_top.0] = true;
+        for anchor in &anchors {
+            track_line[anchor.logical_line] = true;
+        }
+        for &(_, _, line, _) in &held_offsets {
+            track_line[line] = true;
+        }
         let mut line_ranges = Vec::with_capacity(logical_lines.len());
-        for line in logical_lines {
-            line_ranges.push(append_reflowed_line(&mut reflowed, line, new_cols));
+        for (line, track) in logical_lines.into_iter().zip(track_line) {
+            line_ranges.push(append_reflowed_line(&mut reflowed, line, new_cols, track));
         }
         // Every anchor's row was read into a line that was then pushed.
         let mapped: Vec<_> = anchors
             .iter()
             .map(|a| {
-                let line = &line_ranges[a.logical_line];
+                let line = line_ranges[a.logical_line]
+                    .as_ref()
+                    .expect("cursor line is tracked");
                 let after_print = points[a.point].after_print;
                 (
                     a.point,
@@ -1793,6 +1804,8 @@ impl Grid {
         }
         let (top_line, top_offset) = viewport_top;
         let history = line_ranges[top_line]
+            .as_ref()
+            .expect("viewport top line is tracked")
             .position_for_offset(top_offset, false)
             .0;
         // Uncapped: the history cap evicts from the front below, never by
@@ -1817,7 +1830,8 @@ impl Grid {
         let kept = dropped_rows..dropped_rows + reflowed.len();
         let mut updated = vec![[None; 3]; readers.len()];
         for (reader, slot, line, offset) in held_offsets {
-            let (row, col, _) = line_ranges[line].position_for_offset(offset, false);
+            let map = line_ranges[line].as_ref().expect("held line is tracked");
+            let (row, col, _) = map.position_for_offset(offset, false);
             if kept.contains(&row) {
                 updated[reader][slot] = Some((self.evicted + row as u64, col));
             }
@@ -1992,7 +2006,8 @@ fn append_reflowed_line(
     rows: &mut VecDeque<Row>,
     line: LogicalLine,
     cols: usize,
-) -> ReflowedLineMap {
+    track_positions: bool,
+) -> Option<ReflowedLineMap> {
     debug_assert!(cols > 0);
 
     let LogicalLine {
@@ -2001,7 +2016,7 @@ fn append_reflowed_line(
         ..
     } = line;
     let padding = cells.split_off(content_len);
-    let display_width = display_width(&cells);
+    let display_width = track_positions.then(|| display_width(&cells));
     let start = rows.len();
     let mut row = Row::new(cols);
     let mut col = 0;
@@ -2023,12 +2038,14 @@ fn append_reflowed_line(
             let mut blank = cell;
             blank.reset(blank.style.bg);
             row[col] = blank;
-            positions.push(ReflowedCellPosition {
-                offset: logical_offset,
-                row: rows.len(),
-                col,
-                width: 1,
-            });
+            if track_positions {
+                positions.push(ReflowedCellPosition {
+                    offset: logical_offset,
+                    row: rows.len(),
+                    col,
+                    width: 1,
+                });
+            }
             logical_offset += width;
             col += 1;
             continue;
@@ -2041,13 +2058,14 @@ fn append_reflowed_line(
             col = 0;
         }
 
-        let abs_row = rows.len();
-        positions.push(ReflowedCellPosition {
-            offset: logical_offset,
-            row: abs_row,
-            col,
-            width,
-        });
+        if track_positions {
+            positions.push(ReflowedCellPosition {
+                offset: logical_offset,
+                row: rows.len(),
+                col,
+                width,
+            });
+        }
 
         row[col] = cell;
         if width == 2 && col + 1 < cols {
@@ -2066,14 +2084,14 @@ fn append_reflowed_line(
     rows.push_back(row);
     let end = rows.len();
 
-    ReflowedLineMap {
+    display_width.map(|display_width| ReflowedLineMap {
         range: start..end,
         cells: positions,
         end_row,
         end_col,
         display_width,
         cols,
-    }
+    })
 }
 
 impl Grid {
