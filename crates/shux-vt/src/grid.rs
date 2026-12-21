@@ -195,6 +195,11 @@ struct LogicalLine {
     pending_defaults: usize,
 }
 
+enum ReflowLine {
+    Reuse(Row),
+    Reflow(LogicalLine),
+}
+
 impl LogicalLine {
     fn push_row(&mut self, cells: &[Cell]) {
         self.read_width += display_width(cells);
@@ -1729,11 +1734,25 @@ impl Grid {
         // Where the old viewport began, to find where history ends after reflow.
         let mut viewport_top = (0, 0);
 
-        for (abs_row, row) in self.raw.iter().enumerate() {
-            let cells = row.reflow_cells();
-            while let Some((_, col, reader, slot)) =
-                held.next_if(|point| point.0 == self.evicted + abs_row as u64)
+        let mut at_line_start = true;
+        for (abs_row, row) in std::mem::take(&mut self.raw).into_iter().enumerate() {
+            let absolute = self.evicted + abs_row as u64;
+            // A complete history row that fits and carries no anchor only
+            // changes its padding. Keep its original cell allocation.
+            if at_line_start
+                && !row.wrapped
+                && abs_row < old_scrollback_len
+                && held.peek().is_none_or(|point| point.0 != absolute)
+                && row
+                    .cells
+                    .get(new_cols..)
+                    .is_none_or(|tail| tail.iter().all(is_padding))
             {
+                logical_lines.push(ReflowLine::Reuse(row));
+                continue;
+            }
+            let cells = row.reflow_cells();
+            while let Some((_, col, reader, slot)) = held.next_if(|point| point.0 == absolute) {
                 held_offsets.push((
                     reader,
                     slot,
@@ -1755,14 +1774,15 @@ impl Grid {
                 }
             }
             current.push_row(cells);
-            if !row.wrapped {
-                logical_lines.push(std::mem::take(&mut current));
+            at_line_start = !row.wrapped;
+            if at_line_start {
+                logical_lines.push(ReflowLine::Reflow(std::mem::take(&mut current)));
             }
         }
         // A last row still soft-wrapping opens a line that anchors may point
         // into, even when every cell it read was a dropped gap.
-        if self.raw.back().is_some_and(|row| row.wrapped) || logical_lines.is_empty() {
-            logical_lines.push(current);
+        if !at_line_start || logical_lines.is_empty() {
+            logical_lines.push(ReflowLine::Reflow(current));
         }
 
         let mut reflowed = VecDeque::new();
@@ -1777,7 +1797,18 @@ impl Grid {
         }
         let mut line_ranges = Vec::with_capacity(logical_lines.len());
         for (line, track) in logical_lines.into_iter().zip(track_line) {
-            line_ranges.push(append_reflowed_line(&mut reflowed, line, new_cols, track));
+            let positions = match line {
+                ReflowLine::Reuse(mut row) => {
+                    debug_assert!(!track);
+                    row.resize(new_cols, Cell::default());
+                    reflowed.push_back(row);
+                    None
+                }
+                ReflowLine::Reflow(line) => {
+                    append_reflowed_line(&mut reflowed, line, new_cols, track)
+                }
+            };
+            line_ranges.push(positions);
         }
         // Every anchor's row was read into a line that was then pushed.
         let mapped: Vec<_> = anchors

@@ -242,9 +242,9 @@ fn column_reflow_allocates_maps_only_for_tracked_lines() {
     vt.resize(27, 120);
     let calls = disarm().calls;
 
-    // Budget for copying, rebuilding and padding each row, plus fixed
-    // buffers and the position maps for the few lines we follow.
-    let budget = (HISTORY * 3 + 256) as u64;
+    // The unwrapped history fits at either width. Only the active viewport,
+    // tracked rows and the buffers used to reflow them need allocations.
+    let budget = 256;
     assert!(
         calls <= budget,
         "reflow made {calls} allocations, budget {budget}"
