@@ -3,8 +3,9 @@
 # have its git hooks installed".
 #
 # Usage:
-#   ./scripts/ensure-hooks.sh            # install them if missing (best effort)
-#   ./scripts/ensure-hooks.sh --check    # verify only; fail if missing
+#   ./scripts/ensure-hooks.sh             # install them on session start (best effort)
+#   ./scripts/ensure-hooks.sh --install   # install and report any failure
+#   ./scripts/ensure-hooks.sh --check     # verify only; fail if missing
 #
 # Exit codes:
 #   0 = installed, or deliberately skipped
@@ -20,7 +21,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-MODE="${1:---install}"
+MODE="${1:---try-install}"
 
 # ── The CI guard. This is the only one; do not add another. ─────────────────
 #
@@ -37,8 +38,14 @@ if [[ -n "${CI:-}" ]]; then
     exit 0
 fi
 
+if ! lefthook_bin="$(make -s --no-print-directory lefthook-path)"; then
+    echo "! could not install pinned Lefthook. Run: make hooks" >&2
+    [[ "${MODE}" == "--try-install" ]] && exit 0
+    exit 2
+fi
+
 if [[ "${MODE}" == "--check" ]]; then
-    if bash scripts/run-lefthook.sh check-install >/dev/null; then
+    if "$lefthook_bin" check-install >/dev/null; then
         echo "✓ git hooks installed"
         exit 0
     fi
@@ -48,5 +55,5 @@ if [[ "${MODE}" == "--check" ]]; then
     exit 1
 fi
 
-bash scripts/run-lefthook.sh install >/dev/null
+"$lefthook_bin" install >/dev/null
 echo "✓ git hooks installed"

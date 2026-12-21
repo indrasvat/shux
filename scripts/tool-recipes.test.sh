@@ -30,7 +30,7 @@ for tool in shellcheck cargo-deny; do
   # shellcheck disable=SC2016 # variables expand when the stub runs
   printf '#!/bin/sh\nprintf "pinned: %%s %%s\\n" "${0##*/}" "$*" >>"$PIN_TEST_LOG"\n' >"$bin/$tool"
 done
-chmod +x "$tmp/rustup/bin/cargo" "$bin/"*
+chmod +x "$tmp/rustup/bin/rustup" "$tmp/rustup/bin/cargo" "$bin/"*
 # shellcheck disable=SC2016 # variables expand when the stub runs
 printf '"$1" probe.sh\n' >"$project/scripts/check-shell.sh"
 

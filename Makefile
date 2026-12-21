@@ -68,7 +68,12 @@ include scripts/check-tool-versions.mk
 override RUSTUP_TOOLCHAIN := $(shell awk -F '"' '/^channel = / {print $$2}' rust-toolchain.toml)
 export RUSTUP_TOOLCHAIN
 CHECK_BIN := .local/check-tools/$(NEXTEST_VERSION)-$(DENY_VERSION)-$(AST_GREP_VERSION)-$(SHELLCHECK_VERSION)-$(LLVM_COV_VERSION)-$(LEFTHOOK_VERSION)-$(UV_VERSION)-$(PYTHON_VERSION)
-RUSTUP_BIN := $(or $(patsubst %/,%,$(dir $(wildcard $(or $(CARGO_HOME),$(HOME)/.cargo)/bin/rustup))),$(shell dirname "$$(command -v rustup)"))
+RUSTUP_BIN := $(shell bin="$(or $(CARGO_HOME),$(HOME)/.cargo)/bin"; \
+	if [ -x "$$bin/rustup" ]; then printf '%s\n' "$$bin"; \
+	elif rustup=$$(command -v rustup); then dirname "$$rustup"; fi)
+ifeq ($(RUSTUP_BIN),)
+$(error rustup is required to select the release in rust-toolchain.toml. Install it from https://rustup.rs/)
+endif
 # Cargo prefers its home bin if absent from PATH. List it after the pinned tools.
 override PATH := $(abspath $(CHECK_BIN)):$(RUSTUP_BIN):$(PATH)
 export PATH
@@ -1047,12 +1052,15 @@ tools-pin-check: nextest-ready deny-ready $(CHECK_BIN)/ast-grep $(CHECK_BIN)/she
 	@bash scripts/tools-pin.test.sh "$(abspath $(CHECK_BIN))" "$(RUSTUP_BIN)"
 	@bash scripts/tool-recipes.test.sh
 
-.PHONY: check-tools-path python-tools-path lefthook-path
+.PHONY: check-tools-path python-tools-path ast-grep-path lefthook-path
 check-tools-path: nextest-ready
 	@printf '%s\n' "$(abspath $(CHECK_BIN))"
 
 python-tools-path: python-ready
 	@printf '%s\n' "$(abspath $(CHECK_BIN))"
+
+ast-grep-path: $(CHECK_BIN)/ast-grep
+	@printf '%s\n' "$(abspath $(CHECK_BIN)/ast-grep)"
 
 .PHONY: coverage-tools-path
 coverage-tools-path: $(CHECK_BIN)/cargo-llvm-cov check-tools-path
@@ -1125,7 +1133,7 @@ setup: ## Run full dev environment setup
 
 .PHONY: hooks
 hooks: ## Install lefthook git hooks
-	@bash scripts/ensure-hooks.sh
+	@bash scripts/ensure-hooks.sh --install
 
 .PHONY: hooks-check
 hooks-check: ## Fail if this checkout has no git hooks installed

@@ -37,12 +37,14 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # shellcheck disable=SC1091 # the shared pin file contains only assignments
 source "$here/scripts/check-tool-versions.mk"
 
-# Checked when a scan starts, so an edit with nothing to scan needs no ast-grep.
+ast_grep=""
+# Resolve the same tool for direct editor hooks and Make.
 need_ast_grep() {
-    command -v ast-grep >/dev/null ||
-        fail "ast-grep is not installed: run make check-test-timing"
+    [[ -z "$ast_grep" ]] || return 0
+    ast_grep="$(make -s --no-print-directory -C "$here" ast-grep-path)" ||
+        fail "could not install pinned ast-grep: run make check-test-timing"
     local have
-    have="$(ast-grep --version | awk '{print $2}')"
+    have="$("$ast_grep" --version | awk '{print $2}')"
     [[ "$have" == "$AST_GREP_VERSION" ]] ||
         fail "ast-grep $have found, $AST_GREP_VERSION expected: run make check-test-timing"
 }
@@ -117,7 +119,7 @@ scan() {
     fi
 
     local sg=0
-    ast-grep scan --inspect summary --color never "$@" >"$tmp/findings" 2>"$tmp/summary" || sg=$?
+    "$ast_grep" scan --inspect summary --color never "$@" >"$tmp/findings" 2>"$tmp/summary" || sg=$?
     local loaded scanned
     loaded="$(sed -n 's/.*effectiveRuleCount=\([0-9]*\).*/\1/p' "$tmp/summary")"
     scanned="$(sed -n 's/.*scannedFileCount=\([0-9]*\).*/\1/p' "$tmp/summary")"

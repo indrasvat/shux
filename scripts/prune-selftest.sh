@@ -756,25 +756,35 @@ elif ! grep -q "stale-lock race" "${work}/lockmut.log"; then
   exit 1
 fi
 
-# Each mutant in its own fixture, all at once; then each verdict is read.
+check_mutant() {
+  local i=$1 rc=0
+  wait "${jobs_[${i}]}" || rc=$?
+  if [[ "${rc}" -eq 0 ]]; then
+    echo "✗ prune self-test: passed with '${M_NAME[${i}]}' removed from prune.sh" >&2
+    return 1
+  elif ! grep -qF -- "${M_WANT[${i}]}" "${work}/m${i}.log"; then
+    printf '✗ prune self-test: mutant %s failed for the wrong reason (wanted "%s"):\n%s\n' "${M_NAME[${i}]}" \
+      "${M_WANT[${i}]}" "$(cat "${work}/m${i}.log")" >&2
+    return 1
+  fi
+}
+
+# Each fixture inspects the process table repeatedly.
+limit=4
 jobs_=()
+bad=0
+checked=0
 for i in "${!M_NAME[@]}"; do
+  if ((i >= limit)); then
+    check_mutant "${checked}" || bad=1
+    checked=$((checked + 1))
+  fi
   mutate "${PRUNE}" "${M_FROM[${i}]}" "${M_TO[${i}]}" "${work}/mutant-${i}.sh"
   (suite "${work}/m${i}" "${work}/mutant-${i}.sh" >"${work}/m${i}.log" 2>&1) &
   jobs_+=("$!")
 done
-bad=0
-for i in "${!M_NAME[@]}"; do
-  rc=0
-  wait "${jobs_[${i}]}" || rc=$?
-  if [[ "${rc}" -eq 0 ]]; then
-    echo "✗ prune self-test: passed with '${M_NAME[${i}]}' removed from prune.sh" >&2
-    bad=1
-  elif ! grep -qF -- "${M_WANT[${i}]}" "${work}/m${i}.log"; then
-    printf '✗ prune self-test: mutant %s failed for the wrong reason (wanted "%s"):\n%s\n' "${M_NAME[${i}]}" \
-      "${M_WANT[${i}]}" "$(cat "${work}/m${i}.log")" >&2
-    bad=1
-  fi
+for ((i = checked; i < ${#M_NAME[@]}; i++)); do
+  check_mutant "${i}" || bad=1
 done
 [[ "${bad}" -eq 0 ]] || exit 1
 echo "✓ prune self-test: all ${#M_NAME[@]} mutants caught, each for its own reason"
