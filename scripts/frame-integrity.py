@@ -39,7 +39,8 @@ COPY_SIZE = (104, 40)
 FINAL_SIZE = (132, 45)
 TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1006|2004)h|\x1b\[>3u)*")
 BUILD_VIEW_PHASES = {
-    "wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split", "vim", "drain", "final-resize",
+    "wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split", "vim", "vim-resize", "drain",
+    "final-resize",
 }
 
 
@@ -202,10 +203,11 @@ class AttachPty:
             b"\x1b[?u": b"\x1b[?0u",
             b"\x1b[6n": f"\x1b[{self.rows};1R".encode(),
         }
-        for request, response in parts.items():
-            if request in self.queries + data and not request in self.queries:
-                self.send(response)
-        self.queries = (self.queries + data)[-max(map(len, parts)) + 1:]
+        queries = self.queries + data
+        for match in re.finditer(rb"\x1b\[(?:0?c|\?u|6n)", queries):
+            if match.end() > len(self.queries):
+                self.send(parts[match[0]])
+        self.queries = queries[-max(map(len, parts)) + 1:]
         return data
 
     def wait_for(self, marker: bytes, deadline: float = 8) -> bytes:
@@ -314,10 +316,11 @@ def flood_scenarios(
     client.send(b"q")
     client.phase("copy")
     client.send(prefix + b"[")
-    for direction in (b"\x1b[5~", b"\x1b[6~", b"\x1b[5~"):
-        for _ in range(3):
-            client.send(direction)
-            client.read_for(0.08)
+    for key in (b"\x1b[5~",) * 3 + (b"\x1b[6~",) * 3 + (b"\x1b[5~",) * 2:
+        client.send(key)
+        client.read_for(0.08)
+    client.send(b"\x1b[5~")
+    client.wait_for(END)
     client.phase("held")
     client.read_for(HOLD)
     client.phase("resize-copy")
@@ -357,12 +360,14 @@ def flood_scenarios(
 
     client.phase("split")
     text = area / "frame-vim"
+    vim_finished = area / "vim-finished"
     with text.open("w") as output:
         for i in range(10_000):
             output.write(f"V{i:05d}  frame integrity in vim\n")
-    second = 'stty -echo; printf "split-ready\\n"; read -r msg; printf "%s\\n" "$msg"; read -r again; exec vim -Nu NONE -i NONE -n -R "$1"'
+    second = ('stty -echo; printf "split-ready\\n"; read -r msg; printf "%s\\n" "$msg"; '
+              'read -r again; vim -Nu NONE -i NONE -n -R "$1" && : > "$2"')
     split = ["pane", "split", "-s", "frames", "-d", "vertical", "--"] if product == "shux" else ["split-window", "-h", "-t", "frames"]
-    command([*argv, *split, "/bin/sh", "-c", second, "frame", str(text)], env)
+    command([*argv, *split, "/bin/sh", "-c", second, "frame", str(text), str(vim_finished)], env)
     client.wait_for(b"split-ready")
     (area / "live-rate").touch()
     client.send(b"split-typed\r")
@@ -370,13 +375,16 @@ def flood_scenarios(
     client.send(b"vim\r")
     client.phase("vim")
     client.wait_for(b"V00000")
-    for key in (b"\x06", b"\x06", b"\x02"):
+    for key in (b"\x06", b"\x06", b"\x15"):
         client.send(key)
         client.read_for(0.12)
+    client.phase("vim-resize")
     resize_sweep(client)
     client.phase("drain")
     client.send(b":qa!\r")
     client.wait_for(b"frame-done-", deadline=210)
+    if not vim_finished.exists():
+        raise RuntimeError("Vim did not exit after the resize sweep")
     client.phase("final-resize")
     client.resize(*FINAL_SIZE)
     client.read_for(0.3)
@@ -439,8 +447,16 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: fl
                 finally:
                     client.close()
         finally:
+            capture_failed = sys.exception() is not None
+            cleanup_error = None
             for argv in cleanup:
-                command(argv, env)
+                try:
+                    command(argv, env)
+                except (OSError, subprocess.SubprocessError) as error:
+                    print(f"cleanup failed: {error}", file=sys.stderr, flush=True)
+                    cleanup_error = cleanup_error or error
+            if cleanup_error is not None and not capture_failed:
+                raise cleanup_error
 
 
 def numbered_rows(rows: tuple[str, ...], pattern: re.Pattern[str]) -> tuple[tuple[int, int], ...]:
@@ -459,7 +475,8 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     seen: set[str] = set()
     checks: set[str] = set()
     held: set[tuple[tuple[int, int], ...]] = set()
-    viewport: dict[str, set[int]] = {"wheel": set(), "copy": set(), "vim": set()}
+    viewport: dict[str, set[int]] = {"wheel": set(), "copy": set()}
+    vim_tops: list[int] = []
     torn: dict[str, tuple[str, float, tuple[int, int], tuple[int, int]]] = {}
     blank: dict[str, float] = {}
     build_pattern = re.compile(r"\bB(\d{8})\b")
@@ -481,11 +498,13 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
         numbers = numbered_rows(rows, build_pattern)
         if phase in ("wheel", "copy") and numbers:
             viewport[phase].add(numbers[0][1])
-        if phase == "vim":
+        if phase in ("vim", "vim-resize"):
             vim_rows = numbered_rows(rows, vim_pattern)
             if vim_rows:
-                viewport[phase].add(vim_rows[0][1])
-            elif viewport[phase]:
+                top = vim_rows[0][1]
+                if phase == "vim" and (not vim_tops or vim_tops[-1] != top):
+                    vim_tops.append(top)
+            elif vim_tops:
                 blank.setdefault(phase, round(t, 3))
             if gap := first_discontinuity(vim_rows):
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
@@ -599,6 +618,9 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     for task, tops in viewport.items():
         if len(tops) < 2:
             errors.append(f"{product}: {task} did not visibly scroll")
+    vim_steps = list(zip(vim_tops, vim_tops[1:]))
+    if not any(old < new for old, new in vim_steps) or not any(old > new for old, new in vim_steps):
+        errors.append(f"{product}: Vim did not visibly scroll in both directions")
     for missing in sorted({"copy-mode", "resized-copy-view", "final-redraw", "toast", "help", "menu"} - checks):
         errors.append(f"{product}: {missing} never appeared")
     return errors
