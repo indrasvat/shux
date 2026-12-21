@@ -1647,14 +1647,15 @@ async fn run_attach_loop(
                         }
                         // Only the driver's size reaches the panes, and a watcher
                         // never drives.
-                        if read_only {
-                            // Only this client's own screen changed.
-                            render_session.lock().await.redraw.notify_one();
-                        } else {
+                        if !read_only {
                             reconcile_session(&graph, &io_state, &config, session.session_id).await;
-                            wake(read_only, &own_redraw, &io_state).await;
                         }
                         viewport.resized((cols, rows), sequence, received);
+                        drop(viewport);
+                        own_redraw.notify_one();
+                        if !read_only {
+                            wake(read_only, &own_redraw, &io_state).await;
+                        }
                     }
                     AttachClientFrame::Action { kind, .. } if read_only && !viewer_action(kind) => {
                         refuse(&render_session).await;
@@ -2068,6 +2069,7 @@ async fn run_render_loop(
     let mut tick = tokio::time::interval(tick_period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_frame: Option<tokio::time::Instant> = None;
+    let mut last_paint: Option<tokio::time::Instant> = None;
     let mut frame_number: u64 = 0;
     let mut last_resize = None;
 
@@ -2171,14 +2173,29 @@ async fn run_render_loop(
         if let Some(next) = last_frame.map(|at| at + MIN_FRAME_INTERVAL)
             && next > tokio::time::Instant::now()
         {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "paces frames, not test synchronization"
-            )]
+            // Changes behind a held copy view can send new input mappings
+            // without painting. A resize only waits for the last actual paint.
+            let resize_ready = async {
+                loop {
+                    let viewport = *client_size.lock().await;
+                    if viewport.sequence != last_resize || viewport.dimensions != (cols, rows) {
+                        break;
+                    }
+                    own_redraw.notified().await;
+                }
+                if let Some(at) = last_paint.map(|time| time + MIN_FRAME_INTERVAL)
+                    && at > tokio::time::Instant::now()
+                {
+                    #[expect(clippy::disallowed_methods, reason = "paces visible resize frames")]
+                    tokio::time::sleep_until(at).await;
+                }
+            };
+            #[expect(clippy::disallowed_methods, reason = "paces render work")]
             let pace = tokio::time::sleep_until(next);
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = pace => {}
+                () = resize_ready, if !browser => {}
             }
         }
 
@@ -2610,6 +2627,9 @@ async fn run_render_loop(
         let bytes = compositor.inner();
         if !bytes.is_empty() || last_shown.as_ref() != Some(&shown) {
             last_frame = Some(tokio::time::Instant::now());
+            if !bytes.is_empty() {
+                last_paint = last_frame;
+            }
             frame_number += 1;
             last_shown = Some(shown.clone());
             if !send_frame(&out_tx, &session, frame_number, shown, bytes).await {
@@ -5805,6 +5825,90 @@ mod tests {
             "paint between sizes: {between_sizes:?}"
         );
         let _ = recv_render_text(&mut rx).await;
+
+        cancel.cancel();
+        render.await.expect("render loop");
+        fixture.stop();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_copy_update_does_not_delay_a_resize_after_visible_idle() {
+        let fixture = attach_fixture().await;
+        let pane = fixture.first_pane;
+        let _writer = seed_scrollback_pane(&fixture.io_state, pane, b"").await;
+        let session = Arc::new(Mutex::new(fixture.attached.clone()));
+        let size = client_viewport((100, 30));
+        open_copy_mode(&fixture.graph, &fixture.io_state, &session, &size).await;
+        {
+            let state = fixture.io_state.lock().await;
+            let vt = state.vts.get(&pane).expect("copy pane");
+            let mut session = session.lock().await;
+            let cm = session.copy_mode.as_mut().expect("copy mode");
+            shux_ui::copy_mode_key(b"g", cm, vt);
+            shux_ui::copy_mode_key(b"g", cm, vt);
+        }
+        let redraw = session.lock().await.redraw.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        let cancel = fixture.cancel.child_token();
+        let render = tokio::spawn(run_render_loop(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            test_config(),
+            SegmentCache::new(),
+            crate::session_meta::SessionMetaCache::new(),
+            crate::onboarding::OnboardingHandle::from_state_for_test(
+                crate::onboarding::OnboardingState {
+                    prefix_discovered: true,
+                    welcome_toast_seen: true,
+                },
+            ),
+            std::time::Instant::now(),
+            session,
+            size.clone(),
+            tx,
+            cancel.clone(),
+            false,
+            false,
+            false,
+            // timeout-allow: Keep the fallback tick off the test's resize path.
+            Duration::from_secs(3600),
+            WELCOME_TOAST_DWELL,
+            shux_vt::monotonic_now_ns,
+        ));
+        assert!(recv_render_text(&mut rx).await.is_empty(), "attach prelude");
+        assert!(recv_render_text(&mut rx).await.contains("COPY"));
+        tokio::time::advance(MIN_FRAME_INTERVAL).await;
+
+        {
+            let mut state = fixture.io_state.lock().await;
+            state
+                .vts
+                .get_mut(&pane)
+                .expect("copy pane")
+                .process(b"later log\r\n");
+            state.render_pulse.bump();
+        }
+        assert!(
+            recv_render_text(&mut rx).await.is_empty(),
+            "only the input mapping changed"
+        );
+        let resize_at = tokio::time::Instant::now();
+        size.lock().await.resized((102, 30), Some(1), resize_at);
+        redraw.notify_one();
+        let deadline = shux_testkit::Deadline::start();
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                sequence: Some(1),
+                ..
+            }))
+        ));
+        assert!(recv_render_text(&mut rx).await.contains("COPY"));
+        assert_eq!(
+            tokio::time::Instant::now(),
+            resize_at,
+            "metadata used up a visible frame slot"
+        );
 
         cancel.cancel();
         render.await.expect("render loop");
