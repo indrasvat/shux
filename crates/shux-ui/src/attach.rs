@@ -445,7 +445,6 @@ async fn run_loop(
     };
     let mut accepted_resize = last_size.sequence;
     let mut written_resize = None;
-    let mut pending_geometry = None;
     let mut show_attention = false;
     let attention_available = config.attention.is_some() && !config.read_only;
     let mut multipart = false;
@@ -484,18 +483,6 @@ async fn run_loop(
     let written_frame = &input.written;
 
     loop {
-        let unstarted = pending_geometry.filter(|&(_, len)| {
-            pending
-                .as_ref()
-                .is_some_and(|write| write.body.len() == len)
-        });
-        if let Some((sequence, _)) = unstarted
-            && sequence != last_size.sequence
-        {
-            pending = None;
-            pending_geometry = None;
-            multipart = false;
-        }
         if show_attention && !multipart && !holding_update && pending.is_none() {
             show_attention = false;
             if let Some(end) = open_attention(
@@ -512,7 +499,7 @@ async fn run_loop(
                 return Ok(end);
             }
         }
-        let expected_size = unstarted.map(|_| last_size.dimensions);
+        let geometry = pending.as_ref().and_then(|write| write.geometry);
         let paints_frame = pending.as_ref().is_some_and(|write| write.frame.is_some());
         let ends_update = pending.as_ref().is_some_and(|write| write.end.is_some());
         let current_sequence = last_size.sequence;
@@ -673,15 +660,11 @@ async fn run_loop(
                 &mut output,
                 &mut pending,
                 written_frame,
-                || same_terminal_size(expected_size),
-                || match render_geometry {
-                    Some((sequence, size)) => {
-                        Ok(current_sequence == Some(sequence) && same_terminal_size(Some(size))?)
-                    }
+                || match geometry {
+                    Some((sequence, size)) => Ok(current_sequence == Some(sequence) && TerminalGuard::size()? == size),
                     None => Ok(true),
                 },
             ), if pending.is_some() => {
-                pending_geometry = None;
                 match result? {
                     ScreenWriteResult::Written => {
                         if ends_update {
@@ -692,8 +675,13 @@ async fn run_loop(
                         }
                     }
                     result => {
-                        if matches!(result, ScreenWriteResult::Held) {
+                        if matches!(result, ScreenWriteResult::Held | ScreenWriteResult::Interrupted) {
                             holding_update = true;
+                        }
+                        if matches!(result, ScreenWriteResult::Interrupted) {
+                            // A partial write may stop inside CSI, OSC or APC.
+                            // Cancel it before sending the replacement frame.
+                            pending = Some(ScreenWrite { body: Bytes::from_static(b"\x18\x1b\\"), ..Default::default() });
                         }
                         multipart = false;
                         report_size(&mut sink, &mut last_size, current_sequence == accepted_resize).await?;
@@ -744,26 +732,28 @@ async fn run_loop(
                             render_geometry = last_size.sequence
                                 .filter(|_| begins)
                                 .map(|sequence| (sequence, last_size.dimensions));
-                            if holding_update && begins {
-                                bytes.advance(SYNC_BEGIN.len());
-                            }
                         }
                         if clipboard && !holding_update {
                             bytes = Bytes::from([SYNC_BEGIN, &bytes, SYNC_END].concat());
                         }
-                        let ends = !clipboard && render_geometry.is_some() && bytes.ends_with(SYNC_END);
+                        let geometry = if clipboard { None } else { render_geometry };
+                        let ends = bytes.ends_with(SYNC_END);
                         if !clipboard && !bytes.is_empty() {
-                            multipart = frame.is_none() && !bytes.ends_with(SYNC_END);
+                            multipart = frame.is_none() && !ends;
                         }
-                        let end = ends.then(|| bytes.split_off(bytes.len() - SYNC_END.len()));
-                        if initial && last_size.sequence.is_some() {
-                            pending_geometry = Some((accepted_resize, bytes.len()));
-                        }
-                        pending = Some(ScreenWrite { body: bytes, end, frame });
+                        let begin = if begins && geometry.is_some() {
+                            let delimiter = bytes.split_to(SYNC_BEGIN.len());
+                            (!holding_update).then_some(delimiter)
+                        } else {
+                            None
+                        };
+                        let end = (ends && geometry.is_some()).then(|| bytes.split_off(bytes.len() - SYNC_END.len()));
+                        let open = geometry.is_some() && begin.is_none();
+                        pending = Some(ScreenWrite { begin, body: bytes, end, frame, geometry, open });
                     }
                     AttachServerFrame::Bell => {
                         let bell = if holding_update { b"\x07".as_slice() } else { b"\x1b[?2026h\x07\x1b[?2026l" };
-                        pending = Some(ScreenWrite { body: Bytes::from_static(bell), end: None, frame: None });
+                        pending = Some(ScreenWrite { body: Bytes::from_static(bell), ..Default::default() });
                     }
                     AttachServerFrame::Resized { cols, rows, sequence } => {
                         let (wanted_cols, wanted_rows) = last_size.dimensions;
@@ -791,10 +781,14 @@ async fn run_loop(
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
 
+#[derive(Default)]
 struct ScreenWrite {
+    begin: Option<Bytes>,
     body: Bytes,
     end: Option<Bytes>,
     frame: Option<u64>,
+    geometry: Option<(u64, (u16, u16))>,
+    open: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -802,13 +796,7 @@ enum ScreenWriteResult {
     Written,
     Dropped,
     Held,
-}
-
-fn same_terminal_size(expected: Option<(u16, u16)>) -> io::Result<bool> {
-    match expected {
-        Some(size) => Ok(TerminalGuard::size()? == size),
-        None => Ok(true),
-    }
+    Interrupted,
 }
 
 // The pending bytes advance even if input interrupts the write. Keep reading
@@ -818,21 +806,37 @@ async fn flush_screen(
     out: &mut ScreenOutput,
     pending: &mut Option<ScreenWrite>,
     written: &WrittenFrame,
-    start_matches: impl Fn() -> io::Result<bool>,
-    end_matches: impl Fn() -> io::Result<bool>,
+    size_matches: impl Fn() -> io::Result<bool>,
 ) -> io::Result<ScreenWriteResult> {
     let Some(write) = pending else {
         return Ok(ScreenWriteResult::Written);
     };
-    let result = if !out.write_frame(&mut write.body, start_matches).await? {
-        ScreenWriteResult::Dropped
+    if let Some(begin) = &mut write.begin {
+        if !out
+            .write_frame(begin, |remaining| {
+                Ok(remaining < SYNC_BEGIN.len() || size_matches()?)
+            })
+            .await?
+        {
+            *pending = None;
+            return Ok(ScreenWriteResult::Dropped);
+        }
+        write.open = true;
+    }
+    let result = if !out.write_frame(&mut write.body, |_| size_matches()).await? {
+        if write.open {
+            ScreenWriteResult::Interrupted
+        } else {
+            ScreenWriteResult::Dropped
+        }
     } else {
         let finished = if let Some(end) = write.end.as_mut() {
             // A resize can land after the body starts. Keep these cells
             // hidden until the new-size frame overwrites them.
-            let started = end.len() < SYNC_END.len();
-            out.write_frame(end, || if started { Ok(true) } else { end_matches() })
-                .await?
+            out.write_frame(end, |remaining| {
+                Ok(remaining < SYNC_END.len() || size_matches()?)
+            })
+            .await?
         } else {
             true
         };
@@ -875,24 +879,18 @@ impl ScreenOutput {
     async fn write_frame(
         &mut self,
         bytes: &mut Bytes,
-        size_matches: impl Fn() -> io::Result<bool>,
+        size_matches: impl Fn(usize) -> io::Result<bool>,
     ) -> io::Result<bool> {
         match self {
             Self::Tty(tty) => {
-                let mut started = false;
                 while !bytes.is_empty() {
                     let mut ready = tty.writable().await?;
-                    // Recheck after waiting for room. Once a byte reaches
-                    // the terminal, finish the synchronized update.
-                    if !started && !size_matches()? {
+                    if !size_matches(bytes.len())? {
                         return Ok(false);
                     }
                     match ready.try_io(|fd| Ok(nix::unistd::write(fd.get_ref(), bytes)?)) {
                         Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
-                        Ok(Ok(written)) => {
-                            started = true;
-                            bytes.advance(written);
-                        }
+                        Ok(Ok(written)) => bytes.advance(written),
                         Ok(Err(err)) if err.kind() != io::ErrorKind::Interrupted => {
                             return Err(err);
                         }
@@ -901,10 +899,15 @@ impl ScreenOutput {
                 }
             }
             Self::Stdout(stdout) => {
-                if !bytes.is_empty() && !size_matches()? {
-                    return Ok(false);
+                while !bytes.is_empty() {
+                    if !size_matches(bytes.len())? {
+                        stdout.flush().await?;
+                        return Ok(false);
+                    }
+                    if stdout.write_buf(bytes).await? == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
                 }
-                stdout.write_all_buf(bytes).await?;
                 stdout.flush().await?;
             }
         }
@@ -1157,20 +1160,22 @@ mod tests {
         let pair = nix::pty::openpty(None, None).expect("test PTY");
         let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
         let written = WrittenFrame::default();
+        let mut old = Bytes::from_static(b"\x1b[?2026hold");
+        assert!(
+            output
+                .write_frame(&mut old, |_| Ok(true))
+                .await
+                .expect("start update")
+        );
         let mut pending = Some(ScreenWrite {
-            body: Bytes::from_static(b"\x1b[?2026hold"),
             end: Some(Bytes::from_static(SYNC_END)),
             frame: Some(1),
+            open: true,
+            ..Default::default()
         });
-        let result = flush_screen(
-            &mut output,
-            &mut pending,
-            &written,
-            || Ok(true),
-            || Ok(false),
-        )
-        .await
-        .expect("write resized frame body");
+        let result = flush_screen(&mut output, &mut pending, &written, || Ok(false))
+            .await
+            .expect("write resized frame body");
         assert_eq!(result, ScreenWriteResult::Held, "presented the stale frame");
         assert_eq!(written.current(), None);
 
@@ -1178,16 +1183,12 @@ mod tests {
             body: Bytes::from_static(b"new"),
             end: Some(Bytes::from_static(SYNC_END)),
             frame: Some(2),
+            open: true,
+            ..Default::default()
         });
-        let result = flush_screen(
-            &mut output,
-            &mut pending,
-            &written,
-            || Ok(true),
-            || Ok(true),
-        )
-        .await
-        .expect("finish the replacement frame");
+        let result = flush_screen(&mut output, &mut pending, &written, || Ok(true))
+            .await
+            .expect("finish the replacement frame");
         assert_eq!(result, ScreenWriteResult::Written);
         assert_eq!(written.current(), Some(2));
 
@@ -1205,13 +1206,48 @@ mod tests {
         let pair = nix::pty::openpty(None, None).expect("test PTY");
         let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
         let mut queued = Bytes::from_static(b"\x1b[?2026h\x1b[2;9Hstale\x1b[?2026l");
-        let size_matches = || Ok(false);
+        let size_matches = |_| Ok(false);
         let written = output
             .write_frame(&mut queued, size_matches)
             .await
             .expect("check queued frame against the new size");
         assert!(!written, "the stale diff started writing after resize");
         assert!(queued.ends_with(b"stale\x1b[?2026l"));
+    }
+
+    #[tokio::test]
+    async fn a_resize_stops_the_unwritten_tail_of_a_partial_paint() {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::cell::Cell;
+
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        fcntl(&pair.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("nonblocking test reader");
+        // SAFETY: the owned master stays open until it leaves AsyncFd.
+        let master =
+            unsafe { AsyncFd::register_with_interest(pair.master, tokio::io::Interest::READABLE) }
+                .expect("register test reader");
+        let mut queued = Bytes::from(vec![b'X'; 128 * 1024]);
+        let resized = Cell::new(false);
+        let written = {
+            let mut write = std::pin::pin!(output.write_frame(&mut queued, |_| Ok(!resized.get())));
+            let mut buffer = [0; 4096];
+            loop {
+                tokio::select! {
+                    result = &mut write => break result.expect("write test frame"),
+                    ready = master.readable() => {
+                        let mut ready = ready.expect("test PTY readable");
+                        if let Ok(result) = ready.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), &mut buffer)?)) {
+                            assert_ne!(result.expect("read test PTY"), 0);
+                            resized.set(true);
+                        }
+                    }
+                }
+            }
+        };
+        assert!(resized.get(), "the first packet never arrived");
+        assert!(!written, "the stale paint continued after resize");
+        assert!((1..128 * 1024).contains(&queued.len()));
     }
 
     #[test]
