@@ -59,12 +59,35 @@ type ClientSize = Arc<Mutex<ClientViewport>>;
 struct ClientViewport {
     dimensions: (u16, u16),
     sequence: Option<u64>,
+    last_request: Option<tokio::time::Instant>,
+    redraw_after: Option<tokio::time::Instant>,
+}
+
+impl ClientViewport {
+    fn resized(
+        &mut self,
+        dimensions: (u16, u16),
+        sequence: Option<u64>,
+        received: tokio::time::Instant,
+    ) {
+        self.redraw_after = self
+            .last_request
+            .filter(|request| {
+                sequence.is_some() && received.duration_since(*request) < RESIZE_BURST
+            })
+            .map(|_| received + RESIZE_BURST);
+        self.last_request = sequence.map(|_| received);
+        self.dimensions = dimensions;
+        self.sequence = sequence;
+    }
 }
 
 fn client_viewport(dimensions: (u16, u16)) -> ClientSize {
     Arc::new(Mutex::new(ClientViewport {
         dimensions,
         sequence: None,
+        last_request: None,
+        redraw_after: None,
     }))
 }
 
@@ -1607,6 +1630,7 @@ async fn run_attach_loop(
                         }
                     }
                     AttachClientFrame::Resize { cols, rows, sequence } => {
+                        let received = tokio::time::Instant::now();
                         let (cols, rows) = clamp_viewport(cols, rows);
                         let mut viewport = client_size.lock().await;
                         let (old_cols, old_rows) = viewport.dimensions;
@@ -1634,7 +1658,7 @@ async fn run_attach_loop(
                             reconcile_session(&graph, &io_state, &config, session.session_id).await;
                             wake(read_only, &own_redraw, &io_state).await;
                         }
-                        *viewport = ClientViewport { dimensions: (cols, rows), sequence };
+                        viewport.resized((cols, rows), sequence, received);
                     }
                     AttachClientFrame::Action { kind, .. } if read_only && !viewer_action(kind) => {
                         refuse(&render_session).await;
@@ -2179,7 +2203,23 @@ async fn run_render_loop(
 
         // A resize publishes its viewport after reconciling the session.
         // Take the graph snapshot after reading the acknowledged viewport.
-        let client_viewport = *client_size.lock().await;
+        let client_viewport = loop {
+            let viewport = *client_size.lock().await;
+            let Some(after) = viewport.redraw_after.filter(|&after| {
+                viewport.sequence != last_resize && after > tokio::time::Instant::now()
+            }) else {
+                break viewport;
+            };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "coalesces an ongoing resize burst"
+            )]
+            let settled = tokio::time::sleep_until(after);
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = settled => {}
+            }
+        };
         // A browser watching a session nothing sizes draws its panes whole,
         // with the tree and grid that fit them as they are now.
         // One graph snapshot for the whole frame: the tree fitted below and
@@ -2200,6 +2240,8 @@ async fn run_render_loop(
             Some((_, size)) => ClientViewport {
                 dimensions: *size,
                 sequence: None,
+                last_request: None,
+                redraw_after: None,
             },
             None => client_viewport,
         };
@@ -2620,6 +2662,10 @@ const RENDER_PART_BYTES: usize = 8 * 1024 * 1024;
 /// The shortest gap between two frames of one client while output arrives
 /// faster than it renders. Output after an idle wait draws at once.
 const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+/// A host can resize partway through a write. During a drag, wait for the
+/// viewport to settle before starting another update for an intermediate size.
+const RESIZE_BURST: Duration = Duration::from_millis(64);
 
 /// The shortest gap between a frame and one drawn for a change of peers.
 const PRESENCE_REDRAW: Duration = Duration::from_millis(100);
@@ -5701,10 +5747,7 @@ mod tests {
             .rename_window(fixture.first_window, "fresh-layout".into(), None)
             .await
             .expect("window rename");
-        *held = ClientViewport {
-            dimensions: (102, 24),
-            sequence: Some(1),
-        };
+        held.resized((102, 24), Some(1), tokio::time::Instant::now());
         drop(held);
 
         assert!(matches!(
@@ -5722,6 +5765,36 @@ mod tests {
             text.contains("fresh-layout"),
             "resize acknowledged a stale frame: {text}"
         );
+
+        let pulse = fixture.io_state.lock().await.render_pulse.clone();
+        tokio::time::advance(Duration::from_millis(20)).await;
+        size.lock()
+            .await
+            .resized((117, 27), Some(2), tokio::time::Instant::now());
+        pulse.bump();
+        let premature = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await;
+        assert!(
+            premature.is_err(),
+            "drew an intermediate resize: {premature:?}"
+        );
+        size.lock()
+            .await
+            .resized((114, 26), Some(3), tokio::time::Instant::now());
+        pulse.bump();
+        let premature = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await;
+        assert!(
+            premature.is_err(),
+            "did not extend the resize hold: {premature:?}"
+        );
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                cols: 114,
+                rows: 26,
+                sequence: Some(3)
+            }))
+        ));
+        let _ = recv_render_text(&mut rx).await;
 
         cancel.cancel();
         render.await.expect("render loop");
