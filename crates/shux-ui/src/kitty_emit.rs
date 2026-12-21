@@ -140,6 +140,7 @@ pub(crate) struct KittyEmitter {
     enabled: bool,
     live: Vec<Live>,
     next_id: u32,
+    free_ids: Vec<u32>,
     resend_pixels: bool,
     /// One of the client's cells in pixels, as its terminal reported it.
     cell_px: Option<(u32, u32)>,
@@ -192,18 +193,28 @@ impl KittyEmitter {
                 true
             })
             .collect();
-        if want.is_empty() && self.live.is_empty() {
-            return Ok(false);
-        }
         let mut wrote = false;
+        if std::mem::take(&mut self.resend_pixels) {
+            self.live.clear();
+            self.free_ids.clear();
+            // A skipped update may have retired an ID the host still shows.
+            // Recycle IDs so recovery clears a bounded set of pictures.
+            for n in 0..self.next_id {
+                let id = HOST_ID_BASE.wrapping_add(n);
+                delete(out, id)?;
+                self.free_ids.push(id);
+                wrote = true;
+            }
+        }
+        if want.is_empty() && self.live.is_empty() {
+            return Ok(wrote);
+        }
         let mut was = std::mem::take(&mut self.live);
         // What the host already holds for each wanted placement: its own key's
         // with the same pixels, else, once every key has claimed its own, any
         // left over with the same pixels, as when a picture moves under no
         // placement id or the one stacked before it goes.
-        let resend_pixels = std::mem::take(&mut self.resend_pixels);
-        let same =
-            |l: &Live, k: &Keyed| !resend_pixels && Arc::ptr_eq(&l.image, &k.placement.image);
+        let same = |l: &Live, k: &Keyed| Arc::ptr_eq(&l.image, &k.placement.image);
         let mut held: Vec<Option<Live>> = want
             .iter()
             .map(|(k, _)| {
@@ -258,12 +269,16 @@ impl KittyEmitter {
         // Retired only now, every replacement already up.
         for gone in was {
             delete(out, gone.host_id)?;
+            self.free_ids.push(gone.host_id);
             wrote = true;
         }
         Ok(wrote)
     }
 
     fn take_id(&mut self) -> u32 {
+        if let Some(id) = self.free_ids.pop() {
+            return id;
+        }
         let id = HOST_ID_BASE.wrapping_add(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
         id
