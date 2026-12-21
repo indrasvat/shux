@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::cell::{Cell, Color};
 
@@ -774,27 +774,58 @@ pub struct Grid {
     /// Times the scrollback was cleared (ED 3, RIS), so a saved copy of it
     /// can be replaced at once.
     clears: u64,
-    // Short history of row mappings for viewports across coalesced resizes.
-    reflows: VecDeque<std::sync::Arc<RowReflow>>,
     reflow_generation: u64,
-    // Only copy-mode handles share this token. A grid clone has its own.
-    reflow_readers: std::sync::Arc<()>,
+    reflow_readers: ReflowReaders,
 }
 
-#[derive(Debug)]
-struct RowReflow {
-    source_start: u64,
-    target_start: u64,
-    rows: Vec<Option<MappedRow>>,
-    wrapped_width: Vec<u16>,
-    cols: usize,
+type ReflowPositions = [Option<(u64, usize)>; 3];
+type ReflowReaders = Arc<Mutex<Vec<Weak<Mutex<ReflowPositions>>>>>;
+
+/// Positions carried through column reflows for one copy view. Rows include
+/// the eviction count. A clone keeps the same positions until it moves.
+#[derive(Debug, Clone)]
+pub struct ReflowAnchors {
+    readers: ReflowReaders,
+    source: (u64, [(u64, usize); 3]),
+    positions: Arc<Mutex<ReflowPositions>>,
 }
 
-#[derive(Debug)]
-struct MappedRow {
-    row: std::num::NonZeroU32,
-    col: u16,
-    source_cols: u16,
+impl PartialEq for ReflowAnchors {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.positions, &other.positions)
+    }
+}
+
+impl Eq for ReflowAnchors {}
+
+impl ReflowAnchors {
+    fn new(readers: ReflowReaders, generation: u64, positions: [(u64, usize); 3]) -> Self {
+        let anchors = Self {
+            readers,
+            source: (generation, positions),
+            positions: Arc::new(Mutex::new(positions.map(Some))),
+        };
+        anchors.register();
+        anchors
+    }
+
+    fn register(&self) {
+        let mut readers = self.readers.lock().unwrap();
+        readers.retain(|reader| reader.strong_count() != 0);
+        readers.push(Arc::downgrade(&self.positions));
+    }
+
+    pub fn update(&mut self, generation: u64, positions: [(u64, usize); 3]) {
+        if self.source != (generation, positions) {
+            self.source = (generation, positions);
+            self.positions = Arc::new(Mutex::new(positions.map(Some)));
+            self.register();
+        }
+    }
+
+    pub(crate) fn positions(&self) -> ReflowPositions {
+        *self.positions.lock().unwrap()
+    }
 }
 
 impl Clone for Grid {
@@ -810,9 +841,8 @@ impl Clone for Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
-            reflows: self.reflows.clone(),
             reflow_generation: self.reflow_generation,
-            reflow_readers: std::sync::Arc::default(),
+            reflow_readers: ReflowReaders::default(),
         }
     }
 }
@@ -987,9 +1017,8 @@ impl Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
-            reflows: VecDeque::new(),
             reflow_generation: self.reflow_generation,
-            reflow_readers: std::sync::Arc::default(),
+            reflow_readers: ReflowReaders::default(),
         }
     }
 }
@@ -1012,9 +1041,8 @@ impl Grid {
             placements: Vec::new(),
             placed_bytes: 0,
             clears: 0,
-            reflows: VecDeque::new(),
             reflow_generation: 0,
-            reflow_readers: std::sync::Arc::default(),
+            reflow_readers: ReflowReaders::default(),
         }
     }
 
@@ -1188,9 +1216,8 @@ impl Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
-            reflows: VecDeque::new(),
             reflow_generation: self.reflow_generation,
-            reflow_readers: std::sync::Arc::default(),
+            reflow_readers: ReflowReaders::default(),
         }
     }
 
@@ -1669,15 +1696,46 @@ impl Grid {
         let mut anchors = Vec::with_capacity(points.len());
         let mut logical_lines = Vec::new();
         let mut current = LogicalLine::default();
-        let track_reflow = std::sync::Arc::strong_count(&self.reflow_readers) > 1;
-        let mut old_rows = Vec::new();
+        let readers: Vec<_> = self
+            .reflow_readers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut held: Vec<_> = readers
+            .iter()
+            .enumerate()
+            .flat_map(|(reader, positions)| {
+                (*positions.lock().unwrap())
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(move |(slot, point)| {
+                        let (row, col) = point?;
+                        Some((row, col, reader, slot))
+                    })
+            })
+            .filter(|&(row, _, _, _)| row >= self.evicted)
+            .collect();
+        held.sort_unstable_by_key(|point| point.0);
+        let mut held = held.into_iter().peekable();
+        let mut held_offsets = Vec::new();
         // Where the old viewport began, to find where history ends after reflow.
         let mut viewport_top = (0, 0);
 
         for (abs_row, row) in self.raw.iter().enumerate() {
             let cells = row.reflow_cells();
-            if track_reflow {
-                old_rows.push((logical_lines.len(), current.read_width, cells.len() as u16));
+            while held
+                .peek()
+                .is_some_and(|point| point.0 == self.evicted + abs_row as u64)
+            {
+                let (_, col, reader, slot) = held.next().unwrap();
+                held_offsets.push((
+                    reader,
+                    slot,
+                    logical_lines.len(),
+                    current.read_width + col.min(cells.len()),
+                ));
             }
             if abs_row == old_scrollback_len {
                 viewport_top = (logical_lines.len(), current.read_width);
@@ -1752,47 +1810,16 @@ impl Grid {
             dropped_rows += 1;
         }
 
-        if track_reflow {
-            let source_start = self.evicted;
-            let kept = dropped_rows..dropped_rows + reflowed.len();
-            let rows = old_rows
-                .into_iter()
-                .map(|(line, offset, source_cols)| {
-                    let (row, col, _) = line_ranges[line].position_for_offset(offset, false);
-                    if !kept.contains(&row) {
-                        return None;
-                    }
-                    let row =
-                        std::num::NonZeroU32::new(u32::try_from(row - dropped_rows + 1).ok()?)?;
-                    Some(MappedRow {
-                        row,
-                        col: col as u16,
-                        source_cols,
-                    })
-                })
-                .collect();
-            let wrapped_width = reflowed
-                .iter()
-                .map(|row| {
-                    if row.wrapped {
-                        row.reflow_cells().len() as u16
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            if self.reflows.len() == 8 {
-                self.reflows.pop_front();
+        let kept = dropped_rows..dropped_rows + reflowed.len();
+        let mut updated = vec![[None; 3]; readers.len()];
+        for (reader, slot, line, offset) in held_offsets {
+            let (row, col, _) = line_ranges[line].position_for_offset(offset, false);
+            if kept.contains(&row) {
+                updated[reader][slot] = Some((self.evicted + row as u64, col));
             }
-            self.reflows.push_back(std::sync::Arc::new(RowReflow {
-                source_start,
-                target_start: source_start + dropped_rows as u64,
-                rows,
-                wrapped_width,
-                cols: new_cols,
-            }));
-        } else {
-            self.reflows.clear();
+        }
+        for (reader, positions) in readers.iter().zip(updated) {
+            *reader.lock().unwrap() = positions;
         }
         self.reflow_generation += 1;
 
@@ -1820,43 +1847,12 @@ impl Grid {
         self.reflow_generation
     }
 
-    pub(crate) fn hold_reflow(&self) -> std::sync::Arc<()> {
-        self.reflow_readers.clone()
-    }
-
-    /// Translate a position held before a resize, including changes to its
-    /// logical line's wrapping and eviction from either geometry.
-    pub(crate) fn remap_position(
-        &self,
-        generation: u64,
-        mut row: u64,
-        mut col: usize,
-    ) -> Option<(usize, usize)> {
-        let count = usize::try_from(self.reflow_generation.checked_sub(generation)?).ok()?;
-        let start = self.reflows.len().checked_sub(count)?;
-        for reflow in self.reflows.iter().skip(start) {
-            let index = usize::try_from(row.checked_sub(reflow.source_start)?).ok()?;
-            let mapped = reflow.rows.get(index)?.as_ref()?;
-            let mut target = usize::try_from(mapped.row.get() - 1).ok()?;
-            col = usize::from(mapped.col) + col.min(usize::from(mapped.source_cols));
-            while let Some(&width) = reflow.wrapped_width.get(target) {
-                let width = usize::from(width);
-                if width == 0 || col < width {
-                    break;
-                }
-                col -= width;
-                target += 1;
-            }
-            if target >= reflow.wrapped_width.len() {
-                return None;
-            }
-            row = reflow.target_start + target as u64;
-            col = col.min(reflow.cols - 1);
-        }
-        usize::try_from(row.checked_sub(self.evicted)?)
-            .ok()
-            .filter(|&row| row < self.raw.len())
-            .map(|row| (row, col.min(self.cols.saturating_sub(1))))
+    pub(crate) fn track_reflow(&self, positions: [(u64, usize); 3]) -> ReflowAnchors {
+        ReflowAnchors::new(
+            self.reflow_readers.clone(),
+            self.reflow_generation,
+            positions,
+        )
     }
 
     fn visible_cursor_from_abs(&self, abs_row: usize, col: usize) -> (usize, usize) {

@@ -18,10 +18,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use shux_core::layout::Rect;
 use shux_core::model::PaneId;
 use shux_core::theme::{Rgb, Theme};
+use shux_vt::{Cell, ReflowAnchors, Row, VirtualTerminal};
 use std::borrow::Cow;
-use std::sync::Arc;
-
-use shux_vt::{Cell, Row, VirtualTerminal};
 
 use crate::buffer::{FrameBuffer, RenderAttrs, RenderCell};
 use crate::viewport::{PaneViewport, blank_like};
@@ -272,7 +270,7 @@ pub struct CopyModeState {
     pub wheel_initiated: bool,
     /// A selection was dropped, its lines evicted, and none started since.
     selection_evicted: bool,
-    _reflow_hold: Arc<()>,
+    reflow_anchors: ReflowAnchors,
 }
 
 impl CopyModeState {
@@ -286,17 +284,18 @@ impl CopyModeState {
         vt: &VirtualTerminal,
     ) -> Option<Self> {
         let view = CopyView::new(entry, drawn, vt)?;
+        let cursor = (view.col, view.top);
         Some(Self {
             pane,
             view,
-            cursor: (view.col, view.top),
+            cursor,
             anchor: None,
             search: None,
             last_search: None,
             pending_g: false,
             wheel_initiated: false,
             selection_evicted: false,
-            _reflow_hold: vt.hold_presented_reflow(),
+            reflow_anchors: vt.track_presented_reflow(reflow_positions(view, cursor)),
         })
     }
 
@@ -327,15 +326,12 @@ impl CopyModeState {
             return false;
         }
         let old = self.view;
-        let remap =
-            |row, col| vt.remap_presented_position(old.reflow, old.evicted + row as u64, col);
-        let Some((top, anchor_col)) = remap(old.top, old.anchor_col) else {
+        let [top, entry_anchor, cursor] = vt.presented_reflow_anchors(&self.reflow_anchors);
+        let Some((top, anchor_col)) = top else {
             return false;
         };
-        let (entry_top, entry_anchor_col) =
-            remap(old.entry_top, old.entry_anchor_col).unwrap_or((top, anchor_col));
-        let (cursor_row, cursor_col) =
-            remap(self.cursor.1, self.cursor.0).unwrap_or((top, anchor_col));
+        let (entry_top, entry_anchor_col) = entry_anchor.unwrap_or((top, anchor_col));
+        let (cursor_row, cursor_col) = cursor.unwrap_or((top, anchor_col));
         let col = old
             .col
             .min(entry.grid_cols.saturating_sub(entry.shown_cols()));
@@ -389,6 +385,12 @@ impl CopyModeState {
             col.clamp(v.col, v.col + v.cols().saturating_sub(1)),
             line.clamp(v.top, v.top + v.readable() - 1),
         );
+        self.update_reflow_anchors();
+    }
+
+    fn update_reflow_anchors(&mut self) {
+        self.reflow_anchors
+            .update(self.view.reflow, reflow_positions(self.view, self.cursor));
     }
 
     /// Move the view's top to `top`, carrying the cursor with it.
@@ -403,6 +405,14 @@ impl CopyModeState {
         self.keep_cursor_in_view();
         true
     }
+}
+
+fn reflow_positions(view: CopyView, (cursor_col, cursor_row): (usize, usize)) -> [(u64, usize); 3] {
+    [
+        (view.evicted + view.top as u64, view.anchor_col),
+        (view.evicted + view.entry_top as u64, view.entry_anchor_col),
+        (view.evicted + cursor_row as u64, cursor_col),
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,7 +516,7 @@ pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal)
             if state.pending_g {
                 state.pending_g = false;
                 state.scroll_to(0);
-                state.cursor = (state.view.col, 0);
+                state.set_cursor((state.view.col, 0));
                 CopyKey::Updated
             } else {
                 state.pending_g = true;
@@ -517,7 +527,7 @@ pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal)
             state.pending_g = false;
             state.scroll_to(state.view.max_top(vt));
             let v = state.view;
-            state.cursor = (v.col, v.top + v.readable() - 1);
+            state.set_cursor((v.col, v.top + v.readable() - 1));
             CopyKey::Updated
         }
         b'v' => {
@@ -701,6 +711,7 @@ fn reveal(state: &mut CopyModeState, vt: &VirtualTerminal, hit: Hit) {
         };
     }
     state.cursor = (hit.start, hit.line);
+    state.update_reflow_anchors();
     state.pending_g = false;
 }
 
@@ -1362,7 +1373,9 @@ mod tests {
                 .unwrap()
         };
         assert!(copy.scroll_to(find_anchor(&vt)));
-        vt.resize(7, 18);
+        for width in 18..28 {
+            vt.resize(7, width);
+        }
         vt.resize(4, 28);
         let entry = PaneViewport::of(Rect::new(0, 0, 28, 4), &vt, 0);
         assert!(copy.reshape(entry, &vt));

@@ -45,7 +45,7 @@ pub use graphics::kitty::Format as ImageFormat;
 use grid::ResizePoint;
 pub use grid::{
     CellRect, ComposedPlacement, DirtyRegion, Grid, GridConfig, ImageGeometry, PixelRect,
-    Placement, Row, visible_span,
+    Placement, ReflowAnchors, Row, visible_span,
 };
 #[doc(hidden)]
 pub use history::fuzz_one as fuzz_history;
@@ -1329,22 +1329,18 @@ impl VirtualTerminal {
         self.presented_history_grid().reflow_generation()
     }
 
-    /// Retain recent reflow mappings while a view holds this handle.
-    pub fn hold_presented_reflow(&self) -> std::sync::Arc<()> {
-        self.presented_history_grid().hold_reflow()
+    /// Follow these positions through any column reflows of the presented history.
+    pub fn track_presented_reflow(&self, positions: [(u64, usize); 3]) -> ReflowAnchors {
+        self.presented_history_grid().track_reflow(positions)
     }
 
-    /// Remap a saved position through recent resizes. `row` is the saved row
-    /// index plus the eviction count at the time.
-    pub fn remap_presented_position(
-        &self,
-        generation: u64,
-        row: u64,
-        col: usize,
-    ) -> Option<(usize, usize)> {
-        self.presented_history_grid()
-            .remap_position(generation, row, col)
-            .filter(|&(row, _)| row < self.presented_total_lines())
+    /// Current presented row and column of each tracked anchor, if it survived.
+    pub fn presented_reflow_anchors(&self, anchors: &ReflowAnchors) -> [Option<(usize, usize)>; 3] {
+        anchors.positions().map(|position| {
+            let (row, col) = position?;
+            let row = usize::try_from(row.checked_sub(self.presented_evicted())?).ok()?;
+            (row < self.presented_total_lines()).then_some((row, col.min(self.grid().cols() - 1)))
+        })
     }
 
     /// One line of the presented frame by absolute index, counting history
