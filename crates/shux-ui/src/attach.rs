@@ -443,6 +443,7 @@ async fn run_loop(
     let mut accepted_resize = last_size.sequence;
     let mut pending_geometry = None;
     let mut show_attention = false;
+    let attention_available = config.attention.is_some() && !config.read_only;
     let mut multipart = false;
     let here = conn.here.clone();
     let (mut sink, mut stream) = (&mut conn.framed).split();
@@ -516,8 +517,8 @@ async fn run_loop(
                 }
             }
 
-            // Terminal -> server.
-            ev = key_rx.recv() => {
+            // Keep subsequent keys for Attention while the current frame finishes.
+            ev = key_rx.recv(), if !show_attention => {
                 let (event, event_frame) = match ev {
                     Some(e) => e,
                     None => return Ok(ExitReason::Error("input thread died".into())),
@@ -547,7 +548,7 @@ async fn run_loop(
                             }
                             if let Some(target) = bindings.resolve_prefix(key) {
                                 if *target == BindingTarget::Attention {
-                                    show_attention = true;
+                                    show_attention = attention_available;
                                     continue;
                                 }
                                 send_binding_target(&mut sink, target, event_frame).await?;
@@ -578,7 +579,7 @@ async fn run_loop(
                         // Bare-key Tier-1 actions (Alt+key etc.).
                         if let Some(target) = bindings.resolve_root(key) {
                             if *target == BindingTarget::Attention {
-                                show_attention = true;
+                                show_attention = attention_available;
                                 continue;
                             }
                             send_binding_target(&mut sink, target, event_frame).await?;

@@ -467,9 +467,10 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
                 blank.setdefault(phase, round(t, 3))
             if gap := first_discontinuity(vim_rows):
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
-        if phase in ("wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split"):
-            if not numbers:
-                blank.setdefault(phase, round(t, 3))
+        build_view = phase in ("wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split")
+        if build_view and not numbers:
+            blank.setdefault(phase, round(t, 3))
+        if build_view or phase in ("vim", "drain"):
             if gap := first_discontinuity(numbers):
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
         copy_visible = "COPY" in text if product == "shux" else re.search(r"\[\d+/\d+\]", text) is not None
