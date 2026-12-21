@@ -810,7 +810,10 @@ impl ReflowAnchors {
     }
 
     fn register(&self) {
-        let mut readers = self.readers.lock().unwrap();
+        let mut readers = self
+            .readers
+            .lock()
+            .expect("reflow reader registry poisoned");
         readers.retain(|reader| reader.strong_count() != 0);
         readers.push(Arc::downgrade(&self.positions));
     }
@@ -824,7 +827,10 @@ impl ReflowAnchors {
     }
 
     pub(crate) fn positions(&self) -> ReflowPositions {
-        *self.positions.lock().unwrap()
+        *self
+            .positions
+            .lock()
+            .expect("reflow reader positions poisoned")
     }
 }
 
@@ -1699,7 +1705,7 @@ impl Grid {
         let readers: Vec<_> = self
             .reflow_readers
             .lock()
-            .unwrap()
+            .expect("reflow reader registry poisoned")
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
@@ -1707,7 +1713,7 @@ impl Grid {
             .iter()
             .enumerate()
             .flat_map(|(reader, positions)| {
-                (*positions.lock().unwrap())
+                (*positions.lock().expect("reflow reader positions poisoned"))
                     .into_iter()
                     .enumerate()
                     .filter_map(move |(slot, point)| {
@@ -1725,11 +1731,9 @@ impl Grid {
 
         for (abs_row, row) in self.raw.iter().enumerate() {
             let cells = row.reflow_cells();
-            while held
-                .peek()
-                .is_some_and(|point| point.0 == self.evicted + abs_row as u64)
+            while let Some((_, col, reader, slot)) =
+                held.next_if(|point| point.0 == self.evicted + abs_row as u64)
             {
-                let (_, col, reader, slot) = held.next().unwrap();
                 held_offsets.push((
                     reader,
                     slot,
@@ -1819,7 +1823,7 @@ impl Grid {
             }
         }
         for (reader, positions) in readers.iter().zip(updated) {
-            *reader.lock().unwrap() = positions;
+            *reader.lock().expect("reflow reader positions poisoned") = positions;
         }
         self.reflow_generation += 1;
 
