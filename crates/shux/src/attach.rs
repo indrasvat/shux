@@ -2069,7 +2069,8 @@ async fn run_render_loop(
     let mut tick = tokio::time::interval(tick_period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_frame: Option<tokio::time::Instant> = None;
-    let mut last_paint: Option<tokio::time::Instant> = None;
+    let mut next_paint: Option<tokio::time::Instant> = None;
+    let mut next_resize_paint: Option<tokio::time::Instant> = None;
     let mut frame_number: u64 = 0;
     let mut last_resize = None;
 
@@ -2170,11 +2171,11 @@ async fn run_render_loop(
         // window gone) must not leave a past deadline waking this at once.
         latch_at = None;
         presence_due = None;
-        if let Some(next) = last_frame.map(|at| at + MIN_FRAME_INTERVAL)
+        if let Some(next) = last_frame.map(|at| at + MIN_FRAME_INTERVAL).max(next_paint)
             && next > tokio::time::Instant::now()
         {
-            // Changes behind a held copy view can send new input mappings
-            // without painting. A resize only waits for the last actual paint.
+            // A changed terminal can already be displaying clipped cells.
+            // Let its first repaint borrow a slot from ordinary output.
             let resize_ready = async {
                 loop {
                     let viewport = *client_size.lock().await;
@@ -2183,7 +2184,7 @@ async fn run_render_loop(
                     }
                     own_redraw.notified().await;
                 }
-                if let Some(at) = last_paint.map(|time| time + MIN_FRAME_INTERVAL)
+                if let Some(at) = next_resize_paint
                     && at > tokio::time::Instant::now()
                 {
                     #[expect(clippy::disallowed_methods, reason = "paces visible resize frames")]
@@ -2626,9 +2627,18 @@ async fn run_render_loop(
         };
         let bytes = compositor.inner();
         if !bytes.is_empty() || last_shown.as_ref() != Some(&shown) {
-            last_frame = Some(tokio::time::Instant::now());
+            let now = tokio::time::Instant::now();
+            last_frame = Some(now);
             if !bytes.is_empty() {
-                last_paint = last_frame;
+                // Charge an early resize to the slot it borrowed and keep
+                // consecutive resize paints a full frame apart.
+                let slot = now.max(next_paint.unwrap_or(now));
+                next_paint = Some(slot + MIN_FRAME_INTERVAL);
+                next_resize_paint = Some(if resized || resize_sequence {
+                    slot.max(now + MIN_FRAME_INTERVAL)
+                } else {
+                    slot
+                });
             }
             frame_number += 1;
             last_shown = Some(shown.clone());
@@ -2681,8 +2691,8 @@ async fn send_frame(
 /// JSON envelope.
 const RENDER_PART_BYTES: usize = 8 * 1024 * 1024;
 
-/// The shortest gap between two frames of one client while output arrives
-/// faster than it renders. Output after an idle wait draws at once.
+/// The display interval for one client. Output after an idle wait draws at
+/// once, and the first resize paint can take the next ordinary output slot.
 // timeout-allow: The attach display cadence is 60 Hz.
 const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
@@ -5824,7 +5834,40 @@ mod tests {
             between_sizes.is_err(),
             "paint between sizes: {between_sizes:?}"
         );
-        let _ = recv_render_text(&mut rx).await;
+        assert!(!recv_render_text(&mut rx).await.is_empty());
+
+        // Match the Rex shrink during live output: a normal paint has just
+        // gone out. The host needs the new geometry before the next tick.
+        tokio::time::advance(MIN_FRAME_INTERVAL / 4).await;
+        let resize_at = tokio::time::Instant::now();
+        size.lock().await.resized((105, 23), Some(6), resize_at);
+        pulse.bump();
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                sequence: Some(6),
+                ..
+            }))
+        ));
+        assert!(!recv_render_text(&mut rx).await.is_empty());
+        assert_eq!(
+            tokio::time::Instant::now(),
+            resize_at,
+            "a live paint delayed the first resize frame"
+        );
+
+        // Another immediate size receipt stays paced after the early paint.
+        size.lock().await.resized((104, 22), Some(7), resize_at);
+        pulse.bump();
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                sequence: Some(7),
+                ..
+            }))
+        ));
+        assert!(!recv_render_text(&mut rx).await.is_empty());
+        assert!(tokio::time::Instant::now() >= resize_at + MIN_FRAME_INTERVAL);
 
         cancel.cancel();
         render.await.expect("render loop");
