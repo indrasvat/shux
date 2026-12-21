@@ -19,7 +19,7 @@ trap 'rm -rf "$work"' EXIT
 fresh() { # a clean copy of the guard, its config and rules, and no sources
     rm -rf "${work:?}/tree"
     mkdir -p "$work/tree/scripts" "$work/tree/crates/k/tests" "$work/tree/crates/k/src"
-    cp "$here/check-test-timing.sh" "$here/test-only-files.sh" "$work/tree/scripts/"
+    cp "$here/check-test-timing.sh" "$here/check-tool-versions.mk" "$here/test-only-files.sh" "$work/tree/scripts/"
     cp "$repo/sgconfig.yml" "$work/tree/"
     cp -R "$repo/lint" "$work/tree/"
     # This tree has none of the repo's test-only src files.

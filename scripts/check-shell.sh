@@ -2,12 +2,12 @@
 # scripts/check-shell.sh — shellcheck every shell script this repo tracks.
 #
 # Usage:
-#   ./scripts/check-shell.sh
+#   make shellcheck
 #
 # Exit codes:
 #   0 = every tracked script is clean
 #   1 = shellcheck reported findings
-#   2 = uvx is not installed
+#   2 = the pinned binary is missing
 #
 # ── Why this is a gate and not a habit ──────────────────────────────────────
 #
@@ -32,8 +32,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-if ! command -v uvx >/dev/null 2>&1; then
-    echo "✗ uvx is not installed, so no shell script was checked." >&2
+shellcheck_bin=${1:-}
+if [[ ! -x $shellcheck_bin ]]; then
+    echo "✗ pinned ShellCheck is missing; run make shellcheck." >&2
     exit 2
 fi
 
@@ -70,9 +71,7 @@ if [[ "$count" -eq 0 ]]; then
     exit 1
 fi
 
-# Use the same ShellCheck version in hooks and CI. Newer versions can stop
-# reporting a diagnostic that the Ubuntu runner's version catches.
-if xargs -0 uvx --from shellcheck-py==0.11.0.1 shellcheck -f gcc <"${list_file}"; then
+if xargs -0 "$shellcheck_bin" -f gcc <"${list_file}"; then
     echo "✓ shellcheck: ${count} tracked shell script(s) clean"
 else
     echo >&2

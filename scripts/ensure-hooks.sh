@@ -37,20 +37,8 @@ if [[ -n "${CI:-}" ]]; then
     exit 0
 fi
 
-if ! command -v lefthook >/dev/null 2>&1; then
-    if [[ "${MODE}" == "--check" ]]; then
-        echo "✗ lefthook is not installed, so this checkout has no git hooks." >&2
-        echo "  Run: make install-tools && make hooks" >&2
-        exit 2
-    fi
-    # Best-effort install path: say so and carry on. `--check` is the gate, and
-    # it will fail loudly, so nothing is silently masked by this.
-    echo "! lefthook not found — git hooks NOT installed. Run: make install-tools" >&2
-    exit 0
-fi
-
 if [[ "${MODE}" == "--check" ]]; then
-    if lefthook check-install >/dev/null 2>&1; then
+    if bash scripts/run-lefthook.sh check-install >/dev/null; then
         echo "✓ git hooks installed"
         exit 0
     fi
@@ -60,5 +48,5 @@ if [[ "${MODE}" == "--check" ]]; then
     exit 1
 fi
 
-lefthook install >/dev/null
+bash scripts/run-lefthook.sh install >/dev/null
 echo "✓ git hooks installed"
