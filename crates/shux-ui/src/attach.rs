@@ -821,6 +821,9 @@ async fn flush_screen(
             *pending = None;
             return Ok(ScreenWriteResult::Dropped);
         }
+        // Only an update whose begin delimiter reached the terminal can
+        // survive discarding the queued body on a resize.
+        out.drain_frame(|| Ok(true)).await?;
         write.open = true;
     }
     let result = if !out.write_frame(&mut write.body, |_| size_matches()).await? {
@@ -833,6 +836,11 @@ async fn flush_screen(
         let finished = if let Some(end) = write.end.as_mut() {
             // A resize can land after the body starts. Keep these cells
             // hidden until the new-size frame overwrites them.
+            if end.len() == SYNC_END.len() && !out.drain_frame(&size_matches).await? {
+                out.discard_body()?;
+                *pending = None;
+                return Ok(ScreenWriteResult::Interrupted);
+            }
             out.write_frame(end, |remaining| {
                 Ok(remaining < SYNC_END.len() || size_matches()?)
             })
@@ -849,6 +857,9 @@ async fn flush_screen(
             ScreenWriteResult::Held
         }
     };
+    if result == ScreenWriteResult::Interrupted {
+        out.discard_body()?;
+    }
     *pending = None;
     Ok(result)
 }
@@ -874,6 +885,52 @@ impl ScreenOutput {
         // SAFETY: File keeps the reopened descriptor valid until AsyncFd drops.
         let fd = unsafe { AsyncFd::register_with_interest(tty, tokio::io::Interest::WRITABLE) }?;
         Ok(Self::Tty(fd))
+    }
+
+    async fn drain_frame(&self, size_matches: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+        let mut yielded = false;
+        while self.queued_output()? != 0 {
+            if !size_matches()? {
+                return Ok(false);
+            }
+            if yielded {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the PTY gives no readiness event for an empty output queue"
+                )]
+                tokio::time::sleep(TTY_DRAIN_POLL).await;
+            } else {
+                tokio::task::yield_now().await;
+                yielded = true;
+            }
+        }
+        Ok(true)
+    }
+
+    fn queued_output(&self) -> io::Result<usize> {
+        #[cfg(target_os = "macos")]
+        if let Self::Tty(tty) = self {
+            use std::os::fd::AsRawFd;
+            let mut queued: nix::libc::c_int = 0;
+            // SAFETY: TIOCOUTQ writes one int through the provided pointer.
+            if unsafe {
+                nix::libc::ioctl(tty.get_ref().as_raw_fd(), nix::libc::TIOCOUTQ, &mut queued)
+            } == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(queued as usize);
+        }
+        Ok(0)
+    }
+
+    fn discard_body(&self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Self::Tty(tty) = self {
+            use nix::sys::termios::{FlushArg, tcflush};
+            tcflush(tty.get_ref(), FlushArg::TCOFLUSH)?;
+        }
+        Ok(())
     }
 
     async fn write_frame(
@@ -914,6 +971,9 @@ impl ScreenOutput {
         Ok(true)
     }
 }
+
+// timeout-allow: Poll a non-empty terminal output queue for drain.
+const TTY_DRAIN_POLL: Duration = Duration::from_millis(1);
 
 struct ReportedSize {
     dimensions: (u16, u16),
@@ -1155,10 +1215,30 @@ impl WrittenFrame {
 mod tests {
     use super::*;
 
+    fn pty_reader(master: OwnedFd) -> AsyncFd<OwnedFd> {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("nonblocking test reader");
+        // SAFETY: AsyncFd owns the master until the test ends.
+        unsafe { AsyncFd::register_with_interest(master, tokio::io::Interest::READABLE) }
+            .expect("register test reader")
+    }
+
+    async fn read_pty(master: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> usize {
+        loop {
+            let mut ready = master.readable().await.expect("test PTY readable");
+            if let Ok(result) = ready.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), buffer)?)) {
+                let count = result.expect("read test PTY");
+                assert_ne!(count, 0);
+                return count;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_resize_replaces_a_paint_without_ending_sync() {
         let pair = nix::pty::openpty(None, None).expect("test PTY");
         let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let master = pty_reader(pair.master);
         let written = WrittenFrame::default();
         let mut old = Bytes::from_static(b"\x1b[?2026hold");
         assert!(
@@ -1167,6 +1247,9 @@ mod tests {
                 .await
                 .expect("start update")
         );
+        let mut old = [0; 1024];
+        let count = read_pty(&master, &mut old).await;
+        assert_eq!(&old[..count], b"\x1b[?2026hold");
         let mut pending = Some(ScreenWrite {
             end: Some(Bytes::from_static(SYNC_END)),
             frame: Some(1),
@@ -1186,19 +1269,25 @@ mod tests {
             open: true,
             ..Default::default()
         });
-        let result = flush_screen(&mut output, &mut pending, &written, || Ok(true))
-            .await
-            .expect("finish the replacement frame");
-        assert_eq!(result, ScreenWriteResult::Written);
+        let collect = async {
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            while !bytes.ends_with(SYNC_END) {
+                let count = read_pty(&master, &mut buffer).await;
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            bytes
+        };
+        let (result, bytes) = tokio::join!(
+            flush_screen(&mut output, &mut pending, &written, || Ok(true)),
+            collect
+        );
+        assert_eq!(
+            result.expect("finish the replacement frame"),
+            ScreenWriteResult::Written
+        );
         assert_eq!(written.current(), Some(2));
-
-        let master = File::from(pair.master);
-        use nix::fcntl::{FcntlArg, OFlag, fcntl};
-        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("nonblocking test reader");
-        let mut bytes = Vec::new();
-        let error = io::Read::read_to_end(&mut &master, &mut bytes).expect_err("PTY still open");
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(bytes, b"\x1b[?2026holdnew\x1b[?2026l");
+        assert_eq!(bytes, b"new\x1b[?2026l");
     }
 
     #[tokio::test]
@@ -1217,16 +1306,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_resize_stops_the_unwritten_tail_of_a_partial_paint() {
-        use nix::fcntl::{FcntlArg, OFlag, fcntl};
         use std::cell::Cell;
 
         let pair = nix::pty::openpty(None, None).expect("test PTY");
         let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
-        fcntl(&pair.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("nonblocking test reader");
-        // SAFETY: the owned master stays open until it leaves AsyncFd.
-        let master =
-            unsafe { AsyncFd::register_with_interest(pair.master, tokio::io::Interest::READABLE) }
-                .expect("register test reader");
+        let master = pty_reader(pair.master);
         let mut queued = Bytes::from(vec![b'X'; 128 * 1024]);
         let resized = Cell::new(false);
         let written = {
@@ -1235,19 +1319,61 @@ mod tests {
             loop {
                 tokio::select! {
                     result = &mut write => break result.expect("write test frame"),
-                    ready = master.readable() => {
-                        let mut ready = ready.expect("test PTY readable");
-                        if let Ok(result) = ready.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), &mut buffer)?)) {
-                            assert_ne!(result.expect("read test PTY"), 0);
-                            resized.set(true);
-                        }
-                    }
+                    _ = read_pty(&master, &mut buffer) => resized.set(true),
                 }
             }
         };
         assert!(resized.get(), "the first packet never arrived");
         assert!(!written, "the stale paint continued after resize");
         assert!((1..128 * 1024).contains(&queued.len()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_resize_during_the_terminal_drain_keeps_the_update_open() {
+        use std::cell::Cell;
+
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let master = pty_reader(pair.master);
+        let resized = Cell::new(false);
+        let mut seen = Vec::new();
+        let mut pending = Some(ScreenWrite {
+            begin: Some(Bytes::from_static(SYNC_BEGIN)),
+            body: Bytes::from_static(b"OLD"),
+            end: Some(Bytes::from_static(SYNC_END)),
+            frame: Some(1),
+            ..Default::default()
+        });
+        let written = WrittenFrame::default();
+        let result = {
+            let mut flush =
+                std::pin::pin!(flush_screen(&mut output, &mut pending, &written, || Ok(
+                    !resized.get()
+                )));
+            let mut buffer = [0; 1024];
+            loop {
+                tokio::select! {
+                    result = &mut flush => break result.expect("flush test update"),
+                    count = read_pty(&master, &mut buffer) => {
+                        seen.extend_from_slice(&buffer[..count]);
+                        if seen.ends_with(b"OLD") {
+                            resized.set(true);
+                        }
+                    }
+                }
+            }
+        };
+        assert!(
+            resized.get(),
+            "the closing delimiter was queued with the old body"
+        );
+        assert!(matches!(
+            result,
+            ScreenWriteResult::Interrupted | ScreenWriteResult::Held
+        ));
+        assert_eq!(seen, b"\x1b[?2026hOLD");
+        assert_eq!(written.current(), None);
     }
 
     #[test]
