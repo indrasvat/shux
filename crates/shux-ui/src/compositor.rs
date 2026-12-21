@@ -424,6 +424,10 @@ impl<W: Write> RenderCompositor<W> {
                 self.terminal_cursor = Some((target.x, target.y));
                 self.cursor_state_known = true;
             }
+        } else if must_hide || !dirty.is_empty() {
+            // A host can scroll its canvas to retain even a hidden cursor
+            // on shrink. Keep ours above the rows the host might clip.
+            self.backend.set_cursor(0, 0)?;
         }
 
         Ok(())
@@ -656,12 +660,9 @@ impl<W: Write> RenderCompositor<W> {
             .images
             .emit(self.backend.frame_writer(), &placements, full_redraw)?
         {
-            // The emit CUPs to each picture and leaves the cursor there; put it
-            // back rather than dropping the tracking. Only when there is
-            // somewhere to put it: with no target the cursor is already hidden.
-            if let Some(t) = target_cursor {
-                self.backend.set_cursor(t.x, t.y)?;
-            }
+            // Picture placement moves the cursor; restore its frame position.
+            let (x, y) = target_cursor.map_or((0, 0), |target| (target.x, target.y));
+            self.backend.set_cursor(x, y)?;
         }
         self.backend.end_frame()?;
 
@@ -1026,6 +1027,13 @@ mod tests {
         // crossterm Hide = CSI ?25l, Show = CSI ?25h
         assert!(output_str.contains("\x1b[?25l")); // Hide
         assert!(!output_str.contains("\x1b[?25h")); // No Show
+        let mut host = VirtualTerminal::new(5, 10);
+        host.process(&output);
+        assert_eq!(
+            (host.cursor().row, host.cursor().col),
+            (0, 0),
+            "a hidden host cursor at the bottom displaces rows on shrink",
+        );
     }
 
     #[test]
@@ -1047,23 +1055,26 @@ mod tests {
 
     #[test]
     fn test_compositor_does_not_churn_cursor_when_idle() {
-        let mut compositor = RenderCompositor::new(10, 5, Vec::new(), CompositorConfig::default());
+        for cursor in [Some((3, 2)), None] {
+            let mut compositor =
+                RenderCompositor::new(10, 5, Vec::new(), CompositorConfig::default());
 
-        compositor
-            .render_frame(|_, _| RenderCell::default(), 10, 5, Some((3, 2)))
-            .unwrap();
-        compositor.inner_mut().clear();
+            compositor
+                .render_frame(|_, _| RenderCell::default(), 10, 5, cursor)
+                .unwrap();
+            compositor.inner_mut().clear();
 
-        let stats = compositor
-            .render_frame(|_, _| RenderCell::default(), 10, 5, Some((3, 2)))
-            .unwrap();
+            let stats = compositor
+                .render_frame(|_, _| RenderCell::default(), 10, 5, cursor)
+                .unwrap();
 
-        assert_eq!(stats.dirty_cells, 0);
-        assert!(
-            compositor.inner().is_empty(),
-            "idle render should not emit cursor hide/show churn: {:?}",
-            String::from_utf8_lossy(compositor.inner())
-        );
+            assert_eq!(stats.dirty_cells, 0);
+            assert!(
+                compositor.inner().is_empty(),
+                "idle render emitted cursor traffic: {:?}",
+                String::from_utf8_lossy(compositor.inner())
+            );
+        }
     }
 
     #[test]
