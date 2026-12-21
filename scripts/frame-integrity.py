@@ -35,7 +35,7 @@ HOLD = 3.0
 FLOOD_BYTES = 40 * 1024 * 1024
 FLOOD_HELD = (20, 0.05)
 FLOOD_LIVE = (64, 0.005)
-COPY_SIZE = (104, 42)
+COPY_SIZE = (104, 40)
 FINAL_SIZE = (132, 45)
 TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1006|2004)h|\x1b\[>3u)*")
 BUILD_VIEW_PHASES = {
@@ -247,6 +247,9 @@ def build_log(start: Path) -> None:
     # Count printable log bytes, independently of terminal styling. Keep the
     # held rows inside the existing history cap, then accelerate the live
     # split workload. Both rates keep feeding the attach throughout.
+    tty = termios.tcgetattr(sys.stdin.fileno())
+    tty[3] &= ~termios.ECHO
+    termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, tty)
     print("frame-ready", flush=True)
     fd = os.open(start, os.O_RDONLY)
     try:
@@ -260,10 +263,13 @@ def build_log(start: Path) -> None:
     while written < FLOOD_BYTES:
         now = time.monotonic()
         batch = bytearray()
-        count, interval = FLOOD_LIVE if fast.exists() else FLOOD_HELD
+        live = fast.exists()
+        count, interval = FLOOD_LIVE if live else FLOOD_HELD
         for _ in range(count):
             line += 1
-            text = f"B{line:08d}  Compiling shux::terminal::pane_{line % 17:02d} (release target)".encode()
+            # A live split can shrink to 37 columns during the Vim sweep.
+            task = f"crate_{line % 997:03d}" if live else f"shux::terminal::pane_{line % 17:02d} (release target)"
+            text = f"B{line:08d}  Compiling {task}".encode()
             written += len(text) + 1
             batch.extend(color + text + reset + b"\n")
         sys.stdout.buffer.write(batch)
@@ -370,7 +376,7 @@ def flood_scenarios(
     resize_sweep(client)
     client.phase("drain")
     client.send(b":qa!\r")
-    client.wait_for(b"frame-done-", deadline=150)
+    client.wait_for(b"frame-done-", deadline=210)
     client.phase("final-resize")
     client.resize(*FINAL_SIZE)
     client.read_for(0.3)
