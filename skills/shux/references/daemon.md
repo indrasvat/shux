@@ -24,7 +24,7 @@ commands don't.
   agents that reported how to resume (next section). A pane started with `-- <argv>`
   comes back as a shell, not as that program.
 - **Its scrollback comes back above that shell**, cell for cell: colours, styles, wide
-  characters, links and soft wraps, which rewrap at a new width. One dim `shux: restored
+  characters, links and soft wraps. One dim `shux: restored
   after a daemon restart` line separates it from the new prompt. It is the primary
   screen only: a pane that was in vim comes back with the shell lines from behind vim,
   in the shell's colours, not vim's. The rows are laid back as cells, never replayed, so
@@ -102,10 +102,13 @@ history at that level. Changes apply to running panes and the next restore.
 When a pane runs out of room, its oldest history is discarded first. Copy mode
 holds its row while that row survives, then clamps to the oldest retained row.
 A selection with an evicted endpoint is cleared. Search and copy include cold
-history and join soft wraps.
+history and join soft wraps. If a selection exceeds the size of one clipboard
+write, copy mode keeps the selection and shows a message.
 
-Saved histories keep the existing file format and 32 MiB disk budget. A
-restore keeps the newest rows that fit the configured memory limits.
+When a pane resizes, the viewport and recent history rewrap. Deep history
+keeps its original line breaks and columns, which you can read by panning
+in copy mode. New saves record these row widths and keep the 32 MiB disk
+budget. Older history files still restore, within the configured memory limits.
 
 ## Coding agents come back in their pane
 

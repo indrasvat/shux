@@ -354,6 +354,9 @@ async fn run_pane_pty_task(
                                 task_exit = PtyTaskExit::RequestedTeardown;
                                 break;
                             }
+                            if let Some(target) = state.history_budget.take_pressure_target() {
+                                state.reclaim_history_pages(target, 8);
+                            }
                             let boundaries_moved = state.boundaries_moved.clone();
                             let mut commands_ended = Vec::new();
                             let mut marks_moved = false;

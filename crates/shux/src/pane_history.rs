@@ -372,21 +372,8 @@ pub(crate) async fn compress_pages(
                 vt.set_history_limit(limits.pane_bytes);
                 changed |= before != vt.primary_grid().scrollback_len();
             }
-            let mut pressured = budget.take_pressure();
-            while pressured || budget.used() > limits.total_bytes {
-                let Some(vt) = state
-                    .vts
-                    .values_mut()
-                    .max_by_key(|vt| vt.primary_grid().scrollback_len())
-                else {
-                    break;
-                };
-                if !vt.release_history_page() {
-                    break;
-                }
-                changed = true;
-                pressured = false;
-            }
+            let target = budget.take_pressure_target().unwrap_or(limits.total_bytes);
+            state.reclaim_history_pages(target, usize::MAX);
             if changed {
                 state.render_pulse.bump();
             }

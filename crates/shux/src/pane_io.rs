@@ -291,6 +291,35 @@ impl Default for PaneIoState {
 }
 
 impl PaneIoState {
+    /// Give a writer room between PTY batches, or reclaim pages after a limit change.
+    pub(crate) fn reclaim_history_pages(&mut self, target: usize, max_pages: usize) {
+        let mut changed = false;
+        let mut pinned = Vec::new();
+        for _ in 0..max_pages {
+            if self.history_budget.used() <= target {
+                break;
+            }
+            let Some((pane, vt)) = self
+                .vts
+                .iter_mut()
+                .filter(|(pane, vt)| {
+                    !pinned.contains(*pane) && vt.primary_grid().scrollback_len() > 0
+                })
+                .max_by_key(|(_, vt)| vt.primary_grid().scrollback_bytes())
+            else {
+                break;
+            };
+            if vt.release_history_page() {
+                changed = true;
+            } else {
+                pinned.push(*pane);
+            }
+        }
+        if changed {
+            self.render_pulse.bump();
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             writers: HashMap::new(),
@@ -933,6 +962,49 @@ pub(crate) fn diff_lookup_checkpoint(
 mod tests {
     use super::*;
     use futures::FutureExt as _;
+
+    #[test]
+    fn shared_reclaim_moves_capacity_to_a_writer_even_with_a_pinned_archive() {
+        let mut state = PaneIoState::new();
+        let batch =
+            b"\x1b[32mCompiling a dependency in the example workspace\x1b[0m\r\n".repeat(96);
+        let idle = shux_core::model::PaneId::new();
+        let pinned = shux_core::model::PaneId::new();
+        let writer = shux_core::model::PaneId::new();
+        for pane in [idle, pinned, writer] {
+            let mut vt = shux_vt::VirtualTerminal::new(8, 96);
+            vt.set_history_budget(state.history_budget.clone());
+            state.vts.insert(pane, vt);
+        }
+        for _ in 0..9 {
+            state.vts.get_mut(&idle).unwrap().process(&batch);
+        }
+        for _ in 0..12 {
+            state.vts.get_mut(&pinned).unwrap().process(&batch);
+        }
+        let before = state.vts[&idle].primary_grid().scrollback_len();
+        let pinned_rows = state.vts[&pinned].primary_grid().scrollback_len();
+        let reader = state.vts[&pinned].presented_rows_snapshot();
+        let limit = state.history_budget.used() + 8192;
+        state.history_budget.set_limit(limit);
+        for _ in 0..18 {
+            if let Some(target) = state.history_budget.take_pressure_target() {
+                state.reclaim_history_pages(target, 8);
+            }
+            state.vts.get_mut(&writer).unwrap().process(&batch);
+            assert!(state.history_budget.used() <= limit);
+        }
+        assert!(state.vts[&writer].primary_grid().scrollback_len() > 128);
+        assert!(state.vts[&idle].primary_grid().scrollback_len() < before);
+        assert_eq!(
+            state.vts[&pinned].primary_grid().scrollback_len(),
+            pinned_rows
+        );
+        state.vts.clear();
+        assert!(state.history_budget.used() > 0);
+        drop(reader);
+        assert_eq!(state.history_budget.used(), 0);
+    }
 
     /// The PTY task stops reading after a command reserved room but before it
     /// queued its line: the command must not be left running, its line lost.

@@ -1342,7 +1342,8 @@ impl VirtualTerminal {
         anchors.positions().map(|position| {
             let (row, col) = position?;
             let row = usize::try_from(row.checked_sub(self.presented_evicted())?).ok()?;
-            (row < self.presented_total_lines()).then_some((row, col.min(self.grid().cols() - 1)))
+            let cols = self.presented_row(row)?.len();
+            Some((row, col.min(cols.saturating_sub(1))))
         })
     }
 

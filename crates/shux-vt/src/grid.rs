@@ -1189,6 +1189,10 @@ impl Grid {
         self.history.len()
     }
 
+    pub fn scrollback_bytes(&self) -> usize {
+        self.history.logical_bytes()
+    }
+
     pub(crate) fn history_compression(
         &self,
         limit: usize,
@@ -1203,16 +1207,17 @@ impl Grid {
     pub(crate) fn set_history_limit(&mut self, limit: usize) {
         if limit != self.history_limit {
             self.history_limit = limit;
-            let dropped = self.history.trim(limit, self.config.max_scrollback);
-            if limit == 0 {
-                self.history.take();
-            }
+            let dropped = if limit == 0 {
+                self.history.take().len()
+            } else {
+                self.history.trim(limit, self.config.max_scrollback)
+            };
             self.evicted = self.evicted.saturating_add(dropped as u64);
         }
     }
 
     pub(crate) fn release_history_page(&mut self) -> bool {
-        let dropped = self.history.release_oldest_page();
+        let dropped = self.history.release_oldest_page(false);
         self.evicted = self.evicted.saturating_add(dropped as u64);
         dropped != 0
     }
@@ -1324,12 +1329,12 @@ impl Grid {
 
     /// Access a scrollback row (0 = oldest scrollback line).
     pub fn scrollback_row(&self, row: usize) -> Option<Row> {
-        self.history.row(row).map(|mut row| {
-            if row.len() != self.cols {
-                row.resize(self.cols, Cell::default());
-            }
-            row
-        })
+        let cols = self.history.display_cols(row, self.cols)?;
+        let mut row = self.history.row(row)?;
+        if row.len() != cols {
+            row.resize(cols, Cell::default());
+        }
+        Some(row)
     }
 
     /// Access a row by absolute line index across `scrollback + visible`.
@@ -1624,7 +1629,11 @@ impl Grid {
         new_cols: usize,
         points: &mut [ResizePoint],
     ) {
-        if new_cols != self.cols && new_cols > 0 && new_rows > 0 {
+        let reclaim = new_rows.saturating_sub(self.rows).min(self.history.len());
+        let mixed = (self.history.len() - reclaim..self.history.len())
+            .any(|index| self.history.display_cols(index, new_cols) != Some(new_cols))
+            || self.raw.iter().any(|row| row.len() != self.cols);
+        if (new_cols != self.cols || mixed) && new_cols > 0 && new_rows > 0 {
             self.resize_reflowing_columns(new_rows, new_cols, points);
             return;
         }
@@ -1660,9 +1669,8 @@ impl Grid {
         let resized = new_rows != self.rows || new_cols != self.cols;
         if new_cols != self.cols {
             if self.scrollback_len() > 0 {
-                let old = self.history.take();
-                for i in 0..old.len() {
-                    let mut row = old.row(i).expect("retained history row");
+                let mut old = self.history.take();
+                while let Some(mut row) = old.consume_first() {
                     row.resize(new_cols, Cell::default());
                     row.sanitize_wide_pairs(Color::Default);
                     self.archive_row(&row);
@@ -1755,14 +1763,19 @@ impl Grid {
         let mut held = held.into_iter().peekable();
 
         let mut old = self.history.take();
-        self.history = old.take_stable_prefix(new_cols);
+        self.history = old.take_reflow_prefix(new_cols, new_rows.saturating_mul(2));
         let prefix = self.history.len();
         let old_history = old.len();
         let mut updated = vec![[None; 3]; readers.len()];
         while let Some((row, col, reader, slot)) =
             held.next_if(|point| point.0 < before + prefix as u64)
         {
-            updated[reader][slot] = Some((row, col.min(new_cols - 1)));
+            let index = (row - before) as usize;
+            let cols = self
+                .history
+                .display_cols(index, new_cols)
+                .unwrap_or(new_cols);
+            updated[reader][slot] = Some((row, col.min(cols.saturating_sub(1))));
         }
 
         let mut visible = std::mem::take(&mut self.raw).into_iter();
@@ -1778,9 +1791,10 @@ impl Grid {
         let mut continuing = false;
         for index in 0..input_len {
             let mut row = if index < old_history {
+                let cols = old.display_cols(0, self.cols).unwrap_or(self.cols);
                 let mut row = old.consume_first().expect("retained history row");
-                if row.len() != self.cols {
-                    row.resize(self.cols, Cell::default());
+                if row.len() != cols {
+                    row.resize(cols, Cell::default());
                 }
                 row
             } else {
@@ -1868,6 +1882,15 @@ impl Grid {
             self.archive_row(&row);
         }
         while out.len() < new_rows {
+            if self
+                .history
+                .len()
+                .checked_sub(1)
+                .and_then(|last| self.history.display_cols(last, new_cols))
+                .is_some_and(|cols| cols > new_cols)
+            {
+                break;
+            }
             let Some(mut row) = self.history.pop() else {
                 break;
             };
@@ -1952,13 +1975,10 @@ impl Grid {
     pub(crate) fn seed(&mut self, lines: impl IntoIterator<Item = Row>) -> usize {
         self.history.take();
         self.raw.clear();
-        for mut row in lines {
+        for row in lines {
             if self.raw.len() == self.rows {
                 let first = self.raw.pop_front().expect("nonempty viewport");
                 self.archive_row(&first);
-            }
-            if row.len() != self.cols {
-                row.resize(self.cols, Cell::default());
             }
             self.raw.push_back(row);
         }

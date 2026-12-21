@@ -11,6 +11,9 @@ use crate::{grid::Row, packed_row};
 pub const DEFAULT_HISTORY_BYTES: usize = 50_000_000;
 const PAGE_BYTES: usize = 32 * 1024;
 const PAGE_ROWS: usize = 64;
+const LZ4_BOUND: usize = lz4_flex::block::get_maximum_output_size(PAGE_BYTES);
+const REFLOW_BYTES: usize = 128 * 1024;
+const REFLOW_ROWS: usize = 512;
 
 /// Shared reservations for scrollback pages. A page carries its reservation
 /// until every reader releases it, even after eviction or pane close.
@@ -41,8 +44,16 @@ impl HistoryBudget {
         self.0.used.load(Ordering::Relaxed)
     }
 
-    pub fn take_pressure(&self) -> bool {
-        self.0.pressured.swap(false, Ordering::Relaxed)
+    /// Leave room for several new pages after admission hits the cap, so
+    /// the writer can keep growing between background compression passes.
+    pub fn take_pressure_target(&self) -> Option<usize> {
+        if !self.0.pressured.load(Ordering::Relaxed)
+            || !self.0.pressured.swap(false, Ordering::Relaxed)
+        {
+            return None;
+        }
+        let limit = self.0.limit.load(Ordering::Relaxed);
+        Some(limit - (4 * PAGE_BYTES).min(limit / 16))
     }
 
     fn reserve(&self, bytes: usize) -> bool {
@@ -70,12 +81,29 @@ impl HistoryBudget {
 #[derive(Debug)]
 struct Reservation {
     budget: HistoryBudget,
-    bytes: usize,
+    bytes: AtomicUsize,
+}
+
+impl Reservation {
+    fn new(budget: HistoryBudget, bytes: usize) -> Self {
+        Self {
+            budget,
+            bytes: AtomicUsize::new(bytes),
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.budget.0.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.0.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget
+            .0
+            .used
+            .fetch_sub(*self.bytes.get_mut(), Ordering::Relaxed);
     }
 }
 
@@ -116,7 +144,7 @@ impl Page {
             rows: Vec::new(),
             payload: RwLock::new(Payload::Hot(Vec::new())),
             compression_tried: AtomicBool::new(false),
-            reservation: budget.map(|budget| Reservation { budget, bytes: 0 }),
+            reservation: budget.map(|budget| Reservation::new(budget, 0)),
             max_content_cols: 0,
             wrapped: false,
         }
@@ -140,17 +168,17 @@ impl Page {
             .capacity()
             .max((data.len() + bytes.len()).next_power_of_two());
         if let Some(reservation) = &mut self.reservation {
-            // Retain space for packing/compression and a bounded decoded
-            // page alongside the payload, even when it currently lives cold.
+            // The ring entry and its copies held by readers accompany the page.
             let want = size_of::<Page>()
                 + 3 * size_of::<Slice>()
                 + row_capacity * size_of::<Record>()
-                + 4 * data_capacity;
-            let growth = want.saturating_sub(reservation.bytes);
+                + data_capacity;
+            let charged = reservation.bytes.get_mut();
+            let growth = want.saturating_sub(*charged);
             if growth > 0 && !reservation.budget.reserve(growth) {
                 return None;
             }
-            reservation.bytes += growth;
+            *charged += growth;
         }
         if row_capacity > self.rows.capacity() {
             self.rows.reserve_exact(row_capacity - self.rows.len());
@@ -185,19 +213,30 @@ impl Page {
         let Payload::Hot(data) = &*payload else {
             return;
         };
-        if data.is_empty() {
+        if data.is_empty() || data.len() > PAGE_BYTES {
             return;
         }
-        let block = lz4_flex::block::compress(data);
         let len = data.len();
-        if block.len() >= len {
+        let capacity = data.capacity();
+        let mut compressed = [0; LZ4_BOUND];
+        let Ok(size) = lz4_flex::block::compress_into(data, &mut compressed) else {
+            return;
+        };
+        if size >= len {
             return;
         }
         drop(payload);
-        *self.payload.write().expect("history page lock") = Payload::Cold {
-            block: block.into_boxed_slice(),
+        let mut payload = self.payload.write().expect("history page lock");
+        // Release the old heap allocation before installing its smaller
+        // replacement. The bounded workspace is on the worker's stack.
+        *payload = Payload::Hot(Vec::new());
+        *payload = Payload::Cold {
+            block: compressed[..size].into(),
             len,
         };
+        if let Some(reservation) = &self.reservation {
+            reservation.release(capacity - size);
+        }
     }
 }
 
@@ -215,6 +254,7 @@ struct Slice {
 struct ReadCache {
     page: Arc<Page>,
     bytes: Vec<u8>,
+    _reservation: Option<Reservation>,
 }
 
 /// End pages can be partially retained. Sealed pages are shared with readers,
@@ -228,6 +268,7 @@ pub(crate) struct Scrollback {
     free: Option<Page>,
     cache: Arc<Mutex<VecDeque<ReadCache>>>,
     scratch: Vec<u8>,
+    scratch_reservation: Option<Reservation>,
     budget: Option<HistoryBudget>,
 }
 
@@ -238,8 +279,10 @@ impl Clone for Scrollback {
             len: self.len,
             logical_bytes: self.logical_bytes,
             free: None,
-            cache: self.cache.clone(),
+            // A deep scan must neither lock nor evict the renderer's cache.
+            cache: Arc::default(),
             scratch: Vec::new(),
+            scratch_reservation: None,
             budget: self.budget.clone(),
         }
     }
@@ -248,6 +291,28 @@ impl Clone for Scrollback {
 impl Scrollback {
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn logical_bytes(&self) -> usize {
+        self.logical_bytes
+    }
+
+    fn slice_at(&self, index: usize) -> Option<(&Slice, usize)> {
+        if index >= self.len {
+            return None;
+        }
+        let position = self.first() + index;
+        let slice = &self.pages[self.pages.partition_point(|p| p.first <= position) - 1];
+        Some((slice, slice.start + position - slice.first))
+    }
+
+    pub(crate) fn display_cols(&self, index: usize, cols: usize) -> Option<usize> {
+        let (slice, record) = self.slice_at(index)?;
+        Some(if slice.fits(cols) {
+            cols
+        } else {
+            slice.page.rows[record].cols
+        })
     }
 
     pub(crate) fn set_budget(&mut self, budget: HistoryBudget) {
@@ -266,42 +331,61 @@ impl Scrollback {
         )
     }
 
-    /// Move pages whose hard lines will need only different default padding.
-    pub(crate) fn take_stable_prefix(&mut self, cols: usize) -> Self {
-        let mut prefix = Self {
+    /// Keep the archived geometry on deep pages. Pages of fitting hard lines
+    /// can also be kept because only their default right padding changes.
+    pub(crate) fn take_reflow_prefix(&mut self, cols: usize, tail_rows: usize) -> Self {
+        let mut prefix_pages = self.pages.len();
+        let mut tail_len = 0;
+        let mut tail_bytes = 0;
+        for slice in self.pages.iter().rev() {
+            let len = slice.end - slice.start;
+            let bytes = slice.logical_bytes();
+            if tail_len + len > tail_rows.max(REFLOW_ROWS) || tail_bytes + bytes > REFLOW_BYTES {
+                break;
+            }
+            tail_len += len;
+            tail_bytes += bytes;
+            prefix_pages -= 1;
+        }
+        while let Some(slice) = self
+            .pages
+            .get(prefix_pages)
+            .filter(|slice| slice.fits(cols))
+        {
+            tail_len -= slice.end - slice.start;
+            tail_bytes -= slice.logical_bytes();
+            prefix_pages += 1;
+        }
+        let tail = self.pages.split_off(prefix_pages);
+        let prefix = Self {
+            pages: std::mem::replace(&mut self.pages, tail),
+            len: self.len - tail_len,
+            logical_bytes: self.logical_bytes - tail_bytes,
             budget: self.budget.clone(),
             cache: self.cache.clone(),
             ..Self::default()
         };
-        while self.pages.front().is_some_and(|slice| {
-            slice.last_wrap_override.is_none()
-                && !slice.page.wrapped
-                && slice.page.max_content_cols <= cols
-        }) {
-            let page = self.pages.pop_front().expect("checked front page");
-            let len = page.end - page.start;
-            let bytes = page.page.rows[page.end - 1].end - page.page.rows[page.start].start
-                + len * size_of::<Record>();
-            self.len -= len;
-            self.logical_bytes -= bytes;
-            prefix.len += len;
-            prefix.logical_bytes += bytes;
-            prefix.pages.push_back(page);
-        }
+        self.len = tail_len;
+        self.logical_bytes = tail_bytes;
         prefix
     }
 
-    pub(crate) fn release_oldest_page(&mut self) -> usize {
+    pub(crate) fn release_oldest_page(&mut self, include_shared: bool) -> usize {
         self.free = None;
+        self.scratch = Vec::new();
+        self.scratch_reservation = None;
+        if let Some(slice) = self.pages.front() {
+            self.forget_cached(&slice.page);
+            if !include_shared && Arc::strong_count(&slice.page) > 1 {
+                return 0;
+            }
+        }
         let Some(slice) = self.pages.pop_front() else {
             return 0;
         };
-        self.forget_cached(&slice.page);
         let count = slice.end - slice.start;
         self.len -= count;
-        for r in &slice.page.rows[slice.start..slice.end] {
-            self.logical_bytes -= r.logical_bytes();
-        }
+        self.logical_bytes -= slice.logical_bytes();
         count
     }
 
@@ -310,12 +394,7 @@ impl Scrollback {
     }
 
     pub(crate) fn row(&self, index: usize) -> Option<Row> {
-        if index >= self.len {
-            return None;
-        }
-        let position = self.first() + index;
-        let slice = &self.pages[self.pages.partition_point(|p| p.first <= position) - 1];
-        let index = slice.start + position - slice.first;
+        let (slice, index) = self.slice_at(index)?;
         let mut r = slice.page.rows[index];
         if let Some((_, wrapped)) = slice.last_wrap_override.filter(|(i, _)| *i == index) {
             r.wrapped = wrapped;
@@ -333,10 +412,31 @@ impl Scrollback {
                 let entry = if let Some(index) = cached {
                     cache.remove(index).expect("checked cached page")
                 } else {
+                    if cache.len() == 2 {
+                        cache.pop_front();
+                    }
+                    let reservation = if let Some(budget) = &self.budget {
+                        let cache_bytes = len + size_of::<ReadCache>();
+                        if !budget.reserve(cache_bytes) {
+                            let mut scratch = [0; PAGE_BYTES];
+                            let n = lz4_flex::block::decompress_into(block, &mut scratch[..*len])
+                                .ok()?;
+                            return packed_row::decode(
+                                scratch.get(..n)?.get(r.start..r.end)?,
+                                r.cols,
+                                r.wrapped,
+                                r.tail_meta,
+                            );
+                        }
+                        Some(Reservation::new(budget.clone(), cache_bytes))
+                    } else {
+                        None
+                    };
                     let bytes = lz4_flex::block::decompress(block, *len).ok()?;
                     ReadCache {
                         page: Arc::clone(&slice.page),
                         bytes,
+                        _reservation: reservation,
                     }
                 };
                 let row = packed_row::decode(
@@ -345,9 +445,6 @@ impl Scrollback {
                     r.wrapped,
                     r.tail_meta,
                 );
-                if cache.len() == 2 {
-                    cache.pop_front();
-                }
                 cache.push_back(entry);
                 row
             }
@@ -369,6 +466,7 @@ impl Scrollback {
             return gone;
         }
         let mut bytes = std::mem::take(&mut self.scratch);
+        let scratch = self.scratch_reservation.take();
         bytes.clear();
         let (content_cols, tail_meta) = packed_row::encode(row, &mut bytes);
         let mut dropped = 0;
@@ -379,22 +477,37 @@ impl Scrollback {
                 dropped += self.trim(byte_limit, row_limit);
                 break;
             }
-            let removed = self.release_oldest_page();
+            if let Some(budget) = &self.budget
+                && budget.used() != 0
+            {
+                budget.0.pressured.store(true, Ordering::Relaxed);
+            }
+            let removed = self.release_oldest_page(true);
             dropped += removed;
             if removed == 0 {
                 // No page can accommodate this row. The archive is empty, so
                 // discarding it advances the visible absolute origin by one.
-                if let Some(budget) = &self.budget
-                    && budget.used() != 0
-                {
-                    budget.0.pressured.store(true, Ordering::Relaxed);
-                }
                 dropped += 1;
                 break;
             }
         }
         if bytes.capacity() <= PAGE_BYTES {
-            self.scratch = bytes;
+            if scratch
+                .as_ref()
+                .is_some_and(|charge| charge.bytes.load(Ordering::Relaxed) >= bytes.capacity())
+            {
+                self.scratch = bytes;
+                self.scratch_reservation = scratch;
+            } else if let Some(budget) = &self.budget {
+                drop(scratch);
+                if budget.reserve(bytes.capacity()) {
+                    self.scratch_reservation =
+                        Some(Reservation::new(budget.clone(), bytes.capacity()));
+                    self.scratch = bytes;
+                }
+            } else {
+                self.scratch = bytes;
+            }
         }
         dropped
     }
@@ -489,9 +602,7 @@ impl Scrollback {
             let payload = page.payload.get_mut().expect("history page lock");
             match payload {
                 Payload::Hot(data) if data.capacity() <= PAGE_BYTES => data.clear(),
-                Payload::Cold { len, .. } if *len <= PAGE_BYTES => {
-                    *payload = Payload::Hot(Vec::new());
-                }
+                Payload::Cold { .. } => return,
                 _ => return,
             }
             page.rows.clear();
@@ -540,6 +651,19 @@ impl Scrollback {
             .filter(|slice| !slice.page.compression_tried.load(Ordering::Relaxed))
             .take(limit)
             .map(|slice| Arc::clone(&slice.page))
+    }
+}
+
+impl Slice {
+    fn logical_bytes(&self) -> usize {
+        self.page.rows[self.end - 1].end - self.page.rows[self.start].start
+            + (self.end - self.start) * size_of::<Record>()
+    }
+
+    fn fits(&self, cols: usize) -> bool {
+        self.last_wrap_override.is_none()
+            && !self.page.wrapped
+            && self.page.max_content_cols <= cols
     }
 }
 
@@ -595,20 +719,69 @@ mod tests {
         let line = row("compiling shux");
         a.push(&line, usize::MAX, usize::MAX);
         let occupied = budget.used();
-        assert!(occupied > 0);
         let reader = a.clone();
+        assert_eq!(a.release_oldest_page(false), 0);
+        assert_eq!(a.len(), 1);
         drop(a);
-        assert_eq!(budget.used(), occupied);
+        let held = budget.used();
+        assert!(held > 0 && held <= occupied);
         let mut b = Scrollback::default();
         b.set_budget(budget.clone());
-        budget.set_limit(occupied);
+        budget.set_limit(held);
         assert_eq!(b.push(&line, usize::MAX, usize::MAX), 1);
         assert_eq!(b.len(), 0);
         drop(reader);
         assert_eq!(budget.used(), 0);
         assert_eq!(b.push(&line, usize::MAX, usize::MAX), 0);
         assert_eq!(b.len(), 1);
-        assert_eq!(budget.used(), occupied);
+        assert_eq!(budget.used(), held);
+    }
+
+    #[test]
+    fn a_busy_writer_requests_shared_eviction_before_losing_its_only_page() {
+        let budget = HistoryBudget::new(200_000);
+        let mut idle = Scrollback::default();
+        let mut active = Scrollback::default();
+        idle.set_budget(budget.clone());
+        active.set_budget(budget.clone());
+        let line = row("Compiling a dependency");
+        for _ in 0..3 * PAGE_ROWS {
+            idle.push(&line, usize::MAX, usize::MAX);
+        }
+        for _ in 0..PAGE_ROWS {
+            active.push(&line, usize::MAX, usize::MAX);
+        }
+        let limit = budget.used();
+        budget.set_limit(limit);
+        active.push(&line, usize::MAX, usize::MAX);
+        assert!(
+            budget
+                .take_pressure_target()
+                .is_some_and(|target| target < limit),
+            "needed capacity from the shared budget"
+        );
+        assert_eq!(budget.take_pressure_target(), None);
+        assert_eq!(idle.release_oldest_page(false), PAGE_ROWS);
+        for _ in 0..PAGE_ROWS + 1 {
+            active.push(&line, usize::MAX, usize::MAX);
+        }
+        assert!(
+            active.len() > PAGE_ROWS,
+            "the active pane could not grow past one page"
+        );
+    }
+
+    #[test]
+    fn a_background_reader_does_not_fragment_new_output() {
+        let mut history = Scrollback::default();
+        let line = row("build output");
+        history.push(&line, usize::MAX, usize::MAX);
+        let reader = history.clone();
+        for _ in 0..2 * PAGE_ROWS {
+            history.push(&line, usize::MAX, usize::MAX);
+        }
+        assert_eq!(reader.len(), 1);
+        assert_eq!(history.pages.len(), 3);
     }
 
     #[test]

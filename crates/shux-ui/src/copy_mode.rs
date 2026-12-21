@@ -330,9 +330,17 @@ impl CopyModeState {
         let (top, anchor_col) = top.unwrap_or((0, 0));
         let (entry_top, entry_anchor_col) = entry_anchor.unwrap_or((top, anchor_col));
         let (cursor_row, cursor_col) = cursor.unwrap_or((top, anchor_col));
+        let cursor_cols = vt
+            .presented_row(cursor_row)
+            .map_or(entry.grid_cols, |row| row.len());
         let col = old
             .col
-            .min(entry.grid_cols.saturating_sub(entry.shown_cols()));
+            .min(cursor_cols.saturating_sub(entry.shown_cols()))
+            .max(
+                cursor_col
+                    .saturating_add(1)
+                    .saturating_sub(entry.shown_cols()),
+            );
         self.view = CopyView {
             entry,
             entry_top,
@@ -453,6 +461,7 @@ pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal)
                 |i| vt.presented_row(i),
                 state.cursor,
                 &search,
+                || true,
             ) {
                 reveal(state, vt, hit);
                 CopyKey::Updated
@@ -484,8 +493,8 @@ pub fn handle_key_deferred(
         match bytes[2] {
             b'A' => return move_by(state, 0, -1).then_updated(),
             b'B' => return move_by(state, 0, 1).then_updated(),
-            b'C' => return move_by(state, 1, 0).then_updated(),
-            b'D' => return move_by(state, -1, 0).then_updated(),
+            b'C' => return move_horizontal(state, vt, 1).then_updated(),
+            b'D' => return move_horizontal(state, vt, -1).then_updated(),
             _ => {}
         }
     }
@@ -499,10 +508,10 @@ pub fn handle_key_deferred(
     }
 
     match bytes[0] {
-        b'h' => move_by(state, -1, 0).then_updated(),
+        b'h' => move_horizontal(state, vt, -1).then_updated(),
         b'j' => move_by(state, 0, 1).then_updated(),
         b'k' => move_by(state, 0, -1).then_updated(),
-        b'l' => move_by(state, 1, 0).then_updated(),
+        b'l' => move_horizontal(state, vt, 1).then_updated(),
         b'/' | b'?' => {
             state.pending_g = false;
             state.wheel_initiated = false;
@@ -638,7 +647,16 @@ pub fn search_rows(
     cursor: (usize, usize),
     search: &SearchMatch,
 ) -> Option<Hit> {
-    find_hit(rows.len(), |i| rows.row(i), cursor, search)
+    search_rows_while(rows, cursor, search, || true)
+}
+
+pub fn search_rows_while(
+    rows: &PresentedRows,
+    cursor: (usize, usize),
+    search: &SearchMatch,
+    keep_searching: impl Fn() -> bool,
+) -> Option<Hit> {
+    find_hit(rows.len(), |i| rows.row(i), cursor, search, keep_searching)
 }
 
 pub fn apply_search_hit(
@@ -663,6 +681,7 @@ fn find_hit<'a>(
     row: impl Fn(usize) -> Option<Cow<'a, Row>>,
     cursor: (usize, usize),
     search: &SearchMatch,
+    keep_searching: impl Fn() -> bool,
 ) -> Option<Hit> {
     let query = &search.query;
     if query.is_empty() || total == 0 {
@@ -675,65 +694,70 @@ fn find_hit<'a>(
     // back onto the cursor's own: matches are told apart by first column.
     let mut text = String::new();
     let mut owners = Vec::new();
-    (0..=total).find_map(|step| {
-        let at = if forward {
-            (line + step) % total
-        } else {
-            (line + total - step % total) % total
-        };
-        text.clear();
-        owners.clear();
-        let mut first_len = 0;
-        for index in at..total {
-            let r = row(index)?;
-            for (c, cell) in (0..r.len()).map(|c| (c, &r[c])) {
-                if cell.is_wide_continuation() || (r.wrapped && cell.is_wide_gap()) {
-                    continue;
-                }
-                cell.push_display_text(&mut text);
-                owners.resize(text.len(), (index, c, cell.width));
-                if index > at && text.len() - first_len >= query.len() - 1 {
-                    break;
-                }
-            }
-            if index == at {
-                first_len = text.len();
-            }
-            if !r.wrapped || text.len() - first_len >= query.len() - 1 {
-                break;
-            }
-        }
-        let mut found = None;
-        let mut from = 0;
-        while let Some(offset) = text.get(from..).and_then(|rest| rest.find(query)) {
-            let begin = from + offset;
-            if begin >= first_len {
-                break;
-            }
-            let (_, start, _) = owners[begin];
-            let (end_line, end, width) = owners[begin + query.len() - 1];
-            let eligible = match (forward, step) {
-                (true, 0) => start > col,
-                (true, s) if s == total => start <= col,
-                (false, 0) => start < col,
-                (false, s) if s == total => start >= col,
-                _ => true,
+    (0..=total)
+        .take_while(|_| keep_searching())
+        .find_map(|step| {
+            let at = if forward {
+                (line + step) % total
+            } else {
+                (line + total - step % total) % total
             };
-            if eligible {
-                found = Some(Hit {
-                    line: at,
-                    start,
-                    end_line,
-                    end: end + usize::from(width == 2),
-                });
-                if forward {
+            text.clear();
+            owners.clear();
+            let mut first_len = 0;
+            for index in at..total {
+                if !keep_searching() {
+                    return None;
+                }
+                let r = row(index)?;
+                for (c, cell) in (0..r.len()).map(|c| (c, &r[c])) {
+                    if cell.is_wide_continuation() || (r.wrapped && cell.is_wide_gap()) {
+                        continue;
+                    }
+                    cell.push_display_text(&mut text);
+                    owners.resize(text.len(), (index, c, cell.width));
+                    if index > at && text.len() - first_len >= query.len() - 1 {
+                        break;
+                    }
+                }
+                if index == at {
+                    first_len = text.len();
+                }
+                if !r.wrapped || text.len() - first_len >= query.len() - 1 {
                     break;
                 }
             }
-            from = begin + text[begin..].chars().next().map_or(1, char::len_utf8);
-        }
-        found
-    })
+            let mut found = None;
+            let mut from = 0;
+            while let Some(offset) = text.get(from..).and_then(|rest| rest.find(query)) {
+                let begin = from + offset;
+                if begin >= first_len {
+                    break;
+                }
+                let (_, start, _) = owners[begin];
+                let (end_line, end, width) = owners[begin + query.len() - 1];
+                let eligible = match (forward, step) {
+                    (true, 0) => start > col,
+                    (true, s) if s == total => start <= col,
+                    (false, 0) => start < col,
+                    (false, s) if s == total => start >= col,
+                    _ => true,
+                };
+                if eligible {
+                    found = Some(Hit {
+                        line: at,
+                        start,
+                        end_line,
+                        end: end + usize::from(width == 2),
+                    });
+                    if forward {
+                        break;
+                    }
+                }
+                from = begin + text[begin..].chars().next().map_or(1, char::len_utf8);
+            }
+            found
+        })
 }
 
 /// Bring a hit into the slice and put the cursor on its first cell. The view
@@ -774,6 +798,23 @@ fn move_by(state: &mut CopyModeState, dx: isize, dy: isize) -> bool {
     );
     state.keep_cursor_in_view();
     state.cursor != old
+}
+
+fn move_horizontal(state: &mut CopyModeState, vt: &VirtualTerminal, dx: isize) -> bool {
+    let (col, line) = state.cursor;
+    let requested = col.saturating_add_signed(dx);
+    let right = state.view.col + state.view.cols().saturating_sub(1);
+    let live_right = state.view.entry.grid_cols.saturating_sub(state.view.cols());
+    if requested < state.view.col && state.view.col > live_right {
+        state.view.col = requested;
+    } else if requested > right
+        && vt
+            .presented_row(line)
+            .is_some_and(|row| row.len() > state.view.entry.grid_cols && requested < row.len())
+    {
+        state.view.col = state.view.col.saturating_add_signed(dx);
+    }
+    move_by(state, dx, 0)
 }
 
 pub fn scroll_up(state: &mut CopyModeState, lines: usize) -> bool {
@@ -819,17 +860,23 @@ impl BoolExt for bool {
 /// cursor's cell alone with no anchor. Every line reads the columns the view
 /// shows, as drawn, widened to both ends when a pan has left one outside it.
 pub fn extract_selection(vt: &VirtualTerminal, state: &CopyModeState) -> String {
-    extract_rows(state, |i| vt.presented_row(i))
+    extract_rows(state, usize::MAX, |i| vt.presented_row(i)).unwrap_or_default()
 }
 
-pub fn extract_snapshot_selection(rows: &PresentedRows, state: &CopyModeState) -> String {
-    extract_rows(state, |i| rows.row(i))
+/// Read a selection up to the clipboard transport's text limit.
+pub fn extract_snapshot_selection(
+    rows: &PresentedRows,
+    state: &CopyModeState,
+    max_bytes: usize,
+) -> Option<String> {
+    extract_rows(state, max_bytes, |i| rows.row(i))
 }
 
 fn extract_rows<'a>(
     state: &CopyModeState,
+    max_bytes: usize,
     row_at: impl Fn(usize) -> Option<Cow<'a, Row>>,
-) -> String {
+) -> Option<String> {
     let v = &state.view;
     let ends = ordered(state.anchor.unwrap_or(state.cursor), state.cursor);
     let ((a, _), (b, _)) = ends;
@@ -842,6 +889,11 @@ fn extract_rows<'a>(
     for line in start..=end {
         let Some(row) = row_at(line).filter(|r| first < r.len()) else {
             continue;
+        };
+        let last = if line < end && row.len() > v.entry.grid_cols && first == 0 {
+            last.max(row.len() - 1)
+        } else {
+            last
         };
         let join = row.wrapped && first == 0 && last >= row.len() - 1;
         if let Some((lo, hi)) = span(ends, line, first, last) {
@@ -863,9 +915,12 @@ fn extract_rows<'a>(
             out.truncate(out.trim_end_matches(' ').len());
             out.push('\n');
         }
+        if out.len() > max_bytes && out.trim_end_matches(' ').len() > max_bytes {
+            return None;
+        }
     }
     out.truncate(out.trim_end_matches(' ').len());
-    out
+    Some(out)
 }
 
 /// A selection's ends, as `(column, line)`, in reading order.
@@ -1418,7 +1473,11 @@ mod tests {
         assert_eq!(state.cursor, (16, 63));
         state.anchor = Some(state.cursor);
         state.cursor = (0, 64);
-        assert_eq!(extract_snapshot_selection(&rows, &state), "MAGIC");
+        assert_eq!(
+            extract_snapshot_selection(&rows, &state, 5).as_deref(),
+            Some("MAGIC")
+        );
+        assert_eq!(extract_snapshot_selection(&rows, &state, 4), None);
     }
 
     /// A search that pans the slice keeps the selection's source anchor: the
