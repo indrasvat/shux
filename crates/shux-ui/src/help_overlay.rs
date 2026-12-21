@@ -259,11 +259,10 @@ pub fn compose_help(buf: &mut FrameBuffer, theme: &Theme, prefix_label: &str, re
     for (index, line) in body.iter().map(String::as_str).chain([footer]).enumerate() {
         let row = y + index as u16 + 1;
         buf.paint_row(x, row, 1, "│", &border);
-        let style = if index == body.len() { &dim } else { &normal };
-        let text = if index == body.len() {
-            line.to_owned()
+        let (style, text) = if index == body.len() {
+            (&dim, line.to_owned())
         } else {
-            format!("  {line}")
+            (&normal, format!("  {line}"))
         };
         buf.paint_row(x + 1, row, width - 2, &text, style);
         buf.paint_row(x + width - 1, row, 1, "│", &border);

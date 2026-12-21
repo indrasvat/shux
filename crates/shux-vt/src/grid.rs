@@ -777,6 +777,7 @@ pub struct Grid {
     // Short history of row mappings for viewports across coalesced resizes.
     reflows: VecDeque<std::sync::Arc<RowReflow>>,
     reflow_generation: u64,
+    // Only copy-mode handles share this token. A grid clone has its own.
     reflow_readers: std::sync::Arc<()>,
 }
 
@@ -811,7 +812,7 @@ impl Clone for Grid {
             clears: self.clears,
             reflows: self.reflows.clone(),
             reflow_generation: self.reflow_generation,
-            reflow_readers: self.reflow_readers.clone(),
+            reflow_readers: std::sync::Arc::default(),
         }
     }
 }

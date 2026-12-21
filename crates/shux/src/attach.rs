@@ -39,7 +39,7 @@ use shux_core::theme::Theme;
 use shux_pty::handle::PtySize;
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, ActionKind, AttachClientFrame, AttachHello, AttachReady,
-    AttachServerFrame, MouseButton as ProtoMouseButton, MouseKind,
+    AttachServerFrame, MouseButton as ProtoMouseButton, MouseKind, clamp_viewport,
 };
 use shux_rpc::create_codec;
 use shux_ui::viewport::PaneViewport;
@@ -111,15 +111,6 @@ const STATUS_BAR_ROWS: u16 = 1;
 /// winsize, the VT allocation and the render buffer all inherit the bound.
 const MIN_PANE_ROWS: u16 = 2;
 const MIN_PANE_COLS: u16 = 2;
-#[cfg(test)]
-const MAX_CLIENT_ROWS: u16 = shux_rpc::attach::MAX_VIEWPORT_DIMENSION;
-#[cfg(test)]
-const MAX_CLIENT_COLS: u16 = shux_rpc::attach::MAX_VIEWPORT_DIMENSION;
-
-/// Clamp a client-declared terminal size into the supported range.
-fn clamp_client_dims(cols: u16, rows: u16) -> (u16, u16) {
-    shux_rpc::attach::clamp_viewport(cols, rows)
-}
 
 /// How often the daemon pings the client to detect dead peers.
 const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -654,7 +645,7 @@ async fn serve_connection(
     }
     // Listed before it is told it is attached, so it can find itself.
     let removed = CancellationToken::new();
-    let (cols, rows) = clamp_client_dims(hello.cols, hello.rows);
+    let (cols, rows) = clamp_viewport(hello.cols, hello.rows);
     let clients = io_state.lock().await.clients.clone();
     let registered = clients.register_with_removal(
         crate::clients::ClientInfo {
@@ -1000,7 +991,7 @@ fn window_sizes(
     cols: u16,
     rows: u16,
 ) -> Vec<(PaneId, PtySize)> {
-    let (cols, rows) = clamp_client_dims(cols, rows);
+    let (cols, rows) = clamp_viewport(cols, rows);
     let content = Rect::new(0, 0, cols, rows.saturating_sub(STATUS_BAR_ROWS));
     let floor = |w: u16, h: u16| PtySize::new(w.max(MIN_PANE_COLS), h.max(MIN_PANE_ROWS));
     if layout.is_zoomed() {
@@ -1279,7 +1270,7 @@ async fn run_attach_loop(
 
     // Authoritative client screen size. Updated only by Resize frames;
     // the renderer reads but never writes it.
-    let client_size = client_viewport(clamp_client_dims(hello.cols, hello.rows));
+    let client_size = client_viewport(clamp_viewport(hello.cols, hello.rows));
     let read_only = hello.read_only;
     let pty_write = PtyWrite::grant(read_only);
     let registry_id = registered.id();
@@ -1616,7 +1607,7 @@ async fn run_attach_loop(
                         }
                     }
                     AttachClientFrame::Resize { cols, rows, sequence } => {
-                        let (cols, rows) = clamp_client_dims(cols, rows);
+                        let (cols, rows) = clamp_viewport(cols, rows);
                         let mut viewport = client_size.lock().await;
                         let (old_cols, old_rows) = viewport.dimensions;
                         clients.set_size(registry_id, cols, rows);
@@ -2040,6 +2031,7 @@ async fn run_render_loop(
     compositor.set_graphics(graphics && !plain);
     compositor.set_plain(plain);
 
+    // The empty prelude gives test clients a subscription boundary.
     if out_tx
         .send(AttachServerFrame::Render {
             data: String::new(),
@@ -2185,6 +2177,9 @@ async fn run_render_loop(
         }
         pulse.borrow_and_update();
 
+        // A resize publishes its viewport after reconciling the session.
+        // Take the graph snapshot after reading the acknowledged viewport.
+        let client_viewport = *client_size.lock().await;
         // A browser watching a session nothing sizes draws its panes whole,
         // with the tree and grid that fit them as they are now.
         // One graph snapshot for the whole frame: the tree fitted below and
@@ -2206,7 +2201,7 @@ async fn run_render_loop(
                 dimensions: *size,
                 sequence: None,
             },
-            None => *client_size.lock().await,
+            None => client_viewport,
         };
         let (new_cols, new_rows) = viewport.dimensions;
         let resized = (new_cols, new_rows) != (cols, rows);
@@ -5662,6 +5657,77 @@ mod tests {
         fixture.stop();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn attach_resize_redraw_reads_the_reconciled_graph() {
+        let fixture = attach_fixture().await;
+        let onboarding = crate::onboarding::OnboardingHandle::from_state_for_test(
+            crate::onboarding::OnboardingState {
+                prefix_discovered: true,
+                welcome_toast_seen: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = fixture.cancel.child_token();
+        let size = client_viewport((100, 24));
+        let render = tokio::spawn(run_render_loop(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            test_config(),
+            SegmentCache::new(),
+            crate::session_meta::SessionMetaCache::new(),
+            onboarding,
+            std::time::Instant::now(),
+            Arc::new(Mutex::new(fixture.attached.clone())),
+            size.clone(),
+            tx,
+            cancel.clone(),
+            false,
+            false,
+            false,
+            Duration::from_secs(3600),
+            WELCOME_TOAST_DWELL,
+            shux_vt::monotonic_now_ns,
+        ));
+        let deadline = shux_testkit::Deadline::start();
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Render { frame: None, .. }))
+        ));
+        // The renderer waits for the viewport while the resize handler reconciles.
+        let mut held = size.lock().await;
+        tokio::task::yield_now().await;
+        fixture
+            .graph
+            .rename_window(fixture.first_window, "fresh-layout".into(), None)
+            .await
+            .expect("window rename");
+        *held = ClientViewport {
+            dimensions: (102, 24),
+            sequence: Some(1),
+        };
+        drop(held);
+
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                sequence: Some(1),
+                ..
+            }))
+        ));
+        let bytes = recv_render_text(&mut rx).await;
+        let mut screen = shux_vt::VirtualTerminal::new(24, 102);
+        screen.process(bytes.as_bytes());
+        let text = screen.capture_text(None);
+        assert!(
+            text.contains("fresh-layout"),
+            "resize acknowledged a stale frame: {text}"
+        );
+
+        cancel.cancel();
+        render.await.expect("render loop");
+        fixture.stop();
+    }
+
     /// The frame that ends the welcome toast writes the session only after it
     /// releases `io_state`. The input task takes the session and then
     /// `io_state` when a key dismisses the toast, so a frame that held
@@ -6108,11 +6174,12 @@ mod tests {
                         req.size.cols,
                         req.size.rows
                     );
+                    let max = shux_rpc::attach::MAX_VIEWPORT_DIMENSION;
                     assert!(
-                        req.size.rows <= MAX_CLIENT_ROWS && req.size.cols <= MAX_CLIENT_COLS,
+                        req.size.rows <= max && req.size.cols <= max,
                         "zoomed={zoomed} client {cols}x{rows} produced pane size \
                          {}x{} for the {label} pane; ceiling is \
-                         {MAX_CLIENT_COLS}x{MAX_CLIENT_ROWS}",
+                         {max}x{max}",
                         req.size.cols,
                         req.size.rows
                     );

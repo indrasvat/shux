@@ -135,6 +135,10 @@ class Replay:
         self.screen.resize(lines=rows, columns=cols)
 
 
+class AttachClosed(RuntimeError):
+    pass
+
+
 class AttachPty:
     def __init__(self, argv: list[str], env: dict[str, str], log: BinaryIO, cols: int, rows: int) -> None:
         self.start = time.monotonic()
@@ -178,9 +182,9 @@ class AttachPty:
         except OSError as error:
             if error.errno != errno.EIO:
                 raise
-            raise RuntimeError("attach client closed unexpectedly") from error
+            raise AttachClosed("attach client closed unexpectedly") from error
         if not data:
-            raise RuntimeError("attach client closed unexpectedly")
+            raise AttachClosed("attach client closed unexpectedly")
         self.record("output", data=base64.b64encode(data).decode())
         parts = {
             b"\x1b[c": b"\x1b[?62;22c",
@@ -216,18 +220,11 @@ class AttachPty:
         self.phase("teardown")
         self.send(b"\x02d")
         deadline = time.monotonic() + 8
-        while (remaining := deadline - time.monotonic()) > 0:
-            if not select.select([self.fd], [], [], remaining)[0]:
-                break
-            try:
-                data = os.read(self.fd, 65536)
-            except OSError as error:
-                if error.errno != errno.EIO:
-                    raise
-                return
-            if not data:
-                return
-            self.record("output", data=base64.b64encode(data).decode())
+        try:
+            while (remaining := deadline - time.monotonic()) > 0 and self.read(remaining):
+                pass
+        except AttachClosed:
+            return
         raise RuntimeError("attach client did not detach")
 
 
@@ -424,6 +421,19 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool) -> None:
                 command(argv, env)
 
 
+def numbered_rows(rows: tuple[str, ...], pattern: re.Pattern[str]) -> tuple[tuple[int, int], ...]:
+    return tuple((y, int(match[1])) for y, row in enumerate(rows) if (match := pattern.search(row)))
+
+
+def first_discontinuity(numbers: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    for upper, lower in zip(numbers, numbers[1:]):
+        ya, a = upper
+        yb, b = lower
+        if not 0 < b - a <= yb - ya:
+            return upper, lower
+    return None
+
+
 def check(path: Path, product: str, smoke: bool) -> list[str]:
     phase = "startup"
     seen: set[str] = set()
@@ -432,6 +442,8 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     viewport: dict[str, set[int]] = {"wheel": set(), "copy": set(), "vim": set()}
     torn: dict[str, tuple[str, float, tuple[int, int], tuple[int, int]]] = {}
     blank: dict[str, float] = {}
+    build_pattern = re.compile(r"\bB(\d{8})\b")
+    vim_pattern = re.compile(r"\bV(\d{5})\b")
     flood = 0
 
     def inspect(t: float, rows: tuple[str, ...], reason: str) -> None:
@@ -444,34 +456,22 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
             return
         if match := re.search(r"frame-done-(\d+)", text):
             flood = max(flood, int(match[1]))
-        numbers = tuple(
-            (y, int(match[1]))
-            for y, row in enumerate(rows)
-            if (match := re.search(r"\bB(\d{8})\b", row))
-        )
+        numbers = numbered_rows(rows, build_pattern)
         if phase in ("wheel", "copy") and numbers:
             viewport[phase].add(numbers[0][1])
         if phase == "vim":
-            vim_rows = tuple(
-                (y, int(match[1]))
-                for y, row in enumerate(rows)
-                if (match := re.search(r"\bV(\d{5})\b", row))
-            )
+            vim_rows = numbered_rows(rows, vim_pattern)
             if vim_rows:
                 viewport[phase].add(vim_rows[0][1])
             elif viewport[phase]:
                 blank.setdefault(phase, round(t, 3))
-            for (ya, a), (yb, b) in zip(vim_rows, vim_rows[1:]):
-                if not 0 < b - a <= yb - ya:
-                    torn.setdefault(reason, (phase, round(t, 3), (ya, a), (yb, b)))
-                    break
+            if gap := first_discontinuity(vim_rows):
+                torn.setdefault(reason, (phase, round(t, 3), *gap))
         if phase in ("wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split"):
             if not numbers:
                 blank.setdefault(phase, round(t, 3))
-            for (ya, a), (yb, b) in zip(numbers, numbers[1:]):
-                if not 0 < b - a <= yb - ya:
-                    torn.setdefault(reason, (phase, round(t, 3), (ya, a), (yb, b)))
-                    break
+            if gap := first_discontinuity(numbers):
+                torn.setdefault(reason, (phase, round(t, 3), *gap))
         copy_visible = "COPY" in text if product == "shux" else re.search(r"\[\d+/\d+\]", text) is not None
         if phase == "held":
             held.add(numbers)
