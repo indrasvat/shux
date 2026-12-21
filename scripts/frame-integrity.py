@@ -35,6 +35,12 @@ HOLD = 3.0
 FLOOD_BYTES = 40 * 1024 * 1024
 FLOOD_HELD = (20, 0.05)
 FLOOD_LIVE = (64, 0.005)
+COPY_SIZE = (104, 42)
+FINAL_SIZE = (132, 45)
+TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1006|2004)h|\x1b\[>3u)*")
+BUILD_VIEW_PHASES = {
+    "wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split", "vim", "drain", "final-resize",
+}
 
 
 class Screen(pyte.Screen):
@@ -77,10 +83,12 @@ class Replay:
         self.pending = b""
         self.sync = False
         self.frames: list[float] = []
-        self.startup_outside = 0
+        self.startup_outside = bytearray()
         self.outside = 0
         self.next_tick = 0.0
         self.bad_delimiters = 0
+        self.resize_revision = 0
+        self.frame_revision = 0
         self.visible = tuple(self.screen.display)
 
     def advance(self, t: float) -> None:
@@ -109,6 +117,7 @@ class Replay:
             if buf.startswith(BEGIN):
                 self.bad_delimiters += self.sync
                 self.sync = True
+                self.frame_revision = self.resize_revision
                 buf = buf[len(BEGIN):]
             elif buf.startswith(END):
                 self.bad_delimiters += not self.sync
@@ -127,12 +136,13 @@ class Replay:
             if self.frames:
                 self.outside += len(data)
             else:
-                self.startup_outside += len(data)
+                self.startup_outside.extend(data)
         self.stream.feed(data)
 
     def resize(self, t: float, cols: int, rows: int) -> None:
         self.advance(t)
         self.screen.resize(lines=rows, columns=cols)
+        self.resize_revision += 1
 
 
 class AttachClosed(RuntimeError):
@@ -273,11 +283,15 @@ def resize_sweep(client: AttachPty) -> None:
         client.read_for(0.12)
 
 
-def flood_scenarios(client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path) -> None:
+def flood_scenarios(
+    client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path, max_load: float | None,
+) -> None:
     mouse_up = b"\x1b[<64;11;8M"
     mouse_down = b"\x1b[<65;11;8M"
     prefix = b"\x02"
     client.wait_for(b"frame-ready")
+    if max_load is not None:
+        wait_for_flood_slot(max_load)
     with (area / "start").open("wb") as start:
         start.write(b"1")
     client.phase("live")
@@ -303,7 +317,8 @@ def flood_scenarios(client: AttachPty, product: str, argv: list[str], env: dict[
     client.phase("resize-copy")
     resize_sweep(client)
     client.phase("resize-copy-settled")
-    client.read_for(2 * TICK)
+    client.resize(*COPY_SIZE)
+    client.read_for(0.16)
     client.send(b"q")
 
     client.phase("resize-live")
@@ -356,13 +371,14 @@ def flood_scenarios(client: AttachPty, product: str, argv: list[str], env: dict[
     client.phase("drain")
     client.send(b":qa!\r")
     client.wait_for(b"frame-done-", deadline=150)
-    client.resize(132, 42)
+    client.phase("final-resize")
+    client.resize(*FINAL_SIZE)
     client.read_for(0.3)
     client.phase("idle")
     client.read_for(HOLD)
 
 
-def capture(binary: str, product: str, log_path: Path, smoke: bool) -> None:
+def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: float | None) -> None:
     cols, rows = (100, 32) if smoke else (110, 42)
     with tempfile.TemporaryDirectory(prefix="shx-fr-", dir="/tmp") as runtime:
         area = Path(runtime)
@@ -411,7 +427,7 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool) -> None:
                         client.send(b"\x02r" if product == "shux" else b"\x02\x0c")
                         client.wait_for(END)
                     else:
-                        flood_scenarios(client, product, server, env, area)
+                        flood_scenarios(client, product, server, env, area, max_load)
                     client.record("end")
                     client.detach()
                 finally:
@@ -427,9 +443,7 @@ def numbered_rows(rows: tuple[str, ...], pattern: re.Pattern[str]) -> tuple[tupl
 
 def first_discontinuity(numbers: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], tuple[int, int]] | None:
     for upper, lower in zip(numbers, numbers[1:]):
-        ya, a = upper
-        yb, b = lower
-        if not 0 < b - a <= yb - ya:
+        if lower[1] != upper[1] + 1:
             return upper, lower
     return None
 
@@ -445,6 +459,8 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     build_pattern = re.compile(r"\bB(\d{8})\b")
     vim_pattern = re.compile(r"\bV(\d{5})\b")
     flood = 0
+    replay = None
+    resized_copy_tops: set[int] = set()
 
     def inspect(t: float, rows: tuple[str, ...], reason: str) -> None:
         nonlocal flood
@@ -467,17 +483,26 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
                 blank.setdefault(phase, round(t, 3))
             if gap := first_discontinuity(vim_rows):
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
-        build_view = phase in ("wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split")
-        if build_view and not numbers:
-            blank.setdefault(phase, round(t, 3))
-        if build_view or phase in ("vim", "drain"):
+        if phase in BUILD_VIEW_PHASES:
+            if len(numbers) < 2:
+                blank.setdefault(phase, round(t, 3))
             if gap := first_discontinuity(numbers):
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
         copy_visible = "COPY" in text if product == "shux" else re.search(r"\[\d+/\d+\]", text) is not None
         if phase == "held":
             held.add(numbers)
-        if phase == "resize-copy-settled" and copy_visible and numbers:
-            checks.add("resized-copy-view")
+        if (
+            reason == "ESU"
+            and replay is not None
+            and replay.frame_revision == replay.resize_revision
+            and "frames" in rows[-1]
+        ):
+            size = (replay.screen.columns, replay.screen.lines)
+            if phase == "resize-copy-settled" and size == COPY_SIZE and copy_visible and numbers:
+                resized_copy_tops.add(numbers[0][1])
+                checks.add("resized-copy-view")
+            if phase == "final-resize" and size == FINAL_SIZE and numbers:
+                checks.add("final-redraw")
         if phase in ("copy", "held") and copy_visible:
             checks.add("copy-mode")
         if phase == "help" and ("Pane focus" if product == "shux" else "bind-key") in text:
@@ -487,8 +512,9 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
         if ("welcome to shux" if product == "shux" else "frame-toast") in text:
             checks.add("toast")
 
-    replay = None
     ended = False
+    idle_duration = 0.0
+    phase_at = 0.0
     teardown_bytes = 0
     window_bytes: dict[str, int] = {"idle": 0, "held": 0}
     with path.open("rb") as records:
@@ -512,20 +538,25 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
             elif record["kind"] == "phase":
                 replay.advance(t)
                 phase = record["label"]
+                phase_at = t
             elif record["kind"] == "end":
                 replay.advance(t)
+                if phase == "idle":
+                    idle_duration = t - phase_at
                 ended = True
 
     required = {"frame-ready", "frame-live"} if smoke else {"frame-ready", "split-typed"}
     if replay is None or not ended or not replay.frames or not required.issubset(seen):
         return [f"{product}: incomplete capture: {sorted(seen)}"]
     print(f"{product}: {len(replay.frames)} ESUs, {replay.outside} bytes outside sync", flush=True)
-    print(f"{product}: terminal setup {replay.startup_outside} B outside sync, teardown {teardown_bytes} B", flush=True)
+    print(f"{product}: terminal setup {len(replay.startup_outside)} B outside sync, teardown {teardown_bytes} B", flush=True)
     errors = []
     if replay.bad_delimiters or replay.sync or replay.pending:
         errors.append(f"{product}: unbalanced synchronized updates")
     if product == "shux" and replay.outside:
         errors.append(f"{product}: {replay.outside} bytes outside synchronized updates")
+    if product == "shux" and not TERMINAL_SETUP.fullmatch(replay.startup_outside):
+        errors.append(f"{product}: drawing bytes before the first synchronized update")
     if smoke:
         return errors
     first, peak = 0, 0
@@ -544,10 +575,17 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
         errors.append(f"{product}: {peak} frames in a one-second window")
     if len(held) != 1 or not next(iter(held), ()):
         errors.append(f"{product}: held viewport moved or never showed the build log")
+    else:
+        top = next(iter(held))[0][1]
+        print(f"{product}: held top {top}, top after copy resize {sorted(resized_copy_tops)}", flush=True)
+        if product == "shux" and resized_copy_tops != {top}:
+            errors.append(f"{product}: resized copy viewport did not keep row {top}")
     if window_bytes["held"] > 64_000:
         errors.append(f"{product}: wrote {window_bytes['held']} B during held scroll")
     if window_bytes["idle"]:
         errors.append(f"{product}: wrote {window_bytes['idle']} B during idle")
+    if idle_duration < HOLD:
+        errors.append(f"{product}: idle hold covered only {idle_duration:.3f} seconds")
     if torn:
         errors.append(f"{product}: mixed rows first seen at {torn}")
     if blank:
@@ -555,7 +593,7 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     for task, tops in viewport.items():
         if len(tops) < 2:
             errors.append(f"{product}: {task} did not visibly scroll")
-    for missing in sorted({"copy-mode", "resized-copy-view", "toast", "help", "menu"} - checks):
+    for missing in sorted({"copy-mode", "resized-copy-view", "final-redraw", "toast", "help", "menu"} - checks):
         errors.append(f"{product}: {missing} never appeared")
     return errors
 
@@ -597,7 +635,7 @@ def main() -> int:
             try:
                 if not args.smoke and args.max_load is not None:
                     wait_for_flood_slot(args.max_load)
-                capture(args.shux, product, path, args.smoke)
+                capture(args.shux, product, path, args.smoke, args.max_load)
             except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
                 errors.append(f"{product}: {exc}")
                 continue

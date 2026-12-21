@@ -236,9 +236,11 @@ requires uv, tmux, and vim, and writes replayable timestamped byte logs under
 build. Add `FRAME_INTEGRITY_ARGS=--smoke` to exercise synchronized framing with
 a small fixture, or pass `--replay` to check an existing capture.
 The gate reports terminal setup and teardown separately from attach drawing.
-tmux runs the same visual and idle checks, and its unsynchronized draw bytes
-are reported. On macOS the gate waits for load below 8 and no stress workers
-before starting each flood under the loaded-run lock.
+It checks row continuity, a held scroll view, and a fresh redraw after resize
+on both multiplexers. The report includes tmux's unsynchronized bytes and the
+copy-view top row before and after resizing. shux must also preserve that row
+through the settled resize. On macOS the gate checks the load is below 8 and
+there are no stress workers under the loaded-run lock before each flood.
 
 ### Loaded and repeated runs
 
