@@ -2667,7 +2667,10 @@ async fn send_frame(
     bytes: &[u8],
 ) -> bool {
     session.lock().await.shown.push(frame, shown);
-    let parts = bytes.len().div_ceil(RENDER_PART_BYTES).max(1);
+    // A resize-aware client writes the end delimiter as one operation.
+    // Keep it whole even when a render lands on a message boundary.
+    let body = bytes.strip_suffix(b"\x1b[?2026l").unwrap_or(bytes);
+    let parts = body.len().div_ceil(RENDER_PART_BYTES).max(1);
     if parts > out_tx.max_capacity() {
         warn!(parts, "attach: render exceeds the writer's frame capacity");
         return false;
@@ -2677,10 +2680,16 @@ async fn send_frame(
     };
     for (index, permit) in permits.enumerate() {
         let offset = index * RENDER_PART_BYTES;
-        let part = &bytes[offset..bytes.len().min(offset + RENDER_PART_BYTES)];
+        let final_part = index + 1 == parts;
+        let end = if final_part {
+            bytes.len()
+        } else {
+            offset + RENDER_PART_BYTES
+        };
+        let part = &bytes[offset..end];
         permit.send(AttachServerFrame::Render {
             data: BASE64.encode(part),
-            frame: (index + 1 == parts).then_some(frame),
+            frame: final_part.then_some(frame),
         });
     }
     true

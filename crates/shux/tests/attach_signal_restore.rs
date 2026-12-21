@@ -945,6 +945,71 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
     let seen = client.seen();
     assert!(!find(&seen, b"OLD-GEOMETRY"));
     assert!(!find(&seen, b"INTERMEDIATE-GEOMETRY"));
+
+    // The host can shrink after the first part of a frame reaches it.
+    let first_part = AttachServerFrame::Render {
+        data: BASE64.encode(b"\x1b[?2026hPARTIAL-"),
+        frame: None,
+    };
+    framed
+        .send(Bytes::from(serde_json::to_vec(&first_part).unwrap()))
+        .await
+        .expect("start a multipart update");
+    assert!(poll_until(BUDGET, || find(&client.seen(), b"PARTIAL-")));
+
+    let size = nix::pty::Winsize {
+        ws_row: 27,
+        ws_col: 114,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ only reads `size`, which outlives the call.
+    let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+    assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    let sequence = loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("no shrink receipt")
+            .expect("the client hung up")
+            .expect("read frame");
+        if let Ok(AttachClientFrame::Resize {
+            cols: 114,
+            rows: 27,
+            sequence: Some(sequence),
+        }) = serde_json::from_slice(&frame)
+        {
+            break sequence;
+        }
+    };
+    for frame in [
+        AttachServerFrame::Render {
+            data: BASE64.encode(b"TAIL\x1b[?2026l"),
+            frame: Some(4),
+        },
+        AttachServerFrame::Resized {
+            cols: 114,
+            rows: 27,
+            sequence: Some(sequence),
+        },
+        render(5, "REPAINTED-GEOMETRY"),
+    ] {
+        framed
+            .send(Bytes::from(serde_json::to_vec(&frame).unwrap()))
+            .await
+            .expect("send replacement frame");
+    }
+    assert!(poll_until(BUDGET, || find(
+        &client.seen(),
+        b"REPAINTED-GEOMETRY\x1b[?2026l"
+    )));
+    assert!(
+        find(
+            &client.seen(),
+            b"\x1b[?2026hPARTIAL-TAILREPAINTED-GEOMETRY\x1b[?2026l"
+        ),
+        "the obsolete frame ended synchronization before the replacement"
+    );
 }
 
 /// A daemon that drops the client mid-frame (as it does a viewer released

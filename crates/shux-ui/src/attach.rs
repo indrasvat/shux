@@ -449,10 +449,12 @@ async fn run_loop(
     let mut show_attention = false;
     let attention_available = config.attention.is_some() && !config.read_only;
     let mut multipart = false;
+    let mut render_geometry = None;
+    let mut holding_update = false;
     let here = conn.here.clone();
     let (mut sink, mut stream) = (&mut conn.framed).split();
     let mut output = ScreenOutput::open();
-    let mut pending: Option<(Bytes, Option<u64>)> = None;
+    let mut pending: Option<ScreenWrite> = None;
     let mut prefix_active = false;
     // True once we've sent a PrefixTapped frame for this attach.
     // One-shot — no need to spam the wire on every prefix-arm.
@@ -485,7 +487,7 @@ async fn run_loop(
         let unstarted = pending_geometry.filter(|&(_, len)| {
             pending
                 .as_ref()
-                .is_some_and(|(bytes, _)| bytes.len() == len)
+                .is_some_and(|write| write.body.len() == len)
         });
         if let Some((sequence, _)) = unstarted
             && sequence != last_size.sequence
@@ -494,7 +496,7 @@ async fn run_loop(
             pending_geometry = None;
             multipart = false;
         }
-        if show_attention && !multipart && pending.is_none() {
+        if show_attention && !multipart && !holding_update && pending.is_none() {
             show_attention = false;
             if let Some(end) = open_attention(
                 &mut sink,
@@ -511,7 +513,9 @@ async fn run_loop(
             }
         }
         let expected_size = unstarted.map(|_| last_size.dimensions);
-        let paints_frame = pending.as_ref().is_some_and(|(_, frame)| frame.is_some());
+        let paints_frame = pending.as_ref().is_some_and(|write| write.frame.is_some());
+        let ends_update = pending.as_ref().is_some_and(|write| write.end.is_some());
+        let current_sequence = last_size.sequence;
         tokio::select! {
             biased;
             () = &mut reload_listener => {
@@ -665,13 +669,35 @@ async fn run_loop(
                 report_size(&mut sink, &mut last_size, force_same_size).await?;
             }
             _ = size_check.tick() => report_size(&mut sink, &mut last_size, false).await?,
-            result = flush_screen(&mut output, &mut pending, written_frame, expected_size), if pending.is_some() => {
+            result = flush_screen(
+                &mut output,
+                &mut pending,
+                written_frame,
+                || same_terminal_size(expected_size),
+                || match render_geometry {
+                    Some((sequence, size)) => {
+                        Ok(current_sequence == Some(sequence) && same_terminal_size(Some(size))?)
+                    }
+                    None => Ok(true),
+                },
+            ), if pending.is_some() => {
                 pending_geometry = None;
-                if !result? {
-                    multipart = false;
-                    report_size(&mut sink, &mut last_size, true).await?;
-                } else if paints_frame {
-                    written_resize = accepted_resize;
+                match result? {
+                    ScreenWriteResult::Written => {
+                        if ends_update {
+                            holding_update = false;
+                        }
+                        if paints_frame {
+                            written_resize = accepted_resize;
+                        }
+                    }
+                    result => {
+                        if matches!(result, ScreenWriteResult::Held) {
+                            holding_update = true;
+                        }
+                        multipart = false;
+                        report_size(&mut sink, &mut last_size, current_sequence == accepted_resize).await?;
+                    }
                 }
             }
 
@@ -696,12 +722,13 @@ async fn run_loop(
                 };
                 match parsed {
                     AttachServerFrame::Render { data, frame } => {
-                        let bytes = match BASE64.decode(data.as_bytes()) {
-                            Ok(b) => b,
+                        let mut bytes = match BASE64.decode(data.as_bytes()) {
+                            Ok(b) => Bytes::from(b),
                             Err(_) => continue,
                         };
                         let clipboard = frame.is_none() && bytes.starts_with(b"\x1b]52;");
-                        if last_size.sequence.is_some() && !multipart && !clipboard {
+                        let initial = !multipart && !clipboard;
+                        if last_size.sequence.is_some() && initial {
                             // The host may have resized before its signal or
                             // event reached this loop. An old-size diff cannot
                             // repair a terminal that has already moved its rows.
@@ -711,23 +738,32 @@ async fn run_loop(
                             if accepted_resize != last_size.sequence {
                                 continue;
                             }
+                        }
+                        let begins = initial && bytes.starts_with(SYNC_BEGIN);
+                        if initial {
+                            render_geometry = last_size.sequence
+                                .filter(|_| begins)
+                                .map(|sequence| (sequence, last_size.dimensions));
+                            if holding_update && begins {
+                                bytes.advance(SYNC_BEGIN.len());
+                            }
+                        }
+                        if clipboard && !holding_update {
+                            bytes = Bytes::from([SYNC_BEGIN, &bytes, SYNC_END].concat());
+                        }
+                        let ends = !clipboard && render_geometry.is_some() && bytes.ends_with(SYNC_END);
+                        if !clipboard && !bytes.is_empty() {
+                            multipart = frame.is_none() && !bytes.ends_with(SYNC_END);
+                        }
+                        let end = ends.then(|| bytes.split_off(bytes.len() - SYNC_END.len()));
+                        if initial && last_size.sequence.is_some() {
                             pending_geometry = Some((accepted_resize, bytes.len()));
                         }
-                        let bytes = if clipboard {
-                            [b"\x1b[?2026h".as_slice(), &bytes, b"\x1b[?2026l"].concat()
-                        } else {
-                            bytes
-                        };
-                        // Finish an update already started, even if the host
-                        // resizes between its parts. Dropping a continuation
-                        // can leave the terminal in a partial escape sequence.
-                        if !bytes.is_empty() {
-                            multipart = frame.is_none() && !bytes.ends_with(b"\x1b[?2026l");
-                        }
-                        pending = Some((Bytes::from(bytes), frame));
+                        pending = Some(ScreenWrite { body: bytes, end, frame });
                     }
                     AttachServerFrame::Bell => {
-                        pending = Some((Bytes::from_static(b"\x1b[?2026h\x07\x1b[?2026l"), None));
+                        let bell = if holding_update { b"\x07".as_slice() } else { b"\x1b[?2026h\x07\x1b[?2026l" };
+                        pending = Some(ScreenWrite { body: Bytes::from_static(bell), end: None, frame: None });
                     }
                     AttachServerFrame::Resized { cols, rows, sequence } => {
                         let (wanted_cols, wanted_rows) = last_size.dimensions;
@@ -752,29 +788,65 @@ async fn run_loop(
     }
 }
 
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+struct ScreenWrite {
+    body: Bytes,
+    end: Option<Bytes>,
+    frame: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScreenWriteResult {
+    Written,
+    Dropped,
+    Held,
+}
+
+fn same_terminal_size(expected: Option<(u16, u16)>) -> io::Result<bool> {
+    match expected {
+        Some(size) => Ok(TerminalGuard::size()? == size),
+        None => Ok(true),
+    }
+}
+
 // The pending bytes advance even if input interrupts the write. Keep reading
 // keys and resizes while the terminal is blocked, and leave later frames in
 // the socket until this one has reached the terminal.
 async fn flush_screen(
     out: &mut ScreenOutput,
-    pending: &mut Option<(Bytes, Option<u64>)>,
+    pending: &mut Option<ScreenWrite>,
     written: &WrittenFrame,
-    expected_size: Option<(u16, u16)>,
-) -> io::Result<bool> {
-    if let Some((bytes, frame)) = pending {
-        let painted = out
-            .write_frame(bytes, || match expected_size {
-                Some(size) => Ok(TerminalGuard::size()? == size),
-                None => Ok(true),
-            })
-            .await?;
-        if painted && let Some(frame) = frame {
-            written.wrote(*frame);
+    start_matches: impl Fn() -> io::Result<bool>,
+    end_matches: impl Fn() -> io::Result<bool>,
+) -> io::Result<ScreenWriteResult> {
+    let Some(write) = pending else {
+        return Ok(ScreenWriteResult::Written);
+    };
+    let result = if !out.write_frame(&mut write.body, start_matches).await? {
+        ScreenWriteResult::Dropped
+    } else {
+        let finished = if let Some(end) = write.end.as_mut() {
+            // A resize can land after the body starts. Keep these cells
+            // hidden until the new-size frame overwrites them.
+            let started = end.len() < SYNC_END.len();
+            out.write_frame(end, || if started { Ok(true) } else { end_matches() })
+                .await?
+        } else {
+            true
+        };
+        if finished {
+            if let Some(frame) = write.frame {
+                written.wrote(frame);
+            }
+            ScreenWriteResult::Written
+        } else {
+            ScreenWriteResult::Held
         }
-        *pending = None;
-        return Ok(painted);
-    }
-    Ok(true)
+    };
+    *pending = None;
+    Ok(result)
 }
 
 enum ScreenOutput {
@@ -1079,6 +1151,54 @@ impl WrittenFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_resize_replaces_a_paint_without_ending_sync() {
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let written = WrittenFrame::default();
+        let mut pending = Some(ScreenWrite {
+            body: Bytes::from_static(b"\x1b[?2026hold"),
+            end: Some(Bytes::from_static(SYNC_END)),
+            frame: Some(1),
+        });
+        let result = flush_screen(
+            &mut output,
+            &mut pending,
+            &written,
+            || Ok(true),
+            || Ok(false),
+        )
+        .await
+        .expect("write resized frame body");
+        assert_eq!(result, ScreenWriteResult::Held, "presented the stale frame");
+        assert_eq!(written.current(), None);
+
+        pending = Some(ScreenWrite {
+            body: Bytes::from_static(b"new"),
+            end: Some(Bytes::from_static(SYNC_END)),
+            frame: Some(2),
+        });
+        let result = flush_screen(
+            &mut output,
+            &mut pending,
+            &written,
+            || Ok(true),
+            || Ok(true),
+        )
+        .await
+        .expect("finish the replacement frame");
+        assert_eq!(result, ScreenWriteResult::Written);
+        assert_eq!(written.current(), Some(2));
+
+        let master = File::from(pair.master);
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("nonblocking test reader");
+        let mut bytes = Vec::new();
+        let error = io::Read::read_to_end(&mut &master, &mut bytes).expect_err("PTY still open");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(bytes, b"\x1b[?2026holdnew\x1b[?2026l");
+    }
 
     #[tokio::test]
     async fn a_queued_frame_cannot_start_at_the_previous_size() {
