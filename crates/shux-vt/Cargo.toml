@@ -12,6 +12,7 @@ vte = { workspace = true }
 memchr = { workspace = true }
 unicode-width = "0.2"
 tracing = { workspace = true }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

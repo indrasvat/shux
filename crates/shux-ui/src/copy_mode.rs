@@ -18,7 +18,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use shux_core::layout::Rect;
 use shux_core::model::PaneId;
 use shux_core::theme::{Rgb, Theme};
-use shux_vt::{Cell, ReflowAnchors, Row, VirtualTerminal};
+use shux_vt::{Cell, PresentedRows, ReflowAnchors, Row, VirtualTerminal};
 use std::borrow::Cow;
 
 use crate::buffer::{FrameBuffer, RenderAttrs, RenderCell};
@@ -227,11 +227,10 @@ impl CopyView {
 
     /// The cell drawn at local column `x` of presented `line`: a wide glyph
     /// cut by either edge of the slice is its blank half.
-    fn cell<'v>(&self, vt: &'v VirtualTerminal, x: usize, line: usize) -> Option<Cow<'v, Cell>> {
+    fn cell<'v>(&self, row: &'v Row, x: usize) -> Option<Cow<'v, Cell>> {
         if x >= self.cols() {
             return None;
         }
-        let row = vt.presented_row(line)?;
         let c = self.col + x;
         let cell = row.get(c)?;
         Some(if x == 0 && c > 0 && cell.is_wide_continuation() {
@@ -434,6 +433,8 @@ pub enum CopyKey {
     /// `y` with nothing to yank: the selection's lines left history. Copy
     /// mode stays, and the caller says why nothing was copied.
     SelectionEvicted,
+    /// Search the captured history outside the pane lock.
+    Search(SearchMatch),
     /// Key not bound; ignored.
     Ignored,
 }
@@ -445,12 +446,35 @@ pub enum CopyKey {
 /// else is dropped. This keeps key-repeat behavior predictable when terminals
 /// send escape sequences for arrow keys.
 pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal) -> CopyKey {
+    match handle_key_deferred(bytes, state, vt) {
+        CopyKey::Search(search) => {
+            if let Some(hit) = find_hit(
+                vt.presented_total_lines(),
+                |i| vt.presented_row(i),
+                state.cursor,
+                &search,
+            ) {
+                reveal(state, vt, hit);
+                CopyKey::Updated
+            } else {
+                CopyKey::Ignored
+            }
+        }
+        action => action,
+    }
+}
+
+pub fn handle_key_deferred(
+    bytes: &[u8],
+    state: &mut CopyModeState,
+    vt: &VirtualTerminal,
+) -> CopyKey {
     if bytes.is_empty() {
         return CopyKey::Ignored;
     }
     state.rebase(vt);
     if state.search.is_some() {
-        return handle_search_key(bytes, state, vt);
+        return handle_search_key(bytes, state);
     }
     let page = state.view.readable();
 
@@ -493,8 +517,8 @@ pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal)
             });
             CopyKey::Updated
         }
-        b'n' => repeat_search(state, vt, false).then_updated(),
-        b'N' => repeat_search(state, vt, true).then_updated(),
+        b'n' => repeat_search(state, false),
+        b'N' => repeat_search(state, true),
         // Ctrl-b / Ctrl-f: full-page up/down. Ctrl-u / Ctrl-d: half-page.
         0x02 => scroll_up(state, page).then_updated(),
         0x06 => scroll_down(state, vt, page).then_updated(),
@@ -545,7 +569,7 @@ pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal)
     }
 }
 
-fn handle_search_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal) -> CopyKey {
+fn handle_search_key(bytes: &[u8], state: &mut CopyModeState) -> CopyKey {
     let Some(mut search) = state.search.take() else {
         return CopyKey::Ignored;
     };
@@ -554,12 +578,12 @@ fn handle_search_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTermin
             if search.query.is_empty() {
                 return CopyKey::Ignored;
             }
-            let matched = find_and_focus(state, vt, &search.query, search.direction);
-            state.last_search = Some(SearchMatch {
+            let search = SearchMatch {
                 direction: search.direction,
                 query: search.query,
-            });
-            matched.then_updated()
+            };
+            state.last_search = Some(search.clone());
+            CopyKey::Search(search)
         }
         0x1b => CopyKey::Updated,
         0x7f | 0x08 => {
@@ -572,11 +596,11 @@ fn handle_search_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTermin
                 .ok()
                 .filter(|text| !text.chars().any(char::is_control));
             let key = match typed {
-                Some(text) => {
+                Some(text) if search.query.len() + text.len() <= 4096 => {
                     search.query.push_str(text);
                     CopyKey::Updated
                 }
-                None => CopyKey::Ignored,
+                _ => CopyKey::Ignored,
             };
             state.search = Some(search);
             key
@@ -588,95 +612,128 @@ fn handle_search_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTermin
     }
 }
 
-fn repeat_search(state: &mut CopyModeState, vt: &VirtualTerminal, reverse: bool) -> bool {
-    let Some(last) = state.last_search.clone() else {
-        return false;
+fn repeat_search(state: &mut CopyModeState, reverse: bool) -> CopyKey {
+    let Some(mut last) = state.last_search.clone() else {
+        return CopyKey::Ignored;
     };
-    let direction = match (last.direction, reverse) {
+    last.direction = match (last.direction, reverse) {
         (d, false) => d,
         (SearchDirection::Forward, true) => SearchDirection::Backward,
         (SearchDirection::Backward, true) => SearchDirection::Forward,
     };
-    find_and_focus(state, vt, &last.query, direction)
+    CopyKey::Search(last)
 }
 
 /// A match: its presented line and the first and last cells it covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Hit {
+pub struct Hit {
     line: usize,
     start: usize,
+    end_line: usize,
     end: usize,
 }
 
-fn find_and_focus(
+pub fn search_rows(
+    rows: &PresentedRows,
+    cursor: (usize, usize),
+    search: &SearchMatch,
+) -> Option<Hit> {
+    find_hit(rows.len(), |i| rows.row(i), cursor, search)
+}
+
+pub fn apply_search_hit(
     state: &mut CopyModeState,
     vt: &VirtualTerminal,
-    query: &str,
-    direction: SearchDirection,
-) -> bool {
-    let total = vt.presented_total_lines();
+    rows: &PresentedRows,
+    mut hit: Hit,
+) {
+    let (Some(line), Some(end_line)) = (
+        rows.rebase_row(hit.line, vt),
+        rows.rebase_row(hit.end_line, vt),
+    ) else {
+        return;
+    };
+    hit.line = line;
+    hit.end_line = end_line;
+    reveal(state, vt, hit);
+}
+
+fn find_hit<'a>(
+    total: usize,
+    row: impl Fn(usize) -> Option<Cow<'a, Row>>,
+    cursor: (usize, usize),
+    search: &SearchMatch,
+) -> Option<Hit> {
+    let query = &search.query;
     if query.is_empty() || total == 0 {
-        return false;
+        return None;
     }
-    let (col, line) = state.cursor;
+    let (col, line) = cursor;
     let line = line.min(total - 1);
-    let forward = direction == SearchDirection::Forward;
+    let forward = search.direction == SearchDirection::Forward;
     // Every line once from the cursor's, the way the search reads, then
     // back onto the cursor's own: matches are told apart by first column.
-    let hit = (0..=total).find_map(|step| {
+    let mut text = String::new();
+    let mut owners = Vec::new();
+    (0..=total).find_map(|step| {
         let at = if forward {
             (line + step) % total
         } else {
             (line + total - step % total) % total
         };
-        let matches = row_matches(vt.presented_row(at)?, query);
-        let (start, end) = match (forward, step) {
-            (true, 0) => matches.iter().find(|m| m.0 > col),
-            (true, s) if s == total => matches.iter().find(|m| m.0 <= col),
-            (true, _) => matches.first(),
-            (false, 0) => matches.iter().rev().find(|m| m.0 < col),
-            (false, s) if s == total => matches.iter().rev().find(|m| m.0 >= col),
-            (false, _) => matches.last(),
+        text.clear();
+        owners.clear();
+        let mut first_len = 0;
+        for index in at..total {
+            let r = row(index)?;
+            for (c, cell) in (0..r.len()).map(|c| (c, &r[c])) {
+                if cell.is_wide_continuation() || (r.wrapped && cell.is_wide_gap()) {
+                    continue;
+                }
+                cell.push_display_text(&mut text);
+                owners.resize(text.len(), (index, c, cell.width));
+                if index > at && text.len() - first_len >= query.len() - 1 {
+                    break;
+                }
+            }
+            if index == at {
+                first_len = text.len();
+            }
+            if !r.wrapped || text.len() - first_len >= query.len() - 1 {
+                break;
+            }
         }
-        .copied()?;
-        Some(Hit {
-            line: at,
-            start,
-            end,
-        })
-    });
-    match hit {
-        Some(hit) => {
-            reveal(state, vt, hit);
-            true
+        let mut found = None;
+        let mut from = 0;
+        while let Some(offset) = text.get(from..).and_then(|rest| rest.find(query)) {
+            let begin = from + offset;
+            if begin >= first_len {
+                break;
+            }
+            let (_, start, _) = owners[begin];
+            let (end_line, end, width) = owners[begin + query.len() - 1];
+            let eligible = match (forward, step) {
+                (true, 0) => start > col,
+                (true, s) if s == total => start <= col,
+                (false, 0) => start < col,
+                (false, s) if s == total => start >= col,
+                _ => true,
+            };
+            if eligible {
+                found = Some(Hit {
+                    line: at,
+                    start,
+                    end_line,
+                    end: end + usize::from(width == 2),
+                });
+                if forward {
+                    break;
+                }
+            }
+            from = begin + text[begin..].chars().next().map_or(1, char::len_utf8);
         }
-        None => false,
-    }
-}
-
-/// Every match of `query` in a whole row, as the first and last cells its
-/// text occupies: a wide glyph owns both of its cells.
-fn row_matches(row: &Row, query: &str) -> Vec<(usize, usize)> {
-    let mut text = String::new();
-    let mut owner = Vec::new();
-    for c in 0..row.len() {
-        let cell = &row[c];
-        if cell.is_wide_continuation() {
-            continue;
-        }
-        cell.push_display_text(&mut text);
-        owner.resize(text.len(), c);
-    }
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(at) = text.get(from..).and_then(|rest| rest.find(query)) {
-        let begin = from + at;
-        let last = owner[begin + query.len() - 1];
-        let end = if row[last].width == 2 { last + 1 } else { last };
-        out.push((owner[begin], end));
-        from = begin + text[begin..].chars().next().map_or(1, char::len_utf8);
-    }
-    out
+        found
+    })
 }
 
 /// Bring a hit into the slice and put the cursor on its first cell. The view
@@ -691,11 +748,16 @@ fn reveal(state: &mut CopyModeState, vt: &VirtualTerminal, hit: Hit) {
         state.scroll_to(top.min(v.max_top(vt)));
     }
     let cols = v.cols();
-    if hit.start < v.col || hit.end >= v.col + cols {
-        state.view.col = if hit.start < v.col || hit.end - hit.start >= cols {
+    let end = if hit.line == hit.end_line {
+        hit.end
+    } else {
+        hit.start
+    };
+    if hit.start < v.col || end >= v.col + cols {
+        state.view.col = if hit.start < v.col || end - hit.start >= cols {
             hit.start
         } else {
-            hit.end + 1 - cols
+            end + 1 - cols
         };
     }
     state.cursor = (hit.start, hit.line);
@@ -757,6 +819,17 @@ impl BoolExt for bool {
 /// cursor's cell alone with no anchor. Every line reads the columns the view
 /// shows, as drawn, widened to both ends when a pan has left one outside it.
 pub fn extract_selection(vt: &VirtualTerminal, state: &CopyModeState) -> String {
+    extract_rows(state, |i| vt.presented_row(i))
+}
+
+pub fn extract_snapshot_selection(rows: &PresentedRows, state: &CopyModeState) -> String {
+    extract_rows(state, |i| rows.row(i))
+}
+
+fn extract_rows<'a>(
+    state: &CopyModeState,
+    row_at: impl Fn(usize) -> Option<Cow<'a, Row>>,
+) -> String {
     let v = &state.view;
     let ends = ordered(state.anchor.unwrap_or(state.cursor), state.cursor);
     let ((a, _), (b, _)) = ends;
@@ -764,20 +837,35 @@ pub fn extract_selection(vt: &VirtualTerminal, state: &CopyModeState) -> String 
         v.col.min(a).min(b),
         (v.col + v.cols().saturating_sub(1)).max(a).max(b),
     );
-    let cell = |c: usize, line: usize| -> Option<Cow<'_, Cell>> {
-        let row = vt.presented_row(line)?;
-        let cell = row.get(c).filter(|_| (first..=last).contains(&c))?;
-        // A wide glyph the columns read cut is its blank half, as the view
-        // draws one its edge cuts.
-        Some(if c == first && c > 0 && cell.is_wide_continuation() {
-            Cow::Owned(blank_like(&row[c - 1]))
-        } else if c == last && cell.width == 2 {
-            Cow::Owned(blank_like(cell))
-        } else {
-            Cow::Borrowed(cell)
-        })
-    };
-    read(ends, first, |line| span(ends, line, first, last), cell)
+    let ((_, start), (_, end)) = ends;
+    let mut out = String::new();
+    for line in start..=end {
+        let Some(row) = row_at(line).filter(|r| first < r.len()) else {
+            continue;
+        };
+        let join = row.wrapped && first == 0 && last >= row.len() - 1;
+        if let Some((lo, hi)) = span(ends, line, first, last) {
+            for col in lo..=hi.min(row.len() - 1) {
+                let cell = &row[col];
+                if join && cell.is_wide_gap() {
+                    continue;
+                }
+                if col == first && col > 0 && cell.is_wide_continuation()
+                    || col == last && cell.width == 2
+                {
+                    out.push(' ');
+                } else if !cell.is_wide_continuation() {
+                    cell.push_display_text(&mut out);
+                }
+            }
+        }
+        if line != end && !join {
+            out.truncate(out.trim_end_matches(' ').len());
+            out.push('\n');
+        }
+    }
+    out.truncate(out.trim_end_matches(' ').len());
+    out
 }
 
 /// A selection's ends, as `(column, line)`, in reading order.
@@ -885,10 +973,11 @@ pub fn compose_copy_view(buf: &mut FrameBuffer, vt: &VirtualTerminal, state: &Co
     let rect = view.rect();
     let defaults = vt.default_colors();
     for y in 0..view.rows() {
-        let line = view.top + y;
+        let row = vt.presented_row(view.top + y);
         for x in 0..view.cols() {
-            let cell = view
-                .cell(vt, x, line)
+            let cell = row
+                .as_deref()
+                .and_then(|row| view.cell(row, x))
                 .map_or_else(RenderCell::default, |cell| {
                     RenderCell::from_vt_cell_with_defaults(&cell, defaults)
                 });
@@ -1294,6 +1383,42 @@ mod tests {
         assert_ne!(s.cursor, first);
         assert_eq!(handle_key(b"N", &mut s, &vt), CopyKey::Updated);
         assert_eq!(s.cursor, first);
+    }
+
+    #[test]
+    fn search_and_yank_join_a_soft_wrap_across_history_pages() {
+        let mut vt = VirtualTerminal::new(6, 20);
+        for _ in 0..63 {
+            vt.process(b"build step\r\n");
+        }
+        vt.process(b"0123456789abcdefMAGIC\r\n");
+        for _ in 0..160 {
+            vt.process(b"later step\r\n");
+        }
+        for page in vt.history_compression(usize::MAX) {
+            page.run();
+        }
+        let rows = vt.presented_rows_snapshot();
+        let search = SearchMatch {
+            direction: SearchDirection::Backward,
+            query: "MAGIC".into(),
+        };
+        let mut state = whole(&vt);
+        let hit = search_rows(&rows, state.cursor, &search).expect("cross-page search hit");
+        assert_eq!(
+            hit,
+            Hit {
+                line: 63,
+                start: 16,
+                end_line: 64,
+                end: 0
+            }
+        );
+        apply_search_hit(&mut state, &vt, &rows, hit);
+        assert_eq!(state.cursor, (16, 63));
+        state.anchor = Some(state.cursor);
+        state.cursor = (0, 64);
+        assert_eq!(extract_snapshot_selection(&rows, &state), "MAGIC");
     }
 
     /// A search that pans the slice keeps the selection's source anchor: the

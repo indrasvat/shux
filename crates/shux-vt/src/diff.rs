@@ -329,8 +329,7 @@ impl CellGridView for GridFrame<'_> {
         CellRef(
             self.grid
                 .row(self.grid.scrollback_len() + row)
-                .and_then(|r| r.get(col))
-                .cloned()
+                .and_then(|r| r.get(col).cloned())
                 .unwrap_or(Cell::EMPTY),
         )
     }

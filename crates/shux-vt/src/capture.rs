@@ -879,7 +879,12 @@ fn build_row_runs(grid: &Grid, r: usize, cols: usize, masks: &MaskSet) -> Vec<Ru
     // and would capture scrollback instead of the visible frame this function
     // documents — silently freezing the wrong rows for any scrolled pane (task-079
     // adversarial finding; `scrollback_len() == 0` ⇒ identical to the old code).
-    row_runs(grid.row(grid.scrollback_len() + r), r, cols, masks)
+    row_runs(
+        grid.row(grid.scrollback_len() + r).as_deref(),
+        r,
+        cols,
+        masks,
+    )
 }
 
 /// The runs of one row (`None`: a blank one); `r` is its visible index, for masks.

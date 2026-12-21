@@ -790,6 +790,13 @@ pub(crate) fn daemon_shell_config() -> shux_core::config::ShellConfig {
         .unwrap_or_default()
 }
 
+pub(crate) fn daemon_scrollback_config() -> shux_core::config::ScrollbackConfig {
+    DAEMON_CONFIG
+        .get()
+        .map(|handle| handle.current().scrollback)
+        .unwrap_or_default()
+}
+
 /// The name of the shell a pane with no command of its own starts:
 /// `[shell].command`, else `$SHELL`, else `sh`.
 pub(crate) fn default_shell_name() -> String {
@@ -1297,12 +1304,16 @@ async fn spawn_pane_pty_unshared(
     }
     // A restored pane's saved scrollback, laid in before its program's output
     // is read, off the io lock.
-    let history = io_state
-        .lock()
-        .await
-        .pending_histories
-        .get(&pane_id)
-        .cloned();
+    let (budget, history) = {
+        let state = io_state.lock().await;
+        (
+            state.history_budget.clone(),
+            state.pending_histories.get(&pane_id).cloned(),
+        )
+    };
+    let scrollback = daemon_scrollback_config();
+    vt.set_history_budget(budget);
+    vt.set_history_limit(scrollback.pane_bytes);
     if let Some(history) = history {
         let seeded = tokio::task::spawn_blocking(move || {
             vt.seed_history(&history);

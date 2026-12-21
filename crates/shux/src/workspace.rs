@@ -2103,13 +2103,14 @@ mod tests {
         for p in panes(&r) {
             let bytes = std::fs::read(history_file(&r, p)).unwrap();
             let h = shux_vt::PaneHistory::decode(&bytes, &p.to_string()).unwrap();
-            let last = h.lines().last().unwrap();
+            let lines = h.lines();
+            let last = lines.last().unwrap();
             let text: String = (0..last.len()).map(|c| last[c].ch).collect();
             assert!(
                 text.starts_with("row-05009"),
                 "the newest row was dropped: {text}"
             );
-            assert!(h.lines().len() < 5_000, "the cap dropped nothing");
+            assert!(lines.len() < 5_000, "the cap dropped nothing");
         }
     }
 

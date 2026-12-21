@@ -11,17 +11,15 @@ use serde::{Deserialize, Serialize};
 use crate::VirtualTerminal;
 use crate::capture::{self, Defaults, MaskSet, Run, RunContent, Size};
 use crate::cell::{Cell, MAX_GRAPHEME_SCALARS, TerminalDefaultColors};
-use crate::grid::Row;
+use crate::grid::{Grid, Row};
 use crate::parser::MAX_OSC_PAYLOAD_BYTES;
+use crate::scrollback::{DEFAULT_HISTORY_BYTES, Scrollback};
 
 /// The file format this build writes and reads.
 const SCHEMA: u32 = 1;
 const KIND: &str = "shux.pane-history";
 /// A pane is at most this many cells on a side (`pane.set_size`).
 const MAX_DIM: u16 = 1000;
-/// Saved lines past the screen: the grid's scrollback cap.
-const MAX_HISTORY: usize = 5000;
-
 /// Why a saved history cannot be used. [`HistoryError::reason`] names it in a
 /// quarantined file's name.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -99,14 +97,23 @@ impl HistoryKey {
     }
 }
 
-/// A pane's primary screen: its scrollback and visible lines, its size and
-/// its default colours. Lines share their cells with the grid they came from.
+/// A pane's primary screen and default colours. Snapshots share archived
+/// pages and visible cells. Decoding retains a bounded suffix of the file.
 #[derive(Debug, Clone)]
 pub struct PaneHistory {
     rows: usize,
     cols: usize,
     defaults: TerminalDefaultColors,
-    lines: Vec<Row>,
+    content: Content,
+}
+
+#[derive(Debug, Clone)]
+enum Content {
+    Snapshot(Box<Grid>),
+    Decoded {
+        history: Box<Scrollback>,
+        visible: Vec<Row>,
+    },
 }
 
 impl PaneHistory {
@@ -117,21 +124,11 @@ impl PaneHistory {
     /// cells can't be told from output printed after it.
     pub fn from_vt(vt: &VirtualTerminal) -> Self {
         let grid = vt.primary_grid();
-        let mut lines = Vec::with_capacity(grid.lines().len());
-        for row in grid.lines() {
-            lines.extend(without_notice(row));
-        }
-        while lines
-            .last()
-            .is_some_and(|row| !row.wrapped && row.cells.iter().all(|c| *c == Cell::EMPTY))
-        {
-            lines.pop();
-        }
         Self {
             rows: grid.rows(),
             cols: grid.cols(),
             defaults: vt.primary_default_colors(),
-            lines,
+            content: Content::Snapshot(Box::new(grid.clone())),
         }
     }
 
@@ -143,8 +140,28 @@ impl PaneHistory {
         self.defaults
     }
 
-    pub fn lines(&self) -> &[Row] {
-        &self.lines
+    pub fn lines(&self) -> Vec<Row> {
+        let mut lines: Vec<_> = self.rows().collect();
+        if matches!(self.content, Content::Snapshot(_)) {
+            while lines.last().is_some_and(blank_end) {
+                lines.pop();
+            }
+        }
+        lines
+    }
+
+    pub(crate) fn rows(&self) -> impl DoubleEndedIterator<Item = Row> + '_ {
+        let len = match &self.content {
+            Content::Snapshot(grid) => grid.total_lines(),
+            Content::Decoded { history, visible } => history.len() + visible.len(),
+        };
+        (0..len).filter_map(|index| match &self.content {
+            Content::Snapshot(grid) => without_notice(grid.row(index)?.as_ref()),
+            Content::Decoded { history, visible } => match index.checked_sub(history.len()) {
+                Some(i) => visible.get(i).cloned(),
+                None => history.row(index),
+            },
+        })
     }
 
     /// The file for `pane`, at most `budget` bytes: the oldest lines are left
@@ -199,9 +216,18 @@ impl PaneHistory {
         // Newest first, so lines that will not fit are never encoded.
         let mut kept: Vec<Vec<u8>> = Vec::new();
         let mut body = 0;
-        for row in self.lines.iter().rev() {
-            let line = encode_line(row);
-            if header(kept.len() + 1).len() + body + line.len() > budget {
+        let mut trimmed = false;
+        let snapshot = matches!(self.content, Content::Snapshot(_));
+        let rows = self
+            .rows()
+            .rev()
+            .skip_while(|row| snapshot && blank_end(row));
+        let header_base = header(0).len() - 1;
+        for row in rows {
+            let line = encode_line(&row);
+            let digits = (kept.len() + 1).ilog10() as usize + 1;
+            if header_base + digits + body + line.len() > budget {
+                trimmed = true;
                 break;
             }
             body += line.len();
@@ -211,13 +237,21 @@ impl PaneHistory {
         for line in kept.iter().rev() {
             out.extend_from_slice(line);
         }
-        (out, kept.len() < self.lines.len())
+        (out, trimmed)
     }
 
     /// Read a file [`PaneHistory::encode`] wrote for `pane`. Fails closed on
     /// anything else: another schema or pane, a size no pane can have, a file
     /// cut short, a row that does not fit.
     pub fn decode(bytes: &[u8], pane: &str) -> Result<Self, HistoryError> {
+        Self::decode_with_limit(bytes, pane, DEFAULT_HISTORY_BYTES)
+    }
+
+    pub fn decode_with_limit(
+        bytes: &[u8],
+        pane: &str,
+        history_bytes: usize,
+    ) -> Result<Self, HistoryError> {
         let invalid = |e: &dyn std::fmt::Display| HistoryError::Invalid(e.to_string());
         let text = std::str::from_utf8(bytes).map_err(|e| invalid(&e))?;
         let Some(body) = text.strip_suffix('\n') else {
@@ -248,13 +282,10 @@ impl PaneHistory {
             return Err(HistoryError::WrongSize(format!("{cols}x{rows}")));
         }
         let (rows, cols) = (rows as usize, cols as usize);
-        if header.lines > rows + MAX_HISTORY {
-            return Err(HistoryError::WrongSize(format!(
-                "{} lines for a {rows}-row pane",
-                header.lines
-            )));
-        }
-        let mut out = Vec::with_capacity(header.lines);
+        let history_end = header.lines.saturating_sub(rows - 1);
+        let mut history = Scrollback::default();
+        let mut visible = Vec::new();
+        let mut count = 0;
         for (n, text) in lines.enumerate() {
             if n >= header.lines {
                 return Err(invalid(&format_args!(
@@ -264,16 +295,19 @@ impl PaneHistory {
             }
             let line: Line = serde_json::from_str(text)
                 .map_err(|e| invalid(&format_args!("line {}: {e}", n + 1)))?;
-            out.push(
-                decode_line(&line, cols)
-                    .map_err(|e| invalid(&format_args!("line {}: {e}", n + 1)))?,
-            );
+            let row = decode_line(&line, cols)
+                .map_err(|e| invalid(&format_args!("line {}: {e}", n + 1)))?;
+            if n < history_end {
+                history.push(&row, history_bytes, usize::MAX);
+            } else {
+                visible.push(row);
+            }
+            count += 1;
         }
-        if out.len() != header.lines {
+        if count != header.lines {
             return Err(HistoryError::Truncated(format!(
                 "{} of {} lines",
-                out.len(),
-                header.lines
+                count, header.lines
             )));
         }
         Ok(Self {
@@ -284,9 +318,16 @@ impl PaneHistory {
                 bg: header.defaults.bg,
                 cursor: header.defaults.cursor,
             },
-            lines: out,
+            content: Content::Decoded {
+                history: Box::new(history),
+                visible,
+            },
         })
     }
+}
+
+fn blank_end(row: &Row) -> bool {
+    !row.wrapped && row.cells.iter().all(|c| *c == Cell::EMPTY)
 }
 
 /// `row` without shux's notice cells, or `None` when nothing else is on it:
@@ -324,16 +365,18 @@ pub fn fuzz_one(bytes: &[u8]) {
     };
     let mut vt = VirtualTerminal::new(24, 80);
     vt.seed_history(&history);
-    for cell in vt.primary_grid().lines().flat_map(|r| r.cells.iter()) {
-        let link = cell
-            .extended
-            .as_deref()
-            .and_then(|e| e.hyperlink.as_deref());
-        assert!(
-            !cell.display_text().chars().any(char::is_control)
-                && !link.is_some_and(|l| l.chars().any(char::is_control)),
-            "a control character was laid into the grid: {cell:?}"
-        );
+    for row in vt.primary_grid().lines() {
+        for cell in row.cells.iter() {
+            let link = cell
+                .extended
+                .as_deref()
+                .and_then(|e| e.hyperlink.as_deref());
+            assert!(
+                !cell.display_text().chars().any(char::is_control)
+                    && !link.is_some_and(|l| l.chars().any(char::is_control)),
+                "a control character was laid into the grid: {cell:?}"
+            );
+        }
     }
     let again = PaneHistory::from_vt(&vt).encode(PANE, usize::MAX);
     if let Err(e) = PaneHistory::decode(&again, PANE) {
@@ -473,7 +516,7 @@ mod tests {
             assert_eq!(a.cells, b.cells, "line {n} cells");
             assert_eq!(a.wrapped, b.wrapped, "line {n} wrap");
             let gaps = |r: &Row| r.cells.iter().filter(|c| c.is_wide_gap()).count();
-            assert_eq!(gaps(a), gaps(b), "line {n} wrap gaps");
+            assert_eq!(gaps(a), gaps(&b), "line {n} wrap gaps");
         }
         let cell = |text: &str| {
             back.lines()
@@ -516,7 +559,11 @@ mod tests {
             let mut reference = probe(10, 30);
             reference.resize(10, cols);
             let content = |vt: &VirtualTerminal| {
-                let lines: Vec<Row> = vt.primary_grid().lines().cloned().collect();
+                let lines: Vec<Row> = vt
+                    .primary_grid()
+                    .lines()
+                    .map(|row| row.into_owned())
+                    .collect();
                 logical(&lines)
             };
             let want: Vec<String> = content(&reference)
@@ -530,12 +577,11 @@ mod tests {
                 "the wrapped line joins whole"
             );
             assert!(
-                seeded
-                    .primary_grid()
-                    .lines()
-                    .flat_map(|r| r.cells.iter())
+                seeded.primary_grid().lines().all(|r| r
+                    .cells
+                    .iter()
                     .filter(|c| c.ch != ' ')
-                    .all(Cell::is_restored),
+                    .all(Cell::is_restored)),
                 "every seeded glyph is marked"
             );
         }
@@ -568,10 +614,11 @@ mod tests {
         let history = round_trip(&probe(10, 30));
         let mut vt = VirtualTerminal::new(10, 30);
         vt.seed_history(&history);
-        let grid: Vec<&Row> = vt.primary_grid().lines().collect();
-        for (n, saved) in history.lines().iter().enumerate() {
+        let grid = vt.primary_grid();
+        let retained = grid.scrollback_len();
+        for (n, saved) in history.lines().iter().enumerate().skip(retained) {
             assert!(
-                std::sync::Arc::ptr_eq(&saved.cells, &grid[n].cells),
+                std::sync::Arc::ptr_eq(&saved.cells, &grid.visible_row(n - retained).cells),
                 "line {n} was copied"
             );
         }
@@ -585,7 +632,11 @@ mod tests {
         fresh.seed_history(&round_trip(&vt));
         fresh.print_notice("NOTE\r\n");
         fresh.resize(6, 30);
-        let lines: Vec<Row> = fresh.primary_grid().lines().cloned().collect();
+        let lines: Vec<Row> = fresh
+            .primary_grid()
+            .lines()
+            .map(|row| row.into_owned())
+            .collect();
         assert_eq!(logical(&lines), ["0123456789", "NOTE"]);
     }
 
@@ -620,7 +671,7 @@ mod tests {
         next.print_notice("shux: restored\r\n");
         next.process(b"two\r\n");
         let saved = PaneHistory::from_vt(&next);
-        assert_eq!(logical(saved.lines()), ["one", "two"]);
+        assert_eq!(logical(&saved.lines()), ["one", "two"]);
     }
 
     #[test]
@@ -628,7 +679,7 @@ mod tests {
         let mut vt = VirtualTerminal::new(6, 20);
         vt.process(b"shell-line\r\n$ vim\r\n\x1b[?1049h\x1b[HVIM-FRAME");
         let saved = PaneHistory::from_vt(&vt);
-        assert_eq!(logical(saved.lines()), ["shell-line", "$ vim"]);
+        assert_eq!(logical(&saved.lines()), ["shell-line", "$ vim"]);
     }
 
     #[test]
@@ -641,7 +692,7 @@ mod tests {
         let half = PaneHistory::from_vt(&vt).encode(PANE, full.len() / 2);
         assert!(half.len() <= full.len() / 2);
         let back = PaneHistory::decode(&half, PANE).unwrap();
-        let text = logical(back.lines());
+        let text = logical(&back.lines());
         assert_eq!(text.last().map(String::as_str), Some("line-99"));
         assert!(!text.iter().any(|l| l == "line-0"));
         let none = PaneHistory::from_vt(&vt).encode(PANE, 1);
@@ -711,6 +762,26 @@ mod tests {
     }
 
     #[test]
+    fn a_deep_schema_one_file_restores_the_newest_rows_within_the_budget() {
+        let mut vt = VirtualTerminal::new(2, 18);
+        for i in 0..5_002 {
+            vt.process(format!("\x1b[35mrow {i:04}\x1b[0m\r\n").as_bytes());
+        }
+        let encoded = PaneHistory::from_vt(&vt).encode(PANE, usize::MAX);
+        let all = PaneHistory::decode(&encoded, PANE).expect("schema one can hold deep history");
+        assert_eq!(all.rows().count(), 5_002);
+        let suffix = PaneHistory::decode_with_limit(&encoded, PANE, 320).unwrap();
+        let rows = suffix.lines();
+        assert!(
+            rows.len() > 1 && rows.len() < 10,
+            "restore kept {} rows",
+            rows.len()
+        );
+        assert_eq!(logical(&rows).last().map(String::as_str), Some("row 5001"));
+        assert_eq!(rows.last().unwrap()[0].style.fg, Color::Indexed(5));
+    }
+
+    #[test]
     fn a_clear_moves_the_key_and_its_clear_count() {
         let mut vt = VirtualTerminal::new(5, 20);
         vt.process(b"x\r\n");
@@ -750,7 +821,7 @@ mod tests {
                 assert_eq!(a.cells, b.cells, "{sgr:?}");
                 assert_eq!(a.wrapped, b.wrapped, "{sgr:?}");
                 let gaps = |r: &Row| r.cells.iter().filter(|c| c.is_wide_gap()).count();
-                assert_eq!(gaps(a), gaps(b), "{sgr:?}");
+                assert_eq!(gaps(a), gaps(&b), "{sgr:?}");
             }
         }
     }
@@ -781,7 +852,7 @@ mod tests {
         next.seed_history(&round_trip(&vt));
         next.print_notice("shux: restored\r\n");
         next.process(b"\x1b[2;1HX$ ls\r\n");
-        let saved = logical(PaneHistory::from_vt(&next).lines());
+        let saved = logical(&PaneHistory::from_vt(&next).lines());
         assert!(!saved.iter().any(|l| l.contains("restored")), "{saved:?}");
         assert!(saved.iter().any(|l| l == "X$ ls"), "{saved:?}");
     }
@@ -835,7 +906,7 @@ mod tests {
         let saved = |tail: &str| {
             let mut vt = VirtualTerminal::new(6, 30);
             vt.process(format!("{session}{tail}").as_bytes());
-            logical(PaneHistory::from_vt(&vt).lines())
+            logical(&PaneHistory::from_vt(&vt).lines())
         };
         assert_eq!(saved(""), ["$ cmd", "out", "$"]);
         assert_eq!(

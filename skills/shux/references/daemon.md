@@ -87,6 +87,26 @@ before turning it off if you don't want that.
 Restore needs a local filesystem (working locks, atomic rename, directory fsync); NFS is
 not supported.
 
+### Scrollback size
+
+```toml
+[scrollback]
+pane_bytes = 50000000
+total_bytes = 512000000
+```
+
+`pane_bytes` budgets uncompressed history per pane. `total_bytes` budgets
+page allocations across the daemon and reserves space for compression and
+readers. Both exclude the live terminal screen. Set either to zero to disable
+history at that level. Changes apply to running panes and the next restore.
+When a pane runs out of room, its oldest history is discarded first. Copy mode
+holds its row while that row survives, then clamps to the oldest retained row.
+A selection with an evicted endpoint is cleared. Search and copy include cold
+history and join soft wraps.
+
+Saved histories keep the existing file format and 32 MiB disk budget. A
+restore keeps the newest rows that fit the configured memory limits.
+
 ## Coding agents come back in their pane
 
 A pane running Claude Code, Codex, Grok or agy comes back running it, in the same

@@ -11,7 +11,7 @@ pub const MAX_GRAPHEME_SCALARS: usize = 32;
 
 /// Compact cell flags packed into a single byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CellFlags(u8);
+pub struct CellFlags(pub(crate) u8);
 
 impl CellFlags {
     pub const BOLD: u8 = 0b0000_0001;
@@ -111,7 +111,7 @@ impl Eq for Cell {}
 
 /// A cell's grid bookkeeping. It sits in `Cell`'s padding, so costs no space.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CellMeta(u8);
+pub struct CellMeta(pub(crate) u8);
 
 impl CellMeta {
     /// The blank a wrap left where a wide glyph did not fit.
@@ -218,7 +218,7 @@ impl Cell {
         }
     }
 
-    pub(crate) fn is_wide_gap(&self) -> bool {
+    pub fn is_wide_gap(&self) -> bool {
         self.meta.0 & CellMeta::WIDE_GAP != 0
     }
 

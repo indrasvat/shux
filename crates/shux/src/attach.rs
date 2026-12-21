@@ -1547,14 +1547,43 @@ async fn run_attach_loop(
                                 copy_mode_key_input(&bytes, &mut s, rect, &state)
                             };
                             // A key that found copy mode gone is the pane's.
-                            if let Some(yank) = routed {
-                                if let Some(text) = yank.filter(|t| !t.is_empty()) {
-                                    let osc = shux_ui::osc52_copy(&text);
-                                    let frame = AttachServerFrame::Render {
-                                        data: BASE64.encode(&osc),
-                                        frame: None,
-                                    };
-                                    let _ = out_tx.send(frame).await;
+                            if let Some(action) = routed {
+                                match action {
+                                    CopyInput::Handled => {}
+                                    CopyInput::Yank(read) => {
+                                        let (rows, cm) = *read;
+                                        let text = tokio::task::spawn_blocking(move || {
+                                            shux_ui::copy_mode::extract_snapshot_selection(&rows, &cm)
+                                        }).await;
+                                        if let Ok(text) = text
+                                            && !text.is_empty()
+                                        {
+                                            let osc = shux_ui::osc52_copy(&text);
+                                            let frame = AttachServerFrame::Render {
+                                                data: BASE64.encode(&osc),
+                                                frame: None,
+                                            };
+                                            let _ = out_tx.send(frame).await;
+                                        }
+                                    }
+                                    CopyInput::Search(read) => {
+                                        let (rows, cursor, search) = *read;
+                                        let found = tokio::task::spawn_blocking(move || {
+                                            let hit = shux_ui::copy_mode::search_rows(&rows, cursor, &search)?;
+                                            Some((rows, hit))
+                                        }).await;
+                                        if let Ok(Some((rows, hit))) = found {
+                                            let state = io_state.lock().await;
+                                            let mut s = render_session.lock().await;
+                                            let active = s.active_pane_id;
+                                            if let Some(cm) = &mut s.copy_mode
+                                                && let Some(vt) = resolve_copy_mode(cm, active, rect, shux_vt::monotonic_now_ns(), &state)
+                                            {
+                                                shux_ui::copy_mode::apply_search_hit(cm, vt, &rows, hit);
+                                                s.redraw_own(&state);
+                                            }
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -3245,23 +3274,35 @@ fn resolve_copy_mode<'s>(
     Some(vt)
 }
 
-/// A key for the client's copy mode, if it has one that still maps: what it
-/// yanked, if anything. `None` when the key is the pane's.
+enum CopyInput {
+    Handled,
+    Yank(Box<(shux_vt::PresentedRows, shux_ui::CopyModeState)>),
+    Search(
+        Box<(
+            shux_vt::PresentedRows,
+            (usize, usize),
+            shux_ui::copy_mode::SearchMatch,
+        )>,
+    ),
+}
+
+/// A key for the client's copy mode, if it still maps. `None` when the key
+/// is the pane's. Long reads use a page snapshot outside both locks.
 fn copy_mode_key_input(
     bytes: &[u8],
     s: &mut AttachedSession,
     rect: Option<Rect>,
     state: &PaneIoState,
-) -> Option<Option<String>> {
+) -> Option<CopyInput> {
     let active = s.active_pane_id;
-    let (mut yank, mut mapped, mut evicted) = (None, false, false);
+    let (mut action, mut mapped, mut evicted) = (CopyInput::Handled, false, false);
     let keep = s.copy_mode.as_mut().is_some_and(|cm| {
         let now = shux_vt::monotonic_now_ns();
         let Some(vt) = resolve_copy_mode(cm, active, rect, now, state) else {
             return false;
         };
         mapped = true;
-        match shux_ui::copy_mode_key(bytes, cm, vt) {
+        match shux_ui::copy_mode::handle_key_deferred(bytes, cm, vt) {
             shux_ui::CopyKey::Updated | shux_ui::CopyKey::Ignored => true,
             shux_ui::CopyKey::SelectionEvicted => {
                 evicted = true;
@@ -3269,8 +3310,13 @@ fn copy_mode_key_input(
             }
             shux_ui::CopyKey::Exit => false,
             shux_ui::CopyKey::Yank => {
-                yank = Some(shux_ui::copy_mode::extract_selection(vt, cm));
+                action = CopyInput::Yank(Box::new((vt.presented_rows_snapshot(), cm.clone())));
                 false
+            }
+            shux_ui::CopyKey::Search(search) => {
+                action =
+                    CopyInput::Search(Box::new((vt.presented_rows_snapshot(), cm.cursor, search)));
+                true
             }
         }
     });
@@ -3284,7 +3330,7 @@ fn copy_mode_key_input(
         ));
     }
     s.redraw_own(state);
-    mapped.then_some(yank)
+    mapped.then_some(action)
 }
 
 /// Whether the client's copy mode still maps, ending it when it does not:
@@ -14805,7 +14851,7 @@ mod tests {
             let state = fixture.io_state.lock().await;
             copy_mode_key_input(b"x", &mut s, None, &state)
         };
-        assert_eq!(routed, None, "the key went to a copy mode already gone");
+        assert!(routed.is_none(), "the key went to a copy mode already gone");
         fixture.stop();
     }
 

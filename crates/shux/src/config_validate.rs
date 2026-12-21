@@ -46,6 +46,8 @@ mod strict {
         #[serde(default)]
         pub restore: Restore,
         #[serde(default)]
+        pub scrollback: Scrollback,
+        #[serde(default)]
         pub resume: Resume,
         #[serde(default)]
         pub shell: Shell,
@@ -71,6 +73,13 @@ mod strict {
         pub workspace: Option<bool>,
         #[serde(default)]
         pub scrollback: Option<bool>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Scrollback {
+        pub pane_bytes: Option<usize>,
+        pub total_bytes: Option<usize>,
     }
 
     #[derive(Debug, Default, Deserialize)]

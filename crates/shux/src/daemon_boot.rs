@@ -929,6 +929,8 @@ pub(crate) async fn run_rpc_server(
         io.awaiting_restore
             .extend(restored_panes.iter().map(|(p, _)| *p));
         io.restore_ready = ready_rx.clone();
+        io.history_budget
+            .set_limit(config_handle.current().scrollback.total_bytes);
     }
     let shutdown_io_state = io_state.clone();
 
@@ -1262,6 +1264,11 @@ pub(crate) async fn run_rpc_server(
     tokio::spawn(crate::workspace::run_cwd_sampler(
         shutdown_io_state.clone(),
         graph_handle.clone(),
+        workspace_cancel.clone(),
+    ));
+    tokio::spawn(crate::pane_history::compress_pages(
+        shutdown_io_state.clone(),
+        config_handle.clone(),
         workspace_cancel.clone(),
     ));
     tokio::spawn(crate::pane_history::run_saver(
