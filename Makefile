@@ -88,7 +88,7 @@ rust-ready:
 		$$(awk -F '"' '/^(components|targets) = / { \
 			flag = ($$1 ~ /^components/) ? "--component" : "--target"; \
 			for (i = 2; i <= NF; i += 2) printf "%s %s ", flag, $$i \
-		}' rust-toolchain.toml)
+		}' rust-toolchain.toml) >&2
 
 $(CHECK_BIN)/cargo-nextest $(CHECK_BIN)/cargo-deny $(CHECK_BIN)/ast-grep $(CHECK_BIN)/shellcheck $(CHECK_BIN)/cargo-llvm-cov $(CHECK_BIN)/lefthook $(CHECK_BIN)/uv:
 	@bash scripts/install-check-tool.sh "$(@F)" "$@"

@@ -3,7 +3,7 @@
 # have its git hooks installed".
 #
 # Usage:
-#   ./scripts/ensure-hooks.sh             # install them on session start (best effort)
+#   ./scripts/ensure-hooks.sh             # install on session start, warn if Lefthook is unavailable
 #   ./scripts/ensure-hooks.sh --install   # install and report any failure
 #   ./scripts/ensure-hooks.sh --check     # verify only; fail if missing
 #
