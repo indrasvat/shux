@@ -2665,10 +2665,12 @@ const RENDER_PART_BYTES: usize = 8 * 1024 * 1024;
 
 /// The shortest gap between two frames of one client while output arrives
 /// faster than it renders. Output after an idle wait draws at once.
+// timeout-allow: The attach display cadence is 60 Hz.
 const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
 /// A host can resize partway through a write. During a drag, wait for the
 /// viewport to settle before starting another update for an intermediate size.
+// timeout-allow: Keep the attach-specific debounce next to the frame cadence.
 const RESIZE_BURST: Duration = Duration::from_millis(64);
 
 /// The shortest gap between a frame and one drawn for a change of peers.
@@ -5771,11 +5773,13 @@ mod tests {
         );
 
         let pulse = fixture.io_state.lock().await.render_pulse.clone();
+        // timeout-allow: Test observation window inside the paused resize debounce.
+        let within_burst = Duration::from_millis(30);
         size.lock()
             .await
             .resized((102, 24), Some(2), tokio::time::Instant::now());
         pulse.bump();
-        let duplicate = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await;
+        let duplicate = tokio::time::timeout(within_burst, rx.recv()).await;
         assert!(matches!(
             duplicate,
             Ok(Some(AttachServerFrame::Resized {
@@ -5785,12 +5789,13 @@ mod tests {
         ));
         let _ = recv_render_text(&mut rx).await;
 
+        // timeout-allow: Put the next size more than one frame later in the same burst.
         tokio::time::advance(Duration::from_millis(20)).await;
         size.lock()
             .await
             .resized((117, 27), Some(3), tokio::time::Instant::now());
         pulse.bump();
-        let premature = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await;
+        let premature = tokio::time::timeout(within_burst, rx.recv()).await;
         assert!(
             premature.is_err(),
             "drew an intermediate resize: {premature:?}"
@@ -5799,7 +5804,7 @@ mod tests {
             .await
             .resized((114, 26), Some(4), tokio::time::Instant::now());
         pulse.bump();
-        let premature = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await;
+        let premature = tokio::time::timeout(within_burst, rx.recv()).await;
         assert!(
             premature.is_err(),
             "did not extend the resize hold: {premature:?}"
@@ -8714,6 +8719,7 @@ mod tests {
             false,
             false,
             false,
+            // timeout-allow: Keep the clock off this test's render wake path.
             Duration::from_secs(3600),
             WELCOME_TOAST_DWELL,
             shux_vt::monotonic_now_ns,
