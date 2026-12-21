@@ -2,9 +2,9 @@
 27495080ed27032e3bf019a50d2d72b7d85fe48c6391cf24de80d5157771049f  cargo-nextest-0.9.133/cargo-nextest-0.9.133-aarch64-unknown-linux-musl.tar.gz
 c42e03975841e4de3d7b80de39683a57f916532f349c1783f736bd55a9388d90  cargo-nextest-0.9.133/cargo-nextest-0.9.133-x86_64-unknown-linux-musl.tar.gz
 7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1  0.51.3/app-aarch64-apple-darwin.zip
-9398d5c057aa9638a67f9fbe75ebe2c68ebce7bce90e65db288e9b11ba6a7b59  0.51.3/app-aarch64-unknown-linux-musl.zip
+5b44fd68e78744934b359b07badce347d4197ed50b341d50f1f99d056ecedb08  0.51.3/app-aarch64-unknown-linux-gnu.zip
 af04ed50179e51316a0139b8bb39502a3841d6c8e9fd9a4bac40987a8c7c3acd  0.51.3/app-x86_64-apple-darwin.zip
-eb8eb81d91cc7a90284068bc69ed0c2427174ba6d3ac60139cf4018d7641e6c6  0.51.3/app-x86_64-unknown-linux-musl.zip
+22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47  0.51.3/app-x86_64-unknown-linux-gnu.zip
 9e4e2eac3f72eb6757eb01ff147622dd16a4805d3a5c2c7a701982df79eb1bd5  v2.1.10/lefthook_2.1.10_Linux_aarch64
 f1de34ea0572363a525a2000d40f5a646733893ad28c924b34ac98304518073f  v2.1.10/lefthook_2.1.10_Linux_x86_64
 d00711fcd2613d232a9bdc24a5e6704367ce505db27a88e670dd73bc40bb1fd9  v2.1.10/lefthook_2.1.10_MacOS_arm64

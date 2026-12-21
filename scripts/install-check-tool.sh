@@ -30,6 +30,7 @@ case "$tool" in
     member="$archive/cargo-deny"
     ;;
   ast-grep)
+    if [[ $os == Linux ]]; then triple="$arch-unknown-linux-gnu"; fi
     url="https://github.com/ast-grep/ast-grep/releases/download/$AST_GREP_VERSION/app-$triple.zip"
     member=ast-grep
     ;;

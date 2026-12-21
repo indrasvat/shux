@@ -93,6 +93,9 @@ rust-ready:
 $(CHECK_BIN)/cargo-nextest $(CHECK_BIN)/cargo-deny $(CHECK_BIN)/ast-grep $(CHECK_BIN)/shellcheck $(CHECK_BIN)/cargo-llvm-cov $(CHECK_BIN)/lefthook $(CHECK_BIN)/uv:
 	@bash scripts/install-check-tool.sh "$(@F)" "$@"
 
+# The Linux archive can change at the same ast-grep version.
+$(CHECK_BIN)/ast-grep: scripts/install-check-tool.sh scripts/check-tool-sha256.txt
+
 .PHONY: python-ready
 python-ready: $(CHECK_BIN)/python3
 
