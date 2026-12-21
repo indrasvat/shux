@@ -59,8 +59,7 @@ type ClientSize = Arc<Mutex<ClientViewport>>;
 struct ClientViewport {
     dimensions: (u16, u16),
     sequence: Option<u64>,
-    last_request: Option<tokio::time::Instant>,
-    redraw_after: Option<tokio::time::Instant>,
+    resize_quiet_until: Option<tokio::time::Instant>,
 }
 
 impl ClientViewport {
@@ -73,13 +72,7 @@ impl ClientViewport {
         // The client can discover a size just before SIGWINCH reports it.
         // A second receipt of that size does not start or extend a burst.
         if sequence.is_none() || dimensions != self.dimensions {
-            self.redraw_after = self
-                .last_request
-                .filter(|request| {
-                    sequence.is_some() && received.duration_since(*request) < RESIZE_BURST
-                })
-                .map(|_| received + RESIZE_BURST);
-            self.last_request = sequence.map(|_| received);
+            self.resize_quiet_until = sequence.map(|_| received + RESIZE_QUIET);
         }
         self.dimensions = dimensions;
         self.sequence = sequence;
@@ -90,8 +83,7 @@ fn client_viewport(dimensions: (u16, u16)) -> ClientSize {
     Arc::new(Mutex::new(ClientViewport {
         dimensions,
         sequence: None,
-        last_request: None,
-        redraw_after: None,
+        resize_quiet_until: None,
     }))
 }
 
@@ -2209,18 +2201,25 @@ async fn run_render_loop(
         // Take the graph snapshot after reading the acknowledged viewport.
         let client_viewport = loop {
             let viewport = *client_size.lock().await;
-            let Some(after) = viewport.redraw_after.filter(|&after| {
-                viewport.sequence != last_resize && after > tokio::time::Instant::now()
+            // Paint the next size at the usual cadence. While the host is
+            // dragging, fold intervening output into those frames so an
+            // unrelated paint cannot start late at an obsolete size.
+            let Some(after) = viewport.resize_quiet_until.filter(|&after| {
+                viewport.sequence == last_resize && after > tokio::time::Instant::now()
             }) else {
                 break viewport;
             };
             #[expect(
                 clippy::disallowed_methods,
-                reason = "coalesces an ongoing resize burst"
+                reason = "coalesces output between resize redraws"
             )]
             let settled = tokio::time::sleep_until(after);
             tokio::select! {
                 _ = cancel.cancelled() => return,
+                changed = pulse.changed() => {
+                    if changed.is_err() { return; }
+                }
+                _ = own_redraw.notified() => {}
                 _ = settled => {}
             }
         };
@@ -2244,8 +2243,7 @@ async fn run_render_loop(
             Some((_, size)) => ClientViewport {
                 dimensions: *size,
                 sequence: None,
-                last_request: None,
-                redraw_after: None,
+                resize_quiet_until: None,
             },
             None => client_viewport,
         };
@@ -2668,10 +2666,9 @@ const RENDER_PART_BYTES: usize = 8 * 1024 * 1024;
 // timeout-allow: The attach display cadence is 60 Hz.
 const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
-/// A host can resize partway through a write. During a drag, wait for the
-/// viewport to settle before starting another update for an intermediate size.
-// timeout-allow: Keep the attach-specific debounce next to the frame cadence.
-const RESIZE_BURST: Duration = Duration::from_millis(64);
+/// Time after a size change when a second resize can come during a normal draw.
+// timeout-allow: Keep the attach-specific resize window next to the frame cadence.
+const RESIZE_QUIET: Duration = Duration::from_millis(64);
 
 /// The shortest gap between a frame and one drawn for a change of peers.
 const PRESENCE_REDRAW: Duration = Duration::from_millis(100);
@@ -5790,33 +5787,33 @@ mod tests {
         let _ = recv_render_text(&mut rx).await;
 
         // timeout-allow: Put the next size more than one frame later in the same burst.
-        tokio::time::advance(Duration::from_millis(20)).await;
-        size.lock()
+        let drag_step = Duration::from_millis(20);
+        for (cols, rows, sequence) in [(117, 27, 3), (114, 26, 4), (121, 29, 5)] {
+            tokio::time::advance(drag_step).await;
+            size.lock()
+                .await
+                .resized((cols, rows), Some(sequence), tokio::time::Instant::now());
+            pulse.bump();
+            let receipt = tokio::time::timeout(drag_step, rx.recv()).await;
+            assert!(
+                matches!(receipt, Ok(Some(AttachServerFrame::Resized {
+                    cols: c, rows: r, sequence: Some(s),
+                })) if (c, r, s) == (cols, rows, sequence)),
+                "continuous resize stopped redrawing at {cols}x{rows}: {receipt:?}",
+            );
+            let _ = recv_render_text(&mut rx).await;
+        }
+        fixture
+            .graph
+            .rename_window(fixture.first_window, "after-drag".into(), None)
             .await
-            .resized((117, 27), Some(3), tokio::time::Instant::now());
+            .expect("window rename");
         pulse.bump();
-        let premature = tokio::time::timeout(within_burst, rx.recv()).await;
+        let between_sizes = tokio::time::timeout(drag_step, rx.recv()).await;
         assert!(
-            premature.is_err(),
-            "drew an intermediate resize: {premature:?}"
+            between_sizes.is_err(),
+            "paint between sizes: {between_sizes:?}"
         );
-        size.lock()
-            .await
-            .resized((114, 26), Some(4), tokio::time::Instant::now());
-        pulse.bump();
-        let premature = tokio::time::timeout(within_burst, rx.recv()).await;
-        assert!(
-            premature.is_err(),
-            "did not extend the resize hold: {premature:?}"
-        );
-        assert!(matches!(
-            deadline.run(rx.recv()).await,
-            Some(Some(AttachServerFrame::Resized {
-                cols: 114,
-                rows: 26,
-                sequence: Some(4)
-            }))
-        ));
         let _ = recv_render_text(&mut rx).await;
 
         cancel.cancel();
