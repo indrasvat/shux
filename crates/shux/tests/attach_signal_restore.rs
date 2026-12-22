@@ -681,7 +681,8 @@ async fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
     );
     #[cfg(target_os = "macos")]
     assert_eq!(unread_output(&client._slave), 0, "the marker did not drain");
-    const STALLED_BYTES: usize = 64 * 1024;
+    // Several times what a Linux tty queues (about 64 KiB).
+    const STALLED_BYTES: usize = 1024 * 1024;
     deadline
         .run(framed.send(encode(&AttachServerFrame::Render {
             data: BASE64.encode(vec![b'x'; STALLED_BYTES]),
