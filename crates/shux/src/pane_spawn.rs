@@ -295,9 +295,9 @@ pub struct ResizeHold {
 impl Default for ResizeHold {
     fn default() -> Self {
         Self {
-            settle: std::time::Duration::from_millis(50),
-            slow: std::time::Duration::from_millis(4),
-            gap: std::time::Duration::from_millis(10),
+            settle: crate::timeouts::REWRAP_SETTLE,
+            slow: crate::timeouts::REWRAP_SLOW,
+            gap: crate::timeouts::REWRAP_GAP,
             next: None,
         }
     }
@@ -2249,7 +2249,8 @@ mod tests {
         (session, pane, state.resizers[&pane].clone())
     }
 
-    /// Until the pane's task has read every size sent to it.
+    /// Until the pane's task has read every size sent to it. It spins because a
+    /// timed wait would advance a paused clock.
     async fn sizes_read(resizer: &mpsc::Sender<ResizeRequest>) {
         while resizer.capacity() < resizer.max_capacity() {
             tokio::task::yield_now().await;
@@ -2275,6 +2276,7 @@ mod tests {
         };
 
         let before = shown().await.1;
+        // timeout-allow: An hour, so no size settles by itself during the test.
         h.io.lock().await.resize_hold.settle = std::time::Duration::from_secs(3600);
         for cols in [70, 60, 50] {
             ask(cols, None);
@@ -2343,6 +2345,7 @@ mod tests {
             shux_testkit::wait_until_async(what, || async { shown().await == cols }).await;
             // The paused clock moves only once every task is idle, so each
             // earlier deadline has fired and been acted on by then.
+            // timeout-allow: Paused-clock time, longer than every hold deadline.
             let past = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
             shux_testkit::wait_until_async("every deadline to pass", || async {
                 tokio::time::Instant::now() >= past

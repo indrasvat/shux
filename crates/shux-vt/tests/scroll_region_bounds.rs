@@ -126,13 +126,16 @@ fn zero_row_pane_does_not_grow_the_grid() {
 /// a ceiling.
 #[test]
 fn degenerate_pane_scroll_flood_stays_under_the_scrollback_cap() {
+    const HISTORY_BYTES: usize = 16 * 1024;
     let mut t = vt(24);
-    t.set_history_limit(16 * 1024);
+    t.set_history_limit(HISTORY_BYTES);
     t.resize(0, COLS);
     t.process(b"\x1b[1;65535r");
     for _ in 0..2000 {
         t.process(b"\x1b[999999S\x1b[999999T\x1b[999999L\x1b[999999M\n\x1bM");
         assert_vt_invariant(&t, "degenerate pane flood");
+        let held = t.grid().scrollback_bytes();
+        assert!(held <= HISTORY_BYTES, "history holds {held} bytes");
     }
     // Converged: the cap is the ceiling, and further input does not move it.
     let settled = t.grid().total_lines();

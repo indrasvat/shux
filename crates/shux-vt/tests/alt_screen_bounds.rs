@@ -229,7 +229,7 @@ fn retained_buffers_do_not_grow_with_toggle_count() {
 }
 
 #[test]
-fn column_reflow_allocates_maps_only_for_tracked_lines() {
+fn column_reflow_allocations_do_not_grow_with_history() {
     const VIEW_ROWS: usize = 33;
     const LOG_LINES: usize = 5_050;
     let mut vt = VirtualTerminal::new(VIEW_ROWS, 139);

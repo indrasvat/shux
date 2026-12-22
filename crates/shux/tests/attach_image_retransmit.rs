@@ -736,7 +736,7 @@ fn a_held_view_that_only_grows_taller_shows_no_older_wrap() {
         .unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// Too long to rewrap whole on every resize.
+/// One logical line far longer than a history page.
 #[test]
 fn resizing_wraps_a_huge_line_where_a_fresh_wrap_would() {
     let lines = numbered_lines(1, 400_000);
