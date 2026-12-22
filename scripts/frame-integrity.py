@@ -313,27 +313,31 @@ def resize_sweep(client: AttachPty) -> None:
 
 def scroll_view(
     client: AttachPty, pattern: re.Pattern[str], moves: list[tuple[bytes, int]],
+    *, initial_top: int | None = None,
 ) -> None:
     # The flood can paint unrelated frames between a key and its response.
     # Wait for the affected view's row to move, using the same VT as replay.
     replay = Replay(client.cols, client.rows, lambda *args: None)
 
-    def wait_for_top(previous: int, direction: int) -> int:
+    def wait_for_top(accept: Callable[[int], bool], failure: str) -> int:
         expires = time.monotonic() + 8
         while (remaining := expires - time.monotonic()) > 0:
             replay.feed(0, client.read(remaining))
             rows = replay.visible if replay.sync else tuple(replay.screen.display)
             if numbers := numbered_rows(rows, pattern):
                 top = numbers[0][1]
-                if (top - previous) * direction > 0:
+                if accept(top):
                     return top
-        raise RuntimeError(f"view {pattern.pattern} did not move from row {previous}")
+        raise RuntimeError(f"view {pattern.pattern} {failure}")
 
-    client.send(REFRESH)
-    top = wait_for_top(-1, 1)
+    if initial_top is None:
+        client.send(REFRESH)
+        top = wait_for_top(lambda row: True, "never showed a numbered row")
+    else:
+        top = wait_for_top(lambda row: row == initial_top, f"never showed its initial top row ({initial_top})")
     for key, direction in moves:
         client.send(key)
-        top = wait_for_top(top, direction)
+        top = wait_for_top(lambda row: (row - top) * direction > 0, f"did not move from row {top}")
 
 
 def flood_scenarios(
@@ -397,6 +401,17 @@ def flood_scenarios(
     else:
         tmux_menu(client, argv, env)
 
+    vim_scenario(client, product, argv, env, area, flood=True)
+    client.phase("final-resize")
+    client.resize(*FINAL_SIZE)
+    client.read_for(0.3)
+    client.phase("idle")
+    client.read_for(HOLD)
+
+
+def vim_scenario(
+    client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path, *, flood: bool,
+) -> None:
     client.phase("split")
     text = area / "frame-vim"
     vim_finished = area / "vim-finished"
@@ -405,35 +420,40 @@ def flood_scenarios(
             output.write(f"V{i:05d}  frame integrity in vim\n")
     second = ('stty -echo; printf "split-ready\\n"; read -r msg; printf "%s\\n" "$msg"; '
               'read -r again; vim -Nu NONE -i NONE -n -R "$1" && : > "$2"')
+    if not flood:
+        second += ' && printf "vim-finished\\n" && read -r hold'
     split = ["pane", "split", "-s", "frames", "-d", "vertical", "--"] if product == "shux" else ["split-window", "-h", "-t", "frames"]
     command([*argv, *split, "/bin/sh", "-c", second, "frame", str(text), str(vim_finished)], env)
     client.wait_for(b"split-ready")
-    (area / "live-rate").touch()
+    if flood:
+        (area / "live-rate").touch()
     client.send(b"split-typed\r")
     client.wait_for(b"split-typed")
-    client.send(b"vim\r")
-    client.phase("vim")
-    client.wait_for(b"V00000")
-    scroll_view(client, VIM_ROW, [(b"\x06", 1), (b"\x06", 1), (b"\x15", -1)])
+    scroll_vim(client)
     client.phase("vim-resize")
     resize_sweep(client)
     client.phase("drain")
     client.send(b":qa!\r")
-    client.wait_for(b"frame-done-", deadline=210)
+    if flood:
+        client.wait_for(b"frame-done-", deadline=210)
+    else:
+        client.wait_for(b"vim-finished")
     if not vim_finished.exists():
         raise RuntimeError("Vim did not exit after the resize sweep")
-    client.phase("final-resize")
-    client.resize(*FINAL_SIZE)
-    client.read_for(0.3)
-    client.phase("idle")
-    client.read_for(HOLD)
 
 
-def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: float | None) -> None:
+def scroll_vim(client: AttachPty) -> None:
+    client.send(b"vim\r")
+    client.phase("vim")
+    # Replay the entire startup paint. A PTY read can end before its ESU.
+    scroll_view(client, VIM_ROW, [(b"\x06", 1), (b"\x06", 1), (b"\x15", -1)], initial_top=0)
+
+
+def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: float | None, *, vim_only: bool) -> None:
     cols, rows = (100, 32) if smoke else (110, 42)
     with tempfile.TemporaryDirectory(prefix="shx-fr-", dir="/tmp") as runtime:
         area = Path(runtime)
-        if smoke:
+        if smoke or vim_only:
             workload = ["/bin/sh", "-c", "stty -echo; printf 'frame-ready\\n'; read -r msg; printf '%s\\n' \"$msg\"; read -r hold"]
         else:
             os.mkfifo(area / "start")
@@ -485,6 +505,9 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: fl
                             client.wait_for(END)
                         client.send(REFRESH)
                         client.wait_for(END)
+                    elif vim_only:
+                        client.wait_for(b"frame-ready")
+                        vim_scenario(client, product, server, env, area, flood=False)
                     else:
                         flood_scenarios(client, product, server, env, area, max_load)
                     client.record("end")
@@ -719,7 +742,9 @@ def main() -> int:
     parser.add_argument("--shux")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--flood", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--smoke", action="store_true", help="exercise only basic updates and wire framing")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--smoke", action="store_true", help="exercise only basic updates and wire framing")
+    modes.add_argument("--vim-only", action="store_true", help="exercise the Vim split, scrolling and resize without a flood")
     parser.add_argument("--replay", action="store_true", help="check existing recordings")
     parser.add_argument("--product", choices=("shux", "tmux"), action="append")
     parser.add_argument("--max-load", type=float, default=8 if sys.platform == "darwin" else None,
@@ -730,23 +755,26 @@ def main() -> int:
         return 0
     if args.out is None or (not args.replay and args.shux is None):
         parser.error("--out and --shux are required for recording")
+    if args.replay and args.vim_only:
+        parser.error("--vim-only requires a live capture")
     args.out.mkdir(parents=True, exist_ok=True)
     errors = []
     for product in args.product or ("shux", "tmux"):
         path = args.out / f"{product}.jsonl"
         if not args.replay:
             try:
-                if not args.smoke and args.max_load is not None:
+                if not (args.smoke or args.vim_only) and args.max_load is not None:
                     wait_for_flood_slot(args.max_load)
-                capture(args.shux, product, path, args.smoke, args.max_load)
+                capture(args.shux, product, path, args.smoke, args.max_load, vim_only=args.vim_only)
             except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
                 errors.append(f"{product}: {exc}")
                 continue
-        errors.extend(check(path, product, args.smoke))
+        if not args.vim_only:
+            errors.extend(check(path, product, args.smoke))
     for error in errors:
         print(f"\033[31m✗ {error}\033[0m")
     if not errors:
-        print("\033[32m✓ Frame integrity\033[0m")
+        print("\033[32m✓ Vim scenario\033[0m" if args.vim_only else "\033[32m✓ Frame integrity\033[0m")
     return bool(errors)
 
 

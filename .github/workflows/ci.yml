@@ -132,11 +132,21 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends tmux vim
       - name: Check synchronized updates and replay the terminal scenarios
         run: make test-frame-integrity
+      - name: Repeat the Vim scenario without a flood
+        run: |
+          for pass in {1..20}; do
+            echo "Vim scenario $pass/20"
+            make test-frame-integrity FRAME_INTEGRITY_BIN="$PWD/target/debug/shux" \
+              FRAME_INTEGRITY_OUT=".shux/out/frame-integrity/vim-$pass" \
+              FRAME_INTEGRITY_ARGS='--vim-only --product shux'
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: failure()
         with:
           name: attach-pty-recordings
-          path: .shux/out/frame-integrity/*.jsonl
+          path: |
+            .shux/out/frame-integrity/*.jsonl
+            .shux/out/frame-integrity/vim-*/*.jsonl
           include-hidden-files: true
 
   frozen-guard:
