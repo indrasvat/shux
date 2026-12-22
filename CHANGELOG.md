@@ -1,3 +1,10 @@
+## [0.74.3](https://github.com/indrasvat/shux/compare/v0.74.2...v0.74.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **attach:** stop torn frames while scrolling and resizing ([#395](https://github.com/indrasvat/shux/issues/395)) ([9f202fb](https://github.com/indrasvat/shux/commit/9f202fb4cde3caa8f3765380bb4d69f14fc328af))
+
 ## [0.74.2](https://github.com/indrasvat/shux/compare/v0.74.1...v0.74.2) (2026-12-18)
 
 
