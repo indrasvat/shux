@@ -248,6 +248,22 @@ def command(argv: list[str], env: dict[str, str]) -> None:
     subprocess.run(argv, env=env, check=True, timeout=15)
 
 
+def tmux_menu(client: AttachPty, argv: list[str], env: dict[str, str]) -> None:
+    args = [*argv, "display-menu", "-T", "frame-menu", "Dismiss", "d", ""]
+    print("▶", subprocess.list2cmdline(args), flush=True)
+    # The tmux command client can wait for the attached client to dismiss the menu.
+    with subprocess.Popen(args, env=env) as menu:
+        try:
+            client.wait_for(b"frame-menu")
+            client.read_for(2 * TICK)
+            client.send(b"q")
+            if status := menu.wait(timeout=15):
+                raise subprocess.CalledProcessError(status, args)
+        finally:
+            if menu.poll() is None:
+                menu.kill()
+
+
 def build_log(start: Path) -> None:
     # Count printable log bytes, independently of terminal styling. Keep the
     # held rows inside the existing history cap, then accelerate the live
@@ -378,10 +394,7 @@ def flood_scenarios(
         client.read_for(2 * TICK)
         client.send(b"\x1b")
     else:
-        command([*argv, "display-menu", "-T", "frame-menu", "Dismiss", "d", ""], env)
-        client.wait_for(b"frame-menu")
-        client.read_for(2 * TICK)
-        client.send(b"q")
+        tmux_menu(client, argv, env)
 
     client.phase("split")
     text = area / "frame-vim"
