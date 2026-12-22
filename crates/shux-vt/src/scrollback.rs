@@ -16,8 +16,10 @@ const PAGE_BYTES: usize = 32 * 1024;
 const PAGE_ROWS: usize = 64;
 const LZ4_BOUND: usize = lz4_flex::block::get_maximum_output_size(PAGE_BYTES);
 
-/// Shared reservations for scrollback pages. A page carries its reservation
-/// until every reader releases it, even after eviction or pane close.
+/// Shared reservations for scrollback pages. A page a live history drops stops
+/// counting at once, even while a snapshot still reads it: freeing it is that
+/// reader's job, and evicting more would not. A closed pane's pages count until
+/// every reader releases them.
 #[derive(Debug, Clone)]
 pub struct HistoryBudget(Arc<Budget>);
 
@@ -93,9 +95,21 @@ impl Reservation {
         }
     }
 
+    /// Give back up to `bytes`, never more than is still held.
     fn release(&self, bytes: usize) {
-        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
-        self.budget.0.used.fetch_sub(bytes, Ordering::Relaxed);
+        let mut held = self.bytes.load(Ordering::Relaxed);
+        while let Err(now) = self.bytes.compare_exchange_weak(
+            held,
+            held.saturating_sub(bytes),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            held = now;
+        }
+        self.budget
+            .0
+            .used
+            .fetch_sub(held.min(bytes), Ordering::Relaxed);
     }
 }
 
@@ -230,6 +244,13 @@ impl Page {
         self.rows.push(record);
         data.extend_from_slice(bytes);
         Some(record)
+    }
+
+    /// Stop charging a page no live history holds.
+    fn uncharge(&self) {
+        if let Some(reservation) = &self.reservation {
+            reservation.release(usize::MAX);
+        }
     }
 
     pub(crate) fn compress(&self) {
@@ -400,6 +421,9 @@ impl Scrollback {
         let count = slice.end - slice.start;
         self.len -= count;
         self.logical_bytes -= slice.logical_bytes();
+        if Arc::strong_count(&slice.page) > 1 {
+            slice.page.uncharge();
+        }
         count
     }
 
@@ -613,18 +637,21 @@ impl Scrollback {
     /// Keep a page nobody else reads for the next one to fill.
     pub(crate) fn recycle(&mut self, page: Arc<Page>) {
         self.forget_cached(&page);
-        if let Ok(mut page) = Arc::try_unwrap(page) {
-            let payload = page.payload.get_mut().expect("history page lock");
-            match payload {
-                Payload::Hot(data) if data.capacity() <= PAGE_BYTES => data.clear(),
-                Payload::Cold { .. } => return,
-                _ => return,
+        match Arc::try_unwrap(page) {
+            Ok(mut page) => {
+                let payload = page.payload.get_mut().expect("history page lock");
+                match payload {
+                    Payload::Hot(data) if data.capacity() <= PAGE_BYTES => data.clear(),
+                    Payload::Cold { .. } => return,
+                    _ => return,
+                }
+                page.rows.clear();
+                page.max_content_cols = 0;
+                page.wrapped = false;
+                page.compression_tried.store(false, Ordering::Relaxed);
+                self.free = Some(page);
             }
-            page.rows.clear();
-            page.max_content_cols = 0;
-            page.wrapped = false;
-            page.compression_tried.store(false, Ordering::Relaxed);
-            self.free = Some(page);
+            Err(page) => page.uncharge(),
         }
     }
 
