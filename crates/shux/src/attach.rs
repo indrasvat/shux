@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_util::codec::Framed;
@@ -166,6 +166,9 @@ fn fallback_tick() -> Duration {
 }
 
 const ESC: u8 = 0x1b;
+
+/// Input held behind a copy-mode search before the client's socket is left unread.
+const HELD_INPUT_BYTES: usize = 64 * 1024;
 
 /// A pane's open paste, as one piece of input sees it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1445,7 +1448,6 @@ async fn run_attach_loop(
             }
             () = &mut cfg_listener => {
                 pending_search = None;
-                queued_copy_keys.clear();
                 cfg_listener = Box::pin(cfg_changed.notified());
                 let live = config.current().appearance.border_style.clone();
                 if live != last_border_style {
@@ -1456,13 +1458,14 @@ async fn run_attach_loop(
                     wake(read_only, &own_redraw, &io_state).await;
                 }
             }
+            // A full queue leaves the rest in the socket: none is dropped.
             frame = async {
                 if !searching && let Some(key) = queued_copy_keys.pop_front() {
                     Some(Ok(key))
                 } else {
                     stream.next().await
                 }
-            } => {
+            }, if !searching || queued_copy_keys.iter().map(BytesMut::len).sum::<usize>() < HELD_INPUT_BYTES => {
                 let buf = match frame {
                     Some(Ok(b)) => b,
                     Some(Err(e)) => {
@@ -1485,23 +1488,25 @@ async fn run_attach_loop(
                 };
                 client_activity.send_replace(());
                 if searching {
+                    let idle = queued_copy_keys.is_empty();
                     match &parsed {
+                        // Escape, `q` and the mouse act at once unless keys are
+                        // waiting, which they then follow.
                         AttachClientFrame::Input { data } => {
                             let exit = BASE64.decode(data).is_ok_and(|key| matches!(key.as_slice(), [ESC] | [b'q']));
-                            if !exit {
-                                // Preserve typed copy actions behind the search,
-                                // but let Escape and q cancel immediately.
-                                if queued_copy_keys.len() < 64 && buf.len() <= 4096 {
-                                    queued_copy_keys.push_back(buf);
-                                }
+                            if !(idle && exit) {
+                                queued_copy_keys.push_back(buf);
                                 continue;
                             }
                             pending_search = None;
-                            queued_copy_keys.clear();
                         }
+                        AttachClientFrame::Mouse { .. } if !idle => {
+                            queued_copy_keys.push_back(buf);
+                            continue;
+                        }
+                        // The hit would be stale; what was typed still runs.
                         AttachClientFrame::Resize { .. } | AttachClientFrame::Mouse { .. } => {
                             pending_search = None;
-                            queued_copy_keys.clear();
                         }
                         _ => {}
                     }
@@ -7537,6 +7542,154 @@ mod tests {
             .expect("writer bytes");
         assert_eq!(written, b"ls\n");
         fixture.stop();
+    }
+
+    /// Attach, enter copy mode and leave a search running: the only blocking
+    /// thread is taken until `release` is dropped. Then send `keys`, one frame
+    /// each, and return what reaches the pane first.
+    fn first_write_after_a_held_search(keys: Vec<AttachClientFrame>) -> Vec<u8> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let fixture = attach_fixture().await;
+            let (mut writer_rx, _resize_rx, _) =
+                seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+            let temp = tempfile::tempdir().expect("tempdir");
+            let onboarding = crate::onboarding::OnboardingHandle::from_state_for_test(
+                crate::onboarding::OnboardingState {
+                    prefix_discovered: false,
+                    welcome_toast_seen: true,
+                },
+            );
+            let (server_stream, client_stream) = UnixStream::pair().expect("unix pair");
+            tokio::spawn(handle_attach_connection(
+                server_stream,
+                fixture.graph.clone(),
+                fixture.io_state.clone(),
+                ConfigHandle::load_or_default(&temp.path().join("missing.toml")),
+                SegmentCache::new(),
+                crate::session_meta::SessionMetaCache::new(),
+                onboarding.clone(),
+                std::time::Instant::now(),
+                fixture.cancel.child_token(),
+            ));
+            let mut framed = Framed::new(client_stream, create_codec());
+            let hello = AttachHello {
+                protocol: ATTACH_PROTOCOL_VERSION,
+                session_name: Some(fixture.attached.name.clone()),
+                cols: 90,
+                rows: 24,
+                client_version: "test".to_string(),
+                graphics: false,
+                plain: false,
+                read_only: false,
+                no_color: false,
+                reflows_alternate_screen: false,
+            };
+            framed
+                .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
+                .await
+                .expect("send hello");
+            framed
+                .next()
+                .await
+                .expect("ready frame")
+                .expect("ready bytes");
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+            let search = [
+                AttachClientFrame::Action {
+                    kind: ActionKind::EnterCopyMode,
+                    args: Default::default(),
+                },
+                key_frame(b"/"),
+                key_frame(b"a"),
+                key_frame(b"\r"),
+            ];
+            // `PrefixTapped` is acted on even while a search runs, so seeing
+            // it says every frame before it has been read.
+            for frame in search
+                .into_iter()
+                .chain(keys)
+                .chain([AttachClientFrame::PrefixTapped])
+            {
+                framed
+                    .send(Bytes::from(serde_json::to_vec(&frame).expect("frame json")))
+                    .await
+                    .expect("send frame");
+            }
+            let read = onboarding.clone();
+            shux_testkit::wait_until_async("the keys to be read", || {
+                let read = read.clone();
+                async move { read.current().await.prefix_discovered }
+            })
+            .await;
+            // A lone `q` or Escape writes while the search is still held;
+            // anything else writes only once it is released.
+            let early = writer_rx.try_recv().ok();
+            drop(release);
+            let written = match early {
+                Some(bytes) => bytes,
+                None => tokio::time::timeout(shux_testkit::BUDGET, writer_rx.recv())
+                    .await
+                    .expect("nothing reached the pane")
+                    .expect("writer bytes"),
+            };
+            fixture.stop();
+            written
+        })
+    }
+
+    fn key_frame(key: &[u8]) -> AttachClientFrame {
+        AttachClientFrame::Input {
+            data: BASE64.encode(key),
+        }
+    }
+
+    fn key_frames(keys: &[u8]) -> impl Iterator<Item = AttachClientFrame> + '_ {
+        keys.iter().map(|key| key_frame(&[*key]))
+    }
+
+    /// Keys typed behind a running search run in order, a `q` among them as
+    /// query text, however many there are. The closing `q` then leaves copy
+    /// mode, so `x` is the first thing the pane sees.
+    #[test]
+    fn keys_typed_behind_a_search_all_run_in_order() {
+        let mut keys = vec![b'/'];
+        keys.extend([b'z'; 70]);
+        keys.extend(b"queue\rqx");
+        assert_eq!(
+            first_write_after_a_held_search(key_frames(&keys).collect()),
+            b"x"
+        );
+    }
+
+    /// A resize ends the search but not what was typed behind it.
+    #[test]
+    fn a_resize_during_a_search_keeps_the_keys_behind_it() {
+        let resize = AttachClientFrame::Resize {
+            cols: 100,
+            rows: 30,
+            sequence: None,
+            written_frame: None,
+        };
+        let keys = key_frames(b"/")
+            .chain([resize])
+            .chain(key_frames(b"queue\rqx"))
+            .collect();
+        assert_eq!(first_write_after_a_held_search(keys), b"x");
+    }
+
+    #[test]
+    fn a_lone_q_or_escape_cancels_a_search_at_once() {
+        for exit in [b'q', ESC] {
+            let keys = key_frames(&[exit, b'x']).collect();
+            assert_eq!(first_write_after_a_held_search(keys), b"x");
+        }
     }
 
     #[tokio::test]
