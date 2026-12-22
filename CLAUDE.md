@@ -51,6 +51,8 @@ crates/shux-rpc/    JSON-RPC (UDS + TCP, length-prefixed framing)
 crates/shux-plugin/ Plugin host (process plugins over stdio JSON-RPC, permissions)
 crates/shux-ui/     TUI client (crossterm, hand-rolled chrome, compositor)
 crates/shux-raster/ Grid -> PNG rasterizer (headless snapshots, pixel goldens)
+crates/shux-program-status/ OSC 7501 Program Status Protocol (pure logic, no I/O)
+crates/shux-program-resume/ OSC 7577 Program Resume Protocol (pure logic, no I/O)
 crates/shux-testkit/ Event-based waits for tests (dev-dependency only)
 ```
 
@@ -108,11 +110,11 @@ at 12 concurrent, and each isolates its own `XDG_RUNTIME_DIR`. That cap is measu
 chosen — see `docs/tasks/093-parallel-test-suite.md`; if you change it there, change it
 here. Group membership is matched by pattern, so a new suite joins automatically;
 `make check-test-groups` fails if a group goes empty or two groups claim the same test.
-Do not add `--test-threads=1` or `-j 1` to a cargo test invocation to "be safe" — that
-was the house pattern until issue #130, it cost 461s a run, and it protected nothing that
-nextest's process-per-test model does not already protect. If a test genuinely needs a
-machine-global resource, put it in a group in `.config/nextest.toml` — prefer a pattern
-over naming the binary, and exclude it from any looser group that would claim it first.
+Do not add `--test-threads=1` or `-j 1` to a cargo test invocation to "be safe": it is
+slow, and it protects nothing that nextest's process-per-test model does not already
+protect. If a test genuinely needs a machine-global resource, put it in a group in
+`.config/nextest.toml` — prefer a pattern over naming the binary, and exclude it from any
+looser group that would claim it first.
 
 Identify daemons by **pidfile** before acting on them.
 
@@ -249,7 +251,7 @@ Every feature/fix PR.
    context-appropriate parallel adversarial agents on disjoint surfaces instead and say
    in the PR that you did. See *Tooling fallbacks*.
 2. **Build with tests** — unit + integration for every new path, each one passing
-   *A new test must earn its place*. **Update `skills/shux/` with the code, before
+   *Adding a test* in `.claude/rules/testing.md`. **Update `skills/shux/` with the code, before
    the reviews start** (*The skill ships with the change*), so the reviews read it too.
 3. **Verify every render path touched** — live attach, `pane`/`window`/`session.snapshot`,
    `events.watch`, web preview. Enumerate the matrix at design time.
@@ -272,10 +274,9 @@ Every feature/fix PR.
    lands after the push arrives as churn on an open PR.
 7. **Council on the implementation diff, before pushing.** `dootsabha council`, or the
    step-1 fallback (parallel adversarial agents on disjoint surfaces) when it is
-   unavailable. Not optional, and **not scaled down for small diffs** — a 4-line
-   `Cargo.toml` change silently made a benchmark incomparable (#166) and a docs-only
-   diff shipped two P1s (#168). Size does not predict defects. Every PR merged in the
-   2026-08-15..17 run skipped this step; every one had a real defect found after push.
+   unavailable. Not optional, and **not scaled down for small diffs**: size does
+   not predict defects. A 4-line `Cargo.toml` change can silently make a benchmark
+   incomparable, and a docs-only diff can ship a P1.
    One round; its fixes get the closure round, not a second council.
 8. **Capture evidence for every relevant (render path × config state) cell**, named
    `v<N>_<render-path>_<width>_<config-state>.png`. Render path is mandatory in the name
@@ -349,8 +350,7 @@ rounds. The default local spend:
    fix closes its finding and what it broke. It is not asked to find new bugs.
 
 Why: each round's fixes are new code, and a reviewer asked for new bugs always finds an
-edge one step further out. On #261 that ran to 2 + 5 council rounds, 3 simplification
-passes and 5 VT-gate re-audits; the last round's suggestion broke an existing test.
+edge one step further out, and a late round's fix can break an existing test.
 
 - **The QA gate starts once, after review freezes**, never alongside it: its scope is
   the diff up to `HEAD`, so every commit during an audit restarts it. A FAIL's fixes,
