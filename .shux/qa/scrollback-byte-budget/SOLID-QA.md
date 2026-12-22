@@ -101,3 +101,7 @@ No P0 or P1 in this change.
 - I killed one hung client with SIGKILL. All fixtures, sessions and daemons I started are gone.
 - Seven probe directories remain, about 250 MB: `/tmp/vq-{0c_msq4h,683vgrs_,8youokci,nmyspyvw,pxoxuziv,ukoa4b8n,yi5qzgis}`. A safety hook refused the recursive delete.
 - No source edits, builds, Git changes, pushes or PR changes.
+
+## Rebase verification
+
+The audit ran on `7eff0bd6f532e4dfe102db24689b575a04a2318c`. After #395 was squash-merged, the corresponding source commit became `b8f14c6b0a49ecd2f00842091cc6ea13e5fb50d8`. Its full `crates` tree is `059888a288ae95225269d1036cf8003baa8fac87`, the same tree the audit tested. The workspace manifests, lockfiles, toolchain and all other inputs to the VT measurement also match byte for byte. The inherited differences are the #392 action pin updates in `ci.yml`, `deploy-pages.yml` and `release.yml`. The refreshed neutrality receipt measures the new base `9f202fb4cde3caa8f3765380bb4d69f14fc328af`.
