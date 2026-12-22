@@ -547,3 +547,27 @@ fn widening_reflows_a_copy_view_deep_in_history() {
         );
     }
 }
+
+#[test]
+fn widening_past_short_wrapped_lines_fills_the_live_and_held_views() {
+    let mut vt = shux_vt::VirtualTerminal::new(24, 80);
+    let archived = "H".repeat(90);
+    let live = "X".repeat(90);
+    vt.process([archived.as_str(); 300].join("\r\n").as_bytes());
+    vt.process(b"\r\n");
+    vt.process([live.as_str(); 100].join("\r\n").as_bytes());
+    let held = vt.track_presented_reflow([(vt.presented_evicted() + 20, 0); 3]);
+    vt.resize(100, 100);
+
+    let fits = |row: &shux_vt::Row, ch| {
+        row.len() == 100 && (0..100).all(|col| row[col].ch == if col < 90 { ch } else { ' ' })
+    };
+    let live_rows = (0..100)
+        .filter(|&row| fits(vt.grid().visible_row(row), 'X'))
+        .count();
+    let (top, _) = vt.presented_reflow_anchors(&held)[0].expect("the held row is retained");
+    let held_rows = (top..top + 100)
+        .filter(|&row| vt.presented_row(row).is_some_and(|row| fits(&row, 'H')))
+        .count();
+    assert_eq!((live_rows, held_rows), (100, 100), "fully rewrapped rows");
+}

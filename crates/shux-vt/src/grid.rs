@@ -217,7 +217,7 @@ impl LogicalLine {
 
 /// A cell an erase could have produced: a plain space whose only attribute is
 /// its background.
-fn is_padding(cell: &Cell) -> bool {
+pub(crate) fn is_padding(cell: &Cell) -> bool {
     cell.ch == ' '
         && cell.width == 1
         && cell.style.fg == Color::Default
@@ -1934,7 +1934,7 @@ impl Grid {
                 .len()
                 .checked_sub(1)
                 .and_then(|last| self.history.display_cols(last, new_cols))
-                .is_some_and(|cols| cols > new_cols)
+                .is_some_and(|cols| cols != new_cols)
             {
                 break;
             }
@@ -2161,7 +2161,7 @@ impl ReflowedLineMap {
 impl Row {
     /// The cells a reflow reads: all of them, less the wide-gap blanks that
     /// still end a soft-wrapped row.
-    fn reflow_cells(&self) -> &[Cell] {
+    pub(crate) fn reflow_cells(&self) -> &[Cell] {
         let gaps = if self.wrapped {
             self.cells
                 .iter()
