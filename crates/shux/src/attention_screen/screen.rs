@@ -823,16 +823,16 @@ pub(crate) mod tests {
         s.key(press(KeyCode::Char('d')), 5, false);
         s.refused("i2", "its socket is served by uid 0".into());
         s.not_dismissed("n-old", "Not dismissed: hub refused".into());
-        assert!(!keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
+        assert!(!keys(&s).iter().any(|key| key == "n-old"), "{:?}", keys(&s));
     }
 
     #[test]
     fn a_dismissal_the_daemon_refused_brings_the_row_back_with_nothing_to_undo() {
         let mut s = two_daemons();
         s.key(press(KeyCode::Char('d')), 5, false);
-        assert!(!keys(&s).contains(&"n-old".to_string()));
+        assert!(!keys(&s).iter().any(|key| key == "n-old"));
         s.not_dismissed("n-old", "Not dismissed: hub is not answering".into());
-        assert!(keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
+        assert!(keys(&s).iter().any(|key| key == "n-old"), "{:?}", keys(&s));
         assert_eq!(s.flash(), Some("Not dismissed: hub is not answering"));
         assert_eq!(s.key(press(KeyCode::Char('u')), 5, false), Effect::None);
         assert_eq!(s.flash(), Some("Nothing to undo"));
@@ -848,7 +848,7 @@ pub(crate) mod tests {
             Counts::default(),
         );
         s.not_dismissed("n-old", "Not dismissed: hub is not answering".into());
-        assert!(!keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
+        assert!(!keys(&s).iter().any(|key| key == "n-old"), "{:?}", keys(&s));
     }
 
     #[test]
@@ -860,7 +860,7 @@ pub(crate) mod tests {
             Effect::Restore { .. }
         ));
         s.not_dismissed("n-old", "Not dismissed: hub is not answering".into());
-        assert!(keys(&s).contains(&"n-old".to_string()), "{:?}", keys(&s));
+        assert!(keys(&s).iter().any(|key| key == "n-old"), "{:?}", keys(&s));
     }
 
     #[test]
