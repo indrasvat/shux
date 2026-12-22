@@ -62,6 +62,11 @@ For scrollback, search, or keyboard-only selection, use copy mode:
 `Ctrl+Space [` enters copy mode, `/` and `?` search, `v` starts selection,
 `y` yanks, and `q` / `Esc` exits.
 
+Each pane keeps about 50 MB of history, about 512 MB across all panes; both
+limits are [configurable](configuration.md#scrollback). Search and copy cover
+all of it. Resizing rewraps the history, and a pane with a deep history waits
+for a drag to pause before it resizes.
+
 ## What needs you: the attention screen
 
 `Ctrl+Space a` in an attach, or `shux attention` in any terminal, shows one list of

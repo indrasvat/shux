@@ -46,8 +46,25 @@ command = []
 # variable explicitly (lens.run) wins.
 env = {}
 
+[scrollback]
+pane_bytes = 50000000      # history kept per pane (about 50 MB)
+total_bytes = 512000000    # history memory across all panes (about 512 MB)
+
 # Status-bar customization — see below
 ```
+
+## Scrollback
+
+History is limited by size, not by a line count. `pane_bytes` is how much
+history one pane keeps, counted before compression. `total_bytes` caps the
+memory all panes' history takes together. The live screen is outside both. Set
+either to `0` to keep no history. A pane that runs out of room drops its oldest
+lines first. Changes apply to running panes.
+
+A pane given a new width rewraps all of its history. When that takes more than a
+few milliseconds, the pane and its program keep the old size until the drag has
+paused for 50 ms, then resize once. The extra memory a resize needs is not
+given back at once.
 
 ## Snapshot fonts
 
