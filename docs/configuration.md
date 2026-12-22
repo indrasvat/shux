@@ -220,6 +220,15 @@ SHUX_GRAPHICS=on  shux session attach work   # stale TMUX, real terminal
 `on`/`1`/`true`/`yes` force images on, `off`/`0`/`false`/`no` force them off,
 and anything else leaves the automatic check in charge.
 
+### iTerm2 pane border
+
+When the attach client detects iTerm2, shux leaves the outer right column
+of the pane outline empty to avoid reflow on shrink. Pane separators and the
+other edges remain visible. The copy-mode hint uses the width of its text.
+Detection uses the client's `TERM_PROGRAM`, or
+`LC_TERMINAL` if OpenSSH forwards it and `TERM_PROGRAM` is unset. With neither
+signal, shux draws the configured outline.
+
 ## Hot reload semantics
 
 The daemon watches the parent directory of the config file (because editors

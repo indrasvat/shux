@@ -13,7 +13,7 @@
 //!   good, while vim hides it only around each redraw.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use shux_core::layout::{LayoutNode, Rect, ZoomState};
 use shux_core::model::PaneId;
@@ -246,6 +246,8 @@ pub struct FrameGeometry {
     pub rects: Vec<(PaneId, Rect)>,
     /// Viewports of the panes that presented a grid.
     pub views: HashMap<PaneId, PaneViewport>,
+    /// Panes still applying this client's resize, without size chrome until they settle.
+    pub pane_sizes_pending: HashSet<PaneId>,
     /// The earliest pending hidden-cursor latch: a frame drawn then differs.
     pub deadline_ns: Option<u64>,
 }
@@ -298,6 +300,7 @@ pub fn prepare_frame(inputs: &FrameInputs<'_>) -> FrameGeometry {
         borders_on,
         rects,
         views,
+        pane_sizes_pending: HashSet::new(),
         deadline_ns,
     }
 }

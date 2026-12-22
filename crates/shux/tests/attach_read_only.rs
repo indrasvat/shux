@@ -136,6 +136,7 @@ impl Client {
             plain: false,
             read_only,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -323,7 +324,12 @@ async fn a_real_read_only_attach_sends_its_panes_nothing() {
             .await;
     }
     viewer
-        .send(&AttachClientFrame::Resize { cols: 50, rows: 15 })
+        .send(&AttachClientFrame::Resize {
+            cols: 50,
+            rows: 15,
+            sequence: None,
+            written_frame: None,
+        })
         .await;
     viewer.send(&AttachClientFrame::Detach).await;
     let deadline = shux_testkit::Deadline::start();

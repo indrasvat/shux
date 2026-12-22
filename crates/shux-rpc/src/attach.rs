@@ -29,6 +29,16 @@ use serde::{Deserialize, Serialize};
 /// daemon would ignore fails closed instead of attaching writable.
 pub const ATTACH_PROTOCOL_VERSION: u32 = 2;
 
+pub const MAX_VIEWPORT_DIMENSION: u16 = 1000;
+
+/// The viewport dimensions that the daemon can compose for an attach.
+pub fn clamp_viewport(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        cols.clamp(2, MAX_VIEWPORT_DIMENSION),
+        rows.clamp(2, MAX_VIEWPORT_DIMENSION),
+    )
+}
+
 /// Initial handshake from client. Sent as a single framed JSON object on
 /// connection open.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +66,9 @@ pub struct AttachHello {
     /// The client's `NO_COLOR` is set: its status row is drawn without colour.
     #[serde(default)]
     pub no_color: bool,
+    /// This host reflows hard lines in its alternate screen on a width change.
+    #[serde(default)]
+    pub reflows_alternate_screen: bool,
 }
 
 /// Daemon's reply to the hello.
@@ -76,6 +89,9 @@ pub enum AttachReady {
         /// for it and does not see it here must not run.
         #[serde(default)]
         read_only: bool,
+        /// The daemon sends `Resized` before the complete frame for a resize.
+        #[serde(default)]
+        resize_sync: bool,
     },
     Error {
         code: String,
@@ -108,10 +124,13 @@ pub enum AttachServerFrame {
     /// Heartbeat (no-op) — keeps the connection alive in case the user is
     /// idle and we want to detect a dead client.
     Ping,
-    /// The renders that follow are drawn for a `cols`x`rows` grid. Sent only
-    /// to the share gateway's in-process viewer, between the last byte drawn
-    /// for the old size and the first drawn for the new one.
-    Resized { cols: u16, rows: u16 },
+    /// The next update redraws the entire viewport at this size.
+    Resized {
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
+    },
 }
 
 /// Frames sent from client to daemon.
@@ -129,7 +148,16 @@ pub enum AttachClientFrame {
         more: bool,
     },
     /// Host terminal was resized.
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
+        /// Last numbered frame fully written by this attach. When absent,
+        /// the daemon may need to restore the terminal's saved image data.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        written_frame: Option<u64>,
+    },
     /// Client-handled keybinding.
     Action {
         kind: ActionKind,
@@ -332,6 +360,7 @@ mod tests {
             plain: false,
             read_only: true,
             no_color: false,
+            reflows_alternate_screen: true,
         };
         let s = serde_json::to_string(&hello).unwrap();
         let back: AttachHello = serde_json::from_str(&s).unwrap();
@@ -339,7 +368,19 @@ mod tests {
         assert_eq!(back.rows, 30);
         assert!(back.graphics);
         assert!(back.read_only);
+        assert!(back.reflows_alternate_screen);
         assert_eq!(back.session_name.as_deref(), Some("dev"));
+
+        let mut legacy = serde_json::to_value(&hello).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("reflows_alternate_screen");
+        assert!(
+            !serde_json::from_value::<AttachHello>(legacy)
+                .unwrap()
+                .reflows_alternate_screen
+        );
     }
 
     #[test]
@@ -352,6 +393,7 @@ mod tests {
             protocol: ATTACH_PROTOCOL_VERSION,
             plain: false,
             read_only: false,
+            resize_sync: false,
         };
         let s = serde_json::to_string(&ok).unwrap();
         assert!(s.contains("\"kind\":\"ok\""));

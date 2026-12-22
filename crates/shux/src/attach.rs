@@ -34,11 +34,12 @@ use shux_core::config::ConfigHandle;
 use shux_core::graph::GraphHandle;
 use shux_core::layout::{NavDirection, Rect};
 use shux_core::model::{PaneId, SessionId, WindowId};
+#[cfg(test)]
 use shux_core::theme::Theme;
 use shux_pty::handle::PtySize;
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, ActionKind, AttachClientFrame, AttachHello, AttachReady,
-    AttachServerFrame, MouseButton as ProtoMouseButton, MouseKind,
+    AttachServerFrame, MouseButton as ProtoMouseButton, MouseKind, clamp_viewport,
 };
 use shux_rpc::create_codec;
 use shux_ui::viewport::PaneViewport;
@@ -52,22 +53,46 @@ use crate::statusbar_runner::{SegmentCache, populate_bar};
 /// Used as the authoritative source of size when computing per-pane rects
 /// and PTY winsize — never inferred from the VT grid (which would create
 /// a self-feeding shrink loop).
-type ClientSize = Arc<Mutex<(u16, u16)>>;
+type ClientSize = Arc<Mutex<ClientViewport>>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CopyOverlayStamp {
-    kind: CopyOverlayKind,
-    pane_id: PaneId,
-    theme: Theme,
+#[derive(Clone, Copy)]
+struct ClientViewport {
+    dimensions: (u16, u16),
+    sequence: Option<u64>,
+    resized_at: Option<tokio::time::Instant>,
+    resize_quiet_until: Option<tokio::time::Instant>,
+    written_frame: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CopyOverlayKind {
-    /// Copy mode as of this frame, and whether its view is drawn over the
-    /// pane's own cells.
-    Modal(shux_ui::CopyModeState, bool),
-    /// Over the slice the selection was made on.
-    MouseSelection(PaneViewport, shux_ui::Selection),
+impl ClientViewport {
+    fn resized(
+        &mut self,
+        dimensions: (u16, u16),
+        sequence: Option<u64>,
+        received: tokio::time::Instant,
+    ) {
+        // The client can discover a size just before SIGWINCH reports it.
+        // A second receipt of that size does not start or extend a burst.
+        let changed = dimensions != self.dimensions;
+        if changed {
+            self.resized_at = Some(received);
+        }
+        if sequence.is_none() || changed {
+            self.resize_quiet_until = sequence.map(|_| received + RESIZE_QUIET);
+        }
+        self.dimensions = dimensions;
+        self.sequence = sequence;
+    }
+}
+
+fn client_viewport(dimensions: (u16, u16)) -> ClientSize {
+    Arc::new(Mutex::new(ClientViewport {
+        dimensions,
+        sequence: None,
+        resized_at: None,
+        resize_quiet_until: None,
+        written_frame: None,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,38 +118,6 @@ struct CopyContextMenu {
     row: u16,
 }
 
-fn copy_overlay_needs_base_redraw(
-    last: Option<&CopyOverlayStamp>,
-    next: Option<&CopyOverlayStamp>,
-) -> bool {
-    last != next
-}
-
-fn copy_overlay_needs_repaint(
-    last: Option<&CopyOverlayStamp>,
-    next: Option<&CopyOverlayStamp>,
-    base_emitted: bool,
-) -> bool {
-    next.is_some() && (base_emitted || copy_overlay_needs_base_redraw(last, next))
-}
-
-/// What a sheet drawn over the frame (help, welcome toast, copy menu) looked
-/// like. The terminal keeps it until bytes land under it, so it is sent again
-/// only when it changed or the frame beneath it sent something.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SheetStamp {
-    cols: u16,
-    rows: u16,
-    theme: Theme,
-    label: String,
-}
-
-fn sheet_due(last: &mut Option<SheetStamp>, next: SheetStamp, base_emitted: bool) -> bool {
-    let due = base_emitted || last.as_ref() != Some(&next);
-    *last = Some(next);
-    due
-}
-
 /// Status-bar rows reserved at the bottom of the client screen.
 const STATUS_BAR_ROWS: u16 = 1;
 
@@ -145,16 +138,6 @@ const STATUS_BAR_ROWS: u16 = 1;
 /// winsize, the VT allocation and the render buffer all inherit the bound.
 const MIN_PANE_ROWS: u16 = 2;
 const MIN_PANE_COLS: u16 = 2;
-const MAX_CLIENT_ROWS: u16 = 1000;
-const MAX_CLIENT_COLS: u16 = 1000;
-
-/// Clamp a client-declared terminal size into the supported range.
-fn clamp_client_dims(cols: u16, rows: u16) -> (u16, u16) {
-    (
-        cols.clamp(MIN_PANE_COLS, MAX_CLIENT_COLS),
-        rows.clamp(MIN_PANE_ROWS, MAX_CLIENT_ROWS),
-    )
-}
 
 /// How often the daemon pings the client to detect dead peers.
 const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -618,6 +601,7 @@ async fn serve_connection(
     };
     session.read_only = read_only;
     session.browser = matches!(scope, Scope::Browser(_));
+    session.reflows_alternate_screen = !session.browser && hello.reflows_alternate_screen;
     // A watcher writes nothing to disk: no toast to dismiss for good.
     session.show_welcome_toast = !read_only;
 
@@ -689,7 +673,7 @@ async fn serve_connection(
     }
     // Listed before it is told it is attached, so it can find itself.
     let removed = CancellationToken::new();
-    let (cols, rows) = clamp_client_dims(hello.cols, hello.rows);
+    let (cols, rows) = clamp_viewport(hello.cols, hello.rows);
     let clients = io_state.lock().await.clients.clone();
     let registered = clients.register_with_removal(
         crate::clients::ClientInfo {
@@ -719,6 +703,7 @@ async fn serve_connection(
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: hello.plain,
         read_only,
+        resize_sync: true,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready)?))
@@ -804,6 +789,7 @@ struct AttachedSession {
     /// The share gateway's guest: no status bar, its row given to the panes,
     /// and each new size announced before the frame drawn at it.
     browser: bool,
+    reflows_alternate_screen: bool,
 }
 
 impl AttachedSession {
@@ -906,6 +892,7 @@ fn attached_to(
         redraw: Arc::default(),
         repaint: false,
         browser: false,
+        reflows_alternate_screen: false,
     })
 }
 
@@ -1034,7 +1021,7 @@ fn window_sizes(
     cols: u16,
     rows: u16,
 ) -> Vec<(PaneId, PtySize)> {
-    let (cols, rows) = clamp_client_dims(cols, rows);
+    let (cols, rows) = clamp_viewport(cols, rows);
     let content = Rect::new(0, 0, cols, rows.saturating_sub(STATUS_BAR_ROWS));
     let floor = |w: u16, h: u16| PtySize::new(w.max(MIN_PANE_COLS), h.max(MIN_PANE_ROWS));
     if layout.is_zoomed() {
@@ -1228,6 +1215,7 @@ async fn run_attach_loop(
     let (mut sink, mut stream) = framed.split();
 
     let (out_tx, mut out_rx) = mpsc::channel::<AttachServerFrame>(OUTBOUND_FRAMES);
+    let (render_tx, mut render_rx) = mpsc::channel::<AttachServerFrame>(OUTBOUND_FRAMES);
 
     // This connection's own lifetime: the writer ends it when the client
     // stops reading, so the read loop and teardown never wait on a dead peer.
@@ -1249,6 +1237,7 @@ async fn run_attach_loop(
             tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut awaiting_reply = false;
+        let mut rendering = false;
         loop {
             let (frame, finishing) = tokio::select! {
                 biased;
@@ -1260,11 +1249,14 @@ async fn run_attach_loop(
                     let Ok(frame) = frame else { break };
                     (frame, true)
                 }
-                frame = out_rx.recv() => {
-                    let Some(frame) = frame else { break };
+                Some(frame) = out_rx.recv(), if !rendering => {
                     (frame, false)
                 }
-                _ = ping.tick() => {
+                Some(frame) = render_rx.recv() => {
+                    rendering = matches!(&frame, AttachServerFrame::Render { data, frame: None } if !data.is_empty());
+                    (frame, false)
+                }
+                _ = ping.tick(), if !rendering => {
                     if awaiting_reply && !activity.has_changed().unwrap_or(false) {
                         warn!("attach: client did not answer its ping; dropping it");
                         break;
@@ -1308,7 +1300,7 @@ async fn run_attach_loop(
 
     // Authoritative client screen size. Updated only by Resize frames;
     // the renderer reads but never writes it.
-    let client_size: ClientSize = Arc::new(Mutex::new(clamp_client_dims(hello.cols, hello.rows)));
+    let client_size = client_viewport(clamp_viewport(hello.cols, hello.rows));
     let read_only = hello.read_only;
     let pty_write = PtyWrite::grant(read_only);
     let registry_id = registered.id();
@@ -1321,7 +1313,7 @@ async fn run_attach_loop(
             io.event_bus.clone().filter(|_| !session.browser),
         )
     };
-    let (cols0, rows0) = *client_size.lock().await;
+    let (cols0, rows0) = client_size.lock().await.dimensions;
     if let Some(bus) = &bus {
         bus.publish(shux_core::event::EventData::ClientConnected {
             client_id: registry_id,
@@ -1343,7 +1335,6 @@ async fn run_attach_loop(
     let render_cancel = conn.child_token();
     let render_io = io_state.clone();
     let render_graph = graph.clone();
-    let render_tx = out_tx.clone();
     let render_session = Arc::new(Mutex::new(AttachedSession {
         client: Some(registry_id),
         ..session.clone()
@@ -1645,10 +1636,11 @@ async fn run_attach_loop(
                             }
                         }
                     }
-                    AttachClientFrame::Resize { cols, rows } => {
-                        let (cols, rows) = clamp_client_dims(cols, rows);
-                        let (old_cols, old_rows) =
-                            std::mem::replace(&mut *client_size.lock().await, (cols, rows));
+                    AttachClientFrame::Resize { cols, rows, sequence, written_frame } => {
+                        let received = tokio::time::Instant::now();
+                        let (cols, rows) = clamp_viewport(cols, rows);
+                        let mut viewport = client_size.lock().await;
+                        let (old_cols, old_rows) = viewport.dimensions;
                         clients.set_size(registry_id, cols, rows);
                         // A watcher's size moves nothing: `client list` shows it,
                         // and a burst of its resizes must not flood the bus.
@@ -1666,11 +1658,14 @@ async fn run_attach_loop(
                         }
                         // Only the driver's size reaches the panes, and a watcher
                         // never drives.
-                        if read_only {
-                            // Only this client's own screen changed.
-                            render_session.lock().await.redraw.notify_one();
-                        } else {
+                        if !read_only {
                             reconcile_session(&graph, &io_state, &config, session.session_id).await;
+                        }
+                        viewport.resized((cols, rows), sequence, received);
+                        viewport.written_frame = written_frame;
+                        drop(viewport);
+                        own_redraw.notify_one();
+                        if !read_only {
                             wake(read_only, &own_redraw, &io_state).await;
                         }
                     }
@@ -2050,10 +2045,10 @@ async fn run_render_loop(
         let io = io_state.lock().await;
         (io.render_pulse.subscribe(), io.clients.clone())
     };
-    let (mut cols, mut rows) = *client_size.lock().await;
-    let (browser, session_id) = {
+    let (mut cols, mut rows) = client_size.lock().await.dimensions;
+    let (browser, session_id, reflows_alternate_screen) = {
         let s = session.lock().await;
-        (s.browser, s.session_id)
+        (s.browser, s.session_id, s.reflows_alternate_screen)
     };
     let bar_rows = if browser { 0 } else { STATUS_BAR_ROWS };
     let initial = config.current();
@@ -2068,21 +2063,30 @@ async fn run_render_loop(
     let mut compositor: RenderCompositor<Vec<u8>> = RenderCompositor::new(cols, rows, buf, cfg);
     compositor.set_graphics(graphics && !plain);
     compositor.set_plain(plain);
+    compositor.set_reflows_alternate_screen(reflows_alternate_screen);
 
-    // Send a clear-screen ANSI prelude so the client terminal starts blank.
-    let _ = out_tx
+    // The empty prelude gives test clients a subscription boundary.
+    if out_tx
         .send(AttachServerFrame::Render {
-            data: BASE64.encode(b"\x1b[2J\x1b[H"),
+            data: String::new(),
             frame: None,
         })
-        .await;
+        .await
+        .is_err()
+    {
+        return;
+    }
 
     // Fallback tick lets us update clocks etc. even when nothing else
     // happens. The pulse covers the data-driven case.
     let mut tick = tokio::time::interval(tick_period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_frame: Option<tokio::time::Instant> = None;
+    let mut next_paint: Option<tokio::time::Instant> = None;
+    let mut next_resize_paint: Option<tokio::time::Instant> = None;
     let mut frame_number: u64 = 0;
+    let mut last_resize = None;
+    let mut last_image_change = None;
 
     // Welcome toast: lazily-initialised first-render instant. Stays
     // None until the first render iteration where we actually start
@@ -2097,14 +2101,6 @@ async fn run_render_loop(
     let mut cfg_listener = Box::pin(cfg_notify.notified());
     let mut last_border_style = initial.appearance.border_style.clone();
     let mut last_theme = initial_theme;
-    let mut last_help_visible = false;
-    let mut toast_drawn = false;
-    let mut last_overlay_visible = false;
-    let mut last_copy_overlay: Option<CopyOverlayStamp> = None;
-    let mut last_copy_menu: Option<CopyContextMenu> = None;
-    let mut menu_sheet: Option<SheetStamp> = None;
-    let mut help_sheet: Option<SheetStamp> = None;
-    let mut toast_sheet: Option<SheetStamp> = None;
     // A driver handoff at the same size moves no pane, but changes this
     // client's status bar.
     let mut registry = clients.presence();
@@ -2115,11 +2111,9 @@ async fn run_render_loop(
     // When a pending hidden-cursor latch will move a pane: a frame then.
     let mut latch_at: Option<u64> = None;
     let mut last_shown: Option<Shown> = None;
+    let mut daemon_uptime = daemon_start.elapsed();
 
     loop {
-        // A bump landed while the last frame was being drawn: output is
-        // arriving faster than this loop renders.
-        let behind = pulse.has_changed().unwrap_or(false);
         let latch = async {
             match latch_at {
                 Some(at) => {
@@ -2162,20 +2156,7 @@ async fn run_render_loop(
                 if changed.is_err() {
                     break;
                 }
-                // Every loop wakes on every pane's output, so a flood would
-                // have each one composite under the `io_state` lock as fast
-                // as it can. Bumps that land meanwhile coalesce.
-                if behind
-                    && let Some(next) = last_frame.map(|at| at + MIN_FRAME_INTERVAL)
-                    && next > tokio::time::Instant::now()
-                {
-                    #[expect(clippy::disallowed_methods, reason = "paces frames; never synchronises a test")]
-                    let pace = tokio::time::sleep_until(next);
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = pace => {}
-                    }
-                }
+                daemon_uptime = daemon_start.elapsed();
             }
             _ = &mut cfg_listener => {
                 cfg_listener = Box::pin(cfg_notify.notified());
@@ -2184,7 +2165,7 @@ async fn run_render_loop(
                 compositor.force_redraw();
             }
             _ = tick.tick() => {}
-            () = own_redraw.notified() => {}
+            () = own_redraw.notified() => { daemon_uptime = daemon_start.elapsed(); }
             // A peer toast ends on time though nothing else draws.
             () = async {
                 match peer_toast.as_ref().map(|t| t.until) {
@@ -2204,8 +2185,76 @@ async fn run_render_loop(
         // window gone) must not leave a past deadline waking this at once.
         latch_at = None;
         presence_due = None;
-        last_frame = Some(tokio::time::Instant::now());
+        if let Some(next) = last_frame.map(|at| at + MIN_FRAME_INTERVAL).max(next_paint)
+            && next > tokio::time::Instant::now()
+        {
+            // A changed terminal can already be displaying clipped cells.
+            // Let its first repaint borrow a slot from ordinary output.
+            let resize_ready = async {
+                loop {
+                    let viewport = *client_size.lock().await;
+                    if viewport.sequence != last_resize || viewport.dimensions != (cols, rows) {
+                        break;
+                    }
+                    own_redraw.notified().await;
+                }
+                if let Some(at) = next_resize_paint
+                    && at > tokio::time::Instant::now()
+                {
+                    #[expect(clippy::disallowed_methods, reason = "paces visible resize frames")]
+                    tokio::time::sleep_until(at).await;
+                }
+            };
+            #[expect(clippy::disallowed_methods, reason = "paces render work")]
+            let pace = tokio::time::sleep_until(next);
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = pace => {}
+                () = resize_ready, if !browser => {}
+            }
+        }
 
+        // Let the writer take the previous update before composing another.
+        // Changes while it is blocked collapse into the latest snapshot. The
+        // next diff still starts from the last frame admitted to the writer.
+        if out_tx.capacity() < out_tx.max_capacity() {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                ready = out_tx.reserve_many(out_tx.max_capacity()) => {
+                    if ready.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        pulse.borrow_and_update();
+
+        // A resize publishes its viewport after reconciling the session.
+        // Take the graph snapshot after reading the acknowledged viewport.
+        let client_viewport = loop {
+            let viewport = *client_size.lock().await;
+            // Paint the next size at the usual cadence. While the host is
+            // dragging, fold intervening output into those frames so an
+            // unrelated paint cannot start late at an obsolete size.
+            let Some(after) = viewport.resize_quiet_until.filter(|&after| {
+                viewport.sequence == last_resize && after > tokio::time::Instant::now()
+            }) else {
+                break viewport;
+            };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "coalesces output between resize redraws"
+            )]
+            let settled = tokio::time::sleep_until(after);
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = pulse.changed() => {
+                    if changed.is_err() { return; }
+                }
+                _ = own_redraw.notified() => {}
+                _ = settled => {}
+            }
+        };
         // A browser watching a session nothing sizes draws its panes whole,
         // with the tree and grid that fit them as they are now.
         // One graph snapshot for the whole frame: the tree fitted below and
@@ -2222,23 +2271,22 @@ async fn run_render_loop(
         };
         // Resize from authoritative client_size, NOT from VT grid (which
         // would create a self-feeding shrink loop in split mode).
-        let (new_cols, new_rows) = match &hostless {
-            Some((_, size)) => *size,
-            None => *client_size.lock().await,
+        let viewport = match &hostless {
+            Some((_, size)) => ClientViewport {
+                dimensions: *size,
+                sequence: None,
+                resized_at: None,
+                resize_quiet_until: None,
+                written_frame: None,
+            },
+            None => client_viewport,
         };
-        if (new_cols, new_rows) != (cols, rows) {
+        let (new_cols, new_rows) = viewport.dimensions;
+        let resized = (new_cols, new_rows) != (cols, rows);
+        if resized {
             cols = new_cols;
             rows = new_rows;
             compositor.resize(cols, rows);
-            // Every byte after this is drawn for the new grid.
-            if browser
-                && out_tx
-                    .send(AttachServerFrame::Resized { cols, rows })
-                    .await
-                    .is_err()
-            {
-                break;
-            }
         }
 
         // Apply any config-driven appearance changes to the compositor.
@@ -2252,7 +2300,6 @@ async fn run_render_loop(
         if live_theme != last_theme {
             last_theme = live_theme;
             compositor.set_border_colors(shux_ui::BorderColors::from_theme(&live_theme));
-            last_copy_overlay = None;
         }
 
         // Show the window and pane the session shows, though another client
@@ -2260,7 +2307,9 @@ async fn run_render_loop(
         // Drawn from this snapshot only: the input loop owns the cached
         // focus, and a stale frame must not write an old window back.
         let attached = {
-            let mut s = session.lock().await.clone();
+            let mut shared = session.lock().await;
+            let mut s = shared.clone();
+            shared.repaint = false;
             if let Some(sess) = snap.sessions.get(&s.session_id)
                 && let Some(w) = snap.windows.get(&sess.active_window)
             {
@@ -2270,43 +2319,36 @@ async fn run_render_loop(
             s
         };
         if attached.repaint {
-            compositor.force_redraw();
-            session.lock().await.repaint = false;
+            compositor.redraw_after_drop();
         }
-
-        // Toggling the help overlay needs a full redraw — the diffing
-        // backend would otherwise leave overlay glyphs on screen after
-        // dismiss (the underlying VT cells didn't change). Force a
-        // redraw on EITHER edge of the toggle so both reveal and hide
-        // produce clean frames.
-        if attached.help_visible != last_help_visible {
-            compositor.force_redraw();
-            last_help_visible = attached.help_visible;
+        let resize_sequence = viewport.sequence != last_resize;
+        if resize_sequence {
+            last_resize = viewport.sequence;
+            if last_image_change
+                .is_some_and(|frame| viewport.written_frame.is_none_or(|written| written < frame))
+            {
+                compositor.redraw_after_drop();
+            } else {
+                compositor.redraw_after_resize();
+            }
         }
-        let overlay_visible_now = attached.copy_mode.is_some()
-            || attached.mouse_selection.is_some()
-            || attached.copy_menu.is_some();
-        if overlay_visible_now != last_overlay_visible {
-            compositor.force_redraw();
-            last_overlay_visible = overlay_visible_now;
-            last_copy_overlay = None;
-            last_copy_menu = None;
+        if (resized || resize_sequence)
+            && out_tx
+                .send(AttachServerFrame::Resized {
+                    cols,
+                    rows,
+                    sequence: viewport.sequence,
+                })
+                .await
+                .is_err()
+        {
+            break;
         }
 
         let win = match snap.windows.get(&attached.active_window_id) {
             Some(w) => w,
             None => continue,
         };
-        // Modal copy mode's stamp is made from the prepared frame, below.
-        let mut copy_overlay = attached
-            .mouse_selection
-            .as_ref()
-            .filter(|_| attached.copy_mode.is_none())
-            .map(|selection| CopyOverlayStamp {
-                kind: CopyOverlayKind::MouseSelection(selection.view, selection.state),
-                pane_id: selection.pane_id,
-                theme: live_theme,
-            });
 
         // Collect pane VT references while holding the io_state lock.
         // We render under the lock to avoid copying VT grids; the lock
@@ -2331,6 +2373,7 @@ async fn run_render_loop(
         });
         // Modal copy mode draws its pane through its own view, as resolved.
         let mut modal = None;
+        let mut copy_view = None;
         let mut modal_replaced = None;
         if let Some(seen) = attached.copy_mode.as_ref() {
             let pane = seen.pane;
@@ -2344,11 +2387,7 @@ async fn run_render_loop(
                 let (view, over) = cm.view.frame_view(vt);
                 geometry.views.insert(pane, view);
                 modal = Some((pane, cm.view));
-                copy_overlay = Some(CopyOverlayStamp {
-                    pane_id: pane,
-                    kind: CopyOverlayKind::Modal(cm, over),
-                    theme: live_theme,
-                });
+                copy_view = Some((cm, over));
             }
         }
         latch_at = geometry.deadline_ns;
@@ -2360,23 +2399,27 @@ async fn run_render_loop(
             .filter(|s| geometry.views.get(&s.pane_id) != Some(&s.view))
             .map(|s| s.generation)
             .filter(|_| attached.copy_mode.is_none());
-        if stale_selection.is_some() {
-            copy_overlay = None;
-            compositor.force_redraw();
-        }
-        // Its menu goes with it, in this frame already.
         let copy_menu = attached.copy_menu.filter(|_| stale_selection.is_none());
-        let copy_overlay_changed =
-            copy_overlay_needs_base_redraw(last_copy_overlay.as_ref(), copy_overlay.as_ref());
-        if copy_overlay_changed || copy_menu != last_copy_menu {
-            // The copy cursor/selection is drawn as an overlay after the normal
-            // framebuffer diff, so changes to it are invisible to the
-            // compositor. Redraw the base frame only when that overlay state
-            // changes; doing this every tick makes the pane visibly flicker.
-            compositor.force_redraw();
-        }
         let pane_ids = win.layout.tree.pane_ids();
         let sizing = clients.session_view(attached.session_id, attached.client, &pane_ids);
+        let at = tokio::time::Instant::now();
+        if sizing.driving
+            && let Some(deadline) = viewport.resized_at.map(|at| at + SIZE_CHROME_DELAY)
+            && deadline > at
+        {
+            geometry
+                .pane_sizes_pending
+                .extend(geometry.views.iter().filter_map(|(pid, view)| {
+                    (!sizing.pinned.contains(pid)
+                        && state.resizers.contains_key(pid)
+                        && shux_ui::viewport::size_label(view, false).is_some())
+                    .then_some(*pid)
+                }));
+            if !geometry.pane_sizes_pending.is_empty() {
+                let wake = now().saturating_add((deadline - at).as_nanos() as u64);
+                latch_at = Some(latch_at.map_or(wake, |at| at.min(wake)));
+            }
+        }
         // Peers joining or leaving since the last frame, as one net change;
         // the first frame only takes stock.
         if sizing.sharing.is_some()
@@ -2430,17 +2473,10 @@ async fn run_render_loop(
             && onboarding_state
                 .as_ref()
                 .is_some_and(|o| !o.welcome_toast_seen);
-        // A key ends the toast between frames, here or on another client;
-        // its cells changed in no VT grid, so only a full redraw clears them.
-        if toast_drawn && !toast_up {
-            compositor.force_redraw();
-            toast_drawn = false;
-        }
         let bar = match &onboarding_state {
             None => None,
             Some(onboarding_state) => {
                 let session_meta = meta_cache.get(attached.session_id).await;
-                let daemon_uptime = daemon_start.elapsed();
                 let last_action_ref = attached.last_action.as_ref().map(|(s, i)| (s.as_str(), *i));
                 let render_ctx = StatusBarCtx {
                     session_id: attached.session_id,
@@ -2536,11 +2572,15 @@ async fn run_render_loop(
             }
         };
 
-        // Welcome-toast lifecycle: if it's still showing and the
-        // first-render-tick has passed, mark seen on the daemon side.
-        // The renderer flips `show_welcome_toast = false` and persists
-        // `welcome_toast_seen: true` ~3s after first attach via the
-        // toast layer below.
+        let toast_expired = toast_up
+            && welcome_toast_started
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed()
+                >= toast_dwell;
+        if toast_expired {
+            let onboarding = onboarding.clone();
+            tokio::spawn(async move { onboarding.mark_welcome_toast_seen().await });
+        }
 
         let frame = MultiPaneFrame {
             layout: tree,
@@ -2551,154 +2591,44 @@ async fn run_render_loop(
             status_bar: bar.as_ref(),
             geometry: Some(&geometry),
         };
-        compositor.set_cursor_hidden(
-            attached.help_visible
-                || copy_overlay
-                    .as_ref()
-                    .is_some_and(|o| matches!(o.kind, CopyOverlayKind::Modal(..))),
-        );
+        compositor.set_cursor_hidden(attached.help_visible || modal.is_some());
         compositor.set_cell_pixels(attached.cell_pixels);
-        // Reset the buffer first so we only ship the new frame's bytes.
         compositor.inner_mut().clear();
-        let _ = compositor.render_multi_pane(frame);
-        let frame_end = compositor.inner().len();
+        if let Err(error) = compositor.render_multi_pane_with(frame, |buf| {
+            use shux_ui::copy_mode::{
+                compose_copy_menu, compose_copy_overlay, compose_copy_view,
+                compose_selection_overlay,
+            };
+            use shux_ui::help_overlay::{compose_help, compose_welcome_toast};
 
-        // Copy-mode overlay layer: a cursor block + selection
-        // highlight + status hint, scoped to the focused pane's
-        // content rect. Drawn BEFORE the help overlay so the help
-        // sheet wins z-order if both are somehow active.
-        if let Some(ref overlay) = copy_overlay {
-            let base_emitted = !compositor.inner().is_empty();
-            if copy_overlay_needs_repaint(
-                last_copy_overlay.as_ref(),
-                copy_overlay.as_ref(),
-                base_emitted,
-            ) {
-                let buf = compositor.inner_mut();
-                let theme = &overlay.theme;
-                match (&overlay.kind, state.vts.get(&overlay.pane_id)) {
-                    (CopyOverlayKind::Modal(cm, over), Some(vt)) => {
-                        if *over {
-                            shux_ui::render_copy_view_into(buf, vt, cm);
-                        }
-                        shux_ui::render_copy_overlay_with_vt_into(buf, vt, cm, theme);
-                    }
-                    (CopyOverlayKind::Modal(cm, _), None) => {
-                        shux_ui::render_copy_overlay_into(buf, cm, theme);
-                    }
-                    (CopyOverlayKind::MouseSelection(view, sel), Some(vt)) => {
-                        shux_ui::copy_mode::render_selection_overlay_with_vt_into(
-                            buf, view, vt, sel, theme,
-                        );
-                    }
-                    (CopyOverlayKind::MouseSelection(view, sel), None) => {
-                        shux_ui::copy_mode::render_selection_overlay_into(buf, view, sel, theme);
-                    }
+            if let Some((cm, over)) = &copy_view {
+                if *over && let Some(vt) = vt_refs.get(&cm.pane) {
+                    compose_copy_view(buf, vt, cm);
                 }
+                compose_copy_overlay(buf, cm, &live_theme, reflows_alternate_screen);
+            } else if stale_selection.is_none()
+                && let Some(selection) = &attached.mouse_selection
+            {
+                compose_selection_overlay(buf, &selection.view, &selection.state, &live_theme);
             }
-        }
-        last_copy_overlay = copy_overlay;
-
-        let sheet = |label: String| SheetStamp {
-            cols,
-            rows,
-            theme: live_theme,
-            label,
-        };
-        if let Some(menu) = copy_menu {
-            // A different menu forced a full redraw above.
-            let base_emitted = !compositor.inner().is_empty();
-            if sheet_due(&mut menu_sheet, sheet(String::new()), base_emitted) {
-                shux_ui::copy_mode::render_copy_menu_into(
-                    compositor.inner_mut(),
-                    menu.col,
-                    menu.row,
-                    cols,
-                    rows,
-                    &live_theme,
-                );
+            if let Some(menu) = copy_menu {
+                compose_copy_menu(buf, menu.col, menu.row, &live_theme);
             }
-        } else {
-            menu_sheet = None;
-        }
-        last_copy_menu = copy_menu;
-
-        // Help-overlay layer: drawn AFTER the diff'd multipane frame so
-        // it covers the cells underneath. Toggling the overlay also
-        // forces a full redraw on the next frame so the underlying
-        // cells return when the overlay closes — otherwise the
-        // compositor's diff would skip those positions because they
-        // didn't change in the VT grid.
-        if attached.help_visible {
-            let base_emitted = !compositor.inner().is_empty();
-            if sheet_due(&mut help_sheet, sheet(prefix_label.clone()), base_emitted) {
-                let sheet = if attached.read_only {
-                    shux_ui::render_viewer_help_overlay_into
-                } else {
-                    shux_ui::render_help_overlay_into
-                };
-                sheet(
-                    compositor.inner_mut(),
-                    cols,
-                    rows,
-                    &live_theme,
-                    &prefix_label,
-                );
+            if attached.help_visible {
+                compose_help(buf, &live_theme, &prefix_label, attached.read_only);
             }
-        } else {
-            help_sheet = None;
-        }
-
-        // Welcome toast (first-attach onboarding). Only fires when the
-        // user has never seen it (per the onboarding state file).
-        // Dwells `toast_dwell` after first render, then auto-
-        // dismisses and marks seen on disk so the next attach is clean.
-        let mut toast_expired = false;
-        if toast_up {
-            let elapsed = welcome_toast_started
-                .get_or_insert_with(std::time::Instant::now)
-                .elapsed();
-            if elapsed < toast_dwell {
-                let stamp = sheet(format!("{prefix_label} {nerd_fonts}"));
-                if sheet_due(&mut toast_sheet, stamp, !compositor.inner().is_empty()) {
-                    render_welcome_toast(
-                        compositor.inner_mut(),
-                        cols,
-                        rows,
-                        &live_theme,
-                        &prefix_label,
-                        nerd_fonts,
-                    );
-                }
-                toast_drawn = true;
-            } else {
-                // One-shot persist + flag-flip.
-                let onb = onboarding.clone();
-                tokio::spawn(async move {
-                    onb.mark_welcome_toast_seen().await;
-                });
-                toast_expired = true;
-                compositor.force_redraw();
-                toast_drawn = false;
-                toast_sheet = None;
+            if toast_up && !toast_expired {
+                compose_welcome_toast(buf, &live_theme, &prefix_label, nerd_fonts);
             }
-        } else {
-            toast_sheet = None;
+        }) {
+            warn!(%error, "attach: frame composition failed");
+            break;
         }
 
-        if compositor.inner().len() > frame_end {
-            let _ = compositor.restore_cursor();
+        if plain {
+            let buf = compositor.inner_mut();
+            *buf = shux_ui::render::strip_hidden_controls(std::mem::take(buf));
         }
-
-        // Take the bytes out (drain) and send them.
-        let bytes = std::mem::take(compositor.inner_mut());
-        let bytes = if plain {
-            shux_ui::render::strip_hidden_controls(bytes)
-        } else {
-            bytes
-        };
-        // Re-establish capacity for next frame.
-        compositor.inner_mut().reserve(64 * 1024);
         let drawn = vt_refs
             .iter()
             .map(|(pane, vt)| (*pane, shux_ui::Drawn::of(vt)))
@@ -2735,10 +2665,27 @@ async fn run_render_loop(
             drawn,
             modal,
         };
+        let bytes = compositor.inner();
         if !bytes.is_empty() || last_shown.as_ref() != Some(&shown) {
+            let now = tokio::time::Instant::now();
+            last_frame = Some(now);
+            if !bytes.is_empty() {
+                // Charge an early resize to the slot it borrowed and keep
+                // consecutive resize paints a full frame apart.
+                let slot = now.max(next_paint.unwrap_or(now));
+                next_paint = Some(slot + MIN_FRAME_INTERVAL);
+                next_resize_paint = Some(if resized || resize_sequence {
+                    slot.max(now + MIN_FRAME_INTERVAL)
+                } else {
+                    slot
+                });
+            }
             frame_number += 1;
+            if compositor.image_cache_changed() {
+                last_image_change = Some(frame_number);
+            }
             last_shown = Some(shown.clone());
-            if !send_frame(&out_tx, &session, frame_number, shown, &bytes).await {
+            if !send_frame(&out_tx, &session, frame_number, shown, bytes).await {
                 break;
             }
         }
@@ -2763,22 +2710,30 @@ async fn send_frame(
     bytes: &[u8],
 ) -> bool {
     session.lock().await.shown.push(frame, shown);
-    if bytes.is_empty() {
-        let render = AttachServerFrame::Render {
-            data: String::new(),
-            frame: Some(frame),
-        };
-        return out_tx.send(render).await.is_ok();
+    // A resize-aware client writes the end delimiter as one operation.
+    // Keep it whole even when a render lands on a message boundary.
+    let body = bytes.strip_suffix(b"\x1b[?2026l").unwrap_or(bytes);
+    let parts = body.len().div_ceil(RENDER_PART_BYTES).max(1);
+    if parts > out_tx.max_capacity() {
+        warn!(parts, "attach: render exceeds the writer's frame capacity");
+        return false;
     }
-    let mut parts = bytes.chunks(RENDER_PART_BYTES).peekable();
-    while let Some(part) = parts.next() {
-        let render = AttachServerFrame::Render {
-            data: BASE64.encode(part),
-            frame: parts.peek().is_none().then_some(frame),
+    let Ok(permits) = out_tx.reserve_many(parts).await else {
+        return false;
+    };
+    for (index, permit) in permits.enumerate() {
+        let offset = index * RENDER_PART_BYTES;
+        let final_part = index + 1 == parts;
+        let end = if final_part {
+            bytes.len()
+        } else {
+            offset + RENDER_PART_BYTES
         };
-        if out_tx.send(render).await.is_err() {
-            return false;
-        }
+        let part = &bytes[offset..end];
+        permit.send(AttachServerFrame::Render {
+            data: BASE64.encode(part),
+            frame: final_part.then_some(frame),
+        });
     }
     true
 }
@@ -2788,9 +2743,18 @@ async fn send_frame(
 /// JSON envelope.
 const RENDER_PART_BYTES: usize = 8 * 1024 * 1024;
 
-/// The shortest gap between two frames of one client while output arrives
-/// faster than it renders. Output after an idle wait draws at once.
-const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// The display interval for one client. Output after an idle wait draws at
+/// once, and the first resize paint can take the next ordinary output slot.
+// timeout-allow: The attach display cadence is 60 Hz.
+const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+/// Time after a size change when a second resize can come during a normal draw.
+// timeout-allow: Keep the attach-specific resize window next to the frame cadence.
+const RESIZE_QUIET: Duration = Duration::from_millis(64);
+
+/// Give a pane time to follow its driver's resize before showing a size mismatch.
+// timeout-allow: Size chrome appears only after a real mismatch has persisted.
+const SIZE_CHROME_DELAY: Duration = Duration::from_millis(250);
 
 /// The shortest gap between a frame and one drawn for a change of peers.
 const PRESENCE_REDRAW: Duration = Duration::from_millis(100);
@@ -2891,92 +2855,6 @@ fn action_failure_notice(kind: ActionKind, e: &anyhow::Error) -> String {
 use crate::statusbar_build::{
     StatusBarCtx, action_feedback_label, build as build_status_bar_shared, prefix_display,
 };
-
-/// Draw the first-attach welcome toast: a small centered box with
-/// the prefix key and three core shortcuts. Renders into the
-/// compositor's output buffer using direct ANSI so it sits ON TOP of
-/// the multi-pane frame already composited there. Auto-dismisses
-/// after `WELCOME_TOAST_DWELL` (see run_render_loop).
-fn render_welcome_toast(
-    out: &mut Vec<u8>,
-    cols: u16,
-    rows: u16,
-    theme: &shux_core::theme::Theme,
-    prefix_label: &str,
-    nerd_fonts: bool,
-) {
-    use std::io::Write;
-    if cols < 50 || rows < 8 {
-        return; // not enough room
-    }
-    let icon = if nerd_fonts { "\u{f489}" } else { "◆" };
-    let title = format!(" {icon} welcome to shux ");
-    let lines: Vec<String> = vec![
-        title.clone(),
-        String::new(),
-        format!("prefix is {prefix_label}"),
-        String::new(),
-        format!("{prefix_label} ?    open help (every shortcut)"),
-        format!("{prefix_label} d    detach (session keeps running)"),
-        format!("{prefix_label} |    split vertical"),
-        String::new(),
-        " press any key to dismiss ".to_string(),
-    ];
-    let box_w: u16 = (lines
-        .iter()
-        .map(|s| unicode_width::UnicodeWidthStr::width(s.as_str()))
-        .max()
-        .unwrap_or(0) as u16)
-        + 4;
-    let box_h: u16 = lines.len() as u16 + 2;
-    let x = (cols.saturating_sub(box_w)) / 2;
-    let y = (rows.saturating_sub(box_h)) / 2;
-
-    // Catppuccin-anchored colors via the resolved theme.
-    let accent = format!(
-        "\x1b[38;2;{};{};{}m",
-        theme.status_accent.r, theme.status_accent.g, theme.status_accent.b
-    );
-    let muted = format!(
-        "\x1b[38;2;{};{};{}m",
-        theme.status_muted.r, theme.status_muted.g, theme.status_muted.b
-    );
-    let bg = format!(
-        "\x1b[48;2;{};{};{}m",
-        theme.status_bg.r, theme.status_bg.g, theme.status_bg.b
-    );
-    let reset = "\x1b[0m";
-
-    // Top border.
-    let _ = write!(out, "\x1b[{};{}H{accent}{bg}╭", y + 1, x + 1);
-    for _ in 0..(box_w.saturating_sub(2)) {
-        let _ = write!(out, "─");
-    }
-    let _ = write!(out, "╮{reset}");
-
-    // Body rows.
-    for (i, line) in lines.iter().enumerate() {
-        let row = y + 2 + i as u16;
-        let w = unicode_width::UnicodeWidthStr::width(line.as_str()) as u16;
-        let pad_right = box_w.saturating_sub(2).saturating_sub(w).saturating_sub(2); // leave 1-cell pad either side
-        let color = if i == 0 { &accent } else { &muted };
-        let style = if i == 0 { "\x1b[1m" } else { "" };
-        let _ = write!(out, "\x1b[{};{}H{accent}{bg}│{reset}{bg} ", row, x + 1);
-        let _ = write!(out, "{color}{style}{line}{reset}{bg}");
-        for _ in 0..pad_right {
-            let _ = write!(out, " ");
-        }
-        let _ = write!(out, " {accent}│{reset}");
-    }
-
-    // Bottom border.
-    let bottom_row = y + box_h;
-    let _ = write!(out, "\x1b[{};{}H{accent}{bg}╰", bottom_row, x + 1);
-    for _ in 0..(box_w.saturating_sub(2)) {
-        let _ = write!(out, "─");
-    }
-    let _ = write!(out, "╯{reset}");
-}
 
 /// State held during a left-button drag that started on a pane border.
 /// We snapshot the dragged pane and direction at mouse-down; subsequent
@@ -3118,7 +2996,7 @@ async fn handle_mouse_selection(
 
     if let Some(menu) = attached.copy_menu {
         if matches!(kind, MouseKind::Down) {
-            let (cols, rows) = *client_size.lock().await;
+            let (cols, rows) = client_size.lock().await.dimensions;
             let (menu_col, menu_row) =
                 shux_ui::copy_mode::copy_menu_origin(menu.col, menu.row, cols, rows);
             let action = shux_ui::copy_mode::copy_menu_action_at(menu_col, menu_row, col, row);
@@ -3348,10 +3226,9 @@ fn copy_mode_over(
 }
 
 /// The pane's VT, with `cm` counted against it, while copy mode maps: focus
-/// on its pane, drawn in `rect`, the grid and screen its view began on. One
-/// nothing was done in yet reopens over the slice `rect` shows now, so an
-/// action's resize landing under it loses nothing; never over another
-/// screen. `None` ends copy mode.
+/// on its pane, drawn in `rect`, on the screen its view began on. A held
+/// viewport follows its rows through resize. A selection cannot cross the
+/// old grid.
 fn resolve_copy_mode<'s>(
     cm: &mut shux_ui::CopyModeState,
     active: PaneId,
@@ -3361,14 +3238,8 @@ fn resolve_copy_mode<'s>(
 ) -> Option<&'s shux_vt::VirtualTerminal> {
     let vt = state.vts.get(&cm.pane).filter(|_| cm.pane == active)?;
     let rect = rect?;
-    if !cm.view.maps(rect, vt) {
-        if !cm.is_untouched() || !cm.view.on_screen_of(vt) {
-            return None;
-        }
-        let view = PaneViewport::of(rect, vt, now_ns);
-        let wheel = cm.wheel_initiated;
-        *cm = shux_ui::CopyModeState::enter(cm.pane, view, shux_ui::Drawn::of(vt), vt)?;
-        cm.wheel_initiated = wheel;
+    if !cm.view.maps(rect, vt) && !cm.reshape(PaneViewport::of(rect, vt, now_ns), vt) {
+        return None;
     }
     cm.rebase(vt);
     Some(vt)
@@ -4893,7 +4764,7 @@ fn selection_contains_local_point(
 }
 
 async fn current_content_rect(client_size: &ClientSize) -> Rect {
-    let (cols, rows) = *client_size.lock().await;
+    let (cols, rows) = client_size.lock().await.dimensions;
     Rect::new(0, 0, cols, rows.saturating_sub(STATUS_BAR_ROWS))
 }
 
@@ -5512,41 +5383,47 @@ mod tests {
             .expect("copy mode")
     }
 
-    fn overlay_stamp(cursor: (u16, u16)) -> CopyOverlayStamp {
+    fn draw_copy_overlay(buf: &mut shux_ui::FrameBuffer, cursor: (u16, u16)) {
         let pane = PaneId::from_uuid(uuid::Uuid::from_u128(7));
         let vt = shux_vt::VirtualTerminal::new(23, 80);
         let mut state = copy_mode_on(pane, Rect::new(1, 1, 80, 23), &vt);
         state.set_cursor(state.view.source(cursor));
-        CopyOverlayStamp {
-            kind: CopyOverlayKind::Modal(state, false),
-            pane_id: pane,
-            theme: Theme::DEFAULT,
-        }
+        shux_ui::copy_mode::compose_copy_overlay(buf, &state, &Theme::DEFAULT, false);
     }
 
     #[test]
     fn unchanged_copy_overlay_does_not_force_idle_redraw_or_repaint() {
-        let stamp = overlay_stamp((0, 0));
-        assert!(!copy_overlay_needs_base_redraw(Some(&stamp), Some(&stamp)));
-        assert!(!copy_overlay_needs_repaint(
-            Some(&stamp),
-            Some(&stamp),
-            false
-        ));
+        let mut buf = shux_ui::FrameBuffer::new(82, 25);
+        draw_copy_overlay(&mut buf, (0, 0));
+        buf.swap();
+        buf.clear_current();
+        draw_copy_overlay(&mut buf, (0, 0));
+        assert!(buf.diff().is_empty());
     }
 
     #[test]
-    fn changed_copy_overlay_forces_one_base_redraw_and_repaint() {
-        let old = overlay_stamp((0, 0));
-        let new = overlay_stamp((1, 0));
-        assert!(copy_overlay_needs_base_redraw(Some(&old), Some(&new)));
-        assert!(copy_overlay_needs_repaint(Some(&old), Some(&new), false));
+    fn moving_the_copy_cursor_changes_only_its_old_and_new_cells() {
+        let mut buf = shux_ui::FrameBuffer::new(82, 25);
+        draw_copy_overlay(&mut buf, (0, 0));
+        buf.swap();
+        buf.clear_current();
+        draw_copy_overlay(&mut buf, (1, 0));
+        let changed: Vec<_> = buf.diff().iter().map(|cell| (cell.col, cell.row)).collect();
+        assert_eq!(changed, [(1, 1), (2, 1)]);
     }
 
     #[test]
-    fn unchanged_copy_overlay_repaints_after_underlying_bytes() {
-        let stamp = overlay_stamp((0, 0));
-        assert!(copy_overlay_needs_repaint(Some(&stamp), Some(&stamp), true));
+    fn underlying_output_does_not_repaint_a_copy_hint() {
+        let mut buf = shux_ui::FrameBuffer::new(82, 25);
+        draw_copy_overlay(&mut buf, (0, 0));
+        buf.swap();
+        buf.clear_current();
+        buf.set_cell(2, 23, shux_ui::RenderCell::text('X'));
+        draw_copy_overlay(&mut buf, (0, 0));
+        assert!(
+            buf.diff().is_empty(),
+            "the copy hint must cover underlying output"
+        );
     }
 
     #[test]
@@ -5600,13 +5477,13 @@ mod tests {
 
     #[tokio::test]
     async fn current_content_rect_reserves_only_status_row() {
-        let size = Arc::new(Mutex::new((120, 40)));
+        let size = client_viewport((120, 40));
         assert_eq!(current_content_rect(&size).await, Rect::new(0, 0, 120, 39));
     }
 
     #[tokio::test]
     async fn current_viewport_insets_for_borders_and_status_row() {
-        let size = Arc::new(Mutex::new((120, 40)));
+        let size = client_viewport((120, 40));
         assert_eq!(
             current_viewport(&size, &test_config()).await,
             Rect::new(1, 1, 118, 37)
@@ -5755,7 +5632,7 @@ mod tests {
             onboarding.clone(),
             daemon_start,
             Arc::new(Mutex::new(attached)),
-            Arc::new(Mutex::new((100, 40))),
+            client_viewport((100, 40)),
             tx,
             cancel.clone(),
             false,
@@ -5852,7 +5729,7 @@ mod tests {
             onboarding.clone(),
             std::time::Instant::now(),
             Arc::new(Mutex::new(fixture.attached.clone())),
-            Arc::new(Mutex::new((100, 24))),
+            client_viewport((100, 24)),
             tx,
             cancel.clone(),
             false,
@@ -5905,6 +5782,340 @@ mod tests {
         fixture.stop();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn driver_resize_shows_size_chrome_only_if_the_pane_stays_small() {
+        let fixture = attach_fixture().await;
+        let _pane_io = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let clients = {
+            let mut state = fixture.io_state.lock().await;
+            state
+                .vts
+                .get_mut(&fixture.first_pane)
+                .unwrap()
+                .process(b"\x1b]11;#123456\x07");
+            state.clients.clone()
+        };
+        let host = HostBar::info(fixture.session_id, true);
+        let _host = clients.register(host.clone(), CancellationToken::new());
+        let mut attached = fixture.attached.clone();
+        attached.client = Some(host.id);
+        let config = test_config();
+        let size = client_viewport((100, 30));
+        clients.set_size(host.id, 140, 40);
+        assert!(
+            reconcile_session(
+                &fixture.graph,
+                &fixture.io_state,
+                &config,
+                fixture.session_id
+            )
+            .await
+        );
+        size.lock()
+            .await
+            .resized((140, 40), Some(1), tokio::time::Instant::now());
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let cancel = fixture.cancel.child_token();
+        let render = tokio::spawn(run_render_loop(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            config,
+            SegmentCache::new(),
+            crate::session_meta::SessionMetaCache::new(),
+            crate::onboarding::OnboardingHandle::from_state_for_test(
+                crate::onboarding::OnboardingState {
+                    prefix_discovered: true,
+                    welcome_toast_seen: true,
+                },
+            ),
+            std::time::Instant::now(),
+            Arc::new(Mutex::new(attached)),
+            size,
+            tx,
+            cancel.clone(),
+            false,
+            false,
+            false,
+            Duration::from_secs(3600),
+            WELCOME_TOAST_DWELL,
+            shux_vt::monotonic_now_ns,
+        ));
+
+        let mut screen = shux_vt::VirtualTerminal::new(40, 140);
+        let deadline = shux_testkit::Deadline::start();
+        loop {
+            match deadline.run(rx.recv()).await {
+                Some(Some(AttachServerFrame::Render {
+                    data,
+                    frame: Some(_),
+                })) => {
+                    screen.process(&BASE64.decode(data).unwrap());
+                    break;
+                }
+                Some(Some(_)) => {}
+                _ => panic!("resize frame never arrived"),
+            }
+        }
+        let first = screen.capture_text(None);
+        assert!(first.contains("hello world"));
+        assert!(
+            !first.contains('⤡'),
+            "transient mismatch showed the size label: {first}"
+        );
+        assert_eq!(
+            screen.grid().visible_row(12)[2].style.bg,
+            shux_vt::Color::Rgb(18, 52, 86)
+        );
+
+        // timeout-allow: Let the pane's real-size indicator come back without a resize or output event.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let bytes = recv_render_text(&mut rx).await;
+        screen.process(bytes.as_bytes());
+        assert!(screen.capture_text(None).contains("⤡ 40×6"));
+        let background = shux_core::theme::Theme::DEFAULT.status_bg;
+        assert_eq!(
+            screen.grid().visible_row(12)[2].style.bg,
+            shux_vt::Color::Rgb(background.r, background.g, background.b)
+        );
+
+        cancel.cancel();
+        render.await.unwrap();
+        fixture.stop();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attach_resize_redraw_reads_the_reconciled_graph() {
+        let fixture = attach_fixture().await;
+        let onboarding = crate::onboarding::OnboardingHandle::from_state_for_test(
+            crate::onboarding::OnboardingState {
+                prefix_discovered: true,
+                welcome_toast_seen: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = fixture.cancel.child_token();
+        let size = client_viewport((100, 24));
+        let render = tokio::spawn(run_render_loop(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            test_config(),
+            SegmentCache::new(),
+            crate::session_meta::SessionMetaCache::new(),
+            onboarding,
+            std::time::Instant::now(),
+            Arc::new(Mutex::new(fixture.attached.clone())),
+            size.clone(),
+            tx,
+            cancel.clone(),
+            false,
+            false,
+            false,
+            Duration::from_secs(3600),
+            WELCOME_TOAST_DWELL,
+            shux_vt::monotonic_now_ns,
+        ));
+        let deadline = shux_testkit::Deadline::start();
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Render { frame: None, .. }))
+        ));
+        // The renderer waits for the viewport while the resize handler reconciles.
+        let mut held = size.lock().await;
+        tokio::task::yield_now().await;
+        fixture
+            .graph
+            .rename_window(fixture.first_window, "fresh-layout".into(), None)
+            .await
+            .expect("window rename");
+        held.resized((102, 24), Some(1), tokio::time::Instant::now());
+        drop(held);
+
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                sequence: Some(1),
+                ..
+            }))
+        ));
+        let bytes = recv_render_text(&mut rx).await;
+        let mut screen = shux_vt::VirtualTerminal::new(24, 102);
+        screen.process(bytes.as_bytes());
+        let text = screen.capture_text(None);
+        assert!(
+            text.contains("fresh-layout"),
+            "resize acknowledged a stale frame: {text}"
+        );
+
+        let pulse = fixture.io_state.lock().await.render_pulse.clone();
+        // timeout-allow: Test observation window inside the paused resize debounce.
+        let within_burst = Duration::from_millis(30);
+        size.lock()
+            .await
+            .resized((102, 24), Some(2), tokio::time::Instant::now());
+        pulse.bump();
+        let duplicate = tokio::time::timeout(within_burst, rx.recv()).await;
+        assert!(matches!(
+            duplicate,
+            Ok(Some(AttachServerFrame::Resized {
+                sequence: Some(2),
+                ..
+            }))
+        ));
+        let _ = recv_render_text(&mut rx).await;
+
+        // timeout-allow: Put the next size more than one frame later in the same burst.
+        let drag_step = Duration::from_millis(20);
+        for (cols, rows, sequence) in [(117, 27, 3), (114, 26, 4), (121, 29, 5)] {
+            tokio::time::advance(drag_step).await;
+            size.lock()
+                .await
+                .resized((cols, rows), Some(sequence), tokio::time::Instant::now());
+            pulse.bump();
+            let receipt = tokio::time::timeout(drag_step, rx.recv()).await;
+            assert!(
+                matches!(receipt, Ok(Some(AttachServerFrame::Resized {
+                    cols: c, rows: r, sequence: Some(s),
+                })) if (c, r, s) == (cols, rows, sequence)),
+                "continuous resize stopped redrawing at {cols}x{rows}: {receipt:?}",
+            );
+            let _ = recv_render_text(&mut rx).await;
+        }
+        fixture
+            .graph
+            .rename_window(fixture.first_window, "after-drag".into(), None)
+            .await
+            .expect("window rename");
+        pulse.bump();
+        let between_sizes = tokio::time::timeout(drag_step, rx.recv()).await;
+        assert!(
+            between_sizes.is_err(),
+            "paint between sizes: {between_sizes:?}"
+        );
+        assert!(!recv_render_text(&mut rx).await.is_empty());
+
+        // Match the Rex shrink during live output: a normal paint has just
+        // gone out. The host needs the new geometry before the next tick.
+        tokio::time::advance(MIN_FRAME_INTERVAL / 4).await;
+        let resize_at = tokio::time::Instant::now();
+        size.lock().await.resized((105, 23), Some(6), resize_at);
+        pulse.bump();
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                sequence: Some(6),
+                ..
+            }))
+        ));
+        assert!(!recv_render_text(&mut rx).await.is_empty());
+        assert_eq!(
+            tokio::time::Instant::now(),
+            resize_at,
+            "a live paint delayed the first resize frame"
+        );
+
+        // Another immediate size receipt stays paced after the early paint.
+        size.lock().await.resized((104, 22), Some(7), resize_at);
+        pulse.bump();
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                sequence: Some(7),
+                ..
+            }))
+        ));
+        assert!(!recv_render_text(&mut rx).await.is_empty());
+        assert!(tokio::time::Instant::now() >= resize_at + MIN_FRAME_INTERVAL);
+
+        cancel.cancel();
+        render.await.expect("render loop");
+        fixture.stop();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_copy_update_does_not_delay_a_resize_after_visible_idle() {
+        let fixture = attach_fixture().await;
+        let pane = fixture.first_pane;
+        let _writer = seed_scrollback_pane(&fixture.io_state, pane, b"").await;
+        let session = Arc::new(Mutex::new(fixture.attached.clone()));
+        let size = client_viewport((100, 30));
+        open_copy_mode(&fixture.graph, &fixture.io_state, &session, &size).await;
+        {
+            let mut session = session.lock().await;
+            let state = fixture.io_state.lock().await;
+            let vt = state.vts.get(&pane).expect("copy pane");
+            let cm = session.copy_mode.as_mut().expect("copy mode");
+            shux_ui::copy_mode_key(b"g", cm, vt);
+            shux_ui::copy_mode_key(b"g", cm, vt);
+        }
+        let redraw = session.lock().await.redraw.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        let cancel = fixture.cancel.child_token();
+        let render = tokio::spawn(run_render_loop(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            test_config(),
+            SegmentCache::new(),
+            crate::session_meta::SessionMetaCache::new(),
+            crate::onboarding::OnboardingHandle::from_state_for_test(
+                crate::onboarding::OnboardingState {
+                    prefix_discovered: true,
+                    welcome_toast_seen: true,
+                },
+            ),
+            std::time::Instant::now(),
+            session,
+            size.clone(),
+            tx,
+            cancel.clone(),
+            false,
+            false,
+            false,
+            // timeout-allow: Keep the fallback tick off the test's resize path.
+            Duration::from_secs(3600),
+            WELCOME_TOAST_DWELL,
+            shux_vt::monotonic_now_ns,
+        ));
+        assert!(recv_render_text(&mut rx).await.is_empty(), "attach prelude");
+        assert!(recv_render_text(&mut rx).await.contains("COPY"));
+        tokio::time::advance(MIN_FRAME_INTERVAL).await;
+
+        {
+            let mut state = fixture.io_state.lock().await;
+            state
+                .vts
+                .get_mut(&pane)
+                .expect("copy pane")
+                .process(b"later log\r\n");
+            state.render_pulse.bump();
+        }
+        assert!(
+            recv_render_text(&mut rx).await.is_empty(),
+            "only the input mapping changed"
+        );
+        let resize_at = tokio::time::Instant::now();
+        size.lock().await.resized((102, 30), Some(1), resize_at);
+        redraw.notify_one();
+        let deadline = shux_testkit::Deadline::start();
+        assert!(matches!(
+            deadline.run(rx.recv()).await,
+            Some(Some(AttachServerFrame::Resized {
+                sequence: Some(1),
+                ..
+            }))
+        ));
+        assert!(recv_render_text(&mut rx).await.contains("COPY"));
+        assert_eq!(
+            tokio::time::Instant::now(),
+            resize_at,
+            "metadata used up a visible frame slot"
+        );
+
+        cancel.cancel();
+        render.await.expect("render loop");
+        fixture.stop();
+    }
+
     /// The frame that ends the welcome toast writes the session only after it
     /// releases `io_state`. The input task takes the session and then
     /// `io_state` when a key dismisses the toast, so a frame that held
@@ -5933,7 +6144,7 @@ mod tests {
             onboarding.clone(),
             std::time::Instant::now(),
             session.clone(),
-            Arc::new(Mutex::new((100, 24))),
+            client_viewport((100, 24)),
             tx,
             cancel.clone(),
             false,
@@ -6060,6 +6271,7 @@ mod tests {
             redraw: Arc::default(),
             repaint: false,
             browser: false,
+            reflows_alternate_screen: false,
         };
 
         AttachFixture {
@@ -6351,11 +6563,12 @@ mod tests {
                         req.size.cols,
                         req.size.rows
                     );
+                    let max = shux_rpc::attach::MAX_VIEWPORT_DIMENSION;
                     assert!(
-                        req.size.rows <= MAX_CLIENT_ROWS && req.size.cols <= MAX_CLIENT_COLS,
+                        req.size.rows <= max && req.size.cols <= max,
                         "zoomed={zoomed} client {cols}x{rows} produced pane size \
                          {}x{} for the {label} pane; ceiling is \
-                         {MAX_CLIENT_COLS}x{MAX_CLIENT_ROWS}",
+                         {max}x{max}",
                         req.size.cols,
                         req.size.rows
                     );
@@ -6372,7 +6585,7 @@ mod tests {
         let mut gone = fixture.attached.clone();
         gone.active_pane_id = PaneId::new();
         let session = Arc::new(Mutex::new(gone));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         for kind in [ActionKind::SplitVertical, ActionKind::ToggleZoom] {
             let e = handle_action(
                 kind,
@@ -6396,7 +6609,7 @@ mod tests {
     async fn attach_action_state_machine_updates_ui_focus_zoom_resize_and_windows() {
         let fixture = attach_fixture().await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
 
         handle_action(
             ActionKind::ToggleHelp,
@@ -6650,13 +6863,13 @@ mod tests {
         let fixture = attach_fixture().await;
         seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
 
-        let mut tiny = Vec::new();
-        render_welcome_toast(&mut tiny, 20, 4, &Theme::DEFAULT, "C-Space", false);
-        assert!(tiny.is_empty());
+        let mut tiny = shux_ui::FrameBuffer::new(20, 4);
+        shux_ui::help_overlay::compose_welcome_toast(&mut tiny, &Theme::DEFAULT, "C-Space", false);
+        assert!(tiny.diff().is_empty());
 
-        let mut toast = Vec::new();
-        render_welcome_toast(&mut toast, 80, 24, &Theme::DEFAULT, "C-Space", false);
-        let toast = String::from_utf8(toast).expect("toast utf8");
+        let mut frame = shux_ui::FrameBuffer::new(80, 24);
+        shux_ui::help_overlay::compose_welcome_toast(&mut frame, &Theme::DEFAULT, "C-Space", false);
+        let toast: String = frame.diff().iter().map(|cell| cell.cell.ch).collect();
         assert!(toast.contains("welcome to shux"));
         assert!(toast.contains("C-Space ?"));
 
@@ -6750,7 +6963,7 @@ mod tests {
         let fixture = attach_fixture().await;
         seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         let (out_tx, mut out_rx) = mpsc::channel(4);
         let mut drag = SelectionDrag::None;
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
@@ -6868,7 +7081,7 @@ mod tests {
         let fixture = attach_fixture().await;
         seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         let (out_tx, mut out_rx) = mpsc::channel(4);
         let mut drag = SelectionDrag::None;
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
@@ -6973,7 +7186,7 @@ mod tests {
     async fn mouse_focus_border_drag_and_zoomed_noop_follow_layout_state() {
         let fixture = attach_fixture().await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         let viewport = current_viewport(&client_size, &test_config()).await;
         let (first_point, second_point, border_point) =
             find_pane_and_border_points(&fixture.graph, fixture.first_window, viewport);
@@ -7133,6 +7346,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -7218,6 +7432,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -7298,6 +7513,8 @@ mod tests {
                 serde_json::to_vec(&AttachClientFrame::Resize {
                     cols: 100,
                     rows: 30,
+                    sequence: None,
+                    written_frame: None,
                 })
                 .expect("resize json"),
             ))
@@ -8121,7 +8338,7 @@ mod tests {
             Self {
                 fixture,
                 session,
-                client_size: Arc::new(Mutex::new((100, 30))),
+                client_size: client_viewport((100, 30)),
                 border_drag: None,
                 gesture: SelectionDrag::None,
             }
@@ -8487,7 +8704,7 @@ mod tests {
             onboarding,
             daemon_start,
             session.clone(),
-            Arc::new(Mutex::new((100, 40))),
+            client_viewport((100, 40)),
             tx,
             cancel.clone(),
             false,
@@ -8579,7 +8796,7 @@ mod tests {
             onboarding,
             std::time::Instant::now(),
             Arc::new(Mutex::new(fixture.attached.clone())),
-            Arc::new(Mutex::new((100, 40))),
+            client_viewport((100, 40)),
             tx,
             cancel.clone(),
             false,
@@ -8745,12 +8962,48 @@ mod tests {
 
     /// A resize under an open copy view names other cells than it showed: the
     /// next frame ends a copy mode with a selection and brings the pane back to
-    /// its live view. One nothing was done in yet opens again over the new grid.
+    /// its live view. With no selection, copy mode follows the resized grid.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_open_copy_view_past_its_history_is_brought_back() {
         for selecting in [true, false] {
             copy_mode_across_a_resize(selecting).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_held_copy_view_with_evicted_rows_stays_at_the_history_edge_on_resize() {
+        let fixture = attach_fixture().await;
+        let pane = fixture.first_pane;
+        let mut io = fixture.io_state.lock().await;
+        let config = shux_vt::GridConfig {
+            max_scrollback: 8,
+            ..shux_vt::GridConfig::default()
+        };
+        let mut vt = shux_vt::VirtualTerminal::with_config(4, 40, config);
+        for line in 0..10 {
+            vt.process(format!("line-{line}\r\n").as_bytes());
+        }
+        let mut cm = copy_mode_on(pane, Rect::new(0, 0, 40, 4), &vt);
+        shux_ui::copy_mode_key(b"g", &mut cm, &vt);
+        shux_ui::copy_mode_key(b"g", &mut cm, &vt);
+        assert_eq!(cm.view.top, 0);
+
+        for line in 10..22 {
+            vt.process(format!("line-{line}\r\n").as_bytes());
+        }
+        assert!(cm.view.rebased_intact(&vt).is_none());
+        io.vts.insert(pane, vt);
+        for cols in [30, 36] {
+            io.vts.get_mut(&pane).expect("pane").resize(4, cols);
+            let rect = Rect::new(0, 0, cols as u16, 4);
+            assert!(
+                resolve_copy_mode(&mut cm, pane, Some(rect), 0, &io).is_some(),
+                "resize closed the held view when its previous top row had been evicted",
+            );
+            assert_eq!(cm.view.top, 0, "resize jumped ahead of the oldest row");
+        }
+        drop(io);
+        fixture.stop();
     }
 
     async fn copy_mode_across_a_resize(selecting: bool) {
@@ -8760,7 +9013,7 @@ mod tests {
         let mut attached = fixture.attached.clone();
         attached.active_pane_id = fixture.first_pane;
         let session = Arc::new(Mutex::new(attached));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         if selecting {
             let mut s = session.lock().await;
@@ -8792,12 +9045,13 @@ mod tests {
             onboarding,
             std::time::Instant::now(),
             session.clone(),
-            Arc::new(Mutex::new((100, 30))),
+            client_viewport((100, 30)),
             tx,
             cancel.clone(),
             false,
             false,
             false,
+            // timeout-allow: Keep the clock off this test's render wake path.
             Duration::from_secs(3600),
             WELCOME_TOAST_DWELL,
             shux_vt::monotonic_now_ns,
@@ -8873,7 +9127,7 @@ mod tests {
             onboarding.clone(),
             std::time::Instant::now(),
             session.clone(),
-            Arc::new(Mutex::new((100, 30))),
+            client_viewport((100, 30)),
             tx,
             cancel.clone(),
             false,
@@ -8991,7 +9245,7 @@ mod tests {
         let (mut wr, r) = install_app(&h, pane, (10, 20), b"\x1b[?1002h\x1b[?1006h").await;
         h.send(MouseKind::Down, ProtoMouseButton::Left, r.x + 2, r.y + 2)
             .await;
-        *h.client_size.lock().await = (140, 30);
+        h.client_size.lock().await.dimensions = (140, 30);
         let attached = h.session.lock().await.clone();
         let moved = pane_rect_for(
             &h.fixture.graph,
@@ -9242,7 +9496,7 @@ mod tests {
 
         let mut collapsed = None;
         for cols in 1..10 {
-            *h.client_size.lock().await = (cols, 30);
+            h.client_size.lock().await.dimensions = (cols, 30);
             let viewport = current_viewport(&h.client_size, &test_config()).await;
             let rect = h.fixture.graph.snapshot().windows[&h.fixture.first_window]
                 .layout
@@ -9715,7 +9969,7 @@ mod tests {
                 .expect("zoom"),
             "pane must actually be zoomed"
         );
-        let (_, rows) = *h.client_size.lock().await;
+        let (_, rows) = h.client_size.lock().await.dimensions;
 
         // Inside the zoomed pane: forwarded.
         h.send(MouseKind::Down, ProtoMouseButton::Left, 10, 5).await;
@@ -9828,7 +10082,7 @@ mod tests {
     #[tokio::test]
     async fn the_pane_hit_test_agrees_with_the_compositor_under_every_border_style() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         let content = current_content_rect(&client_size).await;
 
         for (name, style) in [
@@ -9876,7 +10130,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let fixture = attach_fixture().await;
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         let content = current_content_rect(&client_size).await;
 
         // Each pane's grid carries a distinct glyph in its own (0,0), so where
@@ -10159,12 +10413,13 @@ mod tests {
             let cm = shux_ui::CopyModeState::enter(pane, view, shux_ui::Drawn::of(&vt), &vt)
                 .expect("copy mode");
             assert_eq!(cm.view.frame_view(&vt), (view, false), "{what}: copy view");
-            let mut copy = Vec::new();
-            shux_ui::render_copy_view_into(&mut copy, &vt, &cm);
-            screen.process(&copy);
+            let mut copy = shux_ui::FrameBuffer::new((x0 + 8) as u16, (y0 + 5) as u16);
+            shux_ui::copy_mode::compose_copy_view(&mut copy, &vt, &cm);
             for (r, c) in [(0, 0), (4, 7)] {
                 assert_eq!(
-                    screen.grid().visible_row(y0 + r)[x0 + c].ch,
+                    copy.cell((x0 + c) as u16, (y0 + r) as u16)
+                        .expect("copy cell")
+                        .ch,
                     expect(r, c),
                     "{what}: copy view"
                 );
@@ -10183,7 +10438,7 @@ mod tests {
         let config = ConfigHandle::load_or_default(&path);
 
         let fixture = attach_fixture().await;
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         let mut receivers = Vec::new();
         {
             let mut state = fixture.io_state.lock().await;
@@ -10195,7 +10450,7 @@ mod tests {
         }
 
         // Baseline: the outline is drawn, so the viewport is inset.
-        let (cols, rows) = *client_size.lock().await;
+        let (cols, rows) = client_size.lock().await.dimensions;
         apply_resize_to_window(
             &fixture.graph,
             &fixture.io_state,
@@ -10254,7 +10509,7 @@ mod tests {
         )
         .await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
 
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         handle_wheel(
@@ -10326,7 +10581,7 @@ mod tests {
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         assert!(session.lock().await.copy_mode.is_none());
 
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
@@ -10371,7 +10626,7 @@ mod tests {
         )
         .await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
 
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         handle_wheel(
@@ -10410,7 +10665,7 @@ mod tests {
         let mut wr =
             seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"\x1b[?1049h").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
 
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         handle_wheel(
@@ -10448,7 +10703,7 @@ mod tests {
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         let (out_tx, _out_rx) = mpsc::channel(8);
         let mut drag = SelectionDrag::None;
 
@@ -10511,7 +10766,7 @@ mod tests {
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         fixture
             .io_state
@@ -10564,7 +10819,7 @@ mod tests {
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         fixture
             .io_state
@@ -10601,13 +10856,13 @@ mod tests {
     }
 
     /// A resize lands under a copy mode nothing was done in yet: the wheel
-    /// reopens it over the new grid, as a key does, rather than ending it.
+    /// uses the view over the new grid, as a key does.
     #[tokio::test]
     async fn the_wheel_reopens_an_untouched_copy_mode_as_a_key_does() {
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         resize_vt(&fixture, fixture.first_pane, 20, 49).await;
         let (out_tx, _out_rx) = mpsc::channel(8);
@@ -10648,7 +10903,7 @@ mod tests {
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         resize_vt(&fixture, fixture.first_pane, 20, 49).await;
         handle_wheel(
@@ -10683,7 +10938,7 @@ mod tests {
         let pane = fixture.first_pane;
         let _wr = seed_scrollback_pane(&fixture.io_state, pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         let shown_top = {
             let mut state = fixture.io_state.lock().await;
@@ -10727,7 +10982,7 @@ mod tests {
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         session.lock().await.shown.0.pop_front();
@@ -10771,7 +11026,7 @@ mod tests {
         let _a = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let _b = seed_scrollback_pane(&fixture.io_state, fixture.second_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         ship_frame(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         let held = client_size.lock().await;
         let action = tokio::spawn({
@@ -10818,7 +11073,7 @@ mod tests {
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         // wheel_initiated = false
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         let (out_tx, _out_rx) = mpsc::channel(8);
@@ -10880,7 +11135,7 @@ mod tests {
         let _wr_a = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let _wr_b = seed_scrollback_pane(&fixture.io_state, fixture.second_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         let (out_tx, _out_rx) = mpsc::channel(8);
         let mut drag = SelectionDrag::None;
         let viewport = current_viewport(&client_size, &test_config()).await;
@@ -10978,7 +11233,7 @@ mod tests {
         let _wr_a = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let _wr_b = seed_scrollback_pane(&fixture.io_state, fixture.second_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         // wheel_initiated = false
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         let (out_tx, _out_rx) = mpsc::channel(8);
@@ -11223,6 +11478,7 @@ mod tests {
                 plain,
                 read_only,
                 no_color,
+                reflows_alternate_screen: false,
             };
             framed
                 .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -12570,6 +12826,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -12669,6 +12926,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -12813,6 +13071,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         let send = |f: &AttachClientFrame| Bytes::from(serde_json::to_vec(f).expect("frame json"));
         framed
@@ -12923,6 +13182,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -13281,8 +13541,13 @@ mod tests {
         let mut b = Client::attach(&fixture, 80).await;
         settled().await;
         assert_eq!(last(), by_a, "a client that only attached took the panes");
-        b.send(&AttachClientFrame::Resize { cols: 90, rows: 30 })
-            .await;
+        b.send(&AttachClientFrame::Resize {
+            cols: 90,
+            rows: 30,
+            sequence: None,
+            written_frame: None,
+        })
+        .await;
         settled().await;
         assert_eq!(last(), by_a, "a client that only resized took the panes");
 
@@ -13377,7 +13642,7 @@ mod tests {
         idle_for(QUIET).await;
         assert_eq!(last(), by_a);
 
-        let viewport = current_viewport(&Arc::new(Mutex::new((80, 24))), &test_config()).await;
+        let viewport = current_viewport(&client_viewport((80, 24)), &test_config()).await;
         let (first_point, second_point, _) =
             find_pane_and_border_points(&fixture.graph, fixture.first_window, viewport);
         let before = focused();
@@ -13412,7 +13677,7 @@ mod tests {
     /// The cell under `client`'s corner of `pane`, as an 80-column client lays
     /// the fixture's window out: its last visible column and row.
     async fn corner_of(fixture: &AttachFixture, pane: PaneId) -> (u16, u16) {
-        let viewport = current_viewport(&Arc::new(Mutex::new((80, 24))), &test_config()).await;
+        let viewport = current_viewport(&client_viewport((80, 24)), &test_config()).await;
         let rect = fixture.graph.snapshot().windows[&fixture.first_window]
             .layout
             .compute_rects(viewport)
@@ -13537,7 +13802,7 @@ mod tests {
         let mut b = Client::attach(&fixture, 80).await;
         idle_for(QUIET).await;
         b.catch_up().await;
-        let viewport = current_viewport(&Arc::new(Mutex::new((80, 24))), &test_config()).await;
+        let viewport = current_viewport(&client_viewport((80, 24)), &test_config()).await;
         let rect = fixture.graph.snapshot().windows[&fixture.first_window]
             .layout
             .compute_rects(viewport)
@@ -13626,7 +13891,7 @@ mod tests {
         cols: u16,
         (dx, dy): (u16, u16),
     ) -> (u16, u16) {
-        let viewport = current_viewport(&Arc::new(Mutex::new((cols, 24))), &test_config()).await;
+        let viewport = current_viewport(&client_viewport((cols, 24)), &test_config()).await;
         let rect = fixture.graph.snapshot().windows[&fixture.first_window]
             .layout
             .compute_rects(viewport)
@@ -13986,13 +14251,13 @@ mod tests {
             onboarding.clone(),
             std::time::Instant::now(),
             session.clone(),
-            Arc::new(Mutex::new((100, 30))),
+            client_viewport((100, 30)),
             tx,
             cancel.clone(),
             false,
             false,
             false,
-            Duration::from_secs(3600),
+            crate::timeouts::TEST_RENDER_TICK,
             WELCOME_TOAST_DWELL,
             shux_vt::monotonic_now_ns,
         ));
@@ -14118,7 +14383,7 @@ mod tests {
     impl InputHarness {
         /// The rect the first pane is drawn in for this harness's client.
         async fn first_rect(&self) -> Rect {
-            let size: ClientSize = Arc::new(Mutex::new((90, 24)));
+            let size: ClientSize = client_viewport((90, 24));
             let pane = self.fixture.first_pane;
             pane_rect_for(
                 &self.fixture.graph,
@@ -14575,8 +14840,13 @@ mod tests {
         h.paste(b"head", true).await;
         // Handled after the piece: a new size moves the pane out from under
         // the selection.
-        h.send(&AttachClientFrame::Resize { cols: 80, rows: 24 })
-            .await;
+        h.send(&AttachClientFrame::Resize {
+            cols: 80,
+            rows: 24,
+            sequence: None,
+            written_frame: None,
+        })
+        .await;
         assert!(
             h.frames_until(|_, text| !text.contains("COPY")).await,
             "copy mode never ended"
@@ -14957,7 +15227,7 @@ mod tests {
     /// into a write, a focus change, a layout change or a resize.
     async fn viewer_tries_everything(viewer: &mut Client, fixture: &AttachFixture) {
         viewer.catch_up().await;
-        let viewport = current_viewport(&Arc::new(Mutex::new((140, 50))), &test_config()).await;
+        let viewport = current_viewport(&client_viewport((140, 50)), &test_config()).await;
         let (first, second, border) =
             find_pane_and_border_points(&fixture.graph, fixture.first_window, viewport);
         let frame = viewer.written_frame;
@@ -15029,12 +15299,19 @@ mod tests {
             .send(&left_button(MouseKind::Up, dragged, frame))
             .await;
         viewer
-            .send(&AttachClientFrame::Resize { cols: 60, rows: 20 })
+            .send(&AttachClientFrame::Resize {
+                cols: 60,
+                rows: 20,
+                sequence: None,
+                written_frame: None,
+            })
             .await;
         viewer
             .send(&AttachClientFrame::Resize {
                 cols: 150,
                 rows: 45,
+                sequence: None,
+                written_frame: None,
             })
             .await;
         // What it keeps: its own help, copy mode and redraw.
@@ -15097,7 +15374,7 @@ mod tests {
         let before = shared_state(&fixture).await;
         let resizes = (sized.lock().unwrap().len(), sized2.lock().unwrap().len());
         let active_point = {
-            let viewport = current_viewport(&Arc::new(Mutex::new((90, 24))), &test_config()).await;
+            let viewport = current_viewport(&client_viewport((90, 24)), &test_config()).await;
             let (first, second, _) =
                 find_pane_and_border_points(&fixture.graph, fixture.first_window, viewport);
             if before.focus.1 == fixture.first_pane {
@@ -15331,6 +15608,7 @@ mod tests {
                 plain: false,
                 read_only,
                 no_color: false,
+                reflows_alternate_screen: false,
             };
             framed
                 .send(Bytes::from(serde_json::to_vec(&hello).unwrap()))
@@ -15456,7 +15734,7 @@ mod tests {
                 onboarding,
                 std::time::Instant::now(),
                 Arc::new(Mutex::new(attached)),
-                Arc::new(Mutex::new((100, 30))),
+                client_viewport((100, 30)),
                 tx,
                 cancel.clone(),
                 false,
@@ -15753,6 +16031,8 @@ mod tests {
                 .send(&AttachClientFrame::Resize {
                     cols: 60 + n,
                     rows: 20,
+                    sequence: None,
+                    written_frame: None,
                 })
                 .await;
         }
@@ -15760,6 +16040,8 @@ mod tests {
         host.send(&AttachClientFrame::Resize {
             cols: 133,
             rows: 33,
+            sequence: None,
+            written_frame: None,
         })
         .await;
         let first = tokio::time::timeout(shux_testkit::BUDGET, events.recv())
@@ -15842,7 +16124,7 @@ mod tests {
             read_only: true,
             ..fixture.attached.clone()
         }));
-        let client_size = Arc::new(Mutex::new((100, 30)));
+        let client_size = client_viewport((100, 30));
         let viewport = current_viewport(&client_size, &test_config()).await;
         let active = fixture.attached.active_pane_id;
         let other = fixture.graph.snapshot().windows[&fixture.first_window]
@@ -15914,7 +16196,7 @@ mod tests {
         let mut viewer = Client::watch(&fixture, 80, 24, onboarding).await;
         idle_for(QUIET).await;
         viewer.catch_up().await;
-        let viewport = current_viewport(&Arc::new(Mutex::new((80, 24))), &test_config()).await;
+        let viewport = current_viewport(&client_viewport((80, 24)), &test_config()).await;
         let active = fixture.attached.active_pane_id;
         let rect = fixture.graph.snapshot().windows[&fixture.first_window]
             .layout
@@ -16015,7 +16297,7 @@ mod tests {
                 prefix: "ctrl-b".into(),
             })
             .await;
-        let viewport = current_viewport(&Arc::new(Mutex::new((90, 24))), &test_config()).await;
+        let viewport = current_viewport(&client_viewport((90, 24)), &test_config()).await;
         let rect = fixture.graph.snapshot().windows[&fixture.first_window]
             .layout
             .compute_rects(viewport)
@@ -16333,7 +16615,7 @@ mod tests {
             active_pane_id: fixture.first_pane,
             ..fixture.attached.clone()
         }));
-        let client_size: ClientSize = Arc::new(Mutex::new((100, 30)));
+        let client_size: ClientSize = client_viewport((100, 30));
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
         if let Some(cm) = session.lock().await.copy_mode.as_mut() {
             cm.wheel_initiated = true;

@@ -157,6 +157,17 @@ build: rust-ready ## Build all crates (debug)
 	@"$(CARGO)" build --workspace
 	@echo "$(COLOR_GREEN)✓ Built target/debug/$(BINARY_NAME)$(COLOR_RESET)"
 
+FRAME_INTEGRITY_BIN ?= $(CURDIR)/target/debug/shux
+FRAME_INTEGRITY_OUT ?= .shux/out/frame-integrity
+FRAME_INTEGRITY_ARGS ?=
+
+.PHONY: test-frame-integrity
+test-frame-integrity: python-ready ## Replay PTY output from the attach client and tmux
+	$(LOADED_RUN) -- uv run --script scripts/frame-integrity.py --shux "$(FRAME_INTEGRITY_BIN)" --out "$(FRAME_INTEGRITY_OUT)" $(FRAME_INTEGRITY_ARGS)
+ifeq ($(origin FRAME_INTEGRITY_BIN),file)
+test-frame-integrity: build
+endif
+
 .PHONY: release
 release: rust-ready ## Build optimized binary
 	@echo "$(COLOR_BLUE)▶ Building $(BINARY_NAME) (release)...$(COLOR_RESET)"
@@ -941,7 +952,7 @@ fmt: rust-ready ## Format all code
 	@echo "$(COLOR_GREEN)✓ Formatting complete$(COLOR_RESET)"
 
 .PHONY: check-after-hygiene
-check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock check-loaded-runs
+check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock check-loaded-runs test-frame-integrity
 
 .PHONY: pre-push
 pre-push: python-ready ## Hold the machine test lock across the full pre-push suite
@@ -960,7 +971,7 @@ check: hooks-check check-target-hygiene ## Run lint + test + process/QA guards l
 	@echo ""
 
 .PHONY: ci
-ci: check-ci-job $(MACOS_CLIPPY) test check-test-groups check-test-inventory test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
+ci: check-ci-job $(MACOS_CLIPPY) test check-test-groups check-test-inventory test-doc test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock test-frame-integrity ## Run the CI pipeline locally (lint + full test + doc tests + process/QA guards)
 	@echo ""
 	@echo "$(COLOR_GREEN)$(COLOR_BOLD)✓ CI pipeline passed!$(COLOR_RESET)"
 	@echo ""

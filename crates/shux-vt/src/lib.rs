@@ -45,7 +45,7 @@ pub use graphics::kitty::Format as ImageFormat;
 use grid::ResizePoint;
 pub use grid::{
     CellRect, ComposedPlacement, DirtyRegion, Grid, GridConfig, ImageGeometry, PixelRect,
-    Placement, Row, visible_span,
+    Placement, ReflowAnchors, Row, visible_span,
 };
 #[doc(hidden)]
 pub use history::fuzz_one as fuzz_history;
@@ -1322,6 +1322,25 @@ impl VirtualTerminal {
     /// does not change.
     pub fn presented_evicted(&self) -> u64 {
         self.presented_history_grid().evicted()
+    }
+
+    /// The history's column-reflow generation, for a held viewport.
+    pub fn presented_reflow_generation(&self) -> u64 {
+        self.presented_history_grid().reflow_generation()
+    }
+
+    /// Follow these positions through any column reflows of the presented history.
+    pub fn track_presented_reflow(&self, positions: [(u64, usize); 3]) -> ReflowAnchors {
+        self.presented_history_grid().track_reflow(positions)
+    }
+
+    /// Current presented row and column of each tracked anchor, if it survived.
+    pub fn presented_reflow_anchors(&self, anchors: &ReflowAnchors) -> [Option<(usize, usize)>; 3] {
+        anchors.positions().map(|position| {
+            let (row, col) = position?;
+            let row = usize::try_from(row.checked_sub(self.presented_evicted())?).ok()?;
+            (row < self.presented_total_lines()).then_some((row, col.min(self.grid().cols() - 1)))
+        })
     }
 
     /// One line of the presented frame by absolute index, counting history
@@ -4906,6 +4925,24 @@ mod tests {
 
         assert!(!vt.is_alternate_screen());
         assert_eq!(compact_capture(&vt), "primary-wrap");
+    }
+
+    #[test]
+    fn alternate_screen_resize_does_not_move_rows_into_history() {
+        let mut vt = VirtualTerminal::new(4, 8);
+        vt.enter_alternate_screen();
+        vt.process(b"first\r\nsecond\r\nthird\r\nfourth");
+
+        vt.resize(2, 8);
+        assert_eq!(vt.grid().scrollback_len(), 0);
+        assert_eq!(vt.grid().visible_row(0)[0].ch, 'f');
+        assert_eq!(vt.grid().visible_row(1)[0].ch, 's');
+
+        vt.resize(4, 8);
+        assert_eq!(vt.grid().visible_row(0)[0].ch, 'f');
+        assert_eq!(vt.grid().visible_row(1)[0].ch, 's');
+        assert!(vt.grid().visible_row(2).is_blank());
+        assert!(vt.grid().visible_row(3).is_blank());
     }
 
     #[test]

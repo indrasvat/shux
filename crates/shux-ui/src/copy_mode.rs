@@ -12,18 +12,16 @@
 //! A mouse selection outside copy mode is a [`Selection`] over the slice one
 //! frame showed.
 
-use std::io::Write as _;
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 use shux_core::layout::Rect;
 use shux_core::model::PaneId;
 use shux_core::theme::{Rgb, Theme};
+use shux_vt::{Cell, ReflowAnchors, Row, VirtualTerminal};
 use std::borrow::Cow;
 
-use shux_vt::{Cell, CellFlags, Color, Row, VirtualTerminal};
-
+use crate::buffer::{FrameBuffer, RenderAttrs, RenderCell};
 use crate::viewport::{PaneViewport, blank_like};
 
 /// A mouse selection, its ends local to the slice it was made over.
@@ -44,8 +42,11 @@ pub struct CopyView {
     pub top: usize,
     /// First source column shown.
     pub col: usize,
+    anchor_col: usize,
+    entry_anchor_col: usize,
     /// The presented history's eviction count both lines are counted against.
     evicted: u64,
+    reflow: u64,
     /// [`VirtualTerminal::presented_screen`] when it began.
     screen: u64,
 }
@@ -56,6 +57,7 @@ pub struct CopyView {
 pub struct Drawn {
     pub history: usize,
     pub evicted: u64,
+    reflow: u64,
     /// The screen they were on, as [`VirtualTerminal::presented_screen`].
     pub screen: u64,
 }
@@ -65,6 +67,7 @@ impl Drawn {
         Self {
             history: history_len(vt),
             evicted: vt.presented_evicted(),
+            reflow: vt.presented_reflow_generation(),
             screen: vt.presented_screen(),
         }
     }
@@ -90,6 +93,7 @@ impl CopyView {
         let grid = vt.grid();
         if (grid.rows(), grid.cols()) != (entry.grid_rows, entry.grid_cols)
             || !drawn.on_screen_of(vt)
+            || drawn.reflow != vt.presented_reflow_generation()
             || !drawn.keeps_top_of(&entry, vt)
         {
             return None;
@@ -100,7 +104,10 @@ impl CopyView {
             entry_top: top,
             top,
             col: entry.col_offset,
+            anchor_col: 0,
+            entry_anchor_col: 0,
             evicted: drawn.evicted,
+            reflow: drawn.reflow,
             screen: drawn.screen,
         };
         Some(view.rebased(vt))
@@ -126,6 +133,7 @@ impl CopyView {
         rect == self.entry.rect
             && (grid.rows(), grid.cols()) == (self.entry.grid_rows, self.entry.grid_cols)
             && self.on_screen_of(vt)
+            && self.reflow == vt.presented_reflow_generation()
     }
 
     /// Whether `vt` still presents the screen this view began on.
@@ -144,6 +152,12 @@ impl CopyView {
         Self {
             top: self.top.saturating_sub(gone),
             entry_top: self.entry_top.saturating_sub(gone),
+            anchor_col: if gone > self.top { 0 } else { self.anchor_col },
+            entry_anchor_col: if gone > self.entry_top {
+                0
+            } else {
+                self.entry_anchor_col
+            },
             evicted: vt.presented_evicted(),
             ..self
         }
@@ -256,6 +270,7 @@ pub struct CopyModeState {
     pub wheel_initiated: bool,
     /// A selection was dropped, its lines evicted, and none started since.
     selection_evicted: bool,
+    reflow_anchors: ReflowAnchors,
 }
 
 impl CopyModeState {
@@ -269,16 +284,18 @@ impl CopyModeState {
         vt: &VirtualTerminal,
     ) -> Option<Self> {
         let view = CopyView::new(entry, drawn, vt)?;
+        let cursor = (view.col, view.top);
         Some(Self {
             pane,
             view,
-            cursor: (view.col, view.top),
+            cursor,
             anchor: None,
             search: None,
             last_search: None,
             pending_g: false,
             wheel_initiated: false,
             selection_evicted: false,
+            reflow_anchors: vt.track_presented_reflow(reflow_positions(view, cursor)),
         })
     }
 
@@ -302,20 +319,39 @@ impl CopyModeState {
         self.keep_cursor_in_view();
     }
 
+    /// Keep a scrolled viewport on the same content after a resize. When the
+    /// top was evicted, start at the oldest row still present. An active
+    /// selection belongs to the old grid.
+    pub fn reshape(&mut self, entry: PaneViewport, vt: &VirtualTerminal) -> bool {
+        if self.anchor.is_some() || self.search.is_some() || !self.view.on_screen_of(vt) {
+            return false;
+        }
+        let old = self.view;
+        let [top, entry_anchor, cursor] = vt.presented_reflow_anchors(&self.reflow_anchors);
+        let (top, anchor_col) = top.unwrap_or((0, 0));
+        let (entry_top, entry_anchor_col) = entry_anchor.unwrap_or((top, anchor_col));
+        let (cursor_row, cursor_col) = cursor.unwrap_or((top, anchor_col));
+        let col = old
+            .col
+            .min(entry.grid_cols.saturating_sub(entry.shown_cols()));
+        self.view = CopyView {
+            entry,
+            entry_top,
+            entry_anchor_col,
+            top,
+            anchor_col,
+            col,
+            reflow: vt.presented_reflow_generation(),
+            evicted: vt.presented_evicted(),
+            screen: old.screen,
+        };
+        self.set_cursor((cursor_col, cursor_row));
+        true
+    }
+
     /// The cursor's position in the slice.
     pub fn cursor_local(&self) -> (u16, u16) {
         self.view.local(self.cursor).unwrap_or((0, 0))
-    }
-
-    /// Nothing done in it yet: no selection, search or move off where it
-    /// opened, so opening it again elsewhere loses nothing.
-    pub fn is_untouched(&self) -> bool {
-        let v = &self.view;
-        self.anchor.is_none()
-            && self.search.is_none()
-            && self.last_search.is_none()
-            && (v.top, v.col) == (v.entry_top, v.entry.col_offset)
-            && self.cursor == (v.col, v.top)
     }
 
     /// Start a selection at the cursor: an evicted one no longer stands in.
@@ -337,6 +373,12 @@ impl CopyModeState {
             col.clamp(v.col, v.col + v.cols().saturating_sub(1)),
             line.clamp(v.top, v.top + v.readable() - 1),
         );
+        self.update_reflow_anchors();
+    }
+
+    fn update_reflow_anchors(&mut self) {
+        self.reflow_anchors
+            .update(self.view.reflow, reflow_positions(self.view, self.cursor));
     }
 
     /// Move the view's top to `top`, carrying the cursor with it.
@@ -346,10 +388,19 @@ impl CopyModeState {
             return false;
         }
         self.view.top = top;
+        self.view.anchor_col = 0;
         self.cursor.1 = (self.cursor.1 + top).saturating_sub(old);
         self.keep_cursor_in_view();
         true
     }
+}
+
+fn reflow_positions(view: CopyView, (cursor_col, cursor_row): (usize, usize)) -> [(u64, usize); 3] {
+    [
+        (view.evicted + view.top as u64, view.anchor_col),
+        (view.evicted + view.entry_top as u64, view.entry_anchor_col),
+        (view.evicted + cursor_row as u64, cursor_col),
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,7 +504,7 @@ pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal)
             if state.pending_g {
                 state.pending_g = false;
                 state.scroll_to(0);
-                state.cursor = (state.view.col, 0);
+                state.set_cursor((state.view.col, 0));
                 CopyKey::Updated
             } else {
                 state.pending_g = true;
@@ -464,7 +515,7 @@ pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal)
             state.pending_g = false;
             state.scroll_to(state.view.max_top(vt));
             let v = state.view;
-            state.cursor = (v.col, v.top + v.readable() - 1);
+            state.set_cursor((v.col, v.top + v.readable() - 1));
             CopyKey::Updated
         }
         b'v' => {
@@ -637,7 +688,7 @@ fn reveal(state: &mut CopyModeState, vt: &VirtualTerminal, hit: Hit) {
     let readable = v.readable();
     if hit.line < v.top || hit.line >= v.top + readable {
         let top = hit.line.saturating_sub(readable.saturating_sub(1) / 2);
-        state.view.top = top.min(v.max_top(vt));
+        state.scroll_to(top.min(v.max_top(vt)));
     }
     let cols = v.cols();
     if hit.start < v.col || hit.end >= v.col + cols {
@@ -648,6 +699,7 @@ fn reveal(state: &mut CopyModeState, vt: &VirtualTerminal, hit: Hit) {
         };
     }
     state.cursor = (hit.start, hit.line);
+    state.update_reflow_anchors();
     state.pending_g = false;
 }
 
@@ -674,35 +726,18 @@ pub fn scroll_down(state: &mut CopyModeState, vt: &VirtualTerminal, lines: usize
     top > state.view.top && state.scroll_to(top)
 }
 
-/// Which grid cell a pane-local cell names.
-#[derive(Clone, Copy)]
-enum Slice<'a> {
-    /// Modal copy mode's view.
-    Copy(&'a CopyView),
-    /// The slice a frame showed, so a mouse selection reads what it covered.
-    Frame(&'a PaneViewport),
-}
-
-impl Slice<'_> {
-    fn cell<'v>(&self, vt: &'v VirtualTerminal, x: u16, y: u16) -> Option<Cow<'v, Cell>> {
-        match *self {
-            Slice::Copy(view) => {
-                if usize::from(y) >= view.rows() {
-                    return None;
-                }
-                view.cell(vt, x.into(), view.top + usize::from(y))
-            }
-            Slice::Frame(view) => {
-                let (x, y) = (usize::from(x), usize::from(y));
-                let (row, col) = (view.row_offset + y, view.col_offset + x);
-                // A view from before a resize can name cells the grid no
-                // longer has.
-                let on_grid = row < vt.grid().rows() && col < vt.grid().cols();
-                (on_grid && y < view.shown_rows() && x < view.shown_cols())
-                    .then(|| view.shown_cell(vt.grid().visible_row(row), col))
-            }
-        }
-    }
+/// The slice a frame showed, so a mouse selection reads what it covered.
+fn frame_cell<'v>(
+    view: &PaneViewport,
+    vt: &'v VirtualTerminal,
+    x: u16,
+    y: u16,
+) -> Option<Cow<'v, Cell>> {
+    let (x, y) = (usize::from(x), usize::from(y));
+    let (row, col) = (view.row_offset + y, view.col_offset + x);
+    let on_grid = row < vt.grid().rows() && col < vt.grid().cols();
+    (on_grid && y < view.shown_rows() && x < view.shown_cols())
+        .then(|| view.shown_cell(vt.grid().visible_row(row), col))
 }
 
 trait BoolExt {
@@ -827,9 +862,9 @@ pub fn extract_frame_selection(
     selection: &Selection,
     view: &PaneViewport,
 ) -> String {
-    let slice = Slice::Frame(view);
     let last = view.shown_cols().saturating_sub(1);
-    let cell = |x: usize, y: usize| slice.cell(vt, u16::try_from(x).ok()?, u16::try_from(y).ok()?);
+    let cell =
+        |x: usize, y: usize| frame_cell(view, vt, u16::try_from(x).ok()?, u16::try_from(y).ok()?);
     let ends = frame_ends(selection);
     read(ends, 0, |row| span(ends, row, 0, last), cell)
 }
@@ -844,223 +879,98 @@ fn frame_runs(selection: &Selection, view: &PaneViewport) -> Vec<(u16, u16, u16)
         .collect()
 }
 
-/// Draw modal copy mode's slice over the frame, for a view the frame's own
-/// pane cells cannot show (history, or columns past the grid). Only the
-/// shown cells: surplus beside them stays the compositor's.
-pub fn render_copy_view_into(buf: &mut Vec<u8>, vt: &VirtualTerminal, state: &CopyModeState) {
-    let v = &state.view;
-    let rect = v.rect();
-    for y in 0..v.rows() {
-        let line = v.top + y;
-        if vt.presented_row(line).is_none() {
-            continue;
-        }
-        let _ = write!(buf, "\x1b[{};{}H", usize::from(rect.y) + y + 1, rect.x + 1);
-        for x in 0..v.cols() {
-            match v.cell(vt, x, line) {
-                // The wide glyph before it covered this cell; a space here
-                // would push the rest of the row one column right.
-                Some(cell) if cell.is_wide_continuation() => {}
-                Some(cell) => write_cell(buf, &cell),
-                None => {
-                    let _ = write!(buf, " ");
-                }
-            }
-        }
-        let _ = write!(buf, "\x1b[0m");
-    }
-}
-
-fn write_cell(buf: &mut Vec<u8>, cell: &shux_vt::Cell) {
-    write_style(buf, cell);
-    let _ = write!(buf, "{}", cell.display_text());
-}
-
-fn write_style(buf: &mut Vec<u8>, cell: &shux_vt::Cell) {
-    let _ = write!(buf, "\x1b[0m");
-    write_color(buf, cell.style.fg, true);
-    write_color(buf, cell.style.bg, false);
-    let flags = cell.style.flags;
-    if flags.contains(CellFlags::BOLD) {
-        let _ = write!(buf, "\x1b[1m");
-    }
-    if flags.contains(CellFlags::DIM) {
-        let _ = write!(buf, "\x1b[2m");
-    }
-    if flags.contains(CellFlags::ITALIC) {
-        let _ = write!(buf, "\x1b[3m");
-    }
-    if flags.contains(CellFlags::UNDERLINE) {
-        let _ = write!(buf, "\x1b[4m");
-    }
-    if flags.contains(CellFlags::INVERSE) {
-        let _ = write!(buf, "\x1b[7m");
-    }
-    if flags.contains(CellFlags::HIDDEN) {
-        let _ = write!(buf, "\x1b[8m");
-    }
-    if flags.contains(CellFlags::STRIKETHROUGH) {
-        let _ = write!(buf, "\x1b[9m");
-    }
-}
-
-fn write_color(buf: &mut Vec<u8>, color: Color, fg: bool) {
-    let base = if fg { 38 } else { 48 };
-    match color {
-        Color::Default => {}
-        Color::Indexed(n) => {
-            let _ = write!(buf, "\x1b[{base};5;{n}m");
-        }
-        Color::Rgb(r, g, b) => {
-            let _ = write!(buf, "\x1b[{base};2;{r};{g};{b}m");
+/// Compose the copy slice, including lines that have moved into history.
+pub fn compose_copy_view(buf: &mut FrameBuffer, vt: &VirtualTerminal, state: &CopyModeState) {
+    let view = &state.view;
+    let rect = view.rect();
+    let defaults = vt.default_colors();
+    for y in 0..view.rows() {
+        let line = view.top + y;
+        for x in 0..view.cols() {
+            let cell = view
+                .cell(vt, x, line)
+                .map_or_else(RenderCell::default, |cell| {
+                    RenderCell::from_vt_cell_with_defaults(&cell, defaults)
+                });
+            buf.set_cell(rect.x + x as u16, rect.y + y as u16, cell);
         }
     }
 }
 
-/// Append ANSI bytes that draw the copy-mode overlay over its pane. Use
-/// [`render_copy_overlay_with_vt_into`] when a VT is available so selection
-/// can repaint the selected glyphs with a high-contrast palette instead of
-/// masking text with a blank band.
-pub fn render_copy_overlay_into(buf: &mut Vec<u8>, state: &CopyModeState, theme: &Theme) {
-    render_copy_overlay_inner(buf, None, state, theme);
-}
-
-/// Variant of [`render_copy_overlay_into`] that redraws selected text from
-/// the copy view, keeping a visual selection legible.
-pub fn render_copy_overlay_with_vt_into(
-    buf: &mut Vec<u8>,
-    vt: &VirtualTerminal,
+pub fn compose_copy_overlay(
+    buf: &mut FrameBuffer,
     state: &CopyModeState,
     theme: &Theme,
+    compact_hint: bool,
 ) {
-    render_copy_overlay_inner(buf, Some(vt), state, theme);
-}
-
-/// Draw only the selected text, without the copy-mode cursor or status hint.
-///
-/// This is used by the human mouse-selection path: a selected range can remain
-/// visible while normal pane input keeps flowing to the PTY. It reads the
-/// cells `view` showed, as [`extract_frame_selection`] yanks them.
-pub fn render_selection_overlay_with_vt_into(
-    buf: &mut Vec<u8>,
-    view: &PaneViewport,
-    vt: &VirtualTerminal,
-    selection: &Selection,
-    theme: &Theme,
-) {
-    // Only cells the frame drew: a run is not highlighted across surplus.
-    let runs = frame_runs(selection, view);
-    paint_runs(buf, view.rect, Some(vt), Slice::Frame(view), theme, &runs);
-}
-
-/// Variant of [`render_selection_overlay_with_vt_into`] used when the VT has
-/// disappeared between frames.
-pub fn render_selection_overlay_into(
-    buf: &mut Vec<u8>,
-    view: &PaneViewport,
-    selection: &Selection,
-    theme: &Theme,
-) {
-    let runs = frame_runs(selection, view);
-    paint_runs(buf, view.rect, None, Slice::Frame(view), theme, &runs);
-}
-
-fn render_copy_overlay_inner(
-    buf: &mut Vec<u8>,
-    vt: Option<&VirtualTerminal>,
-    state: &CopyModeState,
-    theme: &Theme,
-) {
-    let v = &state.view;
-    let pane = v.rect();
+    let view = &state.view;
+    let pane = view.rect();
     if pane.width < 2 || pane.height < 2 {
         return;
     }
-
+    let selection = tile_style(theme.status_bg, theme.status_accent, true);
     if let Some(anchor) = state.anchor {
         let ends = ordered(anchor, state.cursor);
-        let runs: Vec<(u16, u16, u16)> = (0..v.rows())
-            .filter_map(|y| {
-                let (lo, hi) = modal_span(v, ends, v.top + y)?;
-                Some((y as u16, lo as u16, hi as u16))
-            })
-            .collect();
-        paint_runs(buf, pane, vt, Slice::Copy(v), theme, &runs);
-    }
-
-    // Status-line hint at the bottom row of the pane: shows current
-    // mode and dismiss/yank shortcuts. The text width changes with
-    // selection state (`v select` disappears once an anchor is set),
-    // so we pad to the full pane width — otherwise the tail of the
-    // previous (longer) hint remains visible as ghost text.
-    let hint = if let Some(search) = &state.search {
-        match search.direction {
-            SearchDirection::Forward => format!(" /{} ", search.query),
-            SearchDirection::Backward => format!(" ?{} ", search.query),
+        for y in 0..view.rows() {
+            if let Some((lo, hi)) = modal_span(view, ends, view.top + y) {
+                highlight(buf, pane, y as u16, lo as u16, hi as u16, &selection);
+            }
         }
+    }
+    let hint = if let Some(search) = &state.search {
+        let key = match search.direction {
+            SearchDirection::Forward => '/',
+            SearchDirection::Backward => '?',
+        };
+        format!(" {key}{} ", search.query)
     } else if state.anchor.is_some() {
-        " COPY  hjkl move  / ? search  n/N next  y yank  q exit ".to_string()
+        " COPY  hjkl move  / ? search  n/N next  y yank  q exit ".into()
     } else {
-        " COPY  hjkl move  PgUp/PgDn scroll  / ? search  v select  y yank  q exit ".to_string()
+        " COPY  hjkl move  PgUp/PgDn scroll  / ? search  v select  y yank  q exit ".into()
     };
-    let hint_row = pane.y + pane.height.saturating_sub(1);
-    let usable = pane.width as usize;
-    let truncated = truncate_to_width(&hint, usable);
-    let pad = usable.saturating_sub(display_width_str(&truncated));
-    let _ = write!(
-        buf,
-        "\x1b[{};{}H{}{}{}{}\x1b[0m",
-        hint_row + 1,
-        pane.x + 1,
-        sgr_bg(theme.status_accent),
-        sgr_fg(theme.status_bg),
-        truncated,
-        " ".repeat(pad),
+    let hint = if compact_hint {
+        hint.trim_end()
+    } else {
+        hint.as_str()
+    };
+    let row = pane.y + pane.height - 1;
+    let mut width = pane.width;
+    if compact_hint {
+        let text_width: usize = crate::chrome::text_cells(hint)
+            .iter()
+            .map(|(_, columns)| usize::from(*columns))
+            .sum();
+        width = text_width.min(usize::from(pane.width)) as u16;
+        buf.paint_row(
+            pane.x + width,
+            row,
+            pane.width - width,
+            "",
+            &RenderCell::default(),
+        );
+    }
+    buf.paint_row(
+        pane.x,
+        row,
+        width,
+        hint,
+        &tile_style(theme.status_bg, theme.status_accent, false),
     );
 
-    // Cursor block, after the hint so it shows on the hint's row too: the
-    // selection palette inverted (fg=status_bg on bg=status_fg), so it stays
-    // visible inside a selection run and over bare pane content.
-    let (cx, cy) = state.cursor_local();
-    let (col, glyph) = vt
-        .and_then(|vt| cursor_glyph(vt, state))
-        .unwrap_or((cx, " ".to_string()));
-    cursor_block(
-        buf,
-        pane.x + col,
-        pane.y + cy,
-        &glyph,
-        theme.status_bg,
-        theme.status_fg,
-    );
+    let (x, y) = state.cursor_local();
+    let cursor = tile_style(theme.status_bg, theme.status_fg, false);
+    highlight(buf, pane, y, x, x, &cursor);
 }
 
-/// Highlight each `(row, first, last)` local run of `pane`, redrawing the
-/// glyphs `slice` shows there when a VT is at hand.
-fn paint_runs(
-    buf: &mut Vec<u8>,
-    pane: Rect,
-    vt: Option<&VirtualTerminal>,
-    slice: Slice<'_>,
+pub fn compose_selection_overlay(
+    buf: &mut FrameBuffer,
+    view: &PaneViewport,
+    selection: &Selection,
     theme: &Theme,
-    runs: &[(u16, u16, u16)],
 ) {
-    for &(row, lo, hi) in runs {
-        if row >= pane.height {
-            continue;
-        }
-        match vt {
-            Some(vt) => {
-                let ctx = SelectionRenderCtx {
-                    pane,
-                    vt,
-                    slice,
-                    theme,
-                };
-                selection_text_run(buf, ctx, lo, hi, row);
-            }
-            None => highlight_run(buf, pane, lo, hi, row, theme.status_bg, theme.status_accent),
-        }
+    let style = tile_style(theme.status_bg, theme.status_accent, true);
+    for (row, lo, hi) in frame_runs(selection, view) {
+        highlight(buf, view.rect, row, lo, hi, &style);
     }
 }
 
@@ -1096,178 +1006,67 @@ pub fn copy_menu_action_at(
     }
 }
 
-pub fn render_copy_menu_into(
-    buf: &mut Vec<u8>,
-    col: u16,
-    row: u16,
-    screen_cols: u16,
-    screen_rows: u16,
-    theme: &Theme,
-) {
-    if screen_cols == 0 || screen_rows == 0 {
-        return;
-    }
-    let (x, y) = copy_menu_origin(col, row, screen_cols, screen_rows);
-    let rows = [(" Copy", theme.status_accent), (" Clear", theme.status_bg)];
-    for (idx, (label, bg)) in rows.into_iter().enumerate() {
-        let text = format!("{label:<width$}", width = COPY_MENU_WIDTH as usize);
-        let _ = write!(
-            buf,
-            "\x1b[{};{}H{}{}{}\x1b[0m",
-            y + idx as u16 + 1,
-            x + 1,
-            sgr_bg(bg),
-            sgr_fg(theme.status_fg),
-            text,
+pub fn compose_copy_menu(buf: &mut FrameBuffer, col: u16, row: u16, theme: &Theme) {
+    let (x, y) = copy_menu_origin(col, row, buf.width(), buf.height());
+    for (offset, (label, bg)) in [(" Copy", theme.status_accent), (" Clear", theme.status_bg)]
+        .into_iter()
+        .enumerate()
+    {
+        buf.paint_row(
+            x,
+            y + offset as u16,
+            COPY_MENU_WIDTH,
+            label,
+            &tile_style(theme.status_fg, bg, false),
         );
     }
 }
 
-struct SelectionRenderCtx<'a> {
-    pane: Rect,
-    vt: &'a VirtualTerminal,
-    slice: Slice<'a>,
-    theme: &'a Theme,
+pub(crate) fn tile_style(fg: Rgb, bg: Rgb, bold: bool) -> RenderCell {
+    let color = |Rgb { r, g, b }| crossterm::style::Color::Rgb { r, g, b };
+    RenderCell::styled(
+        ' ',
+        Some(color(fg)),
+        Some(color(bg)),
+        RenderAttrs {
+            bold,
+            ..Default::default()
+        },
+    )
 }
 
-fn selection_text_run(
-    buf: &mut Vec<u8>,
-    ctx: SelectionRenderCtx<'_>,
-    col_lo: u16,
-    col_hi: u16,
-    row: u16,
-) {
-    if ctx.slice.cell(ctx.vt, 0, row).is_none() {
-        highlight_run(
-            buf,
-            ctx.pane,
-            col_lo,
-            col_hi,
-            row,
-            ctx.theme.status_bg,
-            ctx.theme.status_accent,
-        );
-        return;
+/// Recolor the cells the composed view actually shows. Extend the edges to
+/// include both halves of a selected wide glyph.
+fn highlight(buf: &mut FrameBuffer, pane: Rect, row: u16, lo: u16, hi: u16, style: &RenderCell) {
+    let y = pane.y + row;
+    let mut x = pane.x + lo;
+    let mut end = pane.x + hi;
+    if x > pane.x && buf.cell(x, y).is_some_and(|cell| cell.wide_continuation) {
+        x -= 1;
     }
-    let col_hi = col_hi.min(ctx.pane.width.saturating_sub(1));
-    for col in col_lo..=col_hi {
-        let cell = ctx.slice.cell(ctx.vt, col, row);
-        // A wide glyph drawn at its lead covers this cell; a space here would
-        // erase it. A run that starts on the right half has no lead to draw.
-        let continuation = cell.as_ref().is_some_and(|c| c.is_wide_continuation());
-        if continuation && col > col_lo {
-            continue;
-        }
-        let text = cell
-            .filter(|cell| !cell.is_wide_continuation())
-            .map(|cell| shown_text(&cell))
-            .unwrap_or_else(|| " ".to_string());
-        let _ = write!(
-            buf,
-            "\x1b[{};{}H{}{}\x1b[1m{}\x1b[0m",
-            ctx.pane.y + row + 1,
-            ctx.pane.x + col + 1,
-            sgr_bg(ctx.theme.status_accent),
-            sgr_fg(ctx.theme.status_bg),
-            text,
-        );
+    if end + 1 < pane.x + pane.width
+        && buf
+            .cell(end + 1, y)
+            .is_some_and(|cell| cell.wide_continuation)
+    {
+        end += 1;
     }
-}
-
-fn display_width_str(s: &str) -> usize {
-    use unicode_width::UnicodeWidthStr;
-    s.width()
-}
-
-fn highlight_run(
-    buf: &mut Vec<u8>,
-    pane: Rect,
-    col_lo: u16,
-    col_hi: u16,
-    row: u16,
-    fg: Rgb,
-    bg: Rgb,
-) {
-    let len = (col_hi - col_lo + 1).min(pane.width.saturating_sub(col_lo)) as usize;
-    if len == 0 {
-        return;
-    }
-    // Solid colored block — explicit bg + fg, no `\x1b[7m` (reverse
-    // video) on top: it inverts whatever the previous SGR state was
-    // and made the cursor block hard to read against the selection.
-    let _ = write!(
-        buf,
-        "\x1b[{};{}H{}{}{:width$}\x1b[0m",
-        pane.y + row + 1,
-        pane.x + col_lo + 1,
-        sgr_bg(bg),
-        sgr_fg(fg),
-        " ",
-        width = len,
-    );
-}
-
-/// The pane column the cursor block starts at, and the glyph it shows. On the
-/// right half of a wide character that is the character's own cell, so the
-/// block covers the whole glyph instead of splitting it.
-fn cursor_glyph(vt: &VirtualTerminal, state: &CopyModeState) -> Option<(u16, String)> {
-    let v = &state.view;
-    let (mut x, y) = state.cursor_local();
-    let line = v.top + usize::from(y);
-    let mut cell = v.cell(vt, x.into(), line)?;
-    if cell.is_wide_continuation() {
-        x = x.checked_sub(1)?;
-        cell = v.cell(vt, x.into(), line)?;
-    }
-    Some((x, shown_text(&cell)))
-}
-
-/// What an overlay that recolours `cell` may show of it: concealed (SGR 8)
-/// text becomes blanks of the same width, an empty cell a blank.
-fn shown_text(cell: &shux_vt::Cell) -> String {
-    let text = cell.display_text();
-    if cell.style.flags.contains(CellFlags::HIDDEN) {
-        " ".repeat(if cell.is_wide() { 2 } else { 1 })
-    } else if text.is_empty() {
-        " ".into()
-    } else {
-        text.into_owned()
-    }
-}
-
-fn cursor_block(buf: &mut Vec<u8>, x: u16, y: u16, glyph: &str, fg: Rgb, bg: Rgb) {
-    let _ = write!(
-        buf,
-        "\x1b[{};{}H{}{}{glyph}\x1b[0m",
-        y + 1,
-        x + 1,
-        sgr_bg(bg),
-        sgr_fg(fg),
-    );
-}
-
-fn sgr_fg(c: Rgb) -> String {
-    format!("\x1b[38;2;{};{};{}m", c.r, c.g, c.b)
-}
-fn sgr_bg(c: Rgb) -> String {
-    format!("\x1b[48;2;{};{};{}m", c.r, c.g, c.b)
-}
-
-fn truncate_to_width(s: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for ch in s.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if w + cw > max {
+    let mut conceal_tail = false;
+    for x in x..=end {
+        let Some(cell) = buf.cell_mut(x, y) else {
             break;
+        };
+        let conceal = cell.attrs.hidden || (cell.wide_continuation && conceal_tail);
+        conceal_tail = cell.attrs.hidden;
+        cell.fg = style.fg;
+        cell.bg = style.bg;
+        cell.attrs = style.attrs;
+        if conceal {
+            cell.ch = ' ';
+            cell.extended = None;
+            cell.wide_continuation = false;
         }
-        out.push(ch);
-        w += cw;
     }
-    out
 }
 
 /// Build the OSC 52 clipboard write sequence for `text`. Most modern
@@ -1282,6 +1081,7 @@ pub fn osc52_copy(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shux_vt::{CellFlags, Color};
 
     fn vt_with(rows: u16, cols: u16, payload: &str) -> VirtualTerminal {
         let mut vt = VirtualTerminal::new(rows as usize, cols as usize);
@@ -1315,21 +1115,35 @@ mod tests {
         s.set_cursor(s.view.source(cursor));
     }
 
-    fn strip_ansi(input: &str) -> String {
-        let mut out = String::new();
-        let mut chars = input.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\x1b' {
-                for next in chars.by_ref() {
-                    if next.is_ascii_alphabetic() {
-                        break;
-                    }
+    fn encode(buf: &FrameBuffer) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::RenderBackend::new(&mut out)
+            .render_diff(&buf.diff())
+            .expect("compose bytes");
+        out
+    }
+
+    fn selection_frame(
+        cols: u16,
+        rows: u16,
+        vt: &VirtualTerminal,
+        view: &PaneViewport,
+        selection: &Selection,
+    ) -> FrameBuffer {
+        let mut frame = FrameBuffer::new(cols, rows);
+        for y in 0..view.shown_rows() as u16 {
+            for x in 0..view.shown_cols() as u16 {
+                if let Some(cell) = frame_cell(view, vt, x, y) {
+                    frame.set_cell(
+                        view.rect.x + x,
+                        view.rect.y + y,
+                        RenderCell::from(cell.as_ref()),
+                    );
                 }
-            } else {
-                out.push(ch);
             }
         }
-        out
+        compose_selection_overlay(&mut frame, view, selection, &Theme::DEFAULT);
+        frame
     }
 
     #[test]
@@ -1550,9 +1364,57 @@ mod tests {
         let s = at_top(&vt);
         let (_, over) = s.view.frame_view(&vt);
         assert!(over, "history is not the grid's to draw");
-        let mut buf = Vec::new();
-        render_copy_view_into(&mut buf, &vt, &s);
-        assert!(strip_ansi(&String::from_utf8_lossy(&buf)).contains("line-00"));
+        let mut buf = FrameBuffer::new(20, 3);
+        compose_copy_view(&mut buf, &vt, &s);
+        let top: String = (0..7).map(|x| buf.cell(x, 0).unwrap().ch).collect();
+        assert_eq!(top, "line-00");
+    }
+
+    #[test]
+    fn a_held_history_row_follows_coalesced_width_changes() {
+        let mut vt = VirtualTerminal::new(5, 36);
+        for line in 0..12 {
+            vt.process(format!("line {line}: wrapped wide text before the anchor\r\n").as_bytes());
+        }
+        vt.process(b"ANCHOR\r\n");
+        for _ in 0..12 {
+            vt.process(b"after the anchor\r\n");
+        }
+        let mut copy = whole(&vt);
+        let find_anchor = |vt: &VirtualTerminal| {
+            (0..vt.presented_total_lines())
+                .find(|&row| vt.presented_row(row).unwrap()[0].ch == 'A')
+                .unwrap()
+        };
+        assert!(copy.scroll_to(find_anchor(&vt)));
+        for width in 18..28 {
+            vt.resize(7, width);
+        }
+        vt.resize(4, 28);
+        let entry = PaneViewport::of(Rect::new(0, 0, 28, 4), &vt, 0);
+        assert!(copy.reshape(entry, &vt));
+        assert_eq!(copy.view.top, find_anchor(&vt));
+    }
+
+    #[test]
+    fn a_held_continuation_returns_after_unwrapping() {
+        let mut vt = VirtualTerminal::new(5, 10);
+        vt.process(b"1234567890ANCHOR\r\n");
+        for _ in 0..12 {
+            vt.process(b"later\r\n");
+        }
+        let mut copy = whole(&vt);
+        assert!(copy.scroll_to(1));
+        assert_eq!(vt.presented_row(copy.view.top).unwrap()[0].ch, 'A');
+
+        vt.resize(5, 20);
+        assert!(copy.reshape(PaneViewport::of(Rect::new(0, 0, 20, 5), &vt, 0), &vt));
+        assert_eq!(copy.cursor, (10, 0));
+
+        vt.resize(5, 10);
+        assert!(copy.reshape(PaneViewport::of(Rect::new(0, 0, 10, 5), &vt, 0), &vt));
+        assert_eq!(copy.cursor, (0, 1));
+        assert_eq!(vt.presented_row(copy.view.top).unwrap()[0].ch, 'A');
     }
 
     /// A grid taller than its rect, content and cursor at the top: the frame
@@ -1615,36 +1477,61 @@ mod tests {
         let vt = VirtualTerminal::new(10, 20);
         let mut s = modal(&vt, Rect::new(2, 3, 20, 10));
         select(&mut s, None, (4, 2));
-        let mut buf = Vec::new();
-        render_copy_overlay_into(&mut buf, &s, &Theme::DEFAULT);
-        let out = String::from_utf8_lossy(&buf);
-        assert!(
-            out.contains("\x1b[6;7H"),
-            "missing cursor position: {out:?}"
+        let mut buf = FrameBuffer::new(22, 13);
+        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT, false);
+        let cursor = buf.cell(6, 5).expect("cursor");
+        assert_eq!(
+            cursor.bg,
+            tile_style(Theme::DEFAULT.status_bg, Theme::DEFAULT.status_fg, false).bg
         );
-        assert!(out.contains("COPY"), "missing status hint");
+        let text: String = (3..7).map(|x| buf.cell(x, 12).unwrap().ch).collect();
+        assert_eq!(text, "COPY");
     }
 
+    #[test]
+    fn compact_copy_hint_keeps_its_width_and_blanks_the_reserved_row() {
+        let draw = |width, compact| {
+            let vt = VirtualTerminal::new(3, usize::from(width));
+            let state = whole(&vt);
+            let mut buf = FrameBuffer::new(width, 3);
+            buf.set_cell(width - 2, 2, RenderCell::text('x'));
+            compose_copy_overlay(&mut buf, &state, &Theme::DEFAULT, compact);
+            assert_eq!(buf.cell(width - 2, 2).unwrap().ch, ' ');
+            let colored = (0..width)
+                .filter(|&x| buf.cell(x, 2).unwrap().bg.is_some())
+                .count();
+            if compact {
+                assert_ne!(buf.cell(colored as u16 - 1, 2).unwrap().ch, ' ');
+            }
+            colored
+        };
+        assert_eq!(draw(110, true), draw(132, true));
+        assert_eq!(draw(132, false), 132);
+    }
     #[test]
     fn render_overlay_with_vt_keeps_selected_text_legible() {
         let vt = vt_with(3, 20, "abcdef");
         let mut s = whole(&vt);
         select(&mut s, Some((0, 0)), (2, 0));
-        let mut buf = Vec::new();
-        render_copy_overlay_with_vt_into(&mut buf, &vt, &s, &Theme::DEFAULT);
-        let out = String::from_utf8_lossy(&buf);
-        assert!(strip_ansi(&out).contains("abc"), "{out:?}");
-        assert!(out.contains("\x1b[48;2;116;199;236m"), "accent background");
-        assert!(out.contains("\x1b[38;2;30;32;48m"), "dark foreground");
+        let mut buf = FrameBuffer::new(20, 3);
+        compose_copy_view(&mut buf, &vt, &s);
+        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT, false);
+        let text: String = (0..3).map(|x| buf.cell(x, 0).unwrap().ch).collect();
+        assert_eq!(text, "abc");
+        let theme = Theme::DEFAULT;
+        let selected = tile_style(theme.status_bg, theme.status_accent, true);
+        assert_eq!(buf.cell(1, 0).unwrap().bg, selected.bg);
+        assert_eq!(buf.cell(1, 0).unwrap().fg, selected.fg);
     }
 
     /// Draw the overlay into a fresh VT and read back the cell at `(col, row)`.
     fn overlay_cell(vt: &VirtualTerminal, s: &CopyModeState, col: u16, row: u16) -> Cell {
-        let mut buf = Vec::new();
-        render_copy_overlay_with_vt_into(&mut buf, vt, s, &Theme::DEFAULT);
         let r = s.view.rect();
+        let mut buf = FrameBuffer::new(r.width, r.height);
+        compose_copy_view(&mut buf, vt, s);
+        compose_copy_overlay(&mut buf, s, &Theme::DEFAULT, false);
         let mut screen = VirtualTerminal::new(r.height as usize, r.width as usize);
-        screen.process(&buf);
+        screen.process(&encode(&buf));
         screen.grid().visible_row(row.into())[usize::from(col)].clone()
     }
 
@@ -1701,10 +1588,10 @@ mod tests {
             "the selection showed it"
         );
 
-        let mut buf = Vec::new();
-        render_copy_view_into(&mut buf, &vt, &whole(&vt));
+        let mut buf = FrameBuffer::new(20, 3);
+        compose_copy_view(&mut buf, &vt, &whole(&vt));
         let mut screen = VirtualTerminal::new(3, 20);
-        screen.process(&buf);
+        screen.process(&encode(&buf));
         let cell = &screen.grid().visible_row(0)[2];
         assert!(
             cell.style.flags.contains(CellFlags::HIDDEN),
@@ -1736,9 +1623,9 @@ mod tests {
     fn render_overlay_no_cursor_when_pane_too_small() {
         let vt = VirtualTerminal::new(1, 1);
         let s = whole(&vt);
-        let mut buf = Vec::new();
-        render_copy_overlay_into(&mut buf, &s, &Theme::DEFAULT);
-        assert!(buf.is_empty());
+        let mut buf = FrameBuffer::new(1, 1);
+        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT, false);
+        assert!(buf.diff().is_empty());
     }
 
     /// A selection whose anchor line has been evicted from history is
@@ -1949,12 +1836,16 @@ mod tests {
             cursor: (2, 0),
             anchor: Some((0, 0)),
         };
-        let mut buf = Vec::new();
         let view = PaneViewport::of(Rect::new(0, 0, 20, 3), &vt, 0);
-        render_selection_overlay_with_vt_into(&mut buf, &view, &vt, &sel, &Theme::DEFAULT);
-        let plain = strip_ansi(&String::from_utf8_lossy(&buf));
+        let buf = selection_frame(20, 3, &vt, &view, &sel);
+        let plain: String = buf.diff().iter().map(|cell| cell.cell.ch).collect();
         assert!(plain.contains("abc"));
         assert!(!plain.contains("COPY"));
+        let theme = Theme::DEFAULT;
+        assert_eq!(
+            buf.cell(2, 0).unwrap().bg,
+            tile_style(theme.status_bg, theme.status_accent, true).bg
+        );
     }
 
     #[test]
@@ -1998,10 +1889,9 @@ mod tests {
             cursor: (3, 1),
         };
         assert_eq!(extract_frame_selection(&vt, &sel, &view), " jklmn\n jkl");
-        let mut buf = Vec::new();
-        render_selection_overlay_with_vt_into(&mut buf, &view, &vt, &sel, &Theme::DEFAULT);
+        let buf = selection_frame(10, 5, &vt, &view, &sel);
         let mut screen = VirtualTerminal::new(5, 10);
-        screen.process(&buf);
+        screen.process(&encode(&buf));
         let line =
             |y: usize| -> String { (2..8).map(|x| screen.grid().visible_row(y)[x].ch).collect() };
         assert_eq!(line(1), " jklmn");
@@ -2019,11 +1909,9 @@ mod tests {
             cursor: (5, 0),
         };
         assert_eq!(extract_frame_selection(&vt, &sel, &view), text);
-        let mut buf = Vec::new();
-        render_selection_overlay_with_vt_into(&mut buf, &view, &vt, &sel, &Theme::DEFAULT);
+        let buf = selection_frame(20, 3, &vt, &view, &sel);
         let mut screen = VirtualTerminal::new(3, 20);
-        screen.process(text.as_bytes());
-        screen.process(&buf);
+        screen.process(&encode(&buf));
         let row = screen.grid().visible_row(0);
         let shown: String = (0..6)
             .filter(|&c| !row[c].is_wide_continuation())
@@ -2050,8 +1938,8 @@ mod tests {
             vt.process(b"abcdefghijklmnopqrstuvwxyz");
             vt.resize(rows, cols);
             let _ = extract_frame_selection(&vt, &sel, &view);
-            let mut buf = Vec::new();
-            render_selection_overlay_with_vt_into(&mut buf, &view, &vt, &sel, &Theme::DEFAULT);
+            let frame = selection_frame(6, 3, &vt, &view, &sel);
+            assert!(frame.cell(5, 2).is_some());
         }
     }
 
@@ -2063,11 +1951,12 @@ mod tests {
         let mut vt = VirtualTerminal::new(2, 10);
         vt.process("a界b界xyz\x1b[1;1H".as_bytes());
         let mut s = modal(&vt, Rect::new(0, 0, 5, 2));
-        let mut buf = Vec::new();
-        render_copy_view_into(&mut buf, &vt, &s);
+        let mut buf = FrameBuffer::new(8, 2);
+        buf.set_cell(5, 0, RenderCell::text('N'));
+        buf.set_cell(6, 0, RenderCell::text('N'));
+        compose_copy_view(&mut buf, &vt, &s);
         let mut screen = VirtualTerminal::new(2, 8);
-        screen.process(b"\x1b[1;6HNN");
-        screen.process(&buf);
+        screen.process(&encode(&buf));
         let row = screen.grid().visible_row(0);
         let shown: String = (0..7)
             .filter(|&c| !row[c].is_wide_continuation())
@@ -2097,10 +1986,9 @@ mod tests {
             anchor: Some((1, 0)),
             cursor: (2, 1),
         };
-        let mut buf = Vec::new();
-        render_selection_overlay_with_vt_into(&mut buf, &view, &vt, &sel, &Theme::DEFAULT);
+        let buf = selection_frame(10, 3, &vt, &view, &sel);
         let mut screen = VirtualTerminal::new(3, 10);
-        screen.process(&buf);
+        screen.process(&encode(&buf));
         let row = screen.grid().visible_row(0);
         let lit: Vec<usize> = (0..10)
             .filter(|&c| row[c].style.bg != Color::Default)

@@ -13,7 +13,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use shux_rpc::attach::{ATTACH_PROTOCOL_VERSION, AttachHello, AttachReady, AttachServerFrame};
+use shux_rpc::attach::{
+    ATTACH_PROTOCOL_VERSION, AttachClientFrame, AttachHello, AttachReady, AttachServerFrame,
+};
 use shux_testkit::BUDGET;
 use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
@@ -98,9 +100,11 @@ fn workload() -> String {
     )
 }
 
-/// Collect the bytes the daemon would have written to a terminal, for a client
-/// that either can or cannot draw images.
-async fn render_bytes(h: &Harness, session: &str, graphics: bool) -> Vec<u8> {
+async fn connect(
+    h: &Harness,
+    session: &str,
+    graphics: bool,
+) -> Framed<UnixStream, tokio_util::codec::LengthDelimitedCodec> {
     let sock = h.runtime_dir().join("shux").join("attach.sock");
     let stream = UnixStream::connect(&sock).await.expect("connect attach");
     let mut framed = Framed::new(stream, shux_rpc::create_codec());
@@ -114,6 +118,7 @@ async fn render_bytes(h: &Harness, session: &str, graphics: bool) -> Vec<u8> {
         plain: false,
         read_only: false,
         no_color: false,
+        reflows_alternate_screen: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&hello).unwrap()))
@@ -124,7 +129,13 @@ async fn render_bytes(h: &Harness, session: &str, graphics: bool) -> Vec<u8> {
         AttachReady::Ok { .. } => {}
         AttachReady::Error { code, message } => panic!("attach denied: {code}: {message}"),
     }
+    framed
+}
 
+/// Collect the bytes the daemon would have written to a terminal, for a client
+/// that either can or cannot draw images.
+async fn render_bytes(h: &Harness, session: &str, graphics: bool) -> Vec<u8> {
+    let mut framed = connect(h, session, graphics).await;
     // Stop only when everything the assertions read is present. Breaking on
     // the image alone stopped between the workload's two printfs, and failed
     // on a colour probe the daemon had not written yet. The workload draws
@@ -133,7 +144,7 @@ async fn render_bytes(h: &Harness, session: &str, graphics: bool) -> Vec<u8> {
     if graphics {
         needles.push(b"\x1b_Ga=T");
     }
-    read_renders_until(&mut framed, &needles).await
+    read_renders_until(&mut framed, &needles).await.0
 }
 
 /// Collect render bytes until every needle has arrived, the daemon hangs up,
@@ -144,24 +155,103 @@ async fn render_bytes(h: &Harness, session: &str, graphics: bool) -> Vec<u8> {
 async fn read_renders_until(
     framed: &mut Framed<UnixStream, tokio_util::codec::LengthDelimitedCodec>,
     needles: &[&[u8]],
-) -> Vec<u8> {
+) -> (Vec<u8>, Option<u64>) {
     let overlap = needles.iter().map(|n| n.len()).max().unwrap_or(1) - 1;
     let mut missing = needles.to_vec();
     let mut seen = Vec::new();
+    let mut last_frame = None;
     let deadline = shux_testkit::Deadline::start();
     while !missing.is_empty() {
         let Some(Some(Ok(frame))) = deadline.run(framed.next()).await else {
             break;
         };
-        if let Ok(AttachServerFrame::Render { data, .. }) = serde_json::from_slice(&frame)
+        if let Ok(AttachServerFrame::Render { data, frame }) = serde_json::from_slice(&frame)
             && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&data)
         {
             let from = seen.len().saturating_sub(overlap);
             seen.extend_from_slice(&raw);
             missing.retain(|n| !find(&seen[from..], n));
+            last_frame = frame;
         }
     }
-    seen
+    (seen, last_frame)
+}
+
+async fn paint_after_resize(
+    framed: &mut Framed<UnixStream, tokio_util::codec::LengthDelimitedCodec>,
+    sequence: u64,
+    cols: u16,
+    written_frame: u64,
+) -> (Vec<u8>, u64) {
+    let resize = AttachClientFrame::Resize {
+        cols,
+        rows: 28,
+        sequence: Some(sequence),
+        written_frame: Some(written_frame),
+    };
+    framed
+        .send(Bytes::from(
+            serde_json::to_vec(&resize).expect("encode resize"),
+        ))
+        .await
+        .expect("send resize");
+    let deadline = shux_testkit::Deadline::start();
+    loop {
+        let bytes = deadline
+            .run(framed.next())
+            .await
+            .flatten()
+            .expect("resize receipt")
+            .expect("receipt bytes");
+        if let AttachServerFrame::Resized {
+            sequence: Some(seen),
+            cols: width,
+            ..
+        } = serde_json::from_slice(&bytes).expect("decode server frame")
+            && seen == sequence
+        {
+            assert_eq!(width, cols);
+            break;
+        }
+    }
+    let (paint, frame) = read_renders_until(framed, &[b"\x1b[?2026l"]).await;
+    assert!(paint.ends_with(b"\x1b[?2026l"), "incomplete resize frame");
+    (paint, frame.expect("numbered resize paint"))
+}
+
+#[tokio::test]
+async fn resize_resends_only_unwritten_image_updates() {
+    let h = Harness::new();
+    h.rpc(
+        "session.create",
+        serde_json::json!({ "name": "img-resize", "command": workload() }),
+    );
+    let mut framed = connect(&h, "img-resize", true).await;
+    let (initial, _) = read_renders_until(&mut framed, &[b"\x1b_Ga=T", b"38;2;120;220;180"]).await;
+    assert!(find(&initial, b"\x1b_Ga=T"), "initial frame has no image");
+
+    let (recovered, frame) = paint_after_resize(&mut framed, 1, 96, 0).await;
+    assert!(
+        find(&recovered, b"\x1b_Ga=T"),
+        "discarded image was not restored"
+    );
+
+    // Another resize can arrive before the placement-only redraw was written.
+    for (sequence, cols) in [(2, 92), (3, 90)] {
+        let (resized, _) = paint_after_resize(&mut framed, sequence, cols, frame).await;
+        assert!(
+            !find(&resized, b"\x1b_Ga=T"),
+            "an ordinary resize resent acknowledged image pixels"
+        );
+        assert!(
+            !find(&resized, b"\x1b_Ga=d"),
+            "an ordinary resize deleted a cached image"
+        );
+        assert!(
+            find(&resized, b"\x1b_Ga=p"),
+            "resize did not update the image placement"
+        );
+    }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> bool {
@@ -394,6 +484,7 @@ async fn a_large_client_still_receives_frames_when_its_pane_holds_a_picture() {
                 plain: false,
                 read_only: false,
                 no_color: false,
+                reflows_alternate_screen: false,
             })
             .unwrap(),
         ))
@@ -405,7 +496,7 @@ async fn a_large_client_still_receives_frames_when_its_pane_holds_a_picture() {
         AttachReady::Error { code, message } => panic!("attach denied: {code}: {message}"),
     }
 
-    let seen = read_renders_until(&mut framed, &[b"\x1b_Ga=T", b"38;2;120;220;180"]).await;
+    let (seen, _) = read_renders_until(&mut framed, &[b"\x1b_Ga=T", b"38;2;120;220;180"]).await;
 
     assert!(
         find(&seen, b"\x1b_Ga=T"),

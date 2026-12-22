@@ -155,6 +155,7 @@ async fn open_attach(
         plain: true,
         read_only: true,
         no_color: false,
+        reflows_alternate_screen: false,
     };
     let opened = async {
         let hello = serde_json::to_vec(&hello).ok()?;
@@ -454,7 +455,12 @@ async fn serve(
                 resize_at = None;
                 if let Some(want) = pending_resize.take().map(|w| fit(w, host.as_ref())).filter(|&w| w != size) {
                     size = want;
-                    let frame = AttachClientFrame::Resize { cols: want.0, rows: want.1 };
+                    let frame = AttachClientFrame::Resize {
+                        cols: want.0,
+                        rows: want.1,
+                        sequence: None,
+                        written_frame: None,
+                    };
                     if !send_attach(&mut attach, &frame).await {
                         return Exit::Attach;
                     }
@@ -526,7 +532,7 @@ async fn serve(
                             return Exit::Ended(EndReason::Lagging);
                         }
                     }
-                    AttachServerFrame::Resized { cols, rows } => {
+                    AttachServerFrame::Resized { cols, rows, .. } => {
                         credit.push_text(&Outbound::Resize { cols, rows, at: credit.position() });
                     }
                     AttachServerFrame::Ping => {

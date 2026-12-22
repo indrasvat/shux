@@ -376,29 +376,6 @@ fn drew_every_probe(seen: &[u8]) -> bool {
         .all(|probe| find(seen, probe))
 }
 
-/// Whether a thread of `pid` sits in a write to its stdout or stderr: the
-/// terminal stopped reading and the PTY is full.
-#[cfg(target_os = "linux")]
-fn blocked_writing_to_terminal(pid: u32) -> bool {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return false;
-    };
-    tasks.flatten().any(|task| {
-        let syscall = match std::fs::read_to_string(task.path().join("syscall")) {
-            Ok(syscall) => syscall,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                panic!("cannot see where pid {pid} is blocked (ptrace_scope?): {e}")
-            }
-            Err(_) => String::new(),
-        };
-        let mut fields = syscall.split_whitespace();
-        let nr = fields.next().and_then(|n| n.parse::<i64>().ok());
-        let fd = fields.next();
-        matches!(nr, Some(n) if n == nix::libc::SYS_write || n == nix::libc::SYS_writev)
-            && matches!(fd, Some("0x1" | "0x2"))
-    })
-}
-
 fn assert_signal_restores_terminal(sig: Signal) {
     let h = Harness::new();
     let session = format!("sig-{}", sig.as_str().to_ascii_lowercase());
@@ -543,6 +520,7 @@ async fn headless_attach(
         plain: false,
         read_only: false,
         no_color: false,
+        reflows_alternate_screen: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&hello).unwrap()))
@@ -626,13 +604,17 @@ async fn a_client_whose_session_ends_is_hung_up_on() {
     .await;
 }
 
-/// Whether output the terminal has not read is queued behind the PTY.
-#[cfg(not(target_os = "linux"))]
-fn blocked_writing_to_terminal(slave: &OwnedFd) -> bool {
-    let mut queued: nix::libc::c_int = 0;
-    // SAFETY: TIOCOUTQ writes one int through a pointer to a live local.
-    let ok = unsafe { nix::libc::ioctl(slave.as_raw_fd(), nix::libc::TIOCOUTQ, &mut queued) };
-    ok == 0 && queued > 0
+#[cfg(target_os = "macos")]
+fn output_backed_up(slave: &OwnedFd) -> bool {
+    // The writer waits for queued bytes to drain even while the PTY can accept more.
+    unread_output(slave) > 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn output_backed_up(slave: &OwnedFd) -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let mut fds = [PollFd::new(slave.as_fd(), PollFlags::POLLOUT)];
+    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|ready| ready == 0)
 }
 
 /// A terminal that stops reading (a stalled ssh, a hung emulator) leaves the
@@ -649,12 +631,8 @@ fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
 
     // Stop reading and let the client's output back up behind the PTY.
     client.stop_reading();
-    #[cfg(target_os = "linux")]
-    let backed_up = || blocked_writing_to_terminal(client.child.id());
-    #[cfg(not(target_os = "linux"))]
-    let backed_up = || blocked_writing_to_terminal(&client._slave);
     assert!(
-        poll_until(BUDGET, backed_up),
+        poll_until(BUDGET, || output_backed_up(&client._slave)),
         "the client never blocked on its terminal; this test proves nothing"
     );
     kill(Pid::from_raw(client.child.id() as i32), Signal::SIGTERM).expect("signal attach");
@@ -716,6 +694,7 @@ async fn a_signal_during_the_restore_ends_a_client_whose_terminal_stopped_readin
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: false,
         read_only: false,
+        resize_sync: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -814,6 +793,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: false,
         read_only: false,
+        resize_sync: true,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -828,7 +808,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
             .expect("the client never reported the size it was resized to")
             .expect("the client hung up")
             .expect("read frame");
-        if let Ok(AttachClientFrame::Resize { cols, rows }) = serde_json::from_slice(&frame) {
+        if let Ok(AttachClientFrame::Resize { cols, rows, .. }) = serde_json::from_slice(&frame) {
             assert_eq!((cols, rows), (120, 40));
             break;
         }
@@ -846,19 +826,204 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
         let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
         assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
     }
-    loop {
+    let sequence = loop {
         let frame = deadline
             .run(framed.next())
             .await
             .expect("the client never reported its final size")
             .expect("the client hung up")
             .expect("read frame");
-        if let Ok(AttachClientFrame::Resize { cols, rows }) = serde_json::from_slice(&frame)
+        if let Ok(AttachClientFrame::Resize {
+            cols,
+            rows,
+            sequence: Some(sequence),
+            ..
+        }) = serde_json::from_slice(&frame)
             && (cols, rows) == (140, 50)
         {
+            break sequence;
+        }
+    };
+
+    // The emulator can report pixel geometry again after the cell resize.
+    // The original resize still awaits its full frame. CellPixels fences
+    // the signal without letting the daemon acknowledge the resize yet.
+    let pixels = nix::pty::Winsize {
+        ws_row: 50,
+        ws_col: 140,
+        ws_xpixel: 1260,
+        ws_ypixel: 950,
+    };
+    // SAFETY: TIOCSWINSZ only reads `pixels`, which outlives the call.
+    let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &pixels) };
+    assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("the client never processed the pixel resize")
+            .expect("the client hung up")
+            .expect("read frame");
+        match serde_json::from_slice(&frame).expect("parse client frame") {
+            AttachClientFrame::CellPixels { width, height } => {
+                assert_eq!((width, height), (9, 19));
+                break;
+            }
+            AttachClientFrame::Resize { sequence: next, .. } => {
+                panic!("the pixel resize replaced pending receipt {sequence} with {next:?}");
+            }
+            _ => {}
+        }
+    }
+
+    let render = |frame, marker| AttachServerFrame::Render {
+        data: BASE64.encode(format!("\x1b[?2026h{marker}\x1b[?2026l")),
+        frame: Some(frame),
+    };
+    for frame in [
+        render(1, "OLD-GEOMETRY"),
+        AttachServerFrame::Resized {
+            cols: 140,
+            rows: 50,
+            sequence: Some(sequence - 1),
+        },
+        render(2, "INTERMEDIATE-GEOMETRY"),
+        AttachServerFrame::Resized {
+            cols: 140,
+            rows: 50,
+            sequence: Some(sequence),
+        },
+        AttachServerFrame::Ping,
+    ] {
+        framed
+            .send(Bytes::from(serde_json::to_vec(&frame).unwrap()))
+            .await
+            .expect("acknowledge resize without painting");
+    }
+    loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("no pong after resize acknowledgement")
+            .expect("the client hung up")
+            .expect("read frame");
+        if matches!(serde_json::from_slice(&frame), Ok(AttachClientFrame::Pong)) {
             break;
         }
     }
+
+    let pixels = nix::pty::Winsize {
+        ws_xpixel: 1400,
+        ..pixels
+    };
+    // SAFETY: TIOCSWINSZ only reads `pixels`, which outlives the call.
+    let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &pixels) };
+    assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("the client never processed the pixel resize after acknowledgement")
+            .expect("the client hung up")
+            .expect("read frame");
+        match serde_json::from_slice(&frame).expect("parse client frame") {
+            AttachClientFrame::CellPixels { width, height } => {
+                assert_eq!((width, height), (10, 19));
+                break;
+            }
+            AttachClientFrame::Resize { sequence: next, .. } => {
+                panic!(
+                    "the pixel resize invalidated acknowledged but unpainted receipt {sequence} with {next:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    framed
+        .send(Bytes::from(
+            serde_json::to_vec(&render(3, "CURRENT-GEOMETRY")).unwrap(),
+        ))
+        .await
+        .expect("send current geometry");
+    assert!(poll_until(BUDGET, || find(
+        &client.seen(),
+        b"CURRENT-GEOMETRY"
+    )));
+    let seen = client.seen();
+    assert!(!find(&seen, b"OLD-GEOMETRY"));
+    assert!(!find(&seen, b"INTERMEDIATE-GEOMETRY"));
+
+    // The host can shrink after the first part of a frame reaches it.
+    let first_part = AttachServerFrame::Render {
+        data: BASE64.encode(b"\x1b[?2026hPARTIAL-"),
+        frame: None,
+    };
+    framed
+        .send(Bytes::from(serde_json::to_vec(&first_part).unwrap()))
+        .await
+        .expect("start a multipart update");
+    assert!(poll_until(BUDGET, || find(&client.seen(), b"PARTIAL-")));
+
+    let size = nix::pty::Winsize {
+        ws_row: 27,
+        ws_col: 114,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ only reads `size`, which outlives the call.
+    let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+    assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    let sequence = loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("no shrink receipt")
+            .expect("the client hung up")
+            .expect("read frame");
+        if let Ok(AttachClientFrame::Resize {
+            cols: 114,
+            rows: 27,
+            sequence: Some(sequence),
+            written_frame,
+        }) = serde_json::from_slice(&frame)
+        {
+            assert_eq!(
+                written_frame,
+                Some(3),
+                "a partial update is not acknowledged"
+            );
+            break sequence;
+        }
+    };
+    for frame in [
+        AttachServerFrame::Render {
+            data: BASE64.encode(b"TAIL\x1b[?2026l"),
+            frame: Some(4),
+        },
+        AttachServerFrame::Resized {
+            cols: 114,
+            rows: 27,
+            sequence: Some(sequence),
+        },
+        render(5, "REPAINTED-GEOMETRY"),
+    ] {
+        framed
+            .send(Bytes::from(serde_json::to_vec(&frame).unwrap()))
+            .await
+            .expect("send replacement frame");
+    }
+    assert!(poll_until(BUDGET, || find(
+        &client.seen(),
+        b"REPAINTED-GEOMETRY\x1b[?2026l"
+    )));
+    assert!(
+        find(
+            &client.seen(),
+            b"\x1b[?2026hPARTIAL-\x18\x1b\\REPAINTED-GEOMETRY\x1b[?2026l"
+        ),
+        "the obsolete frame leaked after resizing or ended synchronization before the replacement"
+    );
 }
 
 /// A daemon that drops the client mid-frame (as it does a viewer released
@@ -887,6 +1052,7 @@ async fn a_connection_cut_mid_frame_is_reported_as_lost() {
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: false,
         read_only: false,
+        resize_sync: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -937,6 +1103,7 @@ async fn plain_unconfirmed_by_the_daemon_fails_without_touching_the_terminal() {
         protocol: ATTACH_PROTOCOL_VERSION,
         plain: false,
         read_only: false,
+        resize_sync: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::cell::{Cell, Color};
 
@@ -195,6 +195,11 @@ struct LogicalLine {
     pending_defaults: usize,
 }
 
+enum ReflowLine {
+    Reuse(Row),
+    Reflow(LogicalLine),
+}
+
 impl LogicalLine {
     fn push_row(&mut self, cells: &[Cell]) {
         self.read_width += display_width(cells);
@@ -237,8 +242,8 @@ struct CursorAnchor {
 /// Which rows a canvas row shrink drops from the bottom.
 #[derive(Debug, Clone, Copy)]
 enum RowTrim {
-    /// Default-blank rows: the alternate screen, which its app redraws.
-    Blank,
+    /// The alternate screen keeps the top-left corner and has no history.
+    Canvas,
     /// Rows without content (by [`is_padding`]) below this absolute row, if any.
     BelowContent(Option<usize>),
 }
@@ -774,6 +779,64 @@ pub struct Grid {
     /// Times the scrollback was cleared (ED 3, RIS), so a saved copy of it
     /// can be replaced at once.
     clears: u64,
+    reflow_generation: u64,
+    reflow_readers: ReflowReaders,
+}
+
+type ReflowPositions = [Option<(u64, usize)>; 3];
+type ReflowReaders = Arc<Mutex<Vec<Weak<Mutex<ReflowPositions>>>>>;
+
+/// Positions carried through column reflows for one copy view. Rows include
+/// the eviction count. A clone keeps the same positions until it moves.
+#[derive(Debug, Clone)]
+pub struct ReflowAnchors {
+    readers: ReflowReaders,
+    source: (u64, [(u64, usize); 3]),
+    positions: Arc<Mutex<ReflowPositions>>,
+}
+
+impl PartialEq for ReflowAnchors {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.positions, &other.positions)
+    }
+}
+
+impl Eq for ReflowAnchors {}
+
+impl ReflowAnchors {
+    fn new(readers: ReflowReaders, generation: u64, positions: [(u64, usize); 3]) -> Self {
+        let anchors = Self {
+            readers,
+            source: (generation, positions),
+            positions: Arc::new(Mutex::new(positions.map(Some))),
+        };
+        anchors.register();
+        anchors
+    }
+
+    fn register(&self) {
+        let mut readers = self
+            .readers
+            .lock()
+            .expect("reflow reader registry poisoned");
+        readers.retain(|reader| reader.strong_count() != 0);
+        readers.push(Arc::downgrade(&self.positions));
+    }
+
+    pub fn update(&mut self, generation: u64, positions: [(u64, usize); 3]) {
+        if self.source != (generation, positions) {
+            self.source = (generation, positions);
+            self.positions = Arc::new(Mutex::new(positions.map(Some)));
+            self.register();
+        }
+    }
+
+    pub(crate) fn positions(&self) -> ReflowPositions {
+        *self
+            .positions
+            .lock()
+            .expect("reflow reader positions poisoned")
+    }
 }
 
 impl Clone for Grid {
@@ -789,6 +852,8 @@ impl Clone for Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
+            reflow_generation: self.reflow_generation,
+            reflow_readers: ReflowReaders::default(),
         }
     }
 }
@@ -963,6 +1028,8 @@ impl Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
+            reflow_generation: self.reflow_generation,
+            reflow_readers: ReflowReaders::default(),
         }
     }
 }
@@ -985,6 +1052,8 @@ impl Grid {
             placements: Vec::new(),
             placed_bytes: 0,
             clears: 0,
+            reflow_generation: 0,
+            reflow_readers: ReflowReaders::default(),
         }
     }
 
@@ -1158,6 +1227,8 @@ impl Grid {
             placements: self.placements.clone(),
             placed_bytes: self.placed_bytes,
             clears: self.clears,
+            reflow_generation: self.reflow_generation,
+            reflow_readers: ReflowReaders::default(),
         }
     }
 
@@ -1567,7 +1638,7 @@ impl Grid {
     /// Resize without column reflow. This is used for fixed-canvas alternate
     /// screen buffers where fullscreen apps redraw after SIGWINCH.
     pub fn resize_canvas(&mut self, new_rows: usize, new_cols: usize) {
-        self.resize_canvas_trimming(new_rows, new_cols, RowTrim::Blank);
+        self.resize_canvas_trimming(new_rows, new_cols, RowTrim::Canvas);
     }
 
     fn resize_canvas_trimming(&mut self, new_rows: usize, new_cols: usize, trim: RowTrim) {
@@ -1583,13 +1654,13 @@ impl Grid {
         // Handle row resize.
         if new_rows < self.rows {
             // Shrinking: remove excess visible rows from the bottom.
-            // Blank rows at the bottom are discarded; non-blank rows are kept
-            // as scrollback (they remain in the VecDeque and scrollback_len grows).
+            // The primary screen keeps content as scrollback. In the
+            // alternate canvas the new bottom is a clip, not a scroll.
             let excess = self.rows - new_rows;
             let mut removed = 0;
             while removed < excess
                 && self.raw.back().is_some_and(|back| match trim {
-                    RowTrim::Blank => back.is_blank(),
+                    RowTrim::Canvas => true,
                     RowTrim::BelowContent(floor) => {
                         floor.is_none_or(|floor| self.raw.len() - 1 > floor)
                             && !row_has_content(back)
@@ -1606,7 +1677,11 @@ impl Grid {
         } else if new_rows > self.rows {
             // Growing: pull lines from scrollback or add empty lines.
             let lines_needed = new_rows - self.rows;
-            let from_scrollback = lines_needed.min(self.scrollback_len());
+            let from_scrollback = if matches!(trim, RowTrim::Canvas) {
+                0
+            } else {
+                lines_needed.min(self.scrollback_len())
+            };
             // Lines from scrollback are already in the VecDeque -- we just
             // expand the "visible" window by adjusting self.rows.
             let new_lines = lines_needed - from_scrollback;
@@ -1632,11 +1707,59 @@ impl Grid {
         let mut anchors = Vec::with_capacity(points.len());
         let mut logical_lines = Vec::new();
         let mut current = LogicalLine::default();
+        let readers: Vec<_> = self
+            .reflow_readers
+            .lock()
+            .expect("reflow reader registry poisoned")
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut held: Vec<_> = readers
+            .iter()
+            .enumerate()
+            .flat_map(|(reader, positions)| {
+                (*positions.lock().expect("reflow reader positions poisoned"))
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(move |(slot, point)| {
+                        let (row, col) = point?;
+                        Some((row, col, reader, slot))
+                    })
+            })
+            .filter(|&(row, _, _, _)| row >= self.evicted)
+            .collect();
+        held.sort_unstable_by_key(|point| point.0);
+        let mut held = held.into_iter().peekable();
+        let mut held_offsets = Vec::new();
         // Where the old viewport began, to find where history ends after reflow.
         let mut viewport_top = (0, 0);
 
-        for (abs_row, row) in self.raw.iter().enumerate() {
+        let mut at_line_start = true;
+        for (abs_row, row) in std::mem::take(&mut self.raw).into_iter().enumerate() {
+            let absolute = self.evicted + abs_row as u64;
+            // A complete history row that fits and carries no anchor only
+            // changes its padding. Keep its original cell allocation.
+            if at_line_start
+                && !row.wrapped
+                && abs_row < old_scrollback_len
+                && held.peek().is_none_or(|point| point.0 != absolute)
+                && row
+                    .cells
+                    .get(new_cols..)
+                    .is_none_or(|tail| tail.iter().all(is_padding))
+            {
+                logical_lines.push(ReflowLine::Reuse(row));
+                continue;
+            }
             let cells = row.reflow_cells();
+            while let Some((_, col, reader, slot)) = held.next_if(|point| point.0 == absolute) {
+                held_offsets.push((
+                    reader,
+                    slot,
+                    logical_lines.len(),
+                    current.read_width + col.min(cells.len()),
+                ));
+            }
             if abs_row == old_scrollback_len {
                 viewport_top = (logical_lines.len(), current.read_width);
             }
@@ -1651,26 +1774,49 @@ impl Grid {
                 }
             }
             current.push_row(cells);
-            if !row.wrapped {
-                logical_lines.push(std::mem::take(&mut current));
+            at_line_start = !row.wrapped;
+            if at_line_start {
+                logical_lines.push(ReflowLine::Reflow(std::mem::take(&mut current)));
             }
         }
         // A last row still soft-wrapping opens a line that anchors may point
         // into, even when every cell it read was a dropped gap.
-        if self.raw.back().is_some_and(|row| row.wrapped) || logical_lines.is_empty() {
-            logical_lines.push(current);
+        if !at_line_start || logical_lines.is_empty() {
+            logical_lines.push(ReflowLine::Reflow(current));
         }
 
         let mut reflowed = VecDeque::new();
+        // Only the viewport, cursors and held readers need cell positions.
+        let mut track_line = vec![false; logical_lines.len()];
+        track_line[viewport_top.0] = true;
+        for anchor in &anchors {
+            track_line[anchor.logical_line] = true;
+        }
+        for &(_, _, line, _) in &held_offsets {
+            track_line[line] = true;
+        }
         let mut line_ranges = Vec::with_capacity(logical_lines.len());
-        for line in logical_lines {
-            line_ranges.push(append_reflowed_line(&mut reflowed, line, new_cols));
+        for (line, track) in logical_lines.into_iter().zip(track_line) {
+            let positions = match line {
+                ReflowLine::Reuse(mut row) => {
+                    debug_assert!(!track);
+                    row.resize(new_cols, Cell::default());
+                    reflowed.push_back(row);
+                    None
+                }
+                ReflowLine::Reflow(line) => {
+                    append_reflowed_line(&mut reflowed, line, new_cols, track)
+                }
+            };
+            line_ranges.push(positions);
         }
         // Every anchor's row was read into a line that was then pushed.
         let mapped: Vec<_> = anchors
             .iter()
             .map(|a| {
-                let line = &line_ranges[a.logical_line];
+                let line = line_ranges[a.logical_line]
+                    .as_ref()
+                    .expect("cursor line is tracked");
                 let after_print = points[a.point].after_print;
                 (
                     a.point,
@@ -1689,6 +1835,8 @@ impl Grid {
         }
         let (top_line, top_offset) = viewport_top;
         let history = line_ranges[top_line]
+            .as_ref()
+            .expect("viewport top line is tracked")
             .position_for_offset(top_offset, false)
             .0;
         // Uncapped: the history cap evicts from the front below, never by
@@ -1710,6 +1858,20 @@ impl Grid {
             dropped_rows += 1;
         }
 
+        let kept = dropped_rows..dropped_rows + reflowed.len();
+        let mut updated = vec![[None; 3]; readers.len()];
+        for (reader, slot, line, offset) in held_offsets {
+            let map = line_ranges[line].as_ref().expect("held line is tracked");
+            let (row, col, _) = map.position_for_offset(offset, false);
+            if kept.contains(&row) {
+                updated[reader][slot] = Some((self.evicted + row as u64, col));
+            }
+        }
+        for (reader, positions) in readers.iter().zip(updated) {
+            *reader.lock().expect("reflow reader positions poisoned") = positions;
+        }
+        self.reflow_generation += 1;
+
         self.evicted = self.evicted.saturating_add(dropped_rows as u64);
         self.raw = reflowed;
         self.rows = new_rows;
@@ -1728,6 +1890,18 @@ impl Grid {
             let p = &mut points[point];
             (p.row, p.col, p.past_glyph) = (row, col, past_glyph && on_screen);
         }
+    }
+
+    pub(crate) fn reflow_generation(&self) -> u64 {
+        self.reflow_generation
+    }
+
+    pub(crate) fn track_reflow(&self, positions: [(u64, usize); 3]) -> ReflowAnchors {
+        ReflowAnchors::new(
+            self.reflow_readers.clone(),
+            self.reflow_generation,
+            positions,
+        )
     }
 
     fn visible_cursor_from_abs(&self, abs_row: usize, col: usize) -> (usize, usize) {
@@ -1863,7 +2037,8 @@ fn append_reflowed_line(
     rows: &mut VecDeque<Row>,
     line: LogicalLine,
     cols: usize,
-) -> ReflowedLineMap {
+    track_positions: bool,
+) -> Option<ReflowedLineMap> {
     debug_assert!(cols > 0);
 
     let LogicalLine {
@@ -1872,7 +2047,7 @@ fn append_reflowed_line(
         ..
     } = line;
     let padding = cells.split_off(content_len);
-    let display_width = display_width(&cells);
+    let display_width = track_positions.then(|| display_width(&cells));
     let start = rows.len();
     let mut row = Row::new(cols);
     let mut col = 0;
@@ -1894,12 +2069,14 @@ fn append_reflowed_line(
             let mut blank = cell;
             blank.reset(blank.style.bg);
             row[col] = blank;
-            positions.push(ReflowedCellPosition {
-                offset: logical_offset,
-                row: rows.len(),
-                col,
-                width: 1,
-            });
+            if track_positions {
+                positions.push(ReflowedCellPosition {
+                    offset: logical_offset,
+                    row: rows.len(),
+                    col,
+                    width: 1,
+                });
+            }
             logical_offset += width;
             col += 1;
             continue;
@@ -1912,13 +2089,14 @@ fn append_reflowed_line(
             col = 0;
         }
 
-        let abs_row = rows.len();
-        positions.push(ReflowedCellPosition {
-            offset: logical_offset,
-            row: abs_row,
-            col,
-            width,
-        });
+        if track_positions {
+            positions.push(ReflowedCellPosition {
+                offset: logical_offset,
+                row: rows.len(),
+                col,
+                width,
+            });
+        }
 
         row[col] = cell;
         if width == 2 && col + 1 < cols {
@@ -1937,14 +2115,14 @@ fn append_reflowed_line(
     rows.push_back(row);
     let end = rows.len();
 
-    ReflowedLineMap {
+    display_width.map(|display_width| ReflowedLineMap {
         range: start..end,
         cells: positions,
         end_row,
         end_col,
         display_width,
         cols,
-    }
+    })
 }
 
 impl Grid {
@@ -2793,7 +2971,7 @@ mod tests {
         for r in 0..4 {
             restructured.visible_row_mut(r)[0].ch = 'X';
         }
-        restructured.resize_canvas(2, 8);
+        restructured.resize(2, 8);
         restructured.clear_scrollback();
         assert!(restructured.evicted() > 0, "the base really moved");
 

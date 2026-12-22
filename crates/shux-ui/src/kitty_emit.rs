@@ -140,6 +140,9 @@ pub(crate) struct KittyEmitter {
     enabled: bool,
     live: Vec<Live>,
     next_id: u32,
+    free_ids: Vec<u32>,
+    resend_pixels: bool,
+    cache_changed: bool,
     /// One of the client's cells in pixels, as its terminal reported it.
     cell_px: Option<(u32, u32)>,
 }
@@ -160,6 +163,14 @@ impl KittyEmitter {
         self.enabled
     }
 
+    pub(crate) fn invalidate(&mut self) {
+        self.resend_pixels = true;
+    }
+
+    pub(crate) fn cache_changed(&self) -> bool {
+        self.cache_changed
+    }
+
     /// Emit whatever this frame changed, and report whether it wrote anything.
     /// `replace_all` re-issues every placement even when nothing moved, for a
     /// frame that repainted the whole screen: the host may have dropped its
@@ -170,6 +181,7 @@ impl KittyEmitter {
         placements: &[Keyed],
         replace_all: bool,
     ) -> io::Result<bool> {
+        self.cache_changed = false;
         let mut spent = 0usize;
         let want: Vec<(&Keyed, Placed)> = placements
             .iter()
@@ -187,10 +199,23 @@ impl KittyEmitter {
                 true
             })
             .collect();
-        if want.is_empty() && self.live.is_empty() {
-            return Ok(false);
-        }
         let mut wrote = false;
+        if std::mem::take(&mut self.resend_pixels) {
+            self.live.clear();
+            self.free_ids.clear();
+            // A skipped update may have retired an ID the host still shows.
+            // Recycle IDs so recovery clears a bounded set of pictures.
+            for n in 0..self.next_id {
+                let id = HOST_ID_BASE.wrapping_add(n);
+                delete(out, id)?;
+                self.free_ids.push(id);
+                self.cache_changed = true;
+                wrote = true;
+            }
+        }
+        if want.is_empty() && self.live.is_empty() {
+            return Ok(wrote);
+        }
         let mut was = std::mem::take(&mut self.live);
         // What the host already holds for each wanted placement: its own key's
         // with the same pixels, else, once every key has claimed its own, any
@@ -243,6 +268,7 @@ impl KittyEmitter {
                         placed,
                         z,
                     });
+                    self.cache_changed = true;
                     wrote = true;
                 }
             }
@@ -251,12 +277,17 @@ impl KittyEmitter {
         // Retired only now, every replacement already up.
         for gone in was {
             delete(out, gone.host_id)?;
+            self.free_ids.push(gone.host_id);
+            self.cache_changed = true;
             wrote = true;
         }
         Ok(wrote)
     }
 
     fn take_id(&mut self) -> u32 {
+        if let Some(id) = self.free_ids.pop() {
+            return id;
+        }
         let id = HOST_ID_BASE.wrapping_add(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
         id
@@ -372,11 +403,8 @@ fn place(
 /// and scrolls the whole screen for an image at the bottom margin. `q=2` so the
 /// host's `OK` never lands in the client's key decoder.
 ///
-/// A negative `z` puts the picture UNDER text: the client writes copy mode,
-/// the help sheet and the welcome toast into the frame after the compositor
-/// has emitted images, and at the default z=0 kitty draws a placement above
-/// them. From [`Z_FLOOR`] up it still draws above the cell BACKGROUND, so a
-/// picture is not hidden by the blank cells it covers.
+/// A negative `z` puts the picture under the frame's text. From [`Z_FLOOR`]
+/// up it still draws above cell backgrounds.
 fn keys(p: &Placed, z: i32) -> String {
     let (x, y, w, h) = p.src;
     let (c, r) = p.cells;

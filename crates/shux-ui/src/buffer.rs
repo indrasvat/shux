@@ -94,6 +94,16 @@ impl RenderCell {
         }
     }
 
+    pub(crate) fn can_erase_as_padding(&self) -> bool {
+        self.ch == ' '
+            && !self.wide_continuation
+            && self.extended.is_none()
+            && RenderAttrs {
+                bold: false,
+                ..self.attrs
+            } == RenderAttrs::default()
+    }
+
     /// Full display text for this render cell.
     pub fn display_text(&self) -> Cow<'_, str> {
         self.extended
@@ -203,6 +213,53 @@ impl FrameBuffer {
         }
     }
 
+    /// Overwrite a run with styled text and pad it to `width`. An edge that
+    /// cuts an underlying wide glyph blanks its other half as well.
+    pub fn paint_row(&mut self, col: u16, row: u16, width: u16, text: &str, style: &RenderCell) {
+        let end = col.saturating_add(width).min(self.width);
+        if col >= end || row >= self.height {
+            return;
+        }
+        let start = usize::from(row) * usize::from(self.width);
+        let cells = &mut self.current[start..start + usize::from(self.width)];
+        let (col, end) = (usize::from(col), usize::from(end));
+        if col > 0 && cells[col].wide_continuation {
+            cells[col - 1] = RenderCell::default();
+        }
+        if end < cells.len() && cells[end].wide_continuation {
+            cells[end] = RenderCell::default();
+        }
+        cells[col..end].fill(style.clone());
+        let mut at = col;
+        for (text, width) in crate::chrome::text_cells(text) {
+            let next = at + usize::from(width);
+            if next > end {
+                break;
+            }
+            let mut chars = text.chars();
+            cells[at].ch = chars.next().unwrap_or(' ');
+            cells[at].extended = chars.next().map(|_| {
+                Arc::new(shux_vt::ExtendedAttrs {
+                    grapheme: Some(text),
+                    ..Default::default()
+                })
+            });
+            if width == 2 {
+                cells[at + 1].wide_continuation = true;
+            }
+            at = next;
+        }
+    }
+
+    pub fn cell(&self, col: u16, row: u16) -> Option<&RenderCell> {
+        if col < self.width && row < self.height {
+            let idx = usize::from(row) * usize::from(self.width) + usize::from(col);
+            Some(&self.current[idx])
+        } else {
+            None
+        }
+    }
+
     /// Clear the current buffer to blank cells.
     pub fn clear_current(&mut self) {
         self.current.fill(RenderCell::default());
@@ -230,6 +287,17 @@ impl FrameBuffer {
             }
         }
         dirty
+    }
+
+    pub(crate) fn changes_span_rows(&self, end_row: u16) -> bool {
+        let width = usize::from(self.width);
+        (0..usize::from(end_row.min(self.height)))
+            .filter(|row| {
+                let span = row * width..(row + 1) * width;
+                self.current[span.clone()] != self.previous[span]
+            })
+            .nth(1)
+            .is_some()
     }
 
     /// Swap: copy current into previous. Call this after rendering the

@@ -1033,6 +1033,17 @@ fn deleting_one_of_two_stacked_pictures_does_not_re_send_the_other() {
     let cmds = graphics(&drain(&mut c));
     assert_eq!(ids(&cmds, "a=T"), Vec::<String>::new(), "re-sent: {cmds:?}");
     assert_eq!(ids(&cmds, "a=d"), vec![sent[0].clone()], "{cmds:?}");
+
+    // The terminal may have skipped the update that retired the first ID.
+    c.redraw_after_drop();
+    c.render_multi_pane(frame(&layout, &HashMap::from([(p, &vt)]), p))
+        .unwrap();
+    let recovered = graphics(&drain(&mut c));
+    assert!(
+        ids(&recovered, "a=d").contains(&sent[0]),
+        "the dropped frame's deleted picture was left on screen: {recovered:?}"
+    );
+    assert_eq!(ids(&recovered, "a=T").len(), 1, "{recovered:?}");
 }
 
 /// A picture with an image id but no placement id, moved by its

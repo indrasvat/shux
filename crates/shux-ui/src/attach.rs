@@ -13,27 +13,30 @@
 //! mouse are restored on any exit (panic, error, signal, detach, session
 //! end).
 
-use std::io::IsTerminal;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton as CtMouseButton,
     MouseEventKind,
 };
 use futures::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
+use tokio::io::unix::AsyncFd;
 use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
 
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, ActionArgs, ActionKind, AttachClientFrame, AttachHello, AttachReady,
-    AttachServerFrame, MouseButton, MouseKind,
+    AttachServerFrame, MouseButton, MouseKind, clamp_viewport,
 };
 use shux_rpc::create_codec;
 
@@ -79,9 +82,27 @@ fn terminal_can_draw_images() -> bool {
             ),
         }
     }
-    !OUTER_MULTIPLEXER_VARS
+    !outer_multiplexer()
+}
+
+fn outer_multiplexer() -> bool {
+    OUTER_MULTIPLEXER_VARS
         .iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// Prefer the immediate terminal. When SSH forwards LC_TERMINAL, it supplies
+/// the iTerm2 identity even without TERM_PROGRAM.
+fn terminal_reflows_alternate_screen(
+    program: Option<&str>,
+    forwarded: Option<&str>,
+    multiplexed: bool,
+) -> bool {
+    !multiplexed
+        && match program.filter(|value| !value.is_empty()) {
+            Some(value) => value == "iTerm.app",
+            None => forwarded == Some("iTerm2"),
+        }
 }
 
 /// Whether `NO_COLOR` asks for no colour: set and not empty, per no-color.org.
@@ -197,6 +218,14 @@ pub(crate) async fn handshake(
 ) -> Result<std::result::Result<Connected, String>> {
     let (cols, rows) = TerminalGuard::size().context("terminal size")?;
     let graphics = terminal_can_draw_images();
+    let multiplexed = outer_multiplexer()
+        || std::env::var("TERM")
+            .is_ok_and(|term| term.starts_with("tmux") || term.starts_with("screen"));
+    let reflows_alternate_screen = terminal_reflows_alternate_screen(
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var("LC_TERMINAL").ok().as_deref(),
+        multiplexed,
+    );
     let stream = UnixStream::connect(socket_path)
         .await
         .with_context(|| format!("connect to attach socket {}", socket_path.display()))?;
@@ -221,6 +250,7 @@ pub(crate) async fn handshake(
         plain,
         read_only,
         no_color: no_color_asked(std::env::var_os("NO_COLOR").as_deref()),
+        reflows_alternate_screen,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&hello)?))
@@ -239,6 +269,7 @@ pub(crate) async fn handshake(
             protocol,
             plain: got_plain,
             read_only: got_read_only,
+            resize_sync,
             ..
         } => {
             let asked = ClientConfig {
@@ -258,6 +289,7 @@ pub(crate) async fn handshake(
                     session_name,
                 },
                 size: (cols, rows),
+                resize_sync,
             }))
         }
         AttachReady::Error { code, message } => {
@@ -322,7 +354,7 @@ async fn open_attention<K, St>(
     keys: &mut Keys,
     config: &ClientConfig,
     here: &Here,
-    last_size: &mut ((u16, u16), Option<(u16, u16)>),
+    last_size: &mut ReportedSize,
     switch: &mut Option<Connected>,
 ) -> Result<Option<ExitReason>>
 where
@@ -375,8 +407,9 @@ where
     if ended.is_some() {
         return Ok(ended);
     }
-    // The terminal may have changed size while the screen had it.
-    report_size(sink, last_size).await?;
+    // Resume at a fresh full frame, since the modal can have consumed the
+    // start of an update or left a diff that depends on frames it discarded.
+    report_size(sink, last_size, true).await?;
     let redraw = AttachClientFrame::Action {
         kind: ActionKind::Redraw,
         args: ActionArgs::default(),
@@ -432,10 +465,23 @@ async fn run_loop(
     switch: &mut Option<Connected>,
 ) -> Result<ExitReason> {
     // The cell's pixels are first said just below, with the size.
-    let mut last_size = (conn.size, None);
+    let mut last_size = ReportedSize {
+        dimensions: conn.size,
+        cell_pixels: None,
+        sequence: conn.resize_sync.then_some(0),
+        written_frame: None,
+    };
+    let mut accepted_resize = last_size.sequence;
+    let mut written_resize = None;
+    let mut show_attention = false;
+    let attention_available = config.attention.is_some() && !config.read_only;
+    let mut multipart = false;
+    let mut render_geometry = None;
+    let mut holding_update = false;
     let here = conn.here.clone();
     let (mut sink, mut stream) = (&mut conn.framed).split();
-    let mut stdout = tokio::io::stdout();
+    let mut output = ScreenOutput::open();
+    let mut pending: Option<ScreenWrite> = None;
     let mut prefix_active = false;
     // True once we've sent a PrefixTapped frame for this attach.
     // One-shot — no need to spam the wire on every prefix-arm.
@@ -456,7 +502,7 @@ async fn run_loop(
     }
     send_prefix(&mut sink, &keys.0).await;
     // A resize that landed before the signal watch saw it still converges.
-    report_size(&mut sink, &mut last_size).await?;
+    report_size(&mut sink, &mut last_size, false).await?;
     // Backstop for a size change no signal announced.
     let mut size_check = tokio::time::interval(Duration::from_secs(5));
     size_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -465,7 +511,28 @@ async fn run_loop(
     let written_frame = &input.written;
 
     loop {
+        if show_attention && !multipart && !holding_update && pending.is_none() {
+            show_attention = false;
+            if let Some(end) = open_attention(
+                &mut sink,
+                &mut stream,
+                key_rx,
+                config,
+                &here,
+                &mut last_size,
+                switch,
+            )
+            .await?
+            {
+                return Ok(end);
+            }
+        }
+        let geometry = pending.as_ref().and_then(|write| write.geometry);
+        let paints_frame = pending.as_ref().is_some_and(|write| write.frame.is_some());
+        let ends_update = pending.as_ref().is_some_and(|write| write.end.is_some());
+        let current_sequence = last_size.sequence;
         tokio::select! {
+            biased;
             () = &mut reload_listener => {
                 reload_listener = Box::pin(reload.notified());
                 let prefix = keys.0.clone();
@@ -477,56 +544,8 @@ async fn run_loop(
                 }
             }
 
-            // Server -> terminal.
-            frame = stream.next() => {
-                let buf = match frame {
-                    Some(Ok(b)) => b,
-                    // A hang-up mid-frame is the daemon letting this client go;
-                    // only data it cannot read is a protocol error.
-                    Some(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-                        return Ok(ExitReason::Error(format!("framing error: {e}")));
-                    }
-                    Some(Err(_)) => return Ok(ExitReason::ConnectionLost),
-                    None => return Ok(ExitReason::ConnectionLost),
-                };
-                let parsed: AttachServerFrame = match serde_json::from_slice(&buf) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "client: bad server frame");
-                        continue;
-                    }
-                };
-                match parsed {
-                    AttachServerFrame::Render { data, frame } => {
-                        let bytes = match BASE64.decode(data.as_bytes()) {
-                            Ok(b) => b,
-                            Err(_) => continue,
-                        };
-                        let written = stdout.write_all(&bytes).await.is_ok()
-                            && stdout.flush().await.is_ok();
-                        if let (true, Some(frame)) = (written, frame) {
-                            written_frame.wrote(frame);
-                        }
-                    }
-                    AttachServerFrame::Bell => {
-                        stdout.write_all(b"\x07").await.ok();
-                    }
-                    AttachServerFrame::Notice { text: _ } | AttachServerFrame::Resized { .. } => {}
-                    AttachServerFrame::DetachAck => return Ok(ExitReason::Detached),
-                    AttachServerFrame::SessionEnded { reason } if reason == "removed" => {
-                        return Ok(ExitReason::Removed);
-                    }
-                    AttachServerFrame::SessionEnded { .. } => return Ok(ExitReason::SessionEnded),
-                    AttachServerFrame::Ping => {
-                        let _ = sink
-                            .send(Bytes::from(serde_json::to_vec(&AttachClientFrame::Pong)?))
-                            .await;
-                    }
-                }
-            }
-
-            // Terminal -> server.
-            ev = key_rx.recv() => {
+            // Keep subsequent keys for Attention while the current frame finishes.
+            ev = key_rx.recv(), if !show_attention => {
                 let (event, event_frame) = match ev {
                     Some(e) => e,
                     None => return Ok(ExitReason::Error("input thread died".into())),
@@ -556,14 +575,7 @@ async fn run_loop(
                             }
                             if let Some(target) = bindings.resolve_prefix(key) {
                                 if *target == BindingTarget::Attention {
-                                    let end = open_attention(
-                                        &mut sink, &mut stream, key_rx, config, &here,
-                                        &mut last_size, switch,
-                                    )
-                                    .await?;
-                                    if let Some(end) = end {
-                                        return Ok(end);
-                                    }
+                                    show_attention = attention_available;
                                     continue;
                                 }
                                 send_binding_target(&mut sink, target, event_frame).await?;
@@ -594,14 +606,7 @@ async fn run_loop(
                         // Bare-key Tier-1 actions (Alt+key etc.).
                         if let Some(target) = bindings.resolve_root(key) {
                             if *target == BindingTarget::Attention {
-                                let end = open_attention(
-                                    &mut sink, &mut stream, key_rx, config, &here,
-                                    &mut last_size, switch,
-                                )
-                                .await?;
-                                if let Some(end) = end {
-                                    return Ok(end);
-                                }
+                                show_attention = attention_available;
                                 continue;
                             }
                             send_binding_target(&mut sink, target, event_frame).await?;
@@ -617,7 +622,7 @@ async fn run_loop(
                             sink.send(Bytes::from(payload)).await.ok();
                         }
                     }
-                    Event::Resize(..) => report_size(&mut sink, &mut last_size).await?,
+                    Event::Resize(..) => {}
                     Event::Mouse(m) => {
                         // Translate crossterm's MouseEvent into our protocol
                         // shape and forward. The daemon decides what each
@@ -672,38 +677,371 @@ async fn run_loop(
                 }
             }
 
-            _ = resized.recv() => report_size(&mut sink, &mut last_size).await?,
-            _ = size_check.tick() => report_size(&mut sink, &mut last_size).await?,
+            _ = resized.recv() => {
+                // An acknowledged resize still needs its full frame on the
+                // terminal. A second same-cell signal must leave it pending.
+                let force_same_size = written_resize == last_size.sequence;
+                report_size(&mut sink, &mut last_size, force_same_size).await?;
+            }
+            _ = size_check.tick() => report_size(&mut sink, &mut last_size, false).await?,
+            result = flush_screen(
+                &mut output,
+                &mut pending,
+                written_frame,
+                || match geometry {
+                    Some((sequence, size)) => Ok(current_sequence == Some(sequence) && TerminalGuard::size()? == size),
+                    None => Ok(true),
+                },
+            ), if pending.is_some() => {
+                match result? {
+                    ScreenWriteResult::Written => {
+                        if ends_update {
+                            holding_update = false;
+                        }
+                        if paints_frame {
+                            written_resize = accepted_resize;
+                            last_size.written_frame = written_frame.current();
+                        }
+                    }
+                    result => {
+                        if matches!(result, ScreenWriteResult::Held | ScreenWriteResult::Interrupted) {
+                            holding_update = true;
+                        }
+                        if matches!(result, ScreenWriteResult::Interrupted) {
+                            // A partial write may stop inside CSI, OSC or APC.
+                            // Cancel it before sending the replacement frame.
+                            pending = Some(ScreenWrite { body: Bytes::from_static(b"\x18\x1b\\"), ..Default::default() });
+                        }
+                        multipart = false;
+                        report_size(&mut sink, &mut last_size, current_sequence == accepted_resize).await?;
+                    }
+                }
+            }
+
+            // Server -> terminal.
+            frame = stream.next(), if pending.is_none() => {
+                let buf = match frame {
+                    Some(Ok(b)) => b,
+                    // A hang-up mid-frame is the daemon letting this client go;
+                    // only data it cannot read is a protocol error.
+                    Some(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        return Ok(ExitReason::Error(format!("framing error: {e}")));
+                    }
+                    Some(Err(_)) => return Ok(ExitReason::ConnectionLost),
+                    None => return Ok(ExitReason::ConnectionLost),
+                };
+                let parsed: AttachServerFrame = match serde_json::from_slice(&buf) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "client: bad server frame");
+                        continue;
+                    }
+                };
+                match parsed {
+                    AttachServerFrame::Render { data, frame } => {
+                        let mut bytes = match BASE64.decode(data.as_bytes()) {
+                            Ok(b) => Bytes::from(b),
+                            Err(_) => continue,
+                        };
+                        let clipboard = frame.is_none() && bytes.starts_with(b"\x1b]52;");
+                        let initial = !multipart && !clipboard;
+                        if last_size.sequence.is_some() && initial {
+                            // The host may have resized before its signal or
+                            // event reached this loop. An old-size diff cannot
+                            // repair a terminal that has already moved its rows.
+                            if TerminalGuard::size()? != last_size.dimensions {
+                                report_size(&mut sink, &mut last_size, false).await?;
+                            }
+                            if accepted_resize != last_size.sequence {
+                                continue;
+                            }
+                        }
+                        let begins = initial && bytes.starts_with(SYNC_BEGIN);
+                        if initial {
+                            render_geometry = last_size.sequence
+                                .filter(|_| begins)
+                                .map(|sequence| (sequence, last_size.dimensions));
+                        }
+                        if clipboard && !holding_update {
+                            bytes = Bytes::from([SYNC_BEGIN, &bytes, SYNC_END].concat());
+                        }
+                        let geometry = if clipboard { None } else { render_geometry };
+                        let ends = bytes.ends_with(SYNC_END);
+                        if !clipboard && !bytes.is_empty() {
+                            multipart = frame.is_none() && !ends;
+                        }
+                        let begin = if begins && geometry.is_some() {
+                            let delimiter = bytes.split_to(SYNC_BEGIN.len());
+                            (!holding_update).then_some(delimiter)
+                        } else {
+                            None
+                        };
+                        let end = (ends && geometry.is_some()).then(|| bytes.split_off(bytes.len() - SYNC_END.len()));
+                        let open = geometry.is_some() && begin.is_none();
+                        pending = Some(ScreenWrite { begin, body: bytes, end, frame, geometry, open });
+                    }
+                    AttachServerFrame::Bell => {
+                        let bell = if holding_update { b"\x07".as_slice() } else { b"\x1b[?2026h\x07\x1b[?2026l" };
+                        pending = Some(ScreenWrite { body: Bytes::from_static(bell), ..Default::default() });
+                    }
+                    AttachServerFrame::Resized { cols, rows, sequence } => {
+                        let (wanted_cols, wanted_rows) = last_size.dimensions;
+                        if sequence == last_size.sequence && (cols, rows) == clamp_viewport(wanted_cols, wanted_rows) {
+                            accepted_resize = sequence;
+                        }
+                    }
+                    AttachServerFrame::Notice { text: _ } => {}
+                    AttachServerFrame::DetachAck => return Ok(ExitReason::Detached),
+                    AttachServerFrame::SessionEnded { reason } if reason == "removed" => {
+                        return Ok(ExitReason::Removed);
+                    }
+                    AttachServerFrame::SessionEnded { .. } => return Ok(ExitReason::SessionEnded),
+                    AttachServerFrame::Ping => {
+                        let _ = sink
+                            .send(Bytes::from(serde_json::to_vec(&AttachClientFrame::Pong)?))
+                            .await;
+                    }
+                }
+            }
         }
     }
+}
+
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+#[derive(Default)]
+struct ScreenWrite {
+    begin: Option<Bytes>,
+    body: Bytes,
+    end: Option<Bytes>,
+    frame: Option<u64>,
+    geometry: Option<(u64, (u16, u16))>,
+    open: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScreenWriteResult {
+    Written,
+    Dropped,
+    Held,
+    Interrupted,
+}
+
+// The pending bytes advance even if input interrupts the write. Keep reading
+// keys and resizes while the terminal is blocked, and leave later frames in
+// the socket until this one has reached the terminal.
+async fn flush_screen(
+    out: &mut ScreenOutput,
+    pending: &mut Option<ScreenWrite>,
+    written: &WrittenFrame,
+    size_matches: impl Fn() -> io::Result<bool>,
+) -> io::Result<ScreenWriteResult> {
+    let Some(write) = pending else {
+        return Ok(ScreenWriteResult::Written);
+    };
+    if let Some(begin) = &mut write.begin {
+        if !out
+            .write_frame(begin, |remaining| {
+                Ok(remaining < SYNC_BEGIN.len() || size_matches()?)
+            })
+            .await?
+        {
+            *pending = None;
+            return Ok(ScreenWriteResult::Dropped);
+        }
+        // Only an update whose begin delimiter reached the terminal can
+        // survive discarding the queued body on a resize.
+        out.drain_frame(|| Ok(true)).await?;
+        write.open = true;
+    }
+    let result = if !out.write_frame(&mut write.body, |_| size_matches()).await? {
+        if write.open {
+            ScreenWriteResult::Interrupted
+        } else {
+            ScreenWriteResult::Dropped
+        }
+    } else {
+        let finished = if let Some(end) = write.end.as_mut() {
+            // A resize can land after the body starts. Keep these cells
+            // hidden until the new-size frame overwrites them.
+            if end.len() == SYNC_END.len() && !out.drain_frame(&size_matches).await? {
+                out.discard_body()?;
+                *pending = None;
+                return Ok(ScreenWriteResult::Interrupted);
+            }
+            out.write_frame(end, |remaining| {
+                Ok(remaining < SYNC_END.len() || size_matches()?)
+            })
+            .await?
+        } else {
+            true
+        };
+        if finished {
+            if let Some(frame) = write.frame {
+                written.wrote(frame);
+            }
+            ScreenWriteResult::Written
+        } else {
+            ScreenWriteResult::Held
+        }
+    };
+    if result == ScreenWriteResult::Interrupted {
+        out.discard_body()?;
+    }
+    *pending = None;
+    Ok(result)
+}
+
+enum ScreenOutput {
+    Tty(AsyncFd<File>),
+    Stdout(tokio::io::Stdout),
+}
+
+impl ScreenOutput {
+    fn open() -> Self {
+        Self::open_tty(io::stdout()).unwrap_or_else(|_| Self::Stdout(tokio::io::stdout()))
+    }
+
+    fn open_tty(fd: impl AsFd) -> io::Result<Self> {
+        let path = nix::unistd::ttyname(fd)?;
+        // Reopen the terminal so nonblocking output leaves the inherited
+        // descriptor and the user's shell flags alone.
+        let tty = OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
+            .open(path)?;
+        // SAFETY: File keeps the reopened descriptor valid until AsyncFd drops.
+        let fd = unsafe { AsyncFd::register_with_interest(tty, tokio::io::Interest::WRITABLE) }?;
+        Ok(Self::Tty(fd))
+    }
+
+    async fn drain_frame(&self, size_matches: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+        let mut yielded = false;
+        while self.queued_output()? != 0 {
+            if !size_matches()? {
+                return Ok(false);
+            }
+            if yielded {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the PTY gives no readiness event for an empty output queue"
+                )]
+                tokio::time::sleep(TTY_DRAIN_POLL).await;
+            } else {
+                tokio::task::yield_now().await;
+                yielded = true;
+            }
+        }
+        Ok(true)
+    }
+
+    fn queued_output(&self) -> io::Result<usize> {
+        #[cfg(target_os = "macos")]
+        if let Self::Tty(tty) = self {
+            use std::os::fd::AsRawFd;
+            let mut queued: nix::libc::c_int = 0;
+            // SAFETY: TIOCOUTQ writes one int through the provided pointer.
+            if unsafe {
+                nix::libc::ioctl(tty.get_ref().as_raw_fd(), nix::libc::TIOCOUTQ, &mut queued)
+            } == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(queued as usize);
+        }
+        Ok(0)
+    }
+
+    fn discard_body(&self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Self::Tty(tty) = self {
+            use nix::sys::termios::{FlushArg, tcflush};
+            tcflush(tty.get_ref(), FlushArg::TCOFLUSH)?;
+        }
+        Ok(())
+    }
+
+    async fn write_frame(
+        &mut self,
+        bytes: &mut Bytes,
+        size_matches: impl Fn(usize) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        match self {
+            Self::Tty(tty) => {
+                while !bytes.is_empty() {
+                    let mut ready = tty.writable().await?;
+                    if !size_matches(bytes.len())? {
+                        return Ok(false);
+                    }
+                    match ready.try_io(|fd| Ok(nix::unistd::write(fd.get_ref(), bytes)?)) {
+                        Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(Ok(written)) => bytes.advance(written),
+                        Ok(Err(err)) if err.kind() != io::ErrorKind::Interrupted => {
+                            return Err(err);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Self::Stdout(stdout) => {
+                while !bytes.is_empty() {
+                    if !size_matches(bytes.len())? {
+                        stdout.flush().await?;
+                        return Ok(false);
+                    }
+                    if stdout.write_buf(bytes).await? == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
+                }
+                stdout.flush().await?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+// timeout-allow: Poll a non-empty terminal output queue for drain.
+const TTY_DRAIN_POLL: Duration = Duration::from_millis(1);
+
+struct ReportedSize {
+    dimensions: (u16, u16),
+    cell_pixels: Option<(u16, u16)>,
+    sequence: Option<u64>,
+    written_frame: Option<u64>,
 }
 
 /// Send the terminal's size if it differs from the last one sent. Read here
 /// rather than taken from the event, so a late event cannot report a stale size.
 /// The cell's pixel size goes with it, when the terminal reports one: a font
 /// change moves it and no column.
-async fn report_size<K>(
-    sink: &mut K,
-    (last_size, last_cell): &mut ((u16, u16), Option<(u16, u16)>),
-) -> Result<()>
+async fn report_size<K>(sink: &mut K, reported: &mut ReportedSize, signal: bool) -> Result<()>
 where
     K: futures::Sink<Bytes> + Unpin,
     K::Error: std::error::Error + Send + Sync + 'static,
 {
     let size = TerminalGuard::size().context("terminal size")?;
-    if size != *last_size {
+    // Several SIGWINCHes can collapse into one after A -> B -> A. Even
+    // at the same dimensions the host may have moved or clipped its cells.
+    if size != reported.dimensions || (signal && reported.sequence.is_some()) {
         let (cols, rows) = size;
-        let frame = serde_json::to_vec(&AttachClientFrame::Resize { cols, rows })?;
+        reported.sequence = reported.sequence.map(|seq| seq + 1);
+        let frame = serde_json::to_vec(&AttachClientFrame::Resize {
+            cols,
+            rows,
+            sequence: reported.sequence,
+            written_frame: reported.written_frame,
+        })?;
         sink.send(Bytes::from(frame)).await.context("send resize")?;
-        *last_size = size;
+        reported.dimensions = size;
     }
     let cell = cell_pixels();
-    if let Some((width, height)) = cell.filter(|_| cell != *last_cell) {
+    if let Some((width, height)) = cell.filter(|_| cell != reported.cell_pixels) {
         let frame = serde_json::to_vec(&AttachClientFrame::CellPixels { width, height })?;
         sink.send(Bytes::from(frame))
             .await
             .context("send cell pixels")?;
-        *last_cell = cell;
+        reported.cell_pixels = cell;
     }
     Ok(())
 }
@@ -908,6 +1246,167 @@ impl WrittenFrame {
 mod tests {
     use super::*;
 
+    fn pty_reader(master: OwnedFd) -> AsyncFd<OwnedFd> {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("nonblocking test reader");
+        // SAFETY: AsyncFd owns the master until the test ends.
+        unsafe { AsyncFd::register_with_interest(master, tokio::io::Interest::READABLE) }
+            .expect("register test reader")
+    }
+
+    async fn read_pty(master: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> usize {
+        loop {
+            let mut ready = master.readable().await.expect("test PTY readable");
+            if let Ok(result) = ready.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), buffer)?)) {
+                let count = result.expect("read test PTY");
+                assert_ne!(count, 0);
+                return count;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resize_replaces_a_paint_without_ending_sync() {
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let master = pty_reader(pair.master);
+        let written = WrittenFrame::default();
+        let mut old = Bytes::from_static(b"\x1b[?2026hold");
+        assert!(
+            output
+                .write_frame(&mut old, |_| Ok(true))
+                .await
+                .expect("start update")
+        );
+        let mut old = [0; 1024];
+        let count = read_pty(&master, &mut old).await;
+        assert_eq!(&old[..count], b"\x1b[?2026hold");
+        let mut pending = Some(ScreenWrite {
+            end: Some(Bytes::from_static(SYNC_END)),
+            frame: Some(1),
+            open: true,
+            ..Default::default()
+        });
+        let result = flush_screen(&mut output, &mut pending, &written, || Ok(false))
+            .await
+            .expect("write resized frame body");
+        assert_eq!(result, ScreenWriteResult::Held, "presented the stale frame");
+        assert_eq!(written.current(), None);
+
+        pending = Some(ScreenWrite {
+            body: Bytes::from_static(b"new"),
+            end: Some(Bytes::from_static(SYNC_END)),
+            frame: Some(2),
+            open: true,
+            ..Default::default()
+        });
+        let collect = async {
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            while !bytes.ends_with(SYNC_END) {
+                let count = read_pty(&master, &mut buffer).await;
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            bytes
+        };
+        let (result, bytes) = tokio::join!(
+            flush_screen(&mut output, &mut pending, &written, || Ok(true)),
+            collect
+        );
+        assert_eq!(
+            result.expect("finish the replacement frame"),
+            ScreenWriteResult::Written
+        );
+        assert_eq!(written.current(), Some(2));
+        assert_eq!(bytes, b"new\x1b[?2026l");
+    }
+
+    #[tokio::test]
+    async fn a_queued_frame_cannot_start_at_the_previous_size() {
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let mut queued = Bytes::from_static(b"\x1b[?2026h\x1b[2;9Hstale\x1b[?2026l");
+        let size_matches = |_| Ok(false);
+        let written = output
+            .write_frame(&mut queued, size_matches)
+            .await
+            .expect("check queued frame against the new size");
+        assert!(!written, "the stale diff started writing after resize");
+        assert!(queued.ends_with(b"stale\x1b[?2026l"));
+    }
+
+    #[tokio::test]
+    async fn a_resize_stops_the_unwritten_tail_of_a_partial_paint() {
+        use std::cell::Cell;
+
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let master = pty_reader(pair.master);
+        let mut queued = Bytes::from(vec![b'X'; 128 * 1024]);
+        let resized = Cell::new(false);
+        let written = {
+            let mut write = std::pin::pin!(output.write_frame(&mut queued, |_| Ok(!resized.get())));
+            let mut buffer = [0; 4096];
+            loop {
+                tokio::select! {
+                    result = &mut write => break result.expect("write test frame"),
+                    _ = read_pty(&master, &mut buffer) => resized.set(true),
+                }
+            }
+        };
+        assert!(resized.get(), "the first packet never arrived");
+        assert!(!written, "the stale paint continued after resize");
+        assert!((1..128 * 1024).contains(&queued.len()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_resize_during_the_terminal_drain_keeps_the_update_open() {
+        use std::cell::Cell;
+
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let master = pty_reader(pair.master);
+        let resized = Cell::new(false);
+        let mut seen = Vec::new();
+        let mut pending = Some(ScreenWrite {
+            begin: Some(Bytes::from_static(SYNC_BEGIN)),
+            body: Bytes::from_static(b"OLD"),
+            end: Some(Bytes::from_static(SYNC_END)),
+            frame: Some(1),
+            ..Default::default()
+        });
+        let written = WrittenFrame::default();
+        let result = {
+            let mut flush =
+                std::pin::pin!(flush_screen(&mut output, &mut pending, &written, || Ok(
+                    !resized.get()
+                )));
+            let mut buffer = [0; 1024];
+            loop {
+                tokio::select! {
+                    result = &mut flush => break result.expect("flush test update"),
+                    count = read_pty(&master, &mut buffer) => {
+                        seen.extend_from_slice(&buffer[..count]);
+                        if seen.ends_with(b"OLD") {
+                            resized.set(true);
+                        }
+                    }
+                }
+            }
+        };
+        assert!(
+            resized.get(),
+            "the closing delimiter was queued with the old body"
+        );
+        assert!(matches!(
+            result,
+            ScreenWriteResult::Interrupted | ScreenWriteResult::Held
+        ));
+        assert_eq!(seen, b"\x1b[?2026hOLD");
+        assert_eq!(written.current(), None);
+    }
+
     #[test]
     fn an_empty_no_color_asks_for_colour() {
         use std::ffi::OsStr;
@@ -916,6 +1415,32 @@ mod tests {
         assert!(!no_color_asked(None));
     }
 
+    #[test]
+    fn only_an_iterm2_attach_omits_the_right_border() {
+        assert!(terminal_reflows_alternate_screen(
+            Some("iTerm.app"),
+            None,
+            false
+        ));
+        assert!(terminal_reflows_alternate_screen(
+            None,
+            Some("iTerm2"),
+            false
+        ));
+        assert!(!terminal_reflows_alternate_screen(
+            Some("iTerm.app"),
+            Some("iTerm2"),
+            true
+        ));
+        assert!(!terminal_reflows_alternate_screen(None, None, false));
+        for program in ["ghostty", "rex", "tmux", "shux"] {
+            assert!(!terminal_reflows_alternate_screen(
+                Some(program),
+                Some("iTerm2"),
+                false
+            ));
+        }
+    }
     #[test]
     fn plain_unconfirmed_by_the_daemon_refuses_to_attach() {
         let v = ATTACH_PROTOCOL_VERSION;

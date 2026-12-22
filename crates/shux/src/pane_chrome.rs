@@ -65,6 +65,9 @@ pub fn size_labels(
     focused: PaneId,
 ) -> Option<shux_ui::viewport::SizeLabel> {
     let label = |pid: &PaneId| {
+        if geometry.pane_sizes_pending.contains(pid) {
+            return None;
+        }
         let view = geometry.views.get(pid)?;
         shux_ui::viewport::size_label(view, pinned.contains(pid))
     };

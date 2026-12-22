@@ -21,7 +21,7 @@ use crate::vt_convert;
 /// Abstraction over crossterm terminal output. Queues commands and
 /// flushes them in a single synchronized batch.
 pub struct RenderBackend<W: Write> {
-    out: W,
+    out: FrameOutput<W>,
     /// Track the last style we emitted to avoid redundant style changes.
     last_fg: Option<Option<CtColor>>,
     last_bg: Option<Option<CtColor>>,
@@ -30,6 +30,29 @@ pub struct RenderBackend<W: Write> {
     last_underline_color: Option<Option<CtColor>>,
     last_hyperlink: Option<Option<String>>,
     plain: bool,
+}
+
+struct FrameOutput<W> {
+    inner: W,
+    // None means direct output, Some(false) means an empty frame.
+    frame: Option<bool>,
+}
+
+impl<W: Write> Write for FrameOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !bytes.is_empty() && self.frame == Some(false) {
+            self.inner.queue(BeginSynchronizedUpdate)?;
+            self.frame = Some(true);
+        }
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.frame.is_none() {
+            self.inner.flush()?;
+        }
+        Ok(())
+    }
 }
 
 /// A plain client's frame without the zero-width characters that reorder or
@@ -172,7 +195,10 @@ fn named_color_index(color: CtColor) -> Option<u8> {
 impl<W: Write> RenderBackend<W> {
     pub fn new(out: W) -> Self {
         Self {
-            out,
+            out: FrameOutput {
+                inner: out,
+                frame: None,
+            },
             last_fg: None,
             last_bg: None,
             last_attrs: None,
@@ -190,28 +216,53 @@ impl<W: Write> RenderBackend<W> {
     /// Borrow the underlying writer (used for inspecting captured bytes
     /// during tests; production code should not need this).
     pub fn inner(&self) -> &W {
-        &self.out
+        &self.out.inner
     }
 
     /// Mutably borrow the underlying writer. Useful when the writer is a
     /// drainable buffer (e.g., `Vec<u8>`) and the daemon's attach loop
     /// wants to take and ship the bytes after a render cycle.
     pub fn inner_mut(&mut self) -> &mut W {
+        &mut self.out.inner
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        debug_assert!(self.out.frame.is_none());
+        self.out.frame = Some(false);
+    }
+
+    pub(crate) fn end_frame(&mut self) -> io::Result<()> {
+        if self.out.frame.take() == Some(true) {
+            self.out.inner.queue(EndSynchronizedUpdate)?;
+            self.out.inner.flush()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn frame_writer(&mut self) -> &mut impl Write {
         &mut self.out
     }
 
-    /// Render a list of dirty cells to the terminal. Uses synchronized
-    /// output (Mode 2026) to prevent tearing.
+    /// Render a list of dirty cells as a standalone synchronized update.
+    pub fn render_diff(&mut self, dirty: &[DirtyCell]) -> io::Result<()> {
+        self.begin_frame();
+        self.render_cells(dirty, None)?;
+        self.end_frame()
+    }
+
+    /// Emit cells into a frame whose cursor and images may also change.
     ///
     /// The cells should be sorted by (row, col) for optimal cursor
     /// movement, but this method works correctly regardless of order.
-    pub fn render_diff(&mut self, dirty: &[DirtyCell]) -> io::Result<()> {
+    pub(crate) fn render_cells(
+        &mut self,
+        dirty: &[DirtyCell],
+        whole_row_width: Option<u16>,
+    ) -> io::Result<()> {
         if dirty.is_empty() {
             return Ok(());
         }
 
-        // Begin synchronized update to prevent flicker
-        self.out.queue(BeginSynchronizedUpdate)?;
         // Autowrap off while drawing: a frame composed for a wider host than
         // this one clips at its edge instead of wrapping onto the next row.
         self.out.write_all(b"\x1b[?7l")?;
@@ -221,7 +272,9 @@ impl<W: Write> RenderBackend<W> {
         // else the next cell is positioned explicitly, so a width the host
         // disagrees with heals at once.
         let mut cursor: Option<(u16, u16)> = None;
-        for cell in dirty {
+        let blank = RenderCell::default();
+        let mut dirty = dirty.iter().peekable();
+        while let Some(cell) = dirty.next() {
             if cursor != Some((cell.col, cell.row)) {
                 self.out.queue(MoveTo(cell.col, cell.row))?;
             }
@@ -229,6 +282,35 @@ impl<W: Write> RenderBackend<W> {
             // Apply style changes (only emit commands when style differs
             // from the last emitted style to reduce output volume)
             self.apply_style(&cell.cell)?;
+
+            let erase_padding = whole_row_width.is_some() && cell.cell.can_erase_as_padding();
+            if cell.cell == blank || erase_padding {
+                // The host can reflow literal space padding as text on resize.
+                // ECH leaves the cells empty and does not advance the cursor.
+                let mut count = 1;
+                while dirty
+                    .next_if(|next| {
+                        next.row == cell.row
+                            && cell.col.checked_add(count) == Some(next.col)
+                            && next.cell == cell.cell
+                    })
+                    .is_some()
+                {
+                    count += 1;
+                }
+                if whole_row_width.is_some_and(|width| cell.col.checked_add(count) == Some(width)) {
+                    self.out.write_all(b"\x1b[K")?;
+                } else if cell.cell.attrs.bold {
+                    // Selected interior cells keep their existing representation.
+                    write!(self.out, "{:width$}", "", width = usize::from(count))?;
+                    cursor = Some((cell.col.saturating_add(count), cell.row));
+                    continue;
+                } else {
+                    write!(self.out, "\x1b[{count}X")?;
+                }
+                cursor = Some((cell.col, cell.row));
+                continue;
+            }
 
             // Print the full cell display text when the VT preserved a
             // multi-codepoint grapheme payload.
@@ -248,12 +330,6 @@ impl<W: Write> RenderBackend<W> {
         self.out.queue(ResetColor)?;
         self.out.write_all(b"\x1b[?7h")?;
 
-        // End synchronized update
-        self.out.queue(EndSynchronizedUpdate)?;
-
-        // Flush everything in one write
-        self.out.flush()?;
-
         // Reset tracked style state (we just reset colors)
         self.last_fg = None;
         self.last_bg = None;
@@ -267,7 +343,7 @@ impl<W: Write> RenderBackend<W> {
     /// Render a full frame (not diff-based). Used for initial render
     /// or after terminal resize.
     pub fn render_full(&mut self, width: u16, height: u16, cells: &[RenderCell]) -> io::Result<()> {
-        self.out.queue(BeginSynchronizedUpdate)?;
+        self.begin_frame();
 
         for row in 0..height {
             self.out.queue(MoveTo(0, row))?;
@@ -286,8 +362,7 @@ impl<W: Write> RenderBackend<W> {
 
         self.clear_hyperlink()?;
         self.out.queue(ResetColor)?;
-        self.out.queue(EndSynchronizedUpdate)?;
-        self.out.flush()?;
+        self.end_frame()?;
 
         self.last_fg = None;
         self.last_bg = None;
@@ -454,6 +529,14 @@ impl<W: Write> RenderBackend<W> {
         self.out.flush()
     }
 
+    pub(crate) fn erase_below(&mut self, row: u16) -> io::Result<()> {
+        self.out.queue(MoveTo(0, row))?;
+        self.out.queue(ResetColor)?;
+        self.out
+            .queue(terminal::Clear(terminal::ClearType::FromCursorDown))?;
+        Ok(())
+    }
+
     /// Hide the cursor during rendering for cleaner output.
     pub fn hide_cursor(&mut self) -> io::Result<()> {
         self.out.queue(crossterm::cursor::Hide)?;
@@ -533,6 +616,129 @@ mod tests {
         // Verify the output contains the character 'H'
         let output_str = String::from_utf8_lossy(&output);
         assert!(output_str.contains('H'));
+    }
+
+    #[test]
+    fn render_diff_erases_blank_cells_without_extending_the_host_row() {
+        let dirty: Vec<_> = "A     B"
+            .chars()
+            .enumerate()
+            .map(|(col, ch)| DirtyCell {
+                col: col as u16,
+                row: 0,
+                cell: RenderCell::text(ch),
+            })
+            .collect();
+        let mut output = Vec::new();
+        RenderBackend::new(&mut output).render_diff(&dirty).unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains("A\x1b[5X\x1b[1;7HB"),
+            "blank cells must be erased without moving the cursor: {output:?}"
+        );
+    }
+
+    #[test]
+    fn render_diff_erases_only_plain_blanks_in_a_split_row() {
+        let mut screen = shux_vt::VirtualTerminal::new(1, 12);
+        screen.process("abcdefgh│界!".as_bytes());
+        let before: Vec<_> = (8..12)
+            .map(|col| screen.grid().visible_row(0).get(col).unwrap().clone())
+            .collect();
+        let blue = CtColor::Rgb { r: 0, g: 5, b: 99 };
+        let selected = CtColor::Rgb { r: 3, g: 81, b: 17 };
+        let cells = [
+            RenderCell::default(),
+            RenderCell::default(),
+            RenderCell::styled(' ', None, Some(blue), RenderAttrs::default()),
+            RenderCell::styled(
+                ' ',
+                Some(CtColor::White),
+                Some(selected),
+                RenderAttrs::default(),
+            ),
+            RenderCell::styled(
+                ' ',
+                None,
+                None,
+                RenderAttrs {
+                    reverse: true,
+                    ..Default::default()
+                },
+            ),
+            RenderCell::default(),
+        ];
+        let dirty: Vec<_> = cells
+            .into_iter()
+            .enumerate()
+            .map(|(index, cell)| DirtyCell {
+                col: index as u16 + 2,
+                row: 0,
+                cell,
+            })
+            .collect();
+        let mut output = Vec::new();
+        RenderBackend::new(&mut output).render_diff(&dirty).unwrap();
+        screen.process(&output);
+
+        let row = screen.grid().visible_row(0);
+        for col in 2..8 {
+            assert_eq!(row.get(col).unwrap().ch, ' ', "cell {col} is not blank");
+        }
+        assert_eq!(row.get(4).unwrap().style.bg, shux_vt::Color::Rgb(0, 5, 99));
+        assert_eq!(row.get(5).unwrap().style.bg, shux_vt::Color::Rgb(3, 81, 17));
+        assert_eq!(row.get(5).unwrap().style.fg, shux_vt::Color::Indexed(15));
+        assert!(
+            row.get(6)
+                .unwrap()
+                .style
+                .flags
+                .contains(shux_vt::CellFlags::INVERSE)
+        );
+        for (offset, before) in before.iter().enumerate() {
+            assert_eq!(row.get(offset + 8), Some(before), "neighbour cell {offset}");
+        }
+    }
+
+    #[test]
+    fn reflowing_host_erases_the_background_padding() {
+        let bg = CtColor::Rgb {
+            r: 7,
+            g: 80,
+            b: 130,
+        };
+        let dirty: Vec<_> = "COPY    "
+            .chars()
+            .enumerate()
+            .map(|(col, ch)| DirtyCell {
+                col: col as u16,
+                row: 0,
+                cell: RenderCell::styled(
+                    ch,
+                    Some(CtColor::White),
+                    Some(bg),
+                    RenderAttrs::default(),
+                ),
+            })
+            .collect();
+        let mut backend = RenderBackend::new(Vec::new());
+        backend.begin_frame();
+        backend.render_cells(&dirty, Some(8)).unwrap();
+        backend.end_frame().unwrap();
+
+        let output = backend.inner();
+        assert!(
+            String::from_utf8_lossy(output).contains("COPY\x1b[K"),
+            "the bar padding must be erased in the current background: {output:?}"
+        );
+        let mut screen = shux_vt::VirtualTerminal::new(1, 8);
+        screen.process(output);
+        for col in 4..8 {
+            let cell = screen.grid().visible_row(0).get(col).unwrap();
+            assert_eq!(cell.ch, ' ');
+            assert_eq!(cell.style.bg, shux_vt::Color::Rgb(7, 80, 130));
+        }
     }
 
     #[test]
