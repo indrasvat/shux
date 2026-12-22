@@ -162,7 +162,7 @@ FRAME_INTEGRITY_OUT ?= .shux/out/frame-integrity
 FRAME_INTEGRITY_ARGS ?=
 
 .PHONY: test-frame-integrity
-test-frame-integrity: ## Replay PTY output from the attach client and tmux
+test-frame-integrity: python-ready ## Replay PTY output from the attach client and tmux
 	$(LOADED_RUN) -- uv run --script scripts/frame-integrity.py --shux "$(FRAME_INTEGRITY_BIN)" --out "$(FRAME_INTEGRITY_OUT)" $(FRAME_INTEGRITY_ARGS)
 ifeq ($(origin FRAME_INTEGRITY_BIN),file)
 test-frame-integrity: build

@@ -444,7 +444,15 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: fl
             server = [binary]
         else:
             config = area / "tmux.conf"
-            config.write_text("set -g mouse on\nset -g status-interval 0\nset -g status-right ''\nset -g history-limit 5000\nbind-key ? list-keys\n")
+            # Replay prefix chords as keystrokes even when they arrive in one write.
+            config.write_text(
+                "set -g mouse on\n"
+                "set -g assume-paste-time 0\n"
+                "set -g status-interval 0\n"
+                "set -g status-right ''\n"
+                "set -g history-limit 5000\n"
+                "bind-key ? list-keys\n"
+            )
             server = ["tmux", "-S", f"{runtime}/tmux", "-f", str(config)]
             create = [*server, "new-session", "-d", "-s", "frames", *workload]
             attach = [*server, "-T", "sync", "attach-session", "-t", "frames"]
