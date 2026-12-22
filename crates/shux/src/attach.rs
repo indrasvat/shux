@@ -14257,7 +14257,7 @@ mod tests {
             false,
             false,
             false,
-            Duration::from_secs(3600),
+            crate::timeouts::TEST_RENDER_TICK,
             WELCOME_TOAST_DWELL,
             shux_vt::monotonic_now_ns,
         ));

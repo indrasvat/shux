@@ -69,6 +69,7 @@ pub mod statusbar_build;
 pub mod statusbar_runner;
 pub mod style;
 pub mod template;
+mod timeouts;
 pub mod workspace;
 pub mod workspace_store;
 pub(crate) mod write_progress;
