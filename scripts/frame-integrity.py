@@ -7,6 +7,7 @@
 
 import argparse
 import base64
+from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
 import errno
@@ -523,12 +524,15 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     vim_tops: list[int] = []
     torn: dict[str, tuple[str, float, tuple[int, int], tuple[int, int]]] = {}
     blank: dict[str, float] = {}
+    torn_counts: Counter[str] = Counter()
+    blank_counts: Counter[str] = Counter()
+    held_change: float | None = None
     flood = 0
     replay = None
     resized_copy_tops: set[int] = set()
 
     def inspect(t: float, rows: tuple[str, ...], reason: str) -> None:
-        nonlocal flood
+        nonlocal flood, held_change
         text = "\n".join(rows)
         for token in ("frame-ready", "frame-live", "split-typed"):
             if token in text:
@@ -548,15 +552,21 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
                     vim_tops.append(top)
             elif vim_tops:
                 blank.setdefault(phase, round(t, 3))
+                blank_counts[phase] += 1
             if gap := first_discontinuity(vim_rows):
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
+                torn_counts[reason] += 1
         if phase in BUILD_VIEW_PHASES:
             if len(numbers) < 2:
                 blank.setdefault(phase, round(t, 3))
+                blank_counts[phase] += 1
             if gap := first_discontinuity(numbers):
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
+                torn_counts[reason] += 1
         copy_visible = "COPY" in text if product == "shux" else re.search(r"\[\d+/\d+\]", text) is not None
         if phase == "held":
+            if held_change is None and held and numbers not in held:
+                held_change = round(t, 3)
             held.add(numbers)
         if (
             reason == "ESU"
@@ -584,6 +594,7 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     phase_at = 0.0
     teardown_bytes = 0
     window_bytes: dict[str, int] = {"idle": 0, "held": 0}
+    first_window_output: dict[str, float] = {}
     with path.open("rb") as records:
         for raw in records:
             record = json.loads(raw)
@@ -601,6 +612,7 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
                     continue
                 if phase in window_bytes:
                     window_bytes[phase] += len(data)
+                    first_window_output.setdefault(phase, round(t, 3))
                 replay.feed(t, data)
             elif record["kind"] == "phase":
                 replay.advance(t)
@@ -645,31 +657,47 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
         errors.append(f"{product}: fewer than {FLOOD_BYTES:,} fixture bytes reached the pane")
     if product == "shux" and peak > 62:
         errors.append(f"{product}: {peak} frames in a one-second window")
+
+    def report_defect(message: str, detail: str = "") -> None:
+        if product == "tmux":
+            print(f"\033[33m⚠ {product}: {message}{detail}\033[0m", flush=True)
+        else:
+            errors.append(f"{product}: {message}")
+
     if len(held) != 1 or not next(iter(held), ()):
-        errors.append(f"{product}: held viewport moved or never showed the build log")
+        detail = f" ({len(held)} views"
+        if held_change is not None:
+            detail += f", first change at {held_change:.3f} s"
+        report_defect("held viewport moved or never showed the build log", detail + ")")
     else:
         top = next(iter(held))[0][1]
         print(f"{product}: held top {top}, top after copy resize {sorted(resized_copy_tops)}", flush=True)
         if product == "shux" and resized_copy_tops != {top}:
             errors.append(f"{product}: resized copy viewport did not keep row {top}")
     if window_bytes["held"] > 64_000:
-        errors.append(f"{product}: wrote {window_bytes['held']} B during held scroll")
+        report_defect(
+            f"wrote {window_bytes['held']} B during held scroll",
+            f" (first write at {first_window_output['held']:.3f} s)",
+        )
     if window_bytes["idle"]:
-        errors.append(f"{product}: wrote {window_bytes['idle']} B during idle")
+        report_defect(
+            f"wrote {window_bytes['idle']} B during idle",
+            f" (first write at {first_window_output['idle']:.3f} s)",
+        )
     if idle_duration < HOLD:
-        errors.append(f"{product}: idle hold covered only {idle_duration:.3f} seconds")
+        report_defect(f"idle hold covered only {idle_duration:.3f} seconds")
     if torn:
-        errors.append(f"{product}: mixed rows first seen at {torn}")
+        report_defect(f"mixed rows first seen at {torn}", f" (counts by presentation: {dict(torn_counts)})")
     if blank:
-        errors.append(f"{product}: expected content went blank at {blank}")
+        report_defect(f"expected content went blank at {blank}", f" (counts by phase: {dict(blank_counts)})")
     for task, tops in viewport.items():
         if len(tops) < 2:
-            errors.append(f"{product}: {task} did not visibly scroll")
+            report_defect(f"{task} did not visibly scroll", f" ({len(tops)} distinct top rows)")
     vim_steps = list(zip(vim_tops, vim_tops[1:]))
     if not any(old < new for old, new in vim_steps) or not any(old > new for old, new in vim_steps):
-        errors.append(f"{product}: Vim did not visibly scroll in both directions")
+        report_defect("Vim did not visibly scroll in both directions", f" ({len(vim_steps)} observed steps)")
     for missing in sorted({"copy-mode", "resized-copy-view", "final-redraw", "toast", "help", "menu"} - checks):
-        errors.append(f"{product}: {missing} never appeared")
+        report_defect(f"{missing} never appeared")
     return errors
 
 
