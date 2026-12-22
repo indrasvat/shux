@@ -1,0 +1,60 @@
+{
+  "reviewers": [
+    {
+      "provider": "claude",
+      "model": "claude-opus-5-5"
+    }
+  ],
+  "verdict": "SHIP",
+  "findings": [
+    {
+      "id": "f1",
+      "severity": "P1",
+      "status": "closed",
+      "claim": "When the shared budget is full, the pane that is writing deletes its own history one page at a time. The largest pane is never asked to give anything up. The daemon's pressure flag is only set once the writer's own archive is already empty, so the eviction loop in `compress_pages` comes too late. Combined with the reservation of about 4× (sometimes up to 8×) per page (`4 * data_capacity` at line 148), the default 512 MB `total_bytes` fills at roughly 64–128 MB of logical history. That is about 2.5 panes at the default 50 MB `pane_bytes`."
+    },
+    {
+      "id": "f2",
+      "severity": "P1",
+      "status": "closed",
+      "claim": "A column resize of the primary grid decodes and re-encodes every history row after the first unstable page, synchronously inside `resize`, which runs while the pane IO lock is held. `take_stable_prefix` only moves pages that have no soft wrap and whose content fits the new width. Ordinary shell output almost always has a wrapped row in every page, and shrinking the width makes pages too wide. The old 5,000-row cap bounded this cost. History is now limited only by 50 MB of logical bytes, which is roughly 300k–600k short rows. Each row needs an LZ4 page decompression, a `packed_row::decode`, the reflow, and a `packed_row::encode` with a reservation CAS."
+    },
+    {
+      "id": "f3",
+      "severity": "P2",
+      "status": "dismissed",
+      "claim": "Any `Grid` clone shares the history tail page Arc. Clones come from `PaneHistory::from_vt` (history.rs:131, held for the whole `spawn_blocking` save/encode), from `presented_rows_snapshot` for copy-mode search and yank, and from `Content::Snapshot`. While a clone is alive, `Arc::get_mut` fails, so every row archived in that window starts a brand-new one-row page. Those pages are never merged back. Each one reserves about 1 KB (Page plus Slice plus a pow2 record and data, times 4) against roughly 100–150 logical bytes. The pages also seldom compress, because LZ4 on about 100 bytes usually fails the `block.len() < len` test and stays hot."
+    },
+    {
+      "id": "f4",
+      "severity": "P2",
+      "status": "closed",
+      "claim": "The eviction loop runs until `budget.used() <= total_bytes`. But `release_history_page` only returns reservation bytes once the page Arc is unique. If a saver snapshot or a copy-mode `PresentedRows` holds the pages, each release removes rows without lowering `used`. The loop keeps choosing the biggest pane and continues until every pane's history is empty."
+    },
+    {
+      "id": "f5",
+      "severity": "P3",
+      "status": "closed",
+      "claim": "The copy-mode search runs in `spawn_blocking`, but the attach input loop awaits it, so no further keys (including Esc or q) are processed until the search finishes. Backward search over hundreds of thousands of rows decodes and decompresses every row and cannot be cancelled. This is mild compared with the old lock-held search, but it is still unbounded latency on the input path."
+    },
+    {
+      "id": "f6",
+      "severity": "P2",
+      "status": "closed",
+      "claim": "The headroom is fixed at 4 × PAGE_BYTES (128 KB) and is granted at most once per 200 ms compress tick. So the shared budget can move to a writer at only about 640 KB/s. Any output faster than that still runs into the cap between ticks. The writer then falls back to `release_oldest_page()` on its own history (line 465), including the single tail page it is writing, while the idle panes give up only 128 KB per tick."
+    },
+    {
+      "id": "f7",
+      "severity": "P2",
+      "status": "closed",
+      "claim": "`reclaim_history_pages` stops as soon as the largest pane's oldest page is shared. It does not move on to the next-largest pane, so one pinned archive blocks all reclaim. That batch's pressure signal is also used up by `take_pressure_target`, so the writer falls back to evicting its own oldest pages, which is the f1 behaviour on a narrower trigger."
+    },
+    {
+      "id": "f8",
+      "severity": "P3",
+      "status": "still_open",
+      "claim": "The new two-pane burst test checks the reclaim policy, not the PTY-path wiring. The test calls `take_pressure_target` and `reclaim_history_pages(target, 8)` itself before each `process`. Removing the new lines from `run_pane_pty_task` (pane_spawn.rs:357-359), which brings back timer-only reclaim, would still pass. So the test does not tell the old timer-only behaviour apart from the new production behaviour."
+    }
+  ],
+  "rounds": 5
+}
