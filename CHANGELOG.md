@@ -1,3 +1,10 @@
+## [0.74.4](https://github.com/indrasvat/shux/compare/v0.74.3...v0.74.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **ci:** wait for the complete vim startup frame ([#402](https://github.com/indrasvat/shux/issues/402)) ([0274c69](https://github.com/indrasvat/shux/commit/0274c69e91b94497d46fe105e70c8f78abe5eceb))
+
 ## [0.74.3](https://github.com/indrasvat/shux/compare/v0.74.2...v0.74.3) (2026-12-22)
 
 
