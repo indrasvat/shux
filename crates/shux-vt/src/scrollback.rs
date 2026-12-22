@@ -329,6 +329,12 @@ impl Scrollback {
         })
     }
 
+    /// Whether `row`, or the wrapped row it continues, is not laid out at `cols`.
+    pub(crate) fn stale(&self, row: usize, cols: usize) -> bool {
+        self.display_cols(row, cols) != Some(cols)
+            || row > 0 && self.continues(row - 1) && self.display_cols(row - 1, cols) != Some(cols)
+    }
+
     pub(crate) fn set_budget(&mut self, budget: HistoryBudget) {
         debug_assert!(self.len == 0);
         self.budget = Some(budget);
@@ -450,8 +456,11 @@ impl Scrollback {
 
     /// Rows the text in `line` is sure to fill at `cols`, without decoding it.
     /// Trailing erase-style padding never adds a row, and a line that goes on
-    /// after `line` counts only for its full rows.
+    /// after `line` counts only for its full rows: all of them if `line` is all
+    /// padding. A chunk cut from inside a line counts at least one, so a resize
+    /// never walks a huge line without spending its row budget.
     fn rows_at(&self, line: Range<usize>, cols: usize) -> usize {
+        let cut = line.start > 0 && self.continues(line.start - 1);
         let (mut width, mut content, mut open) = (0, 0, false);
         for record in line.filter_map(|row| self.record(row)) {
             if record.reflow_content != 0 {
@@ -462,11 +471,14 @@ impl Scrollback {
         }
         // In a single column, a wide glyph's two cells share one row.
         let cols = cols.max(2);
-        if open {
-            content / cols
-        } else {
+        let rows = if !open {
             content.div_ceil(cols).max(1)
-        }
+        } else if content == 0 {
+            width / cols
+        } else {
+            content / cols
+        };
+        rows.max(usize::from(cut))
     }
 
     pub(crate) fn move_prefix_to(&mut self, mut count: usize, dest: &mut Self) {
@@ -851,6 +863,51 @@ mod tests {
         let mut vt = VirtualTerminal::new(2, 120);
         vt.process(text.as_bytes());
         vt.grid().visible_row(0).clone()
+    }
+
+    fn unfinished_line(cols: usize, head: &str, fill: &str, rows: usize) -> Scrollback {
+        let mut history = Scrollback::default();
+        for at in 0..rows {
+            let mut vt = VirtualTerminal::new(2, cols);
+            vt.process(if at == 0 { head } else { fill }.as_bytes());
+            let mut row = vt.grid().visible_row(0).clone();
+            row.wrapped = true;
+            history.push(&row, usize::MAX, usize::MAX);
+        }
+        history
+    }
+
+    #[test]
+    fn a_resize_takes_only_the_end_of_a_huge_blank_line() {
+        let mut history = unfinished_line(10, "A", "", 20_000);
+        let view = history.reflow_view((0, 0), 10, 11);
+        assert!(view.len() <= 3 * MAX_LINE_ROWS, "view rewraps {view:?}");
+        history.take_reflow_prefix(11, 10);
+        assert!(history.len() <= 3 * MAX_LINE_ROWS, "{}", history.len());
+    }
+
+    #[test]
+    fn a_resize_to_one_column_takes_only_the_rows_it_shows() {
+        let mut history = unfinished_line(1, "a", "a", 5_000);
+        history.take_reflow_prefix(1, 20);
+        assert!(history.len() <= 100, "{}", history.len());
+    }
+
+    #[test]
+    fn growing_taller_rejoins_a_line_wrapped_across_pages() {
+        let mut vt = VirtualTerminal::new(10, 80);
+        vt.process("a\r\n".repeat(PAGE_ROWS - 1).as_bytes());
+        vt.process(format!("{}{}\r\n", "X".repeat(80), "Y".repeat(20)).as_bytes());
+        vt.process(format!("{}b", "b\r\n".repeat(29)).as_bytes());
+        vt.resize(10, 100);
+        vt.resize(31, 100);
+        let torn: Vec<usize> = (0..vt.presented_total_lines())
+            .filter_map(|at| vt.presented_row(at))
+            .map(|row| row.cells.iter().map(|cell| cell.ch).collect::<String>())
+            .filter(|line| line.contains('Y'))
+            .map(|line| line.matches('X').count())
+            .collect();
+        assert_eq!(torn, [80], "the wrapped line is torn");
     }
 
     #[test]

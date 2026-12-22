@@ -1658,7 +1658,7 @@ impl Grid {
     ) {
         let reclaim = new_rows.saturating_sub(self.rows).min(self.history.len());
         let mixed = (self.history.len() - reclaim..self.history.len())
-            .any(|index| self.history.display_cols(index, new_cols) != Some(new_cols))
+            .any(|index| self.history.stale(index, new_cols))
             || self.raw.iter().any(|row| row.len() != self.cols)
             || (new_rows != self.rows && self.holds_mixed_rows(new_rows, new_cols));
         if (new_cols != self.cols || mixed) && new_cols > 0 && new_rows > 0 {
@@ -1699,7 +1699,7 @@ impl Grid {
             .any(|top| {
                 (top as usize..self.history.len())
                     .take(rows)
-                    .any(|row| self.history.display_cols(row, cols) != Some(cols))
+                    .any(|row| self.history.stale(row, cols))
             })
     }
 
