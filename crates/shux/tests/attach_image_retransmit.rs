@@ -571,3 +571,46 @@ fn widening_past_short_wrapped_lines_fills_the_live_and_held_views() {
         .count();
     assert_eq!((live_rows, held_rows), (100, 100), "fully rewrapped rows");
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(128))]
+
+    #[test]
+    fn resize_fills_live_and_held_views_at_the_new_width(
+        old_rows in 2usize..32,
+        old_cols in 4usize..97,
+        new_rows in 2usize..65,
+        new_cols in 4usize..129,
+        line_cols in 1usize..193,
+    ) {
+        let mut vt = shux_vt::VirtualTerminal::new(old_rows, old_cols);
+        let lines = old_rows + 2 * new_rows;
+        let archive_line = "H".repeat(line_cols) + "\r\n";
+        vt.process(archive_line.repeat(2 * lines).as_bytes());
+        let text = "X".repeat(line_cols);
+        vt.process(vec![text.as_str(); lines].join("\r\n").as_bytes());
+        let held_row = vt.presented_evicted() + line_cols.div_ceil(old_cols) as u64;
+        let held = vt.track_presented_reflow([(held_row, 0); 3]);
+        vt.resize(new_rows, new_cols);
+
+        let wraps = line_cols.div_ceil(new_cols);
+        let (top, col) = vt.presented_reflow_anchors(&held)[0].expect("held text remains retained");
+        proptest::prop_assert_eq!(col, 0);
+        for row in 0..new_rows {
+            let live = vt.grid().visible_row(row);
+            let held = vt.presented_row(top + row).expect("held viewport row exists");
+            for (cells, ch, wrap) in [
+                (live, 'X', (lines * wraps - new_rows + row) % wraps),
+                (held.as_ref(), 'H', row % wraps),
+            ] {
+                let used = (line_cols - wrap * new_cols).min(new_cols);
+                proptest::prop_assert_eq!(cells.len(), new_cols, "{} row {}", ch, row);
+                proptest::prop_assert_eq!(cells.wrapped, wrap + 1 < wraps, "{} row {}", ch, row);
+                proptest::prop_assert!(
+                    (0..new_cols).all(|col| cells[col].ch == if col < used { ch } else { ' ' }),
+                    "{} row {} must contain {} columns of text", ch, row, used,
+                );
+            }
+        }
+    }
+}
