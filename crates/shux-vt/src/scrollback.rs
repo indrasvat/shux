@@ -121,13 +121,11 @@ impl Record {
     }
 
     fn reflow_cells(self, cols: usize) -> usize {
-        // A hard line needs at least one new row. A soft wrap contributes
-        // its old width, less a possible wide-character gap.
-        if self.wrapped {
-            self.cols.saturating_sub(1).max(1)
-        } else {
-            cols
-        }
+        // Count input columns and leave room for a wide-character gap. A hard
+        // break may end an already counted wrap, so it does not add a whole
+        // new row when widening.
+        let width = self.cols.saturating_sub(1).max(1);
+        if self.wrapped { width } else { width.min(cols) }
     }
 }
 

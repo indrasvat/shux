@@ -512,7 +512,9 @@ async fn a_large_client_still_receives_frames_when_its_pane_holds_a_picture() {
 #[test]
 fn widening_a_full_pane_reflows_every_visible_row() {
     let mut vt = shux_vt::VirtualTerminal::new(24, 80);
-    vt.process(&vec![b'X'; 800 * 250]);
+    let line = "X".repeat(800);
+    let text = [line.as_str(); 250].join("\r\n");
+    vt.process(text.as_bytes());
     vt.resize(250, 800);
 
     let grid = vt.grid();
