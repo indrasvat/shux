@@ -195,6 +195,8 @@ struct LogicalLine {
     read_width: usize,
     /// Default blanks read but not stored yet.
     pending_defaults: usize,
+    /// More of the line follows, so every cell read is content.
+    open: bool,
 }
 
 impl LogicalLine {
@@ -1657,7 +1659,8 @@ impl Grid {
         let reclaim = new_rows.saturating_sub(self.rows).min(self.history.len());
         let mixed = (self.history.len() - reclaim..self.history.len())
             .any(|index| self.history.display_cols(index, new_cols) != Some(new_cols))
-            || self.raw.iter().any(|row| row.len() != self.cols);
+            || self.raw.iter().any(|row| row.len() != self.cols)
+            || (new_rows != self.rows && self.holds_mixed_rows(new_rows, new_cols));
         if (new_cols != self.cols || mixed) && new_cols > 0 && new_rows > 0 {
             self.resize_reflowing_columns(new_rows, new_cols, points);
             return;
@@ -1682,6 +1685,22 @@ impl Grid {
             (point.row, point.col) = self.visible_cursor_from_abs(abs_row.unwrap_or(0), point.col);
             point.past_glyph &= on_screen;
         }
+    }
+
+    /// Whether a held view of `rows` shows history not laid out at `cols`.
+    fn holds_mixed_rows(&self, rows: usize, cols: usize) -> bool {
+        self.reflow_readers
+            .lock()
+            .expect("reflow reader registry poisoned")
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter_map(|held| held.lock().expect("reflow reader positions poisoned")[0])
+            .filter_map(|(top, _)| top.checked_sub(self.evicted))
+            .any(|top| {
+                (top as usize..self.history.len())
+                    .take(rows)
+                    .any(|row| self.history.display_cols(row, cols) != Some(cols))
+            })
     }
 
     /// Resize without column reflow. This is used for fixed-canvas alternate
@@ -1791,13 +1810,13 @@ impl Grid {
         let mut tail_start = older.len();
         // A held view crossing the live reflow's edge needs one continuous
         // reflow so it cannot show a partially rewrapped logical line there.
-        for &(row, _, _, slot) in held.iter().rev() {
-            let start = (row - before) as usize;
-            if slot == 0
-                && start < tail_start
-                && older.reflow_view(start, new_rows, new_cols).end >= tail_start
-            {
-                tail_start = start;
+        for &(row, col, _, slot) in held.iter().rev() {
+            let top = (row - before) as usize;
+            if slot == 0 && top < tail_start {
+                let view = older.reflow_view((top, col), new_rows, new_cols);
+                if view.end >= tail_start {
+                    tail_start = view.start;
+                }
             }
         }
         if tail_start < older.len() {
@@ -1990,11 +2009,11 @@ impl Grid {
         let mut source = self.history.take();
         let source_len = source.len();
         let mut views: Vec<std::ops::Range<usize>> = Vec::new();
-        for &(row, _, _, slot) in held {
+        for &(row, col, _, slot) in held {
             if slot != 0 {
                 continue;
             }
-            let range = source.reflow_view((row - before) as usize, rows, cols);
+            let range = source.reflow_view(((row - before) as usize, col), rows, cols);
             if range.is_empty() {
                 continue;
             }
@@ -2038,6 +2057,7 @@ impl Grid {
                 if row.wrapped && index + 1 < range.end {
                     continue;
                 }
+                line.open = row.wrapped;
                 let track = !offsets.is_empty();
                 if let Some(map) =
                     append_reflowed_line(&mut out, std::mem::take(&mut line), cols, track)
@@ -2047,9 +2067,6 @@ impl Grid {
                         let (row, col, _) = map.position_for_offset(offset, false);
                         updated[reader][slot] = Some((top + row as u64, col));
                     }
-                }
-                if let Some(last) = out.back_mut() {
-                    last.wrapped = row.wrapped;
                 }
                 while let Some(row) = out.pop_front() {
                     self.archive_row(&row);
@@ -2198,7 +2215,8 @@ fn display_width(cells: &[Cell]) -> usize {
 /// wraps and never adds a row: the final row keeps, in order, as much of it
 /// as fits after the content, and the rest is dropped. A space carrying
 /// anything an erase does not write (a foreground, a flag, a hyperlink) is
-/// content.
+/// content. An open line has no padding: what its last row lacks is marked
+/// as gap, which no later reflow reads as text.
 fn append_reflowed_line(
     rows: &mut VecDeque<Row>,
     line: LogicalLine,
@@ -2209,9 +2227,15 @@ fn append_reflowed_line(
 
     let LogicalLine {
         mut cells,
-        content_len,
+        mut content_len,
+        pending_defaults,
+        open,
         ..
     } = line;
+    if open {
+        cells.extend(std::iter::repeat_n(Cell::default(), pending_defaults));
+        content_len = cells.len();
+    }
     let padding = cells.split_off(content_len);
     let display_width = track_positions.then(|| display_width(&cells));
     let start = rows.len();
@@ -2275,9 +2299,14 @@ fn append_reflowed_line(
     let end_row = rows.len();
     let end_col = col;
     // `col <= cols`: every placement above ends at or before the edge.
-    for (slot, cell) in row.cells_mut()[col..].iter_mut().zip(padding) {
+    let rest = &mut row.cells_mut()[col..];
+    if open {
+        rest.fill(Cell::wide_gap(Cell::default()));
+    }
+    for (slot, cell) in rest.iter_mut().zip(padding) {
         *slot = cell;
     }
+    row.wrapped = open;
     rows.push_back(row);
     let end = rows.len();
 

@@ -807,9 +807,10 @@ mod tests {
         for _ in 0..400 {
             vt.process(line.as_bytes());
         }
-        let anchors = vt.track_presented_reflow([(0, 119); 3]);
+        // A copy view near the live screen, opened from the oldest row.
+        let anchors = vt.track_presented_reflow([(390, 0), (0, 119), (390, 0)]);
         vt.resize(4, 60);
-        assert_eq!(vt.presented_reflow_anchors(&anchors)[0], Some((0, 119)));
+        assert_eq!(vt.presented_reflow_anchors(&anchors)[1], Some((0, 119)));
         let row = vt.presented_row(0).unwrap();
         assert_eq!(row.len(), 120);
         assert_eq!(row[119].ch, 'X');

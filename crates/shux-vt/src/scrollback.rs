@@ -17,6 +17,10 @@ const PAGE_BYTES: usize = 32 * 1024;
 const PAGE_ROWS: usize = 64;
 const LZ4_BOUND: usize = lz4_flex::block::get_maximum_output_size(PAGE_BYTES);
 
+/// A logical line of up to this many rows is always rewrapped whole. A resize
+/// rewraps only part of a longer one, which bounds the work.
+const MAX_LINE_ROWS: usize = 1_000;
+
 /// Shared reservations for scrollback pages. A page carries its reservation
 /// until every reader releases it, even after eviction or pane close.
 #[derive(Debug, Clone)]
@@ -140,58 +144,6 @@ impl Record {
             wrapped: row.wrapped,
             tail_meta,
         }
-    }
-}
-
-/// Count the rows a range fills without decoding it. A complete logical
-/// line contributes at least one row. An unfinished line contributes only
-/// its full rows, with trailing erase-style padding excluded in both cases.
-#[derive(Default)]
-struct ReflowMeasure {
-    complete: usize,
-    width: usize,
-    content: usize,
-    open: bool,
-}
-
-impl ReflowMeasure {
-    fn finish(&mut self, cols: usize) {
-        self.complete = self
-            .complete
-            .saturating_add(self.content.div_ceil(cols).max(1));
-        self.width = 0;
-        self.content = 0;
-        self.open = false;
-    }
-
-    fn append(&mut self, record: Record, cols: usize) {
-        if record.reflow_content != 0 {
-            self.content = self
-                .width
-                .saturating_add(usize::from(record.reflow_content));
-        }
-        self.width = self.width.saturating_add(usize::from(record.reflow_width));
-        self.open = true;
-        if !record.wrapped {
-            self.finish(cols);
-        }
-    }
-
-    fn prepend(&mut self, record: Record, cols: usize) {
-        if !record.wrapped && self.open {
-            self.finish(cols);
-        }
-        self.content = if self.content == 0 {
-            usize::from(record.reflow_content)
-        } else {
-            self.content
-                .saturating_add(usize::from(record.reflow_width))
-        };
-        self.open = true;
-    }
-
-    fn covers(&self, rows: usize, cols: usize) -> bool {
-        self.complete.saturating_add(self.content / cols) >= rows
     }
 }
 
@@ -393,66 +345,128 @@ impl Scrollback {
         )
     }
 
-    /// Keep the archived geometry on deep pages. Pages of fitting hard lines
-    /// can also be kept because only their default right padding changes.
+    /// The rows a resize rewraps for a live screen of `rows`, leaving `self`
+    /// with them and returning everything older. The cut falls where a fresh
+    /// wrap starts a row too. Pages of fitting hard lines stay archived as
+    /// well, because only their default right padding changes.
     pub(crate) fn take_reflow_prefix(&mut self, cols: usize, rows: usize) -> Self {
-        let mut prefix_pages = self.pages.len();
-        let mut tail_len = 0;
-        let mut tail_bytes = 0;
-        let mut measure = ReflowMeasure::default();
-        for slice in self.pages.iter().rev() {
-            if measure.covers(rows, cols) {
-                break;
-            }
-            for index in (slice.start..slice.end).rev() {
-                measure.prepend(slice.record(index), cols);
-            }
-            tail_len += slice.end - slice.start;
-            tail_bytes += slice.logical_bytes();
-            prefix_pages -= 1;
+        let (mut start, mut need) = (self.len, rows);
+        while need > 0 && start > 0 {
+            let line = self.line_start(start, need, cols);
+            need = need.saturating_sub(self.rows_at(line..start, cols));
+            start = line;
         }
-        while let Some(slice) = self
-            .pages
-            .get(prefix_pages)
-            .filter(|slice| slice.fits(cols))
-        {
-            tail_len -= slice.end - slice.start;
-            tail_bytes -= slice.logical_bytes();
-            prefix_pages += 1;
-        }
-        let tail = self.pages.split_off(prefix_pages);
-        let prefix = Self {
-            pages: std::mem::replace(&mut self.pages, tail),
-            len: self.len - tail_len,
-            logical_bytes: self.logical_bytes - tail_bytes,
+        let mut prefix = Self {
             budget: self.budget.clone(),
             cache: self.cache.clone(),
             ..Self::default()
         };
-        self.len = tail_len;
-        self.logical_bytes = tail_bytes;
+        self.move_prefix_to(start, &mut prefix);
+        while let Some(front) = self.pages.front().filter(|slice| slice.fits(cols)) {
+            let rows = front.end - front.start;
+            self.move_prefix_to(rows, &mut prefix);
+        }
         prefix
     }
 
-    /// Old rows needed to rewrap a held viewport starting at `start`.
-    pub(crate) fn reflow_view(&self, start: usize, rows: usize, cols: usize) -> Range<usize> {
-        let mut end = start;
-        let mut measure = ReflowMeasure::default();
-        let mut rewrap = false;
-        while !measure.covers(rows, cols) {
-            let Some((slice, index)) = self.slice_at(end) else {
-                break;
-            };
+    /// The rows to rewrap for a held view of `rows` whose top is column `col`
+    /// of row `top`: whole logical lines, unless one is huge. Empty if none of
+    /// them changes.
+    pub(crate) fn reflow_view(
+        &self,
+        (top, col): (usize, usize),
+        rows: usize,
+        cols: usize,
+    ) -> Range<usize> {
+        let start = self.line_start(top + 1, 1, cols);
+        let mut end = top;
+        let mut rewrap = start < top;
+        // The view's first row can begin before its top, and its first line
+        // gives up the `col` columns above it.
+        let mut need = rows + 1 + col.div_ceil(cols);
+        while let Some((slice, _)) = self.slice_at(end).filter(|_| need > 0) {
             rewrap |= !slice.fits(cols);
-            for index in index..slice.end {
-                measure.append(slice.record(index), cols);
-                end += 1;
-                if measure.covers(rows, cols) {
-                    break;
-                }
-            }
+            let line = end..self.line_end(end);
+            need = need.saturating_sub(self.rows_at(line.clone(), cols));
+            end = line.end;
         }
         start..if rewrap { end } else { start }
+    }
+
+    fn record(&self, row: usize) -> Option<Record> {
+        self.slice_at(row).map(|(slice, index)| slice.record(index))
+    }
+
+    fn continues(&self, row: usize) -> bool {
+        self.record(row).is_some_and(|record| record.wrapped)
+    }
+
+    fn text_width(&self, row: usize) -> usize {
+        self.record(row)
+            .map_or(0, |record| record.reflow_width.into())
+    }
+
+    /// The first row of the logical line that row `end - 1` is on. In a huge
+    /// line, the last row that leaves `rows` full rows at `cols` before `end`
+    /// and lies a multiple of `cols` from the line's true start.
+    fn line_start(&self, end: usize, rows: usize, cols: usize) -> usize {
+        let start = (0..end - 1)
+            .rev()
+            .find(|&above| !self.continues(above))
+            .map_or(0, |above| above + 1);
+        if end - start <= MAX_LINE_ROWS {
+            return start;
+        }
+        let mut left: usize = (start..end).map(|row| self.text_width(row)).sum();
+        let (mut offset, mut latest, mut cut) = (0, start, start);
+        for row in start..end {
+            if left < rows * cols {
+                break;
+            }
+            latest = row;
+            if offset % cols == 0 {
+                cut = row;
+            }
+            let width = self.text_width(row);
+            offset += width;
+            left -= width;
+        }
+        // Wide glyphs can leave no such row nearby.
+        if latest - cut > MAX_LINE_ROWS {
+            latest
+        } else {
+            cut
+        }
+    }
+
+    /// The row after the logical line `row` is on, or after its next
+    /// [`MAX_LINE_ROWS`] rows.
+    fn line_end(&self, row: usize) -> usize {
+        let limit = self.len.min(row + MAX_LINE_ROWS);
+        (row..limit)
+            .find(|&row| !self.continues(row))
+            .map_or(limit, |last| last + 1)
+    }
+
+    /// Rows the text in `line` is sure to fill at `cols`, without decoding it.
+    /// Trailing erase-style padding never adds a row, and a line that goes on
+    /// after `line` counts only for its full rows.
+    fn rows_at(&self, line: Range<usize>, cols: usize) -> usize {
+        let (mut width, mut content, mut open) = (0, 0, false);
+        for record in line.filter_map(|row| self.record(row)) {
+            if record.reflow_content != 0 {
+                content = width + usize::from(record.reflow_content);
+            }
+            width += usize::from(record.reflow_width);
+            open = record.wrapped;
+        }
+        // In a single column, a wide glyph's two cells share one row.
+        let cols = cols.max(2);
+        if open {
+            content / cols
+        } else {
+            content.div_ceil(cols).max(1)
+        }
     }
 
     pub(crate) fn move_prefix_to(&mut self, mut count: usize, dest: &mut Self) {
@@ -794,6 +808,44 @@ impl HistoryCompression {
 mod tests {
     use super::*;
     use crate::{Cell, Color, VirtualTerminal};
+
+    #[test]
+    fn a_resize_cuts_a_huge_line_without_changing_its_text() {
+        let text: String = (0..200_000u32)
+            .map(|at| {
+                if at % 40 >= 20 {
+                    ' '
+                } else {
+                    (b'a' + (at % 25) as u8) as char
+                }
+            })
+            .collect();
+        let mut vt = VirtualTerminal::new(10, 4);
+        vt.process(text.as_bytes());
+        let held = vt.track_presented_reflow([(8_000, 0); 3]);
+        for cols in [7, 9] {
+            vt.resize(10, cols);
+            let rows: Vec<_> = (0..vt.presented_total_lines())
+                .map(|row| vt.presented_row(row).expect("retained row").into_owned())
+                .collect();
+            let got: String = rows
+                .iter()
+                .flat_map(|row| row.reflow_cells().iter().map(|cell| cell.ch))
+                .collect();
+            assert!(
+                got.trim_end() == text.trim_end(),
+                "text changed at {cols} columns"
+            );
+            let rewrapped = rows.iter().filter(|row| row.len() == cols).count();
+            assert!(rewrapped < 3_000, "rewrapped into {rewrapped} rows");
+            let (top, _) = vt.presented_reflow_anchors(&held)[0].expect("held row");
+            assert!(
+                rows[top..top + 10]
+                    .iter()
+                    .all(|row| row.reflow_cells().len() == cols)
+            );
+        }
+    }
 
     fn row(text: &str) -> Row {
         let mut vt = VirtualTerminal::new(2, 120);

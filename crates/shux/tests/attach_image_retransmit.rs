@@ -572,45 +572,213 @@ fn widening_past_short_wrapped_lines_fills_the_live_and_held_views() {
     assert_eq!((live_rows, held_rows), (100, 100), "fully rewrapped rows");
 }
 
+/// One row of `line` wrapped at some width, from its `start`th character on.
+struct WrappedRow {
+    line: usize,
+    start: usize,
+    text: String,
+    wrapped: bool,
+}
+
+/// Wrap `lines` once at `cols`: what every resized view has to show.
+fn wrap_once(lines: &[String], cols: usize) -> Vec<WrappedRow> {
+    let mut rows = Vec::new();
+    for (line, text) in lines.iter().enumerate() {
+        let (mut start, mut row, mut used) = (0, String::new(), 0);
+        for (at, ch) in text.chars().enumerate() {
+            let width = if ch == '漢' { 2 } else { 1 };
+            if used + width > cols {
+                let text = std::mem::take(&mut row) + &" ".repeat(cols - used);
+                rows.push(WrappedRow {
+                    line,
+                    start,
+                    text,
+                    wrapped: true,
+                });
+                (start, used) = (at, 0);
+            }
+            row.push(ch);
+            used += width;
+        }
+        let text = row + &" ".repeat(cols - used);
+        rows.push(WrappedRow {
+            line,
+            start,
+            text,
+            wrapped: false,
+        });
+    }
+    rows
+}
+
+/// Print `lines` at `start` (rows, cols), hold a copy view `scrolled` rows up
+/// if asked, then resize through `steps`. Every row on screen, and every row
+/// the copy view shows, must be what wrapping the text once would give.
+fn check_resizes(
+    lines: &[String],
+    start: (usize, usize),
+    steps: &[(usize, usize)],
+    scrolled: Option<usize>,
+) -> Result<(), String> {
+    use shux_ui::{CopyModeState, Drawn, PaneViewport};
+
+    let config = shux_vt::GridConfig {
+        max_scrollback: 1_000_000,
+        ..Default::default()
+    };
+    let mut vt = shux_vt::VirtualTerminal::with_config(start.0, start.1, config);
+    vt.process(lines.join("\r\n").as_bytes());
+    let entry = |vt: &shux_vt::VirtualTerminal| {
+        let (rows, cols) = (vt.grid().rows() as u16, vt.grid().cols() as u16);
+        PaneViewport::of(shux_core::layout::Rect::new(0, 0, cols, rows), vt, 0)
+    };
+    let mut held = scrolled.map(|scrolled| {
+        let mut copy = CopyModeState::enter(
+            shux_core::model::PaneId::new(),
+            entry(&vt),
+            Drawn::of(&vt),
+            &vt,
+        )
+        .expect("copy mode");
+        shux_ui::copy_mode::scroll_up(&mut copy, scrolled);
+        let top = &wrap_once(lines, start.1)[copy.view.top];
+        (copy, (top.line, top.start))
+    });
+    for &(rows, cols) in steps {
+        vt.resize(rows, cols);
+        if let Some((copy, _)) = &mut held {
+            assert!(copy.reshape(entry(&vt), &vt), "copy mode survives a resize");
+        }
+    }
+
+    let &(rows, cols) = steps.last().expect("a resize");
+    let want = wrap_once(lines, cols);
+    let mut wrong = Vec::new();
+    let mut check = |view: &str, n: usize, got: &shux_vt::Row, want: &WrappedRow| {
+        let text: String = (0..got.len())
+            .filter(|&col| !got[col].is_wide_continuation())
+            .map(|col| got[col].ch)
+            .collect();
+        if (&text, got.wrapped) != (&want.text, want.wrapped) {
+            wrong.push(format!(
+                "{view} row {n}\n got {text:?} wrapped {}\nwant {:?} wrapped {}",
+                got.wrapped, want.text, want.wrapped
+            ));
+        }
+    };
+    for (n, want) in want[want.len() - rows..].iter().enumerate() {
+        check("live", n, vt.grid().visible_row(n), want);
+    }
+    if let Some((copy, held)) = held {
+        let top = want
+            .iter()
+            .rposition(|row| (row.line, row.start) <= held)
+            .expect("the held text");
+        for (n, want) in want[top..].iter().take(rows).enumerate() {
+            let got = vt.presented_row(copy.view.top + n).expect("a held row");
+            check("held", n, &got, want);
+        }
+    }
+    let Some(last) = wrong.last() else {
+        return Ok(());
+    };
+    Err(format!(
+        "{} rows wrong after {start:?} -> {steps:?} (rows, cols), scrolled {scrolled:?}:\n{}\n...\n{last}",
+        wrong.len(),
+        wrong[0]
+    ))
+}
+
+/// `count` numbered lines of `cols` columns, each character fixed by its place.
+fn numbered_lines(count: usize, cols: usize) -> Vec<String> {
+    (0..count)
+        .map(|line| {
+            let body = (7..=cols).map(|at| (b'a' + ((line + at) % 26) as u8) as char);
+            format!("L{line:05}").chars().chain(body).collect()
+        })
+        .collect()
+}
+
+/// The view a search for line 100 opens, widened twice.
+fn widen_a_held_view_twice(cols: usize, steps: [(usize, usize); 2]) {
+    let lines = numbered_lines(600, cols);
+    let wraps = cols.div_ceil(80);
+    let scrolled = (600 - 100) * wraps - 24 + 11;
+    check_resizes(&lines, (24, 80), &steps, Some(scrolled)).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_held_view_of_250_column_lines_survives_widening_to_100_then_133() {
+    widen_a_held_view_twice(250, [(60, 100), (60, 133)]);
+}
+
+#[test]
+fn a_held_view_of_200_column_lines_survives_widening_to_90_then_120() {
+    widen_a_held_view_twice(200, [(60, 90), (60, 120)]);
+}
+
+#[test]
+fn a_short_held_view_of_250_column_lines_survives_widening_to_100_then_133() {
+    widen_a_held_view_twice(250, [(40, 100), (40, 133)]);
+}
+
+#[test]
+fn widening_wraps_a_very_long_line_from_its_first_column() {
+    let lines = numbered_lines(20, 12_000);
+    check_resizes(&lines, (24, 80), &[(50, 133)], None).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_held_view_that_only_grows_taller_shows_no_older_wrap() {
+    let mut lines = numbered_lines(100, 250);
+    lines.extend(numbered_lines(300, 20)); // the live screen needs no rewrap
+    check_resizes(&lines, (10, 80), &[(10, 100), (40, 100)], Some(450))
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Too long to rewrap whole on every resize.
+#[test]
+fn resizing_wraps_a_huge_line_where_a_fresh_wrap_would() {
+    let lines = numbered_lines(1, 400_000);
+    let steps = [(50, 133), (30, 61), (70, 200), (40, 97)];
+    for scrolled in [None, Some(2_500)] {
+        check_resizes(&lines, (24, 80), &steps, scrolled).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
 proptest::proptest! {
-    #![proptest_config(proptest::test_runner::Config::with_cases(128))]
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 128,
+        failure_persistence: None,
+        ..Default::default()
+    })]
 
     #[test]
     fn resize_fills_live_and_held_views_at_the_new_width(
-        old_rows in 2usize..32,
-        old_cols in 4usize..97,
-        new_rows in 2usize..65,
-        new_cols in 4usize..129,
-        line_cols in 1usize..193,
+        start in (2usize..32, 4usize..97),
+        steps in proptest::collection::vec((2usize..65, 4usize..129), 2..=6),
+        lengths in proptest::collection::vec(0usize..400, 100..140),
+        wide in proptest::bool::ANY,
+        // How far up the copy view is held, in thousandths of the text.
+        held in proptest::option::of(0usize..1000),
     ) {
-        let mut vt = shux_vt::VirtualTerminal::new(old_rows, old_cols);
-        let lines = old_rows + 2 * new_rows;
-        let archive_line = "H".repeat(line_cols) + "\r\n";
-        vt.process(archive_line.repeat(2 * lines).as_bytes());
-        let text = "X".repeat(line_cols);
-        vt.process(vec![text.as_str(); lines].join("\r\n").as_bytes());
-        let held_row = vt.presented_evicted() + line_cols.div_ceil(old_cols) as u64;
-        let held = vt.track_presented_reflow([(held_row, 0); 3]);
-        vt.resize(new_rows, new_cols);
-
-        let wraps = line_cols.div_ceil(new_cols);
-        let (top, col) = vt.presented_reflow_anchors(&held)[0].expect("held text remains retained");
-        proptest::prop_assert_eq!(col, 0);
-        for row in 0..new_rows {
-            let live = vt.grid().visible_row(row);
-            let held = vt.presented_row(top + row).expect("held viewport row exists");
-            for (cells, ch, wrap) in [
-                (live, 'X', (lines * wraps - new_rows + row) % wraps),
-                (held.as_ref(), 'H', row % wraps),
-            ] {
-                let used = (line_cols - wrap * new_cols).min(new_cols);
-                proptest::prop_assert_eq!(cells.len(), new_cols, "{} row {}", ch, row);
-                proptest::prop_assert_eq!(cells.wrapped, wrap + 1 < wraps, "{} row {}", ch, row);
-                proptest::prop_assert!(
-                    (0..new_cols).all(|col| cells[col].ch == if col < used { ch } else { ' ' }),
-                    "{} row {} must contain {} columns of text", ch, row, used,
-                );
-            }
-        }
+        let mut lines: Vec<String> = lengths
+            .iter()
+            .enumerate()
+            .map(|(line, &len)| {
+                (0..len)
+                    .map(|at| match (line * 5 + at) % 23 {
+                        3 | 4 => ' ',
+                        8 | 15 if wide => '漢',
+                        n => (b'a' + n as u8) as char,
+                    })
+                    .chain((len > 0).then_some('|'))
+                    .collect()
+            })
+            .collect();
+        lines.push("end".into());
+        let scrolled = held.map(|held| wrap_once(&lines, start.1).len() * held / 1000);
+        check_resizes(&lines, start, &steps, scrolled)
+            .map_err(proptest::test_runner::TestCaseError::fail)?;
     }
 }
