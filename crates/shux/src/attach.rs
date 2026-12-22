@@ -595,6 +595,7 @@ async fn serve_connection(
     };
     session.read_only = read_only;
     session.browser = matches!(scope, Scope::Browser(_));
+    session.reflows_alternate_screen = !session.browser && hello.reflows_alternate_screen;
     // A watcher writes nothing to disk: no toast to dismiss for good.
     session.show_welcome_toast = !read_only;
 
@@ -782,6 +783,7 @@ struct AttachedSession {
     /// The share gateway's guest: no status bar, its row given to the panes,
     /// and each new size announced before the frame drawn at it.
     browser: bool,
+    reflows_alternate_screen: bool,
 }
 
 impl AttachedSession {
@@ -884,6 +886,7 @@ fn attached_to(
         redraw: Arc::default(),
         repaint: false,
         browser: false,
+        reflows_alternate_screen: false,
     })
 }
 
@@ -2037,9 +2040,9 @@ async fn run_render_loop(
         (io.render_pulse.subscribe(), io.clients.clone())
     };
     let (mut cols, mut rows) = client_size.lock().await.dimensions;
-    let (browser, session_id) = {
+    let (browser, session_id, reflows_alternate_screen) = {
         let s = session.lock().await;
-        (s.browser, s.session_id)
+        (s.browser, s.session_id, s.reflows_alternate_screen)
     };
     let bar_rows = if browser { 0 } else { STATUS_BAR_ROWS };
     let initial = config.current();
@@ -2054,6 +2057,7 @@ async fn run_render_loop(
     let mut compositor: RenderCompositor<Vec<u8>> = RenderCompositor::new(cols, rows, buf, cfg);
     compositor.set_graphics(graphics && !plain);
     compositor.set_plain(plain);
+    compositor.set_reflows_alternate_screen(reflows_alternate_screen);
 
     // The empty prelude gives test clients a subscription boundary.
     if out_tx
@@ -2576,7 +2580,7 @@ async fn run_render_loop(
                 if *over && let Some(vt) = vt_refs.get(&cm.pane) {
                     compose_copy_view(buf, vt, cm);
                 }
-                compose_copy_overlay(buf, cm, &live_theme);
+                compose_copy_overlay(buf, cm, &live_theme, reflows_alternate_screen);
             } else if stale_selection.is_none()
                 && let Some(selection) = &attached.mouse_selection
             {
@@ -5355,7 +5359,7 @@ mod tests {
         let vt = shux_vt::VirtualTerminal::new(23, 80);
         let mut state = copy_mode_on(pane, Rect::new(1, 1, 80, 23), &vt);
         state.set_cursor(state.view.source(cursor));
-        shux_ui::copy_mode::compose_copy_overlay(buf, &state, &Theme::DEFAULT);
+        shux_ui::copy_mode::compose_copy_overlay(buf, &state, &Theme::DEFAULT, false);
     }
 
     #[test]
@@ -6136,6 +6140,7 @@ mod tests {
             redraw: Arc::default(),
             repaint: false,
             browser: false,
+            reflows_alternate_screen: false,
         };
 
         AttachFixture {
@@ -7210,6 +7215,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -7295,6 +7301,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -11340,6 +11347,7 @@ mod tests {
                 plain,
                 read_only,
                 no_color,
+                reflows_alternate_screen: false,
             };
             framed
                 .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -12687,6 +12695,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -12786,6 +12795,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -12930,6 +12940,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         let send = |f: &AttachClientFrame| Bytes::from(serde_json::to_vec(f).expect("frame json"));
         framed
@@ -13040,6 +13051,7 @@ mod tests {
             plain: false,
             read_only: false,
             no_color: false,
+            reflows_alternate_screen: false,
         };
         framed
             .send(Bytes::from(serde_json::to_vec(&hello).expect("hello json")))
@@ -15465,6 +15477,7 @@ mod tests {
                 plain: false,
                 read_only,
                 no_color: false,
+                reflows_alternate_screen: false,
             };
             framed
                 .send(Bytes::from(serde_json::to_vec(&hello).unwrap()))

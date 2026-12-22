@@ -279,6 +279,17 @@ impl FrameBuffer {
         dirty
     }
 
+    pub(crate) fn changes_span_rows(&self, end_row: u16) -> bool {
+        let width = usize::from(self.width);
+        (0..usize::from(end_row.min(self.height)))
+            .filter(|row| {
+                let span = row * width..(row + 1) * width;
+                self.current[span.clone()] != self.previous[span]
+            })
+            .nth(1)
+            .is_some()
+    }
+
     /// Swap: copy current into previous. Call this after rendering the
     /// diff to the terminal.
     pub fn swap(&mut self) {

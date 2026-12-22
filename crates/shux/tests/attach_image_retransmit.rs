@@ -118,6 +118,7 @@ async fn connect(
         plain: false,
         read_only: false,
         no_color: false,
+        reflows_alternate_screen: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&hello).unwrap()))
@@ -483,6 +484,7 @@ async fn a_large_client_still_receives_frames_when_its_pane_holds_a_picture() {
                 plain: false,
                 read_only: false,
                 no_color: false,
+                reflows_alternate_screen: false,
             })
             .unwrap(),
         ))

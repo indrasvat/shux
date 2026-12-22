@@ -246,7 +246,7 @@ impl<W: Write> RenderBackend<W> {
     /// Render a list of dirty cells as a standalone synchronized update.
     pub fn render_diff(&mut self, dirty: &[DirtyCell]) -> io::Result<()> {
         self.begin_frame();
-        self.render_cells(dirty)?;
+        self.render_cells(dirty, None)?;
         self.end_frame()
     }
 
@@ -254,7 +254,11 @@ impl<W: Write> RenderBackend<W> {
     ///
     /// The cells should be sorted by (row, col) for optimal cursor
     /// movement, but this method works correctly regardless of order.
-    pub(crate) fn render_cells(&mut self, dirty: &[DirtyCell]) -> io::Result<()> {
+    pub(crate) fn render_cells(
+        &mut self,
+        dirty: &[DirtyCell],
+        whole_row_width: Option<u16>,
+    ) -> io::Result<()> {
         if dirty.is_empty() {
             return Ok(());
         }
@@ -268,7 +272,9 @@ impl<W: Write> RenderBackend<W> {
         // else the next cell is positioned explicitly, so a width the host
         // disagrees with heals at once.
         let mut cursor: Option<(u16, u16)> = None;
-        for cell in dirty {
+        let blank = RenderCell::default();
+        let mut dirty = dirty.iter().peekable();
+        while let Some(cell) = dirty.next() {
             if cursor != Some((cell.col, cell.row)) {
                 self.out.queue(MoveTo(cell.col, cell.row))?;
             }
@@ -276,6 +282,34 @@ impl<W: Write> RenderBackend<W> {
             // Apply style changes (only emit commands when style differs
             // from the last emitted style to reduce output volume)
             self.apply_style(&cell.cell)?;
+
+            let erase_padding = whole_row_width.is_some()
+                && cell.cell.ch == ' '
+                && cell.cell.attrs == blank.attrs
+                && cell.cell.extended.is_none()
+                && !cell.cell.wide_continuation;
+            if cell.cell == blank || erase_padding {
+                // The host can reflow literal space padding as text on resize.
+                // ECH leaves the cells empty and does not advance the cursor.
+                let mut count = 1;
+                while dirty
+                    .next_if(|next| {
+                        next.row == cell.row
+                            && cell.col.checked_add(count) == Some(next.col)
+                            && next.cell == cell.cell
+                    })
+                    .is_some()
+                {
+                    count += 1;
+                }
+                if whole_row_width.is_some_and(|width| cell.col.checked_add(count) == Some(width)) {
+                    self.out.write_all(b"\x1b[K")?;
+                } else {
+                    write!(self.out, "\x1b[{count}X")?;
+                }
+                cursor = Some((cell.col, cell.row));
+                continue;
+            }
 
             // Print the full cell display text when the VT preserved a
             // multi-codepoint grapheme payload.
@@ -573,6 +607,129 @@ mod tests {
         // Verify the output contains the character 'H'
         let output_str = String::from_utf8_lossy(&output);
         assert!(output_str.contains('H'));
+    }
+
+    #[test]
+    fn render_diff_erases_blank_cells_without_extending_the_host_row() {
+        let dirty: Vec<_> = "A     B"
+            .chars()
+            .enumerate()
+            .map(|(col, ch)| DirtyCell {
+                col: col as u16,
+                row: 0,
+                cell: RenderCell::text(ch),
+            })
+            .collect();
+        let mut output = Vec::new();
+        RenderBackend::new(&mut output).render_diff(&dirty).unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains("A\x1b[5X\x1b[1;7HB"),
+            "blank cells must be erased without moving the cursor: {output:?}"
+        );
+    }
+
+    #[test]
+    fn render_diff_erases_only_plain_blanks_in_a_split_row() {
+        let mut screen = shux_vt::VirtualTerminal::new(1, 12);
+        screen.process("abcdefgh│界!".as_bytes());
+        let before: Vec<_> = (8..12)
+            .map(|col| screen.grid().visible_row(0).get(col).unwrap().clone())
+            .collect();
+        let blue = CtColor::Rgb { r: 0, g: 5, b: 99 };
+        let selected = CtColor::Rgb { r: 3, g: 81, b: 17 };
+        let cells = [
+            RenderCell::default(),
+            RenderCell::default(),
+            RenderCell::styled(' ', None, Some(blue), RenderAttrs::default()),
+            RenderCell::styled(
+                ' ',
+                Some(CtColor::White),
+                Some(selected),
+                RenderAttrs::default(),
+            ),
+            RenderCell::styled(
+                ' ',
+                None,
+                None,
+                RenderAttrs {
+                    reverse: true,
+                    ..Default::default()
+                },
+            ),
+            RenderCell::default(),
+        ];
+        let dirty: Vec<_> = cells
+            .into_iter()
+            .enumerate()
+            .map(|(index, cell)| DirtyCell {
+                col: index as u16 + 2,
+                row: 0,
+                cell,
+            })
+            .collect();
+        let mut output = Vec::new();
+        RenderBackend::new(&mut output).render_diff(&dirty).unwrap();
+        screen.process(&output);
+
+        let row = screen.grid().visible_row(0);
+        for col in 2..8 {
+            assert_eq!(row.get(col).unwrap().ch, ' ', "cell {col} is not blank");
+        }
+        assert_eq!(row.get(4).unwrap().style.bg, shux_vt::Color::Rgb(0, 5, 99));
+        assert_eq!(row.get(5).unwrap().style.bg, shux_vt::Color::Rgb(3, 81, 17));
+        assert_eq!(row.get(5).unwrap().style.fg, shux_vt::Color::Indexed(15));
+        assert!(
+            row.get(6)
+                .unwrap()
+                .style
+                .flags
+                .contains(shux_vt::CellFlags::INVERSE)
+        );
+        for (offset, before) in before.iter().enumerate() {
+            assert_eq!(row.get(offset + 8), Some(before), "neighbour cell {offset}");
+        }
+    }
+
+    #[test]
+    fn reflowing_host_erases_the_background_padding() {
+        let bg = CtColor::Rgb {
+            r: 7,
+            g: 80,
+            b: 130,
+        };
+        let dirty: Vec<_> = "COPY    "
+            .chars()
+            .enumerate()
+            .map(|(col, ch)| DirtyCell {
+                col: col as u16,
+                row: 0,
+                cell: RenderCell::styled(
+                    ch,
+                    Some(CtColor::White),
+                    Some(bg),
+                    RenderAttrs::default(),
+                ),
+            })
+            .collect();
+        let mut backend = RenderBackend::new(Vec::new());
+        backend.begin_frame();
+        backend.render_cells(&dirty, Some(8)).unwrap();
+        backend.end_frame().unwrap();
+
+        let output = backend.inner();
+        assert!(
+            String::from_utf8_lossy(output).contains("COPY\x1b[K"),
+            "the bar padding must be erased in the current background: {output:?}"
+        );
+        let mut screen = shux_vt::VirtualTerminal::new(1, 8);
+        screen.process(output);
+        for col in 4..8 {
+            let cell = screen.grid().visible_row(0).get(col).unwrap();
+            assert_eq!(cell.ch, ' ');
+            assert_eq!(cell.style.bg, shux_vt::Color::Rgb(7, 80, 130));
+        }
     }
 
     #[test]

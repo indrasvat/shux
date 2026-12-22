@@ -897,7 +897,12 @@ pub fn compose_copy_view(buf: &mut FrameBuffer, vt: &VirtualTerminal, state: &Co
     }
 }
 
-pub fn compose_copy_overlay(buf: &mut FrameBuffer, state: &CopyModeState, theme: &Theme) {
+pub fn compose_copy_overlay(
+    buf: &mut FrameBuffer,
+    state: &CopyModeState,
+    theme: &Theme,
+    compact_hint: bool,
+) {
     let view = &state.view;
     let pane = view.rect();
     if pane.width < 2 || pane.height < 2 {
@@ -923,11 +928,32 @@ pub fn compose_copy_overlay(buf: &mut FrameBuffer, state: &CopyModeState, theme:
     } else {
         " COPY  hjkl move  PgUp/PgDn scroll  / ? search  v select  y yank  q exit ".into()
     };
+    let hint = if compact_hint {
+        hint.trim_end()
+    } else {
+        hint.as_str()
+    };
+    let row = pane.y + pane.height - 1;
+    let mut width = pane.width;
+    if compact_hint {
+        let text_width: usize = crate::chrome::text_cells(hint)
+            .iter()
+            .map(|(_, columns)| usize::from(*columns))
+            .sum();
+        width = text_width.min(usize::from(pane.width)) as u16;
+        buf.paint_row(
+            pane.x + width,
+            row,
+            pane.width - width,
+            "",
+            &RenderCell::default(),
+        );
+    }
     buf.paint_row(
         pane.x,
-        pane.y + pane.height - 1,
-        pane.width,
-        &hint,
+        row,
+        width,
+        hint,
         &tile_style(theme.status_bg, theme.status_accent, false),
     );
 
@@ -1452,7 +1478,7 @@ mod tests {
         let mut s = modal(&vt, Rect::new(2, 3, 20, 10));
         select(&mut s, None, (4, 2));
         let mut buf = FrameBuffer::new(22, 13);
-        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT);
+        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT, false);
         let cursor = buf.cell(6, 5).expect("cursor");
         assert_eq!(
             cursor.bg,
@@ -1463,13 +1489,33 @@ mod tests {
     }
 
     #[test]
+    fn compact_copy_hint_keeps_its_width_and_blanks_the_reserved_row() {
+        let draw = |width, compact| {
+            let vt = VirtualTerminal::new(3, usize::from(width));
+            let state = whole(&vt);
+            let mut buf = FrameBuffer::new(width, 3);
+            buf.set_cell(width - 2, 2, RenderCell::text('x'));
+            compose_copy_overlay(&mut buf, &state, &Theme::DEFAULT, compact);
+            assert_eq!(buf.cell(width - 2, 2).unwrap().ch, ' ');
+            let colored = (0..width)
+                .filter(|&x| buf.cell(x, 2).unwrap().bg.is_some())
+                .count();
+            if compact {
+                assert_ne!(buf.cell(colored as u16 - 1, 2).unwrap().ch, ' ');
+            }
+            colored
+        };
+        assert_eq!(draw(110, true), draw(132, true));
+        assert_eq!(draw(132, false), 132);
+    }
+    #[test]
     fn render_overlay_with_vt_keeps_selected_text_legible() {
         let vt = vt_with(3, 20, "abcdef");
         let mut s = whole(&vt);
         select(&mut s, Some((0, 0)), (2, 0));
         let mut buf = FrameBuffer::new(20, 3);
         compose_copy_view(&mut buf, &vt, &s);
-        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT);
+        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT, false);
         let text: String = (0..3).map(|x| buf.cell(x, 0).unwrap().ch).collect();
         assert_eq!(text, "abc");
         let theme = Theme::DEFAULT;
@@ -1483,7 +1529,7 @@ mod tests {
         let r = s.view.rect();
         let mut buf = FrameBuffer::new(r.width, r.height);
         compose_copy_view(&mut buf, vt, s);
-        compose_copy_overlay(&mut buf, s, &Theme::DEFAULT);
+        compose_copy_overlay(&mut buf, s, &Theme::DEFAULT, false);
         let mut screen = VirtualTerminal::new(r.height as usize, r.width as usize);
         screen.process(&encode(&buf));
         screen.grid().visible_row(row.into())[usize::from(col)].clone()
@@ -1578,7 +1624,7 @@ mod tests {
         let vt = VirtualTerminal::new(1, 1);
         let s = whole(&vt);
         let mut buf = FrameBuffer::new(1, 1);
-        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT);
+        compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT, false);
         assert!(buf.diff().is_empty());
     }
 

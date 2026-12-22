@@ -186,6 +186,7 @@ impl AttachClient {
                     plain: false,
                     read_only: false,
                     no_color: false,
+                    reflows_alternate_screen: false,
                 };
                 let payload = serde_json::to_vec(&hello).expect("serialize hello");
                 if let Err(e) = framed.send(bytes::Bytes::from(payload)).await {

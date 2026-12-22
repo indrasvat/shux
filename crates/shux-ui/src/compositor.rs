@@ -161,6 +161,7 @@ pub struct RenderCompositor<W: Write> {
     cursor_state_known: bool,
     /// Keep the terminal cursor hidden whatever the focused pane says.
     cursor_hidden: bool,
+    reflows_alternate_screen: bool,
     images: crate::kitty_emit::KittyEmitter,
     /// What each pane showed in the last `render_multi_pane` frame.
     pane_views: HashMap<PaneId, PaneViewport>,
@@ -178,6 +179,7 @@ impl<W: Write> RenderCompositor<W> {
             terminal_cursor_visual: None,
             cursor_state_known: false,
             cursor_hidden: false,
+            reflows_alternate_screen: false,
             images: crate::kitty_emit::KittyEmitter::default(),
             pane_views: HashMap::new(),
         }
@@ -416,7 +418,8 @@ impl<W: Write> RenderCompositor<W> {
             self.cursor_state_known = true;
         }
 
-        self.backend.render_cells(dirty)?;
+        let whole_row_width = self.reflows_alternate_screen.then_some(self.buffer.width());
+        self.backend.render_cells(dirty, whole_row_width)?;
 
         if let Some(target) = target_cursor {
             if self.terminal_cursor_visual != Some(target.visual) {
@@ -450,6 +453,12 @@ impl<W: Write> RenderCompositor<W> {
             self.config.border_style = style;
             self.force_full_redraw = true;
         }
+    }
+
+    /// Refresh the canvas for scrolling output and keep the right outline empty
+    /// for hosts that reflow the previous screen on resize.
+    pub fn set_reflows_alternate_screen(&mut self, reflows: bool) {
+        self.reflows_alternate_screen = reflows;
     }
 
     /// Live-swap the border colors. Mirrors `set_border_style` for the
@@ -538,6 +547,9 @@ impl<W: Write> RenderCompositor<W> {
             let segments =
                 compute_borders(pane_rects, frame.focused, content, self.config.border_style);
             for seg in &segments {
+                if self.reflows_alternate_screen && seg.x == content.x + content.width - 1 {
+                    continue;
+                }
                 let cell = RenderCell {
                     ch: seg.ch,
                     fg: Some(if seg.focused {
@@ -631,14 +643,16 @@ impl<W: Write> RenderCompositor<W> {
 
         // 5. Diff + render.
         let diff_start = Instant::now();
-        let full_redraw = self.force_full_redraw;
-        let dirty = if self.force_full_redraw {
+        // A host that reflows during a drag can move rows before the PTY
+        // reports the new size. Repaint the canvas for output changing
+        // multiple pane rows, while a keypress or status tick stays cheap.
+        let full_redraw = std::mem::take(&mut self.force_full_redraw)
+            || (self.reflows_alternate_screen
+                && self.buffer.changes_span_rows(content.y + content.height));
+        if full_redraw {
             self.buffer.invalidate();
-            self.force_full_redraw = false;
-            self.buffer.diff()
-        } else {
-            self.buffer.diff()
-        };
+        }
+        let dirty = self.buffer.diff();
         let dirty_count = dirty.len();
         let diff_time = diff_start.elapsed();
 
@@ -729,7 +743,7 @@ impl<W: Write> RenderCompositor<W> {
             .x
             .saturating_add(((rect.width as usize).saturating_sub(text_chars.len())) as u16 / 2);
         let row = rect.y + rect.height / 2;
-        for (i, ch) in text_chars.iter().enumerate() {
+        for (i, ch) in text_chars.iter().take(usize::from(rect.width)).enumerate() {
             self.buffer.set_cell(
                 col + i as u16,
                 row,
@@ -1017,6 +1031,110 @@ mod tests {
         assert!(output_str.contains('\u{2502}')); // vertical
         // Content character should also be present
         assert!(output_str.contains('X'));
+    }
+
+    #[test]
+    fn attach_omits_only_the_rightmost_border() {
+        const WIDTH: usize = 24;
+        const HEIGHT: usize = 6;
+        let left = PaneId::new();
+        let right = PaneId::new();
+        let layout = LayoutNode::split(
+            shux_core::layout::Direction::Vertical,
+            0.5,
+            LayoutNode::Leaf { pane: left },
+            LayoutNode::Leaf { pane: right },
+        );
+        let vts = HashMap::new();
+        let draw = |omit| {
+            let mut compositor =
+                RenderCompositor::new(WIDTH as u16, HEIGHT as u16, Vec::new(), Default::default());
+            compositor.set_reflows_alternate_screen(omit);
+            compositor
+                .render_multi_pane(MultiPaneFrame {
+                    layout: &layout,
+                    zoom: None,
+                    focused: left,
+                    vts: &vts,
+                    chrome: None,
+                    status_bar: None,
+                    geometry: None,
+                })
+                .unwrap();
+            let mut screen = VirtualTerminal::new(HEIGHT, WIDTH);
+            screen.process(compositor.inner());
+            screen
+        };
+        let regular = draw(false);
+        let omit = draw(true);
+        for row in 0..HEIGHT {
+            let regular = regular.grid().visible_row(row);
+            let omit = omit.grid().visible_row(row);
+            assert_ne!(regular.get(WIDTH - 1).unwrap().ch, ' ');
+            assert_eq!(
+                omit.get(WIDTH - 1).unwrap().ch,
+                ' ',
+                "right border row {row}"
+            );
+            for col in 0..WIDTH - 1 {
+                assert_eq!(omit.get(col), regular.get(col), "cell {col},{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn reflowing_terminal_repaints_multiple_changed_rows_without_repainting_single_rows() {
+        let pane = PaneId::new();
+        let layout = LayoutNode::Leaf { pane };
+        let mut compositor = RenderCompositor::new(30, 5, Vec::new(), Default::default());
+        compositor.set_reflows_alternate_screen(true);
+        let mut vt = VirtualTerminal::new(3, 28);
+        let render = |compositor: &mut RenderCompositor<Vec<u8>>, vt: &VirtualTerminal| {
+            compositor
+                .render_multi_pane(MultiPaneFrame {
+                    layout: &layout,
+                    zoom: None,
+                    focused: pane,
+                    vts: &HashMap::from([(pane, vt)]),
+                    chrome: None,
+                    status_bar: None,
+                    geometry: None,
+                })
+                .unwrap();
+        };
+        vt.process(b"build-0001\r\nsecond-0001\r\nother-row");
+        render(&mut compositor, &vt);
+        let offset = compositor.inner().len();
+
+        vt.process(b"\x1b[1;10H2\x1b[3;10H");
+        render(&mut compositor, &vt);
+        let update = String::from_utf8_lossy(&compositor.inner()[offset..]);
+        assert!(!update.is_empty());
+        assert!(
+            !update.contains("other-row"),
+            "one changed row repainted the canvas: {update:?}"
+        );
+
+        let offset = compositor.inner().len();
+        vt.process(b"\x1b[1;10H3\x1b[2;11H2\x1b[3;10H");
+        render(&mut compositor, &vt);
+        let update = String::from_utf8_lossy(&compositor.inner()[offset..]);
+        assert!(
+            update.contains("build-0003\x1b["),
+            "sparse row update: {update:?}"
+        );
+        assert!(
+            update.contains("\x1b[K"),
+            "stale row tail must be erased: {update:?}"
+        );
+        assert!(
+            update.contains("other-row"),
+            "unchanged row may have moved on the host: {update:?}"
+        );
+
+        let offset = compositor.inner().len();
+        render(&mut compositor, &vt);
+        assert_eq!(compositor.inner().len(), offset);
     }
 
     #[test]

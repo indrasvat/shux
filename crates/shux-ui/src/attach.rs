@@ -82,9 +82,27 @@ fn terminal_can_draw_images() -> bool {
             ),
         }
     }
-    !OUTER_MULTIPLEXER_VARS
+    !outer_multiplexer()
+}
+
+fn outer_multiplexer() -> bool {
+    OUTER_MULTIPLEXER_VARS
         .iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// Prefer the immediate terminal. When SSH forwards LC_TERMINAL, it supplies
+/// the iTerm2 identity even without TERM_PROGRAM.
+fn terminal_reflows_alternate_screen(
+    program: Option<&str>,
+    forwarded: Option<&str>,
+    multiplexed: bool,
+) -> bool {
+    !multiplexed
+        && match program.filter(|value| !value.is_empty()) {
+            Some(value) => value == "iTerm.app",
+            None => forwarded == Some("iTerm2"),
+        }
 }
 
 /// Whether `NO_COLOR` asks for no colour: set and not empty, per no-color.org.
@@ -200,6 +218,14 @@ pub(crate) async fn handshake(
 ) -> Result<std::result::Result<Connected, String>> {
     let (cols, rows) = TerminalGuard::size().context("terminal size")?;
     let graphics = terminal_can_draw_images();
+    let multiplexed = outer_multiplexer()
+        || std::env::var("TERM")
+            .is_ok_and(|term| term.starts_with("tmux") || term.starts_with("screen"));
+    let reflows_alternate_screen = terminal_reflows_alternate_screen(
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var("LC_TERMINAL").ok().as_deref(),
+        multiplexed,
+    );
     let stream = UnixStream::connect(socket_path)
         .await
         .with_context(|| format!("connect to attach socket {}", socket_path.display()))?;
@@ -224,6 +250,7 @@ pub(crate) async fn handshake(
         plain,
         read_only,
         no_color: no_color_asked(std::env::var_os("NO_COLOR").as_deref()),
+        reflows_alternate_screen,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&hello)?))
@@ -1388,6 +1415,32 @@ mod tests {
         assert!(!no_color_asked(None));
     }
 
+    #[test]
+    fn only_an_iterm2_attach_omits_the_right_border() {
+        assert!(terminal_reflows_alternate_screen(
+            Some("iTerm.app"),
+            None,
+            false
+        ));
+        assert!(terminal_reflows_alternate_screen(
+            None,
+            Some("iTerm2"),
+            false
+        ));
+        assert!(!terminal_reflows_alternate_screen(
+            Some("iTerm.app"),
+            Some("iTerm2"),
+            true
+        ));
+        assert!(!terminal_reflows_alternate_screen(None, None, false));
+        for program in ["ghostty", "rex", "tmux", "shux"] {
+            assert!(!terminal_reflows_alternate_screen(
+                Some(program),
+                Some("iTerm2"),
+                false
+            ));
+        }
+    }
     #[test]
     fn plain_unconfirmed_by_the_daemon_refuses_to_attach() {
         let v = ATTACH_PROTOCOL_VERSION;

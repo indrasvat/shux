@@ -520,6 +520,7 @@ async fn headless_attach(
         plain: false,
         read_only: false,
         no_color: false,
+        reflows_alternate_screen: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&hello).unwrap()))

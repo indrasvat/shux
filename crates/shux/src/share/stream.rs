@@ -155,6 +155,7 @@ async fn open_attach(
         plain: true,
         read_only: true,
         no_color: false,
+        reflows_alternate_screen: false,
     };
     let opened = async {
         let hello = serde_json::to_vec(&hello).ok()?;

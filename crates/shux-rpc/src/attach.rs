@@ -66,6 +66,9 @@ pub struct AttachHello {
     /// The client's `NO_COLOR` is set: its status row is drawn without colour.
     #[serde(default)]
     pub no_color: bool,
+    /// This host reflows hard lines in its alternate screen on a width change.
+    #[serde(default)]
+    pub reflows_alternate_screen: bool,
 }
 
 /// Daemon's reply to the hello.
@@ -357,6 +360,7 @@ mod tests {
             plain: false,
             read_only: true,
             no_color: false,
+            reflows_alternate_screen: true,
         };
         let s = serde_json::to_string(&hello).unwrap();
         let back: AttachHello = serde_json::from_str(&s).unwrap();
@@ -364,7 +368,19 @@ mod tests {
         assert_eq!(back.rows, 30);
         assert!(back.graphics);
         assert!(back.read_only);
+        assert!(back.reflows_alternate_screen);
         assert_eq!(back.session_name.as_deref(), Some("dev"));
+
+        let mut legacy = serde_json::to_value(&hello).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("reflows_alternate_screen");
+        assert!(
+            !serde_json::from_value::<AttachHello>(legacy)
+                .unwrap()
+                .reflows_alternate_screen
+        );
     }
 
     #[test]
