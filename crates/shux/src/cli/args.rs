@@ -1241,6 +1241,18 @@ impl PaneCommand {
     }
 }
 
+pub use pane_command::PaneCommand;
+
+#[rustfmt::skip]
+mod pane_command {
+#![allow(unknown_lints, reason = "Clippy 1.100 uses the old stack-frame lint name")]
+#![allow(
+    clippy::large_unopt_stack_frames,
+    reason = "clap generates large debug stack frames for the pane subcommand parser"
+)]
+
+use super::*;
+
 #[derive(Subcommand, Debug)]
 pub enum PaneCommand {
     /// List panes in a window
@@ -2028,6 +2040,8 @@ pub enum PaneCommand {
         #[arg(long, default_value_t = 100)]
         poll_ms: u64,
     },
+}
+
 }
 
 /// §10 discoverability requirement: `shux lens` / `shux lens --help` prints

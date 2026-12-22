@@ -436,12 +436,12 @@ fn a_read_only_state_dir_never_resurrects_a_close() {
         !refused.status.success() && said.contains("not done") && said.contains("servers"),
         "{said}"
     );
-    assert!(sessions(&env).contains(&"doomed".to_string()));
+    assert!(sessions(&env).iter().any(|name| name == "doomed"));
     env.ok(&["session", "kill", "doomed"]);
     kill_daemon(&env);
     let back = sessions(&env);
     assert!(
-        !back.contains(&"doomed".to_string()),
+        !back.iter().any(|name| name == "doomed"),
         "a killed session came back: {back:?}"
     );
 }

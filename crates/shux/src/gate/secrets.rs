@@ -233,9 +233,15 @@ mod tests {
     #[test]
     fn private_key_block_is_flagged() {
         assert!(
-            scan("-----BEGIN OPENSSH PRIVATE KEY-----").contains(&"private-key-block".to_string())
+            scan("-----BEGIN OPENSSH PRIVATE KEY-----")
+                .iter()
+                .any(|id| id == "private-key-block")
         );
-        assert!(scan("-----BEGIN RSA PRIVATE KEY-----").contains(&"private-key-block".to_string()));
+        assert!(
+            scan("-----BEGIN RSA PRIVATE KEY-----")
+                .iter()
+                .any(|id| id == "private-key-block")
+        );
     }
 
     #[test]
@@ -245,7 +251,7 @@ mod tests {
             "eyJ",
             "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEFghiJKLmno"
         );
-        assert!(scan(jwt).contains(&"jwt".to_string()));
+        assert!(scan(jwt).iter().any(|id| id == "jwt"));
     }
 
     #[test]

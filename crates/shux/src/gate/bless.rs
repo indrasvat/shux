@@ -947,7 +947,9 @@ mod tests {
         );
         // ...but the visible-text reconstruction restores contiguity and catches it.
         assert!(
-            secrets::scan(&visible_text(&env)).contains(&"aws-access-key".to_string()),
+            secrets::scan(&visible_text(&env))
+                .iter()
+                .any(|id| id == "aws-access-key"),
             "visible_text must catch the wrapped key"
         );
         // End-to-end: write_targets refuses, nothing written.
