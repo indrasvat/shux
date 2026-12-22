@@ -170,6 +170,16 @@ const ESC: u8 = 0x1b;
 /// Input held behind a copy-mode search before the client's socket is left unread.
 const HELD_INPUT_BYTES: usize = 64 * 1024;
 
+/// Drop what was held for a copy view that is gone. A paste among it goes
+/// whole: the latch then swallows the pieces still to come.
+fn drop_queued(queued: &mut VecDeque<BytesMut>, paste_in_copy_mode: &mut Option<bool>) {
+    for frame in queued.drain(..) {
+        if let Ok(AttachClientFrame::Paste { more, .. }) = serde_json::from_slice(&frame) {
+            *paste_in_copy_mode = more.then_some(true);
+        }
+    }
+}
+
 /// A pane's open paste, as one piece of input sees it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Open {
@@ -1443,7 +1453,7 @@ async fn run_attach_loop(
                         s.redraw_own(&state);
                     }
                 } else {
-                    queued_copy_keys.clear();
+                    drop_queued(&mut queued_copy_keys, &mut paste_in_copy_mode);
                 }
             }
             () = &mut cfg_listener => {
@@ -1490,8 +1500,10 @@ async fn run_attach_loop(
                 if searching {
                     let idle = queued_copy_keys.is_empty();
                     match &parsed {
-                        // Escape, `q` and the mouse act at once unless keys are
-                        // waiting, which they then follow.
+                        // Escape, `q`, the mouse, actions and pastes act at once
+                        // unless keys are waiting, which they then follow.
+                        // Everything else overtakes: a detach ends the attach,
+                        // and the rest say nothing to the pane.
                         AttachClientFrame::Input { data } => {
                             let exit = BASE64.decode(data).is_ok_and(|key| matches!(key.as_slice(), [ESC] | [b'q']));
                             if !(idle && exit) {
@@ -1500,12 +1512,18 @@ async fn run_attach_loop(
                             }
                             pending_search = None;
                         }
-                        AttachClientFrame::Mouse { .. } if !idle => {
+                        AttachClientFrame::Mouse { .. }
+                        | AttachClientFrame::Action { .. }
+                        | AttachClientFrame::Paste { .. }
+                            if !idle =>
+                        {
                             queued_copy_keys.push_back(buf);
                             continue;
                         }
                         // The hit would be stale; what was typed still runs.
-                        AttachClientFrame::Resize { .. } | AttachClientFrame::Mouse { .. } => {
+                        AttachClientFrame::Resize { .. }
+                        | AttachClientFrame::Mouse { .. }
+                        | AttachClientFrame::Action { .. } => {
                             pending_search = None;
                         }
                         _ => {}
@@ -7544,10 +7562,18 @@ mod tests {
         fixture.stop();
     }
 
+    /// What reached one pane of a client that typed into a held search.
+    struct Typed {
+        /// Writes made while the search was still held.
+        held: Vec<u8>,
+        /// Every write, up to the one that ended in `x`.
+        all: Vec<u8>,
+    }
+
     /// Attach, enter copy mode and leave a search running: the only blocking
-    /// thread is taken until `release` is dropped. Then send `keys`, one frame
-    /// each, and return what reaches the pane first.
-    fn first_write_after_a_held_search(keys: Vec<AttachClientFrame>) -> Vec<u8> {
+    /// thread is taken until every frame has been read. Then send `frames`
+    /// and collect what reaches the first pane, or the second.
+    fn type_into_a_held_search(second_pane: bool, frames: Vec<AttachClientFrame>) -> Typed {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()
@@ -7555,8 +7581,15 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             let fixture = attach_fixture().await;
-            let (mut writer_rx, _resize_rx, _) =
+            let (first, _first_resizes, _) =
                 seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+            let (second, _second_resizes, _) =
+                seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+            let (mut writer_rx, _other) = if second_pane {
+                (second, first)
+            } else {
+                (first, second)
+            };
             let temp = tempfile::tempdir().expect("tempdir");
             let onboarding = crate::onboarding::OnboardingHandle::from_state_for_test(
                 crate::onboarding::OnboardingState {
@@ -7602,46 +7635,73 @@ mod tests {
             let (release, held) = std::sync::mpsc::channel::<()>();
             tokio::task::spawn_blocking(move || held.recv());
             let search = [
-                AttachClientFrame::Action {
-                    kind: ActionKind::EnterCopyMode,
-                    args: Default::default(),
-                },
+                action_frame(ActionKind::EnterCopyMode),
                 key_frame(b"/"),
                 key_frame(b"a"),
                 key_frame(b"\r"),
             ];
+            let detaches = matches!(frames.last(), Some(AttachClientFrame::Detach));
             // `PrefixTapped` is acted on even while a search runs, so seeing
             // it says every frame before it has been read.
-            for frame in search
-                .into_iter()
-                .chain(keys)
-                .chain([AttachClientFrame::PrefixTapped])
-            {
+            let sentinel = (!detaches).then_some(AttachClientFrame::PrefixTapped);
+            for frame in search.into_iter().chain(frames).chain(sentinel) {
                 framed
                     .send(Bytes::from(serde_json::to_vec(&frame).expect("frame json")))
                     .await
                     .expect("send frame");
             }
-            let read = onboarding.clone();
-            shux_testkit::wait_until_async("the keys to be read", || {
-                let read = read.clone();
-                async move { read.current().await.prefix_discovered }
-            })
-            .await;
-            // A lone `q` or Escape writes while the search is still held;
-            // anything else writes only once it is released.
-            let early = writer_rx.try_recv().ok();
+            if detaches {
+                loop {
+                    let bytes = tokio::time::timeout(shux_testkit::BUDGET, framed.next())
+                        .await
+                        .expect("no DetachAck while the search was held")
+                        .expect("closed before the DetachAck")
+                        .expect("read frame");
+                    if matches!(
+                        serde_json::from_slice(&bytes),
+                        Ok(AttachServerFrame::DetachAck)
+                    ) {
+                        break;
+                    }
+                }
+            } else {
+                let read = onboarding.clone();
+                shux_testkit::wait_until_async("the keys to be read", || {
+                    let read = read.clone();
+                    async move { read.current().await.prefix_discovered }
+                })
+                .await;
+            }
+            let mut early = Vec::new();
+            while let Ok(bytes) = writer_rx.try_recv() {
+                early.extend(bytes);
+            }
             drop(release);
-            let written = match early {
-                Some(bytes) => bytes,
-                None => tokio::time::timeout(shux_testkit::BUDGET, writer_rx.recv())
+            let mut all = early.clone();
+            while !detaches && !all.ends_with(b"x") {
+                let bytes = tokio::time::timeout(shux_testkit::BUDGET, writer_rx.recv())
                     .await
-                    .expect("nothing reached the pane")
-                    .expect("writer bytes"),
-            };
+                    .expect("the closing x never reached the pane")
+                    .expect("writer bytes");
+                all.extend(bytes);
+            }
             fixture.stop();
-            written
+            Typed { held: early, all }
         })
+    }
+
+    fn action_frame(kind: ActionKind) -> AttachClientFrame {
+        AttachClientFrame::Action {
+            kind,
+            args: Default::default(),
+        }
+    }
+
+    fn paste_frame(text: &[u8], more: bool) -> AttachClientFrame {
+        AttachClientFrame::Paste {
+            data: BASE64.encode(text),
+            more,
+        }
     }
 
     fn key_frame(key: &[u8]) -> AttachClientFrame {
@@ -7656,16 +7716,67 @@ mod tests {
 
     /// Keys typed behind a running search run in order, a `q` among them as
     /// query text, however many there are. The closing `q` then leaves copy
-    /// mode, so `x` is the first thing the pane sees.
+    /// mode, so `x` is all the pane sees.
     #[test]
     fn keys_typed_behind_a_search_all_run_in_order() {
         let mut keys = vec![b'/'];
         keys.extend([b'z'; 70]);
         keys.extend(b"queue\rqx");
-        assert_eq!(
-            first_write_after_a_held_search(key_frames(&keys).collect()),
-            b"x"
-        );
+        let typed = type_into_a_held_search(false, key_frames(&keys).collect());
+        assert_eq!(typed.all, b"x");
+    }
+
+    /// A focus switch behind waiting keys waits for them, so they reach the
+    /// copy mode they were typed into and the next key the new pane.
+    #[test]
+    fn a_focus_switch_behind_a_search_waits_for_the_keys_ahead_of_it() {
+        let frames = key_frames(b"/\x1bq")
+            .chain([action_frame(ActionKind::FocusNext)])
+            .chain(key_frames(b"x"))
+            .collect();
+        assert_eq!(type_into_a_held_search(true, frames).all, b"x");
+    }
+
+    /// With nothing waiting, a focus switch ends the search at once, and what
+    /// is typed next is not dropped with it.
+    #[test]
+    fn a_focus_switch_during_a_search_keeps_what_is_typed_next() {
+        let frames = vec![action_frame(ActionKind::FocusNext), key_frame(b"x")];
+        assert_eq!(type_into_a_held_search(true, frames).held, b"x");
+    }
+
+    /// A paste behind a waiting `q` lands in the pane, whole and in order.
+    #[test]
+    fn a_paste_behind_a_search_waits_for_the_keys_ahead_of_it() {
+        let frames = key_frames(b"/\x1bq")
+            .chain([paste_frame(b"one", true), paste_frame(b"two", false)])
+            .chain(key_frames(b"x"))
+            .collect();
+        assert_eq!(type_into_a_held_search(false, frames).all, b"onetwox");
+    }
+
+    /// A paste dropped with its copy view is not finished in another pane.
+    #[test]
+    fn a_dropped_paste_takes_its_later_pieces_with_it() {
+        for (more, latch) in [(true, Some(true)), (false, None)] {
+            let mut queued = [key_frame(b"z"), paste_frame(b"one", more)]
+                .iter()
+                .map(|frame| BytesMut::from(&serde_json::to_vec(frame).expect("json")[..]))
+                .collect();
+            let mut paste_in_copy_mode = None;
+            drop_queued(&mut queued, &mut paste_in_copy_mode);
+            assert!(queued.is_empty());
+            assert_eq!(paste_in_copy_mode, latch);
+        }
+    }
+
+    /// Detach does not wait for the search, or for the keys behind it.
+    #[test]
+    fn a_detach_during_a_search_is_acted_on_at_once() {
+        let frames = key_frames(b"/")
+            .chain([AttachClientFrame::Detach])
+            .collect();
+        assert!(type_into_a_held_search(false, frames).held.is_empty());
     }
 
     /// A resize ends the search but not what was typed behind it.
@@ -7677,18 +7788,18 @@ mod tests {
             sequence: None,
             written_frame: None,
         };
-        let keys = key_frames(b"/")
+        let frames = key_frames(b"/")
             .chain([resize])
             .chain(key_frames(b"queue\rqx"))
             .collect();
-        assert_eq!(first_write_after_a_held_search(keys), b"x");
+        assert_eq!(type_into_a_held_search(false, frames).all, b"x");
     }
 
     #[test]
     fn a_lone_q_or_escape_cancels_a_search_at_once() {
         for exit in [b'q', ESC] {
-            let keys = key_frames(&[exit, b'x']).collect();
-            assert_eq!(first_write_after_a_held_search(keys), b"x");
+            let frames = key_frames(&[exit, b'x']).collect();
+            assert_eq!(type_into_a_held_search(false, frames).held, b"x");
         }
     }
 
