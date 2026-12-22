@@ -604,7 +604,13 @@ async fn a_client_whose_session_ends_is_hung_up_on() {
     .await;
 }
 
-/// Whether the terminal stopped reading and the PTY has no room for writes.
+#[cfg(target_os = "macos")]
+fn output_backed_up(slave: &OwnedFd) -> bool {
+    // The writer waits for queued bytes to drain even while the PTY can accept more.
+    unread_output(slave) > 0
+}
+
+#[cfg(not(target_os = "macos"))]
 fn output_backed_up(slave: &OwnedFd) -> bool {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     let mut fds = [PollFd::new(slave.as_fd(), PollFlags::POLLOUT)];
