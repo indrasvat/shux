@@ -354,7 +354,7 @@ pub(crate) async fn compress_pages(
     config: shux_core::config::ConfigHandle,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut tick = tokio::time::interval(crate::timeouts::SCROLLBACK_MAINTENANCE_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {

@@ -3323,26 +3323,31 @@ async fn send_copy_yank(
         Ok((!text.is_empty()).then(|| BASE64.encode(shux_ui::osc52_copy(&text))))
     })
     .await;
-    match encoded {
+    let notice = match encoded {
         Ok(Ok(data)) => {
             if let Some(data) = data {
                 let _ = out_tx
                     .send(AttachServerFrame::Render { data, frame: None })
                     .await;
             }
-            let state = io_state.lock().await;
-            let mut session = session.lock().await;
-            session.copy_mode = None;
-            session.redraw_own(&state);
+            None
         }
-        Ok(Err(reason)) => {
-            let state = io_state.lock().await;
-            let mut session = session.lock().await;
+        Ok(Err(reason)) => Some(reason),
+        Err(error) => {
+            tracing::warn!(%error, "attach: clipboard task failed");
+            return;
+        }
+    };
+    let (read_only, redraw) = {
+        let mut session = session.lock().await;
+        if let Some(reason) = notice {
             session.last_action = Some((reason.into(), std::time::Instant::now()));
-            session.redraw_own(&state);
+        } else {
+            session.copy_mode = None;
         }
-        Err(error) => tracing::warn!(%error, "attach: clipboard task failed"),
-    }
+        (session.read_only, session.redraw.clone())
+    };
+    wake(read_only, &redraw, io_state).await;
 }
 
 struct CopySearch {
