@@ -508,3 +508,40 @@ async fn a_large_client_still_receives_frames_when_its_pane_holds_a_picture() {
         "the truecolor probe never arrived either: the frame stream died"
     );
 }
+
+#[test]
+fn widening_a_full_pane_reflows_every_visible_row() {
+    let mut vt = shux_vt::VirtualTerminal::new(24, 80);
+    vt.process(&vec![b'X'; 800 * 250]);
+    vt.resize(250, 800);
+
+    let grid = vt.grid();
+    assert_eq!(grid.rows(), 250);
+    for row in 0..grid.rows() {
+        let row_cells = grid.visible_row(row);
+        assert_eq!(row_cells.len(), 800);
+        assert!(
+            (0..row_cells.len()).all(|col| row_cells[col].ch == 'X'),
+            "visible row {row} did not rewrap to 800 columns"
+        );
+    }
+}
+
+#[test]
+fn widening_reflows_a_copy_view_deep_in_history() {
+    let mut vt = shux_vt::VirtualTerminal::new(24, 80);
+    vt.process(&vec![b'H'; 800 * 250 * 2]);
+    vt.process(&vec![b'X'; 800 * 250]);
+    let held = vt.track_presented_reflow([(vt.presented_evicted() + 80, 0); 3]);
+    vt.resize(250, 800);
+
+    let (top, _) = vt.presented_reflow_anchors(&held)[0].expect("the held row is retained");
+    for row in top..top + 250 {
+        let row_cells = vt.presented_row(row).expect("held viewport row");
+        assert_eq!(row_cells.len(), 800, "held row {row} has its old width");
+        assert!(
+            (0..row_cells.len()).all(|col| row_cells[col].ch == 'H'),
+            "held row {row} did not rewrap to 800 columns"
+        );
+    }
+}

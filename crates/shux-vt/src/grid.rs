@@ -522,7 +522,8 @@ pub struct GridConfig {
 impl Default for GridConfig {
     fn default() -> Self {
         GridConfig {
-            max_scrollback: usize::MAX,
+            // The byte budget binds first. Leave room for any allocatable viewport.
+            max_scrollback: isize::MAX as usize,
             track_dirty: true,
         }
     }
@@ -718,6 +719,10 @@ pub struct Placement {
 }
 
 impl Placement {
+    fn ends_above(&self, row: u64) -> bool {
+        self.abs_row.saturating_add(self.geometry.cells().1 as u64) <= row
+    }
+
     /// Viewport row this placement starts on, NEGATIVE once its anchor has
     /// scrolled above the viewport. Signed rather than `Option`, because an
     /// image taller than the pane is ordinary and most of it is still on
@@ -772,6 +777,7 @@ pub struct Grid {
 }
 
 type ReflowPositions = [Option<(u64, usize)>; 3];
+type HeldPoint = (u64, usize, usize, usize);
 type ReflowReaders = Arc<Mutex<Vec<Weak<Mutex<ReflowPositions>>>>>;
 
 /// Positions carried through column reflows for one copy view. Rows include
@@ -856,9 +862,8 @@ impl Grid {
     }
 
     /// Add a placement, or replace the one with the same image and nonzero
-    /// placement id where it stands. Refused past either cap: a pane can emit
-    /// unbounded `a=T`, and a tiny image charges almost no bytes while still
-    /// costing a pass per snapshot, so neither cap alone suffices.
+    /// placement id where it stands. Under slot pressure, reclaim the oldest
+    /// placement entirely above the viewport. Keep the separate payload cap.
     pub(crate) fn put(&mut self, p: Placement) -> bool {
         self.prune_evicted_placements();
         let same = |q: &Placement| {
@@ -879,12 +884,33 @@ impl Grid {
             self.bump_mutations();
             return true;
         }
-        if self.placements.len() >= MAX_PLACEMENTS
-            || self.placed_bytes + p.image.payload.len() > crate::graphics::image::MAX_IMAGE_BYTES
-        {
+        let reclaim = if self.placements.len() >= MAX_PLACEMENTS {
+            let top = self.evicted.saturating_add(self.history.len() as u64);
+            let Some((index, _)) = self
+                .placements
+                .iter()
+                .enumerate()
+                .filter(|(_, placed)| placed.ends_above(top))
+                .min_by_key(|(_, placed)| placed.abs_row)
+            else {
+                return false;
+            };
+            Some(index)
+        } else {
+            None
+        };
+        let refund = reclaim.map_or(0, |index| self.placements[index].image.payload.len());
+        let bytes = self
+            .placed_bytes
+            .saturating_sub(refund)
+            .saturating_add(p.image.payload.len());
+        if bytes > crate::graphics::image::MAX_IMAGE_BYTES {
             return false;
         }
-        self.placed_bytes += p.image.payload.len();
+        if let Some(index) = reclaim {
+            self.placements.remove(index);
+        }
+        self.placed_bytes = bytes;
         self.placements.push(p);
         self.bump_mutations();
         true
@@ -933,8 +959,7 @@ impl Grid {
         let evicted = self.evicted;
         let mut freed = 0usize;
         self.placements.retain(|p| {
-            let rows = p.geometry.cells().1 as u64;
-            let live = p.abs_row.saturating_add(rows) > evicted;
+            let live = !p.ends_above(evicted);
             if !live {
                 freed += p.image.payload.len();
             }
@@ -1224,7 +1249,7 @@ impl Grid {
 
     /// Total number of lines (scrollback + visible).
     pub fn total_lines(&self) -> usize {
-        self.history.len() + self.raw.len()
+        self.history.len().saturating_add(self.raw.len())
     }
 
     /// Access a visible row (0 = top of visible area).
@@ -1746,7 +1771,7 @@ impl Grid {
             .filter_map(Weak::upgrade)
             .collect();
         let before = self.evicted;
-        let mut held: Vec<_> = readers
+        let mut held: Vec<HeldPoint> = readers
             .iter()
             .enumerate()
             .flat_map(|(reader, positions)| {
@@ -1760,28 +1785,50 @@ impl Grid {
             })
             .collect();
         held.sort_unstable_by_key(|point| point.0);
-        let mut held = held.into_iter().peekable();
 
         let mut old = self.history.take();
-        self.history = old.take_reflow_prefix(new_cols, new_rows.saturating_mul(2));
+        let mut older = old.take_reflow_prefix(new_cols, new_rows);
+        let mut tail_start = older.len();
+        // A held view crossing the live reflow's edge needs one continuous
+        // reflow so it cannot show a partially rewrapped logical line there.
+        for &(row, _, _, slot) in held.iter().rev() {
+            let start = (row - before) as usize;
+            if slot == 0
+                && start < tail_start
+                && older.reflow_view(start, new_rows, new_cols).end >= tail_start
+            {
+                tail_start = start;
+            }
+        }
+        if tail_start < older.len() {
+            older.move_prefix_to(tail_start, &mut self.history);
+            old.move_prefix_to(old.len(), &mut older);
+            old = older;
+        } else {
+            self.history = older;
+        }
         let prefix = self.history.len();
         let old_history = old.len();
         let mut updated = vec![[None; 3]; readers.len()];
-        while let Some((row, col, reader, slot)) =
-            held.next_if(|point| point.0 < before + prefix as u64)
-        {
-            let index = (row - before) as usize;
-            let cols = self
-                .history
-                .display_cols(index, new_cols)
-                .unwrap_or(new_cols);
-            updated[reader][slot] = Some((row, col.min(cols.saturating_sub(1))));
+        let archive_end = before.saturating_add(prefix as u64);
+        let (older, tail) = held.split_at(held.partition_point(|point| point.0 < archive_end));
+        if !older.is_empty() {
+            self.reflow_held_history(older, (new_rows, new_cols), &mut updated);
+        }
+        let mut held = tail.iter().copied().peekable();
+        let next_row = self.evicted.saturating_add(self.history.len() as u64);
+        if next_row != archive_end {
+            for placement in &mut self.placements {
+                if let Some(offset) = placement.abs_row.checked_sub(archive_end) {
+                    placement.abs_row = next_row.saturating_add(offset);
+                }
+            }
         }
 
         let mut visible = std::mem::take(&mut self.raw).into_iter();
         let input_len = old_history + visible.len();
         let mut out = VecDeque::new();
-        let mut archived = prefix;
+        let mut archived = (next_row - before) as usize;
         let mut viewport_top = None;
         let mut current = LogicalLine::default();
         let mut held_offsets = Vec::new();
@@ -1929,6 +1976,91 @@ impl Grid {
             let p = &mut points[point];
             (p.row, p.col, p.past_glyph) = (row, col, past_glyph && on_screen);
         }
+    }
+
+    /// Rewrap the older rows a client is looking at without decoding the
+    /// archived pages between that view and the live screen.
+    fn reflow_held_history(
+        &mut self,
+        held: &[HeldPoint],
+        (rows, cols): (usize, usize),
+        updated: &mut [ReflowPositions],
+    ) {
+        let before = self.evicted;
+        let mut source = self.history.take();
+        let source_len = source.len();
+        let mut views: Vec<std::ops::Range<usize>> = Vec::new();
+        for &(row, _, _, slot) in held {
+            if slot != 0 {
+                continue;
+            }
+            let range = source.reflow_view((row - before) as usize, rows, cols);
+            if range.is_empty() {
+                continue;
+            }
+            if let Some(last) = views.last_mut().filter(|last| last.end >= range.start) {
+                last.end = last.end.max(range.end);
+            } else {
+                views.push(range);
+            }
+        }
+
+        let mut held = held.iter().copied().peekable();
+        let mut consumed = 0;
+        let mut out = VecDeque::new();
+        let mut offsets = Vec::new();
+        for range in views
+            .into_iter()
+            .chain(std::iter::once(source_len..source_len))
+        {
+            let skip = range.start - consumed;
+            let top = self.evicted.saturating_add(self.history.len() as u64);
+            while let Some((row, col, reader, slot)) =
+                held.next_if(|point| point.0 < before + range.start as u64)
+            {
+                let offset = (row - before) as usize - consumed;
+                let width = source.display_cols(offset, cols).unwrap_or(cols);
+                updated[reader][slot] =
+                    Some((top + offset as u64, col.min(width.saturating_sub(1))));
+            }
+            source.move_prefix_to(skip, &mut self.history);
+
+            let mut line = LogicalLine::default();
+            for index in range.clone() {
+                let row = source.consume_first().expect("held history row");
+                let cells = row.reflow_cells();
+                let source_row = before + index as u64;
+                while let Some((_, col, reader, slot)) = held.next_if(|point| point.0 == source_row)
+                {
+                    offsets.push((reader, slot, line.read_width + col.min(cells.len())));
+                }
+                line.push_row(cells);
+                if row.wrapped && index + 1 < range.end {
+                    continue;
+                }
+                let track = !offsets.is_empty();
+                if let Some(map) =
+                    append_reflowed_line(&mut out, std::mem::take(&mut line), cols, track)
+                {
+                    let top = self.evicted.saturating_add(self.history.len() as u64);
+                    for (reader, slot, offset) in offsets.drain(..) {
+                        let (row, col, _) = map.position_for_offset(offset, false);
+                        updated[reader][slot] = Some((top + row as u64, col));
+                    }
+                }
+                if let Some(last) = out.back_mut() {
+                    last.wrapped = row.wrapped;
+                }
+                while let Some(row) = out.pop_front() {
+                    self.archive_row(&row);
+                }
+            }
+            consumed = range.end;
+        }
+        let dropped = self
+            .history
+            .trim(self.history_limit, self.config.max_scrollback);
+        self.evicted = self.evicted.saturating_add(dropped as u64);
     }
 
     pub(crate) fn reflow_generation(&self) -> u64 {
@@ -3373,6 +3505,34 @@ mod placement_refusal_tests {
             z: 0,
             geometry: ImageGeometry::full(1, 1),
         }
+    }
+
+    #[test]
+    fn a_full_grid_reclaims_oldest_offscreen_placements_before_refusing() {
+        let mut g = Grid::new(10, 20, GridConfig::default());
+        let placement_at = |id, abs_row| Placement {
+            abs_row,
+            ..at(id, 3)
+        };
+        let mut partly_visible = placement_at(1, 1);
+        partly_visible.geometry.display = Some((1, 2));
+        assert!(g.put(partly_visible));
+        assert!(g.put(placement_at(2, 1)));
+        assert!(g.put(placement_at(3, 0)));
+        for id in 4..=MAX_PLACEMENTS as u32 {
+            assert!(g.put(placement_at(id, 2)));
+        }
+        g.scroll_up_n(0, 9, 2);
+
+        let fresh = MAX_PLACEMENTS as u32 + 1;
+        for (new, oldest) in [(fresh, 3), (fresh + 1, 2)] {
+            assert!(g.put(placement_at(new, 2)), "new image {new} was refused");
+            assert!(!g.shows_image(oldest), "oldest image {oldest} survived");
+            assert!(g.shows_image(1), "a partially visible image was removed");
+        }
+        assert!(!g.put(placement_at(fresh + 2, 2)));
+        assert_eq!(g.placements().len(), MAX_PLACEMENTS);
+        assert_eq!(g.placed_bytes, 3 * MAX_PLACEMENTS);
     }
 
     /// A redraw under a live image id frees the old picture on its way in --

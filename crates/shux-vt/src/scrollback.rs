@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::mem::size_of;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -12,8 +13,6 @@ pub const DEFAULT_HISTORY_BYTES: usize = 50_000_000;
 const PAGE_BYTES: usize = 32 * 1024;
 const PAGE_ROWS: usize = 64;
 const LZ4_BOUND: usize = lz4_flex::block::get_maximum_output_size(PAGE_BYTES);
-const REFLOW_BYTES: usize = 128 * 1024;
-const REFLOW_ROWS: usize = 512;
 
 /// Shared reservations for scrollback pages. A page carries its reservation
 /// until every reader releases it, even after eviction or pane close.
@@ -119,6 +118,16 @@ struct Record {
 impl Record {
     fn logical_bytes(self) -> usize {
         self.end - self.start + size_of::<Self>()
+    }
+
+    fn reflow_cells(self, cols: usize) -> usize {
+        // A hard line needs at least one new row. A soft wrap contributes
+        // its old width, less a possible wide-character gap.
+        if self.wrapped {
+            self.cols.saturating_sub(1).max(1)
+        } else {
+            cols
+        }
     }
 }
 
@@ -333,18 +342,21 @@ impl Scrollback {
 
     /// Keep the archived geometry on deep pages. Pages of fitting hard lines
     /// can also be kept because only their default right padding changes.
-    pub(crate) fn take_reflow_prefix(&mut self, cols: usize, tail_rows: usize) -> Self {
+    pub(crate) fn take_reflow_prefix(&mut self, cols: usize, rows: usize) -> Self {
         let mut prefix_pages = self.pages.len();
         let mut tail_len = 0;
         let mut tail_bytes = 0;
+        let mut tail_cells = 0usize;
+        let viewport_cells = rows.saturating_mul(cols);
         for slice in self.pages.iter().rev() {
-            let len = slice.end - slice.start;
-            let bytes = slice.logical_bytes();
-            if tail_len + len > tail_rows.max(REFLOW_ROWS) || tail_bytes + bytes > REFLOW_BYTES {
+            if tail_cells >= viewport_cells {
                 break;
             }
-            tail_len += len;
-            tail_bytes += bytes;
+            for record in &slice.page.rows[slice.start..slice.end] {
+                tail_cells = tail_cells.saturating_add(record.reflow_cells(cols));
+            }
+            tail_len += slice.end - slice.start;
+            tail_bytes += slice.logical_bytes();
             prefix_pages -= 1;
         }
         while let Some(slice) = self
@@ -368,6 +380,56 @@ impl Scrollback {
         self.len = tail_len;
         self.logical_bytes = tail_bytes;
         prefix
+    }
+
+    /// Old rows needed to rewrap a held viewport starting at `start`.
+    pub(crate) fn reflow_view(&self, start: usize, rows: usize, cols: usize) -> Range<usize> {
+        let mut end = start;
+        let mut remaining = rows.saturating_mul(cols);
+        let mut rewrap = false;
+        while remaining != 0 {
+            let Some((slice, index)) = self.slice_at(end) else {
+                break;
+            };
+            rewrap |= !slice.fits(cols);
+            for record in &slice.page.rows[index..slice.end] {
+                remaining = remaining.saturating_sub(record.reflow_cells(cols));
+                end += 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        start..if rewrap { end } else { start }
+    }
+
+    pub(crate) fn move_prefix_to(&mut self, mut count: usize, dest: &mut Self) {
+        if dest.len == 0 && count == self.len {
+            *dest = self.take();
+            return;
+        }
+        while count > 0 {
+            let front = self.pages.front_mut().expect("history prefix is in range");
+            let rows = count.min(front.end - front.start);
+            let mut prefix = if rows == front.end - front.start {
+                self.pages.pop_front().expect("history prefix page")
+            } else {
+                let mut prefix = front.clone();
+                prefix.end = front.start + rows;
+                prefix.last_wrap_override = None;
+                front.start += rows;
+                front.first += rows;
+                prefix
+            };
+            let bytes = prefix.logical_bytes();
+            self.len -= rows;
+            self.logical_bytes -= bytes;
+            prefix.first = dest.first() + dest.len;
+            dest.len += rows;
+            dest.logical_bytes += bytes;
+            dest.pages.push_back(prefix);
+            count -= rows;
+        }
     }
 
     pub(crate) fn release_oldest_page(&mut self, include_shared: bool) -> usize {

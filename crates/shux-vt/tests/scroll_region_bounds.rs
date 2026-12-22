@@ -127,6 +127,7 @@ fn zero_row_pane_does_not_grow_the_grid() {
 #[test]
 fn degenerate_pane_scroll_flood_stays_under_the_scrollback_cap() {
     let mut t = vt(24);
+    t.set_history_limit(16 * 1024);
     t.resize(0, COLS);
     t.process(b"\x1b[1;65535r");
     for _ in 0..2000 {
