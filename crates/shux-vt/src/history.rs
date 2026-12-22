@@ -16,7 +16,7 @@ use crate::parser::MAX_OSC_PAYLOAD_BYTES;
 use crate::scrollback::{DEFAULT_HISTORY_BYTES, Scrollback};
 
 /// The file format this build writes and reads.
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 1;
 const KIND: &str = "shux.pane-history";
 /// A pane is at most this many cells on a side (`pane.set_size`).
 const MAX_DIM: u16 = 1000;
@@ -71,9 +71,6 @@ fn is_zero(n: &u16) -> bool {
 #[serde(deny_unknown_fields)]
 struct Line {
     runs: Vec<Run>,
-    /// Archived wraps can retain the width at which the pane produced them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cols: Option<u16>,
     #[serde(default, skip_serializing_if = "is_false")]
     wrapped: bool,
     /// Blanks a wrap left at the end of the row where a wide glyph did not
@@ -188,7 +185,6 @@ impl PaneHistory {
             };
             let line = Line {
                 runs: capture::row_runs(Some(row), 0, row.len(), &no_masks),
-                cols: (row.len() != self.cols).then_some(row.len() as u16),
                 wrapped: row.wrapped,
                 gaps: gaps as u16,
             };
@@ -271,7 +267,7 @@ impl PaneHistory {
         if peek.schema > SCHEMA {
             return Err(HistoryError::FutureSchema { found: peek.schema });
         }
-        if peek.schema == 0 {
+        if peek.schema != SCHEMA {
             return Err(invalid(&format_args!("unknown schema {}", peek.schema)));
         }
         let header: Header = serde_json::from_str(first).map_err(|e| invalid(&e))?;
@@ -299,17 +295,7 @@ impl PaneHistory {
             }
             let line: Line = serde_json::from_str(text)
                 .map_err(|e| invalid(&format_args!("line {}: {e}", n + 1)))?;
-            let line_cols = match line.cols {
-                None => cols,
-                Some(cols) if header.schema >= 2 && (1..=MAX_DIM).contains(&cols) => cols as usize,
-                Some(cols) => {
-                    return Err(HistoryError::WrongSize(format!(
-                        "line {} has {cols} columns",
-                        n + 1
-                    )));
-                }
-            };
-            let row = decode_line(&line, line_cols)
+            let row = decode_line(&line, cols)
                 .map_err(|e| invalid(&format_args!("line {}: {e}", n + 1)))?;
             if n < history_end {
                 history.push(&row, history_bytes, usize::MAX);
@@ -725,7 +711,7 @@ mod tests {
         lines.pop();
         assert_eq!(reason((lines.join("\n") + "\n").as_bytes()), "truncated");
         assert_eq!(
-            reason(text.replacen("\"schema\":2", "\"schema\":3", 1).as_bytes()),
+            reason(text.replacen("\"schema\":1", "\"schema\":2", 1).as_bytes()),
             "future-schema"
         );
         assert_eq!(
@@ -776,20 +762,15 @@ mod tests {
     }
 
     #[test]
-    fn a_deep_schema_one_file_restores_the_newest_rows_within_the_budget() {
+    fn a_deep_file_restores_the_newest_rows_within_the_budget() {
         let mut vt = VirtualTerminal::new(2, 18);
         for i in 0..5_002 {
             vt.process(format!("\x1b[35mrow {i:04}\x1b[0m\r\n").as_bytes());
         }
         let encoded = PaneHistory::from_vt(&vt).encode(PANE, usize::MAX);
-        let legacy =
-            String::from_utf8(encoded)
-                .unwrap()
-                .replacen("\"schema\":2", "\"schema\":1", 1);
-        let all =
-            PaneHistory::decode(legacy.as_bytes(), PANE).expect("schema one can hold deep history");
+        let all = PaneHistory::decode(&encoded, PANE).expect("a file holds deep history");
         assert_eq!(all.rows().count(), 5_002);
-        let suffix = PaneHistory::decode_with_limit(legacy.as_bytes(), PANE, 320).unwrap();
+        let suffix = PaneHistory::decode_with_limit(&encoded, PANE, 320).unwrap();
         let rows = suffix.lines();
         assert!(
             rows.len() > 1 && rows.len() < 10,
@@ -798,30 +779,6 @@ mod tests {
         );
         assert_eq!(logical(&rows).last().map(String::as_str), Some("row 5001"));
         assert_eq!(rows.last().unwrap()[0].style.fg, Color::Indexed(5));
-    }
-
-    #[test]
-    fn narrowing_keeps_deep_rows_and_their_width_through_restore() {
-        let mut vt = VirtualTerminal::new(4, 120);
-        let line = format!("\x1b[31m{}X\x1b[0m\r\n", "a".repeat(119));
-        for _ in 0..400 {
-            vt.process(line.as_bytes());
-        }
-        // A copy view near the live screen, opened from the oldest row.
-        let anchors = vt.track_presented_reflow([(390, 0), (0, 119), (390, 0)]);
-        vt.resize(4, 60);
-        assert_eq!(vt.presented_reflow_anchors(&anchors)[1], Some((0, 119)));
-        let row = vt.presented_row(0).unwrap();
-        assert_eq!(row.len(), 120);
-        assert_eq!(row[119].ch, 'X');
-        let encoded = PaneHistory::from_vt(&vt).encode(PANE, usize::MAX);
-        let decoded = PaneHistory::decode(&encoded, PANE).unwrap();
-        let mut restored = VirtualTerminal::new(4, 60);
-        restored.seed_history(&decoded);
-        let row = restored.presented_row(0).unwrap();
-        assert_eq!(row.len(), 120);
-        assert_eq!(row[119].ch, 'X');
-        assert_eq!(row[119].style.fg, Color::Indexed(1));
     }
 
     #[test]

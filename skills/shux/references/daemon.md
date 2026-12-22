@@ -105,10 +105,15 @@ A selection with an evicted endpoint is cleared. Search and copy include cold
 history and join soft wraps. If a selection exceeds the size of one clipboard
 write, copy mode keeps the selection and shows a message.
 
-When a pane resizes, the viewport and recent history rewrap. Deep history
-keeps its original line breaks and columns, which you can read by panning
-in copy mode. New saves record these row widths and keep the 32 MiB disk
-budget. Older history files still restore, within the configured memory limits.
+When a pane gets a new width, all of its history rewraps, however deep: every
+row has the pane's width, and a held copy view, a selection and images stay on
+their text. A pane whose history takes more than a few milliseconds to rewrap
+waits until its size has been still for 50 ms, so a drag costs it one resize.
+Until then its program and its grid both keep the old size. `pane set-size`
+does not wait: the next capture or snapshot sees the size it set. After
+a resize the history is uncompressed again, within `total_bytes`, until the
+background compressor catches up. Older history files still restore, within
+the configured memory limits.
 
 ## Coding agents come back in their pane
 

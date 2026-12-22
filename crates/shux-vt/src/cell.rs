@@ -120,6 +120,10 @@ impl CellMeta {
     const RESTORED: u8 = 0b0000_0010;
     /// Drawn by shux as a notice.
     const NOTICE: u8 = 0b0000_0100;
+
+    pub(crate) fn is_wide_gap(self) -> bool {
+        self.0 & Self::WIDE_GAP != 0
+    }
 }
 
 /// Extended attributes that are rare enough to be heap-allocated.
@@ -219,7 +223,7 @@ impl Cell {
     }
 
     pub fn is_wide_gap(&self) -> bool {
-        self.meta.0 & CellMeta::WIDE_GAP != 0
+        self.meta.is_wide_gap()
     }
 
     /// Whether this cell was laid back from a saved history rather than drawn

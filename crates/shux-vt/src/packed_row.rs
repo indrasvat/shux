@@ -59,6 +59,64 @@ pub(crate) fn encode(row: &Row, out: &mut Vec<u8>) -> (usize, CellMeta) {
     (count, tail_meta)
 }
 
+/// One cell: its scalar, its width from bit 21, its meta in the last byte.
+pub(crate) type PackedCell = [u8; 4];
+const BLANK: u32 = ' ' as u32 | 1 << 21;
+/// Colours, flags and extended attributes, all default.
+pub(crate) const DEFAULT_ATTRS: [u8; 10] = [0; 10];
+
+pub(crate) fn blank(meta: u8) -> PackedCell {
+    (BLANK | u32::from(meta) << 24).to_le_bytes()
+}
+
+/// Whether the cell is a space one column wide, whatever its meta.
+pub(crate) fn is_blank(cell: PackedCell) -> bool {
+    u32::from_le_bytes(cell) & 0xff_ffff == BLANK
+}
+
+pub(crate) fn width(cell: PackedCell) -> u32 {
+    u32::from_le_bytes(cell) >> 21 & 7
+}
+
+pub(crate) fn meta(cell: PackedCell) -> u8 {
+    cell[3]
+}
+
+fn length(bytes: &[u8]) -> usize {
+    let (length, _) = bytes.split_first_chunk().expect("a packed length");
+    usize::from_le_bytes(*length)
+}
+
+/// The packed attributes and cells of each run, in order.
+pub(crate) fn runs(mut bytes: &[u8], mut each: impl FnMut(&[u8], &[PackedCell])) {
+    while !bytes.is_empty() {
+        let cells = length(bytes);
+        let run = &bytes[size_of::<usize>()..];
+        let mut attrs = DEFAULT_ATTRS.len();
+        if run[attrs - 1] != 0 {
+            for _ in 0..2 {
+                attrs += size_of::<usize>() + length(&run[attrs..]).saturating_sub(1);
+            }
+            attrs += if run[attrs + 1] == 0 { 2 } else { 6 };
+        }
+        let (attrs, rest) = run.split_at(attrs);
+        let (cells, rest) = rest.split_at(cells * size_of::<PackedCell>());
+        each(attrs, cells.as_chunks().0);
+        bytes = rest;
+    }
+}
+
+/// A run from its attributes on.
+pub(crate) fn attrs(run: &[u8]) -> &[u8] {
+    &run[size_of::<usize>()..]
+}
+
+/// Count `n` more cells in the run that starts `run`.
+pub(crate) fn grow_run(run: &mut [u8], n: usize) {
+    let cells = length(run) + n;
+    run[..size_of::<usize>()].copy_from_slice(&cells.to_le_bytes());
+}
+
 struct Packed<'a>(&'a [u8]);
 
 impl Packed<'_> {

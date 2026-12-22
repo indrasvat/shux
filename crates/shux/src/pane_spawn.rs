@@ -280,6 +280,103 @@ fn publish_commands_ended(
     }
 }
 
+/// How a pane whose history is slow to rewrap takes a new size: once no newer
+/// one has come for `settle`, so a drag costs it one rewrap, not one per step.
+pub struct ResizeHold {
+    pub(crate) settle: std::time::Duration,
+    /// A rewrap expected to take longer than this waits.
+    pub(crate) slow: std::time::Duration,
+    /// Between two panes' rewraps.
+    gap: std::time::Duration,
+    /// No held size is applied before this.
+    next: Option<tokio::time::Instant>,
+}
+
+impl Default for ResizeHold {
+    fn default() -> Self {
+        Self {
+            settle: std::time::Duration::from_millis(50),
+            slow: std::time::Duration::from_millis(4),
+            gap: std::time::Duration::from_millis(10),
+            next: None,
+        }
+    }
+}
+
+/// How long the pane's last rewrap took, and how much history it read.
+#[derive(Default)]
+struct LastRewrap(Option<(std::time::Duration, usize)>);
+
+impl LastRewrap {
+    /// Below this a measurement is mostly noise.
+    const MEASURED: usize = 1_000_000;
+    /// For a pane not measured yet: what dense text takes.
+    const NANOS_PER_BYTE: f64 = 0.4;
+
+    fn is_slow(
+        &self,
+        state: &PaneIoState,
+        pane_id: shux_core::model::PaneId,
+        size: shux_pty::handle::PtySize,
+    ) -> bool {
+        let Some(grid) = state.vts.get(&pane_id).map(|vt| vt.primary_grid()) else {
+            return false;
+        };
+        let rate = self.0.map_or(Self::NANOS_PER_BYTE, |(took, bytes)| {
+            took.as_nanos() as f64 / bytes as f64
+        });
+        // Only a new width rewraps.
+        grid.cols() != usize::from(size.cols)
+            && rate * grid.scrollback_bytes() as f64 > state.resize_hold.slow.as_nanos() as f64
+    }
+}
+
+/// Give the program and the grid `size` in one hold of the state, and wake the
+/// render loops. Returns whether the pane's dimensions changed.
+fn resize_pane(
+    handle: &mut shux_pty::handle::PtyHandle,
+    state: &mut PaneIoState,
+    pane_id: shux_core::model::PaneId,
+    incarnation: u64,
+    size: shux_pty::handle::PtySize,
+    last_rewrap: &mut LastRewrap,
+) -> bool {
+    if let Err(e) = handle.resize(size) {
+        tracing::warn!(%pane_id, error = %e, "PTY resize failed");
+    }
+    let mut dims_changed = false;
+    if state.is_current(pane_id, incarnation)
+        && let Some(vt) = state.vts.get_mut(&pane_id)
+    {
+        // Only a dims change is a Class-A "pane resize" (LENS-R-032); a
+        // same-size resize keeps checkpoints.
+        let before = (vt.grid().rows(), vt.grid().cols());
+        let primary = vt.primary_grid();
+        let (width, bytes) = (primary.cols(), primary.scrollback_bytes());
+        let started = std::time::Instant::now();
+        vt.resize(size.rows as usize, size.cols as usize);
+        if bytes >= LastRewrap::MEASURED && vt.primary_grid().cols() != width {
+            last_rewrap.0 = Some((started.elapsed(), bytes));
+        }
+        dims_changed = (vt.grid().rows(), vt.grid().cols()) != before;
+        let rev = PaneRevision {
+            content_revision: vt.content_revision(),
+            last_mutation_ns: vt.last_mutation_ns(),
+        };
+        // LENS-R-003: resize is Class-A — publish the bumped revision.
+        state.publish_revision(pane_id, rev);
+        // LENS-R-032/DEC-4: a REAL resize invalidates every checkpoint of
+        // this pane, marked at the POST-resize revision (LENS-R-033), so a
+        // synchronous `pane.set_size` caller that immediately diffs an older
+        // checkpoint gets RESIZE_INVALIDATED.
+        if dims_changed {
+            state.invalidate_checkpoints(pane_id, rev.content_revision);
+        }
+    }
+    state.render_pulse.bump();
+    dims_changed
+}
+
 /// Per-pane async task that owns the PtyHandle and handles both reads and writes.
 ///
 /// Reads from the PTY and feeds VT + CommandEngine. Receives writes from the
@@ -314,6 +411,10 @@ async fn run_pane_pty_task(
     let mut task_exit = PtyTaskExit::Natural;
     let mut pending = PtyInputQueue::default();
     let mut input_scan = InputScan::default();
+    // A size not applied yet, and when it will be: the program and the grid
+    // both stay at the old one until then.
+    let mut held_size: Option<(shux_pty::handle::PtySize, tokio::time::Instant)> = None;
+    let mut last_rewrap = LastRewrap::default();
 
     loop {
         let output_due = staged.due_at();
@@ -323,6 +424,12 @@ async fn run_pane_pty_task(
         )]
         let publish_due =
             tokio::time::sleep_until(output_due.unwrap_or_else(tokio::time::Instant::now));
+        let held_until = held_size.map_or_else(tokio::time::Instant::now, |(_, until)| until);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a deep pane resizes once its size settles"
+        )]
+        let held_due = tokio::time::sleep_until(held_until);
         tokio::select! {
             biased;
 
@@ -336,6 +443,46 @@ async fn run_pane_pty_task(
             _ = publish_due, if output_due.is_some() =>
             {
                 staged.publish(&graph, pane_id);
+            }
+            // Ahead of reads for the same reason.
+            () = held_due, if held_size.is_some() => {
+                let Some((size, _)) = held_size.take() else {
+                    continue;
+                };
+                let mut state = io_state.lock().await;
+                let now = tokio::time::Instant::now();
+                let hold = &state.resize_hold;
+                // One deep pane at a time, with room in between for the
+                // others' output and a repaint.
+                let wait = if resize_rx.is_empty() {
+                    hold.next
+                } else {
+                    Some(now + hold.settle)
+                };
+                if let Some(until) = wait.filter(|until| *until > now) {
+                    held_size = Some((size, until));
+                    continue;
+                }
+                let changed = resize_pane(
+                    &mut handle,
+                    &mut state,
+                    pane_id,
+                    incarnation,
+                    size,
+                    &mut last_rewrap,
+                );
+                state.resize_hold.next = Some(tokio::time::Instant::now() + state.resize_hold.gap);
+                drop(state);
+                if changed {
+                    tee_pane_resize_recorders(
+                        &io_state,
+                        pane_id,
+                        Some(incarnation),
+                        size.cols,
+                        size.rows,
+                    )
+                    .await;
+                }
             }
             result = handle.read(&mut buf) => {
                 match result {
@@ -505,68 +652,35 @@ async fn run_pane_pty_task(
             // Ahead of input: a queue that keeps the write branch ready must
             // not hold a resize back until it drains.
             res = resize_rx.recv() => {
-                let req = match res {
-                    Some(r) => r,
-                    None => {
-                        tracing::debug!(%pane_id, "resizer channel closed");
-                        task_exit = PtyTaskExit::RequestedTeardown;
-                        break;
-                    }
+                let Some(req) = res else {
+                    tracing::debug!(%pane_id, "resizer channel closed");
+                    task_exit = PtyTaskExit::RequestedTeardown;
+                    break;
                 };
-                if let Err(e) = handle.resize(req.size) {
-                    tracing::warn!(%pane_id, error = %e, "PTY resize failed");
+                let mut state = io_state.lock().await;
+                // A caller waiting for the size gets it now.
+                if req.ack.is_none() && last_rewrap.is_slow(&state, pane_id, req.size) {
+                    let until = tokio::time::Instant::now() + state.resize_hold.settle;
+                    held_size = Some((req.size, until));
+                    continue;
                 }
-                let (pulse, dims_changed) = {
-                    let mut state = io_state.lock().await;
-                    let current = state.is_current(pane_id, incarnation);
-                    let rev_state = if !current {
-                        None
-                    } else if let Some(vt) = state.vts.get_mut(&pane_id) {
-                        // Only a dims change is a Class-A "pane resize"
-                        // (LENS-R-032); a same-size resize keeps checkpoints.
-                        let dims_before = (vt.grid().rows(), vt.grid().cols());
-                        vt.resize(req.size.rows as usize, req.size.cols as usize);
-                        let dims_changed = (vt.grid().rows(), vt.grid().cols()) != dims_before;
-                        Some((
-                            PaneRevision {
-                                content_revision: vt.content_revision(),
-                                last_mutation_ns: vt.last_mutation_ns(),
-                            },
-                            dims_changed,
-                        ))
-                    } else {
-                        None
-                    };
-                    // Whether the resize actually changed the pane geometry (used below to gate
-                    // both checkpoint invalidation and the cast resize event).
-                    let dims_changed = rev_state.as_ref().map(|(_, dc)| *dc).unwrap_or(false);
-                    // LENS-R-003: resize is Class-A — publish the bumped revision.
-                    if let Some((rev, dc)) = rev_state {
-                        state.publish_revision(pane_id, rev);
-                        // LENS-R-032/DEC-4: a REAL resize invalidates every
-                        // checkpoint of this pane. Record the marker at the
-                        // POST-resize revision (LENS-R-033) BEFORE the ack, so
-                        // a synchronous `pane.set_size` caller that immediately
-                        // diffs an older checkpoint gets RESIZE_INVALIDATED.
-                        // Same-size requests never reach here (dims_changed
-                        // false): the frame did not change, checkpoints stay
-                        // valid.
-                        if dc {
-                            state.invalidate_checkpoints(pane_id, rev.content_revision);
-                        }
-                    }
-                    (state.render_pulse.clone(), dims_changed)
-                };
-                pulse.bump();
+                held_size = None;
+                let changed = resize_pane(
+                    &mut handle,
+                    &mut state,
+                    pane_id,
+                    incarnation,
+                    req.size,
+                    &mut last_rewrap,
+                );
+                drop(state);
                 // Fire the ack AFTER vt + render_pulse so a synchronous
                 // caller (pane.set_size RPC) is guaranteed that the next
                 // pane.snapshot it issues sees the new dimensions.
                 if let Some(ack) = req.ack {
                     let _ = ack.send(());
                 }
-                // Task 083 cast: emit an honest resize event (only on a REAL geometry change,
-                // matching the checkpoint-invalidation gate). Best-effort, non-blocking.
-                if dims_changed {
+                if changed {
                     tee_pane_resize_recorders(
                         &io_state,
                         pane_id,
@@ -613,6 +727,24 @@ async fn run_pane_pty_task(
                 }
             }
         }
+    }
+    // What the program leaves behind is shown at the size last asked for.
+    let mut last_size = held_size.map(|(size, _)| size);
+    while let Ok(req) = resize_rx.try_recv() {
+        last_size = Some(req.size);
+    }
+    if task_exit == PtyTaskExit::Natural
+        && let Some(size) = last_size
+    {
+        let mut state = io_state.lock().await;
+        resize_pane(
+            &mut handle,
+            &mut state,
+            pane_id,
+            incarnation,
+            size,
+            &mut last_rewrap,
+        );
     }
     // Before the reap: senders waiting for room learn now that none will come.
     drop((write_rx, pending));
@@ -2078,6 +2210,222 @@ mod tests {
             ),
             "a recording on a killed pane ended other than complete"
         );
+        h.stop().await;
+    }
+
+    /// A pane running `cat gate`, with some history, whose rewraps count as
+    /// slow past `slow`, and its resize queue.
+    async fn deep_pane(
+        h: &crate::rpc::test_harness::RpcHarness,
+        gate: &std::path::Path,
+        slow: std::time::Duration,
+    ) -> (
+        shux_core::model::SessionId,
+        shux_core::model::PaneId,
+        mpsc::Sender<ResizeRequest>,
+    ) {
+        let name = format!("deep-{}", slow.as_nanos());
+        let (session, _w, pane) = h.seed_session(&name).await;
+        spawn_pane_pty_unshared(
+            pane,
+            "/tmp".into(),
+            vec!["cat".into(), gate.display().to_string()],
+            shux_pty::handle::PtySize::default(),
+            Vec::new(),
+            false,
+            h.io.clone(),
+            h.cancel.clone(),
+            h.graph.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut state = h.io.lock().await;
+        state.resize_hold.slow = slow;
+        let vt = state.vts.get_mut(&pane).unwrap();
+        for n in 0..200 {
+            vt.process(format!("{n} {}界界界\r\n", "history ".repeat(n % 30)).as_bytes());
+        }
+        (session, pane, state.resizers[&pane].clone())
+    }
+
+    /// Until the pane's task has read every size sent to it.
+    async fn sizes_read(resizer: &mpsc::Sender<ResizeRequest>) {
+        while resizer.capacity() < resizer.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A drag costs a pane with a slow history one rewrap, a caller waiting for
+    /// its size gets it at once, and a program that ends leaves the last one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deep_pane_takes_only_the_size_a_drag_ends_on() {
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let gate = shux_testkit::gate(dir.path(), "exit");
+        let (_s, pane, resizer) = deep_pane(&h, &gate, std::time::Duration::ZERO).await;
+        let ask = |cols, ack| {
+            let size = shux_pty::handle::PtySize::new(cols, 24);
+            resizer.try_send(ResizeRequest { size, ack }).unwrap();
+        };
+        let shown = || async {
+            let state = h.io.lock().await;
+            let vt = &state.vts[&pane];
+            (vt.grid().cols(), vt.content_revision())
+        };
+
+        let before = shown().await.1;
+        h.io.lock().await.resize_hold.settle = std::time::Duration::from_secs(3600);
+        for cols in [70, 60, 50] {
+            ask(cols, None);
+        }
+        let (ack, applied) = oneshot::channel();
+        ask(40, Some(ack));
+        tokio::time::timeout(shux_testkit::BUDGET, applied)
+            .await
+            .expect("held back")
+            .unwrap();
+        assert_eq!(
+            shown().await,
+            (40, before + 1),
+            "one resize for the whole drag"
+        );
+
+        ask(30, None);
+        shux_testkit::open_gate_async(&gate).await;
+        shux_testkit::wait_until_async("the program's end", || async {
+            !h.io.lock().await.resizers.contains_key(&pane)
+        })
+        .await;
+        assert_eq!(shown().await.0, 30, "the last size went with the program");
+        h.stop().await;
+    }
+
+    /// Whatever happens to its session while a size waits, the pane ends at the
+    /// size the session gives it. The clock is paused, so nothing settles until
+    /// the test itself waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_pane_always_gets_its_final_size() {
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let gate = shux_testkit::gate(dir.path(), "exit");
+        let (session, pane, resizer) = deep_pane(&h, &gate, std::time::Duration::ZERO).await;
+        let clients = h.io.lock().await.clients.clone();
+        let attach = |cols, last_input| {
+            clients.register(
+                crate::clients::ClientInfo {
+                    id: shux_core::event::ClientId::new(),
+                    session_id: session,
+                    cols,
+                    rows: 31,
+                    attached_at: std::time::SystemTime::now(),
+                    votes: true,
+                    last_input,
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+        };
+        let shown = || async { h.io.lock().await.vts[&pane].grid().cols() };
+        let size = || async {
+            crate::attach::reconcile_session(&h.graph, &h.io, &h.config, session).await;
+            sizes_read(&resizer).await;
+        };
+        // Size the pane for a client this wide, and leave that waiting.
+        let wait_at = |client: shux_core::event::ClientId, cols| {
+            clients.set_size(client, cols, 31);
+            async move {
+                let before = shown().await;
+                size().await;
+                assert_eq!(shown().await, before, "{cols} columns did not wait");
+            }
+        };
+        let ends_at = |what, cols| async move {
+            shux_testkit::wait_until_async(what, || async { shown().await == cols }).await;
+            // The paused clock moves only once every task is idle, so each
+            // earlier deadline has fired and been acted on by then.
+            let past = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            shux_testkit::wait_until_async("every deadline to pass", || async {
+                tokio::time::Instant::now() >= past
+            })
+            .await;
+            size().await;
+            assert_eq!(shown().await, cols, "{what}");
+        };
+
+        let first = attach(100, None);
+        wait_at(first.id(), 90).await;
+        drop(first);
+        size().await;
+        ends_at("the size of a client that left", 88).await;
+
+        let first = attach(100, None);
+        wait_at(first.id(), 80).await;
+        let second = attach(60, Some(tokio::time::Instant::now()));
+        size().await;
+        ends_at("the size of the client that took over", 58).await;
+        drop(second);
+
+        wait_at(first.id(), 101).await;
+        h.graph
+            .split_pane(pane, shux_core::layout::Direction::Vertical, 0.5)
+            .await
+            .unwrap();
+        size().await;
+        ends_at("the size after a split", 49).await;
+
+        wait_at(first.id(), 121).await;
+        h.graph.zoom_pane(pane, None).await.unwrap();
+        size().await;
+        ends_at("the size after a zoom", 121).await;
+
+        wait_at(first.id(), 70).await;
+        crate::rpc::test_harness::dispatch_ok(
+            &h.router,
+            "pane.set_size",
+            serde_json::json!({ "pane_id": pane.to_string(), "cols": 33, "rows": 10 }),
+        )
+        .await;
+        assert_eq!(shown().await, 33, "pane.set_size returned before its size");
+        ends_at("the size pane.set_size gave it", 33).await;
+        h.stop().await;
+    }
+
+    /// Guessing wrong about a slow pane moves when it resizes, not what it
+    /// ends up showing.
+    #[tokio::test(start_paused = true)]
+    async fn a_wrong_guess_about_a_slow_pane_changes_nothing_it_shows() {
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let gate = shux_testkit::gate(dir.path(), "exit");
+        let mut ends = Vec::new();
+        for slow in [std::time::Duration::ZERO, std::time::Duration::MAX] {
+            let (_s, pane, resizer) = deep_pane(&h, &gate, slow).await;
+            let start = h.io.lock().await.vts[&pane].content_revision();
+            for (cols, rows) in [(61, 20), (23, 9), (90, 40), (37, 12)] {
+                let size = shux_pty::handle::PtySize::new(cols, rows);
+                resizer.try_send(ResizeRequest { size, ack: None }).unwrap();
+            }
+            shux_testkit::wait_until_async("the last size", || async {
+                h.io.lock().await.vts[&pane].grid().cols() == 37
+            })
+            .await;
+            let state = h.io.lock().await;
+            let vt = &state.vts[&pane];
+            let rows: Vec<_> = vt
+                .grid()
+                .lines()
+                .map(|row| {
+                    let cells: Vec<_> = (0..row.len()).map(|c| row[c].clone()).collect();
+                    (row.wrapped, cells)
+                })
+                .collect();
+            let cursor = (vt.cursor().row, vt.cursor().col);
+            ends.push((vt.content_revision() - start, rows, cursor));
+        }
+        let (waited, at_once) = (&ends[0], &ends[1]);
+        assert_eq!((waited.0, at_once.0), (1, 4), "resizes each one took");
+        assert!(waited.1 == at_once.1, "the rows differ");
+        assert_eq!(waited.2, at_once.2, "the cursor");
         h.stop().await;
     }
 

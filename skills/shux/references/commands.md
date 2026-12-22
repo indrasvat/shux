@@ -24,7 +24,7 @@ JSON shapes are in [api.md](api.md).
 | `shux session list` | List sessions (`--include-scratch` adds lens scratch sessions) |
 | `shux session kill` | Kill a session and everything in it; the kill is saved before it returns |
 | `shux session rename` | Rename a session |
-| `shux session attach` | Attach this terminal to a session. Use `--read-only` to watch. Redraw follows the latest window size during a drag. A scrolled copy view follows its retained rows through resize. |
+| `shux session attach` | Attach this terminal to a session. Use `--read-only` to watch. Redraw follows the latest window size during a drag; a pane with a deep history rewraps once the drag pauses. A scrolled copy view follows its retained rows through resize. |
 | `shux session snapshot` | PNG of the session's active window, composed with borders and status bar |
 | `shux session save` | Write a live session out as a template TOML: each pane's cwd and its launch argv, verbatim, so read it for secrets before committing it |
 | `shux session restore` | Recreate a session from a template TOML, running the commands saved in it |

@@ -117,7 +117,9 @@ pub struct PaneIoState {
     /// fire-and-forget; `ack: Some(tx)` for synchronous RPCs that must
     /// see the new dimensions on return.
     pub resizers: HashMap<shux_core::model::PaneId, mpsc::Sender<ResizeRequest>>,
-    /// The size last sent to each pane's resizer, queued or applied.
+    /// When a pane with a deep history takes the size it was sent.
+    pub resize_hold: crate::pane_spawn::ResizeHold,
+    /// The size last sent to each pane's resizer, queued, held or applied.
     pub requested_sizes: HashMap<shux_core::model::PaneId, shux_pty::handle::PtySize>,
     /// Per pane and client, the last mouse release that client sent the
     /// pane's program: written once this resolves. That client's takeover
@@ -324,6 +326,7 @@ impl PaneIoState {
         Self {
             writers: HashMap::new(),
             resizers: HashMap::new(),
+            resize_hold: Default::default(),
             requested_sizes: HashMap::new(),
             layout_basis: HashMap::new(),
             mouse_release_written: HashMap::new(),

@@ -17,6 +17,7 @@ mod history;
 mod packed_row;
 mod parser;
 mod program_status;
+mod rewrap;
 mod screen;
 mod scrollback;
 mod settle;
@@ -1342,8 +1343,7 @@ impl VirtualTerminal {
         anchors.positions().map(|position| {
             let (row, col) = position?;
             let row = usize::try_from(row.checked_sub(self.presented_evicted())?).ok()?;
-            let cols = self.presented_row(row)?.len();
-            Some((row, col.min(cols.saturating_sub(1))))
+            (row < self.presented_total_lines()).then_some((row, col.min(self.grid().cols() - 1)))
         })
     }
 

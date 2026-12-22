@@ -4,6 +4,7 @@ use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::cell::{Cell, Color};
+use crate::rewrap::{Mark, Pin, Placed, Rewrap};
 use crate::scrollback::{DEFAULT_HISTORY_BYTES, HistoryBudget, HistoryCompression, Scrollback};
 
 #[cfg(test)]
@@ -184,39 +185,6 @@ impl DirtyState {
     }
 }
 
-/// A logical line read for reflow: `cells[..content_len]` is content and the
-/// rest is padding. Default blanks after the last attributed cell are not
-/// stored.
-#[derive(Debug, Default)]
-struct LogicalLine {
-    cells: Vec<Cell>,
-    content_len: usize,
-    /// Display width of every cell read so far, unstored default blanks included.
-    read_width: usize,
-    /// Default blanks read but not stored yet.
-    pending_defaults: usize,
-    /// More of the line follows, so every cell read is content.
-    open: bool,
-}
-
-impl LogicalLine {
-    fn push_row(&mut self, cells: &[Cell]) {
-        self.read_width += display_width(cells);
-        let Some(last) = cells.iter().rposition(|cell| !is_default_blank(cell)) else {
-            self.pending_defaults += cells.len();
-            return;
-        };
-        self.cells
-            .extend(std::iter::repeat_n(Cell::default(), self.pending_defaults));
-        let start = self.cells.len();
-        self.cells.extend_from_slice(&cells[..=last]);
-        self.pending_defaults = cells.len() - last - 1;
-        if let Some(idx) = cells[..=last].iter().rposition(|cell| !is_padding(cell)) {
-            self.content_len = start + idx + 1;
-        }
-    }
-}
-
 /// A cell an erase could have produced: a plain space whose only attribute is
 /// its background.
 pub(crate) fn is_padding(cell: &Cell) -> bool {
@@ -225,10 +193,6 @@ pub(crate) fn is_padding(cell: &Cell) -> bool {
         && cell.style.fg == Color::Default
         && cell.style.flags == Default::default()
         && cell.extended.is_none()
-}
-
-fn is_default_blank(cell: &Cell) -> bool {
-    is_padding(cell) && cell.style.bg == Color::Default
 }
 
 /// Which rows a canvas row shrink drops from the bottom.
@@ -253,25 +217,6 @@ pub(crate) struct ResizePoint {
     /// The point is where printing left it, not a position a sequence
     /// addressed: past the new edge it becomes a deferred wrap.
     pub after_print: bool,
-}
-
-#[derive(Debug)]
-struct ReflowedLineMap {
-    range: std::ops::Range<usize>,
-    cells: Vec<ReflowedCellPosition>,
-    end_row: usize,
-    /// Column after the last content cell; equals the width when it fills the row.
-    end_col: usize,
-    display_width: usize,
-    cols: usize,
-}
-
-#[derive(Debug)]
-struct ReflowedCellPosition {
-    offset: usize,
-    row: usize,
-    col: usize,
-    width: usize,
 }
 
 /// A single row of terminal cells.
@@ -779,7 +724,6 @@ pub struct Grid {
 }
 
 type ReflowPositions = [Option<(u64, usize)>; 3];
-type HeldPoint = (u64, usize, usize, usize);
 type ReflowReaders = Arc<Mutex<Vec<Weak<Mutex<ReflowPositions>>>>>;
 
 /// Positions carried through column reflows for one copy view. Rows include
@@ -1356,10 +1300,10 @@ impl Grid {
 
     /// Access a scrollback row (0 = oldest scrollback line).
     pub fn scrollback_row(&self, row: usize) -> Option<Row> {
-        let cols = self.history.display_cols(row, self.cols)?;
         let mut row = self.history.row(row)?;
-        if row.len() != cols {
-            row.resize(cols, Cell::default());
+        // A page the last resize moved whole still has its old right padding.
+        if row.len() != self.cols {
+            row.resize(self.cols, Cell::default());
         }
         Some(row)
     }
@@ -1648,7 +1592,7 @@ impl Grid {
     }
 
     /// Resize the grid, carrying `points` through it. A column change reflows
-    /// soft-wrapped lines (see [`append_reflowed_line`]). Rows with no content
+    /// every soft-wrapped line (see [`crate::rewrap`]). Rows with no content
     /// below every row-holding point give way before a row scrolls off the top.
     pub(crate) fn resize_with_points(
         &mut self,
@@ -1656,13 +1600,8 @@ impl Grid {
         new_cols: usize,
         points: &mut [ResizePoint],
     ) {
-        let reclaim = new_rows.saturating_sub(self.rows).min(self.history.len());
-        let mixed = (self.history.len() - reclaim..self.history.len())
-            .any(|index| self.history.stale(index, new_cols))
-            || self.raw.iter().any(|row| row.len() != self.cols)
-            || (new_rows != self.rows && self.holds_mixed_rows(new_rows, new_cols));
-        if (new_cols != self.cols || mixed) && new_cols > 0 && new_rows > 0 {
-            self.resize_reflowing_columns(new_rows, new_cols, points);
+        if new_cols != self.cols && new_cols > 0 && new_rows > 0 {
+            self.rewrap(new_rows, new_cols, points);
             return;
         }
 
@@ -1687,20 +1626,140 @@ impl Grid {
         }
     }
 
-    /// Whether a held view of `rows` shows history not laid out at `cols`.
-    fn holds_mixed_rows(&self, rows: usize, cols: usize) -> bool {
-        self.reflow_readers
+    /// Lay every retained row out at `new_cols`, once. See [`crate::rewrap`].
+    fn rewrap(&mut self, new_rows: usize, new_cols: usize, points: &mut [ResizePoint]) {
+        let before = self.evicted;
+        let source = self.history.take();
+        let screen = std::mem::take(&mut self.raw);
+        let above = source.len();
+
+        let mut pins = vec![Pin {
+            row: above,
+            col: 0,
+            mark: Mark::Top,
+        }];
+        pins.extend(points.iter().enumerate().map(|(index, p)| Pin {
+            row: above + p.row,
+            col: display_width_until(
+                screen[p.row].reflow_cells(),
+                p.col + usize::from(p.past_glyph),
+            ),
+            mark: Mark::Point {
+                index,
+                after_print: p.after_print,
+            },
+        }));
+        let readers: Vec<_> = self
+            .reflow_readers
             .lock()
             .expect("reflow reader registry poisoned")
             .iter()
             .filter_map(Weak::upgrade)
-            .filter_map(|held| held.lock().expect("reflow reader positions poisoned")[0])
-            .filter_map(|(top, _)| top.checked_sub(self.evicted))
-            .any(|top| {
-                (top as usize..self.history.len())
-                    .take(rows)
-                    .any(|row| self.history.stale(row, cols))
-            })
+            .collect();
+        let mut held = Vec::with_capacity(readers.len());
+        for (reader, positions) in readers.iter().enumerate() {
+            let mut positions = positions.lock().expect("reflow reader positions poisoned");
+            for (slot, position) in positions.iter_mut().enumerate() {
+                // A position whose row is gone stays gone.
+                if let Some((row, col)) = position.take()
+                    && let Some(row) = row.checked_sub(before)
+                {
+                    pins.push(Pin {
+                        row: row as usize,
+                        col,
+                        mark: Mark::Held { reader, slot },
+                    });
+                }
+            }
+            held.push(positions);
+        }
+        for (index, placement) in self.placements.iter().enumerate() {
+            if let Some(row) = placement.abs_row.checked_sub(before) {
+                pins.push(Pin {
+                    row: row as usize,
+                    col: placement.col,
+                    mark: Mark::Image(index),
+                });
+            }
+        }
+        pins.sort_by_key(|pin| pin.row);
+
+        let limits = (self.history_limit, self.config.max_scrollback);
+        let mut pass = Rewrap::new(&mut self.history, limits, new_cols, pins);
+        pass.read_history(source);
+        pass.read_screen(screen, new_rows);
+
+        let (mut top, mut floor) = (0, None);
+        for placed in &pass.placed {
+            match placed.mark {
+                Mark::Top => top = placed.row,
+                Mark::Point { index, .. } if points[index].holds_row => {
+                    floor = floor.max(Some(placed.row));
+                }
+                _ => {}
+            }
+        }
+        while pass.rows > top + new_rows
+            && floor.is_none_or(|floor| pass.rows - 1 > floor)
+            && pass
+                .screen
+                .back()
+                .is_some_and(|(record, _)| record.content == 0)
+        {
+            pass.screen.pop_back();
+            pass.rows -= 1;
+        }
+        pass.archive_above(new_rows);
+        let (mut total, placed) = (pass.rows, std::mem::take(&mut pass.placed));
+        self.evicted = before.saturating_add(pass.dropped as u64);
+        self.raw = std::mem::take(&mut pass.screen)
+            .into_iter()
+            .map(|(record, bytes)| record.unpack(&bytes))
+            .collect();
+        while self.raw.len() < new_rows
+            && let Some(mut row) = self.history.pop()
+        {
+            row.resize(new_cols, Cell::default());
+            self.raw.push_front(row);
+        }
+        while self.raw.len() < new_rows {
+            self.raw.push_back(Row::new(new_cols));
+            total += 1;
+        }
+
+        self.rows = new_rows;
+        self.cols = new_cols;
+        self.dirty.resize_rows(new_rows);
+        self.dirty.mark_all();
+        self.reflow_generation += 1;
+
+        let screen_top = total - new_rows;
+        for Placed {
+            mark,
+            row,
+            col,
+            past_glyph,
+        } in placed
+        {
+            let absolute = before.saturating_add(row as u64);
+            match mark {
+                Mark::Top => {}
+                Mark::Point { index, .. } => {
+                    let p = &mut points[index];
+                    p.row = row.saturating_sub(screen_top).min(new_rows - 1);
+                    p.col = col;
+                    p.past_glyph = past_glyph && (screen_top..total).contains(&row);
+                }
+                Mark::Held { reader, slot } if absolute >= self.evicted && row < total => {
+                    held[reader][slot] = Some((absolute, col));
+                }
+                Mark::Held { .. } => {}
+                Mark::Image(index) => {
+                    let placement = &mut self.placements[index];
+                    (placement.abs_row, placement.col) = (absolute, col);
+                }
+            }
+        }
     }
 
     /// Resize without column reflow. This is used for fixed-canvas alternate
@@ -1776,310 +1835,6 @@ impl Grid {
         }
     }
 
-    fn resize_reflowing_columns(
-        &mut self,
-        new_rows: usize,
-        new_cols: usize,
-        points: &mut [ResizePoint],
-    ) {
-        let readers: Vec<_> = self
-            .reflow_readers
-            .lock()
-            .expect("reflow reader registry poisoned")
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        let before = self.evicted;
-        let mut held: Vec<HeldPoint> = readers
-            .iter()
-            .enumerate()
-            .flat_map(|(reader, positions)| {
-                (*positions.lock().expect("reflow reader positions poisoned"))
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(move |(slot, point)| {
-                        let (row, col) = point?;
-                        (row >= before).then_some((row, col, reader, slot))
-                    })
-            })
-            .collect();
-        held.sort_unstable_by_key(|point| point.0);
-
-        let mut old = self.history.take();
-        let mut older = old.take_reflow_prefix(new_cols, new_rows);
-        let mut tail_start = older.len();
-        // A held view crossing the live reflow's edge needs one continuous
-        // reflow so it cannot show a partially rewrapped logical line there.
-        for &(row, col, _, slot) in held.iter().rev() {
-            let top = (row - before) as usize;
-            if slot == 0 && top < tail_start {
-                let view = older.reflow_view((top, col), new_rows, new_cols);
-                if view.end >= tail_start {
-                    tail_start = view.start;
-                }
-            }
-        }
-        if tail_start < older.len() {
-            older.move_prefix_to(tail_start, &mut self.history);
-            old.move_prefix_to(old.len(), &mut older);
-            old = older;
-        } else {
-            self.history = older;
-        }
-        let prefix = self.history.len();
-        let old_history = old.len();
-        let mut updated = vec![[None; 3]; readers.len()];
-        let archive_end = before.saturating_add(prefix as u64);
-        let (older, tail) = held.split_at(held.partition_point(|point| point.0 < archive_end));
-        if !older.is_empty() {
-            self.reflow_held_history(older, (new_rows, new_cols), &mut updated);
-        }
-        let mut held = tail.iter().copied().peekable();
-        let next_row = self.evicted.saturating_add(self.history.len() as u64);
-        if next_row != archive_end {
-            for placement in &mut self.placements {
-                if let Some(offset) = placement.abs_row.checked_sub(archive_end) {
-                    placement.abs_row = next_row.saturating_add(offset);
-                }
-            }
-        }
-
-        let mut visible = std::mem::take(&mut self.raw).into_iter();
-        let input_len = old_history + visible.len();
-        let mut out = VecDeque::new();
-        let mut archived = (next_row - before) as usize;
-        let mut viewport_top = None;
-        let mut current = LogicalLine::default();
-        let mut held_offsets = Vec::new();
-        let mut cursor_offsets = Vec::with_capacity(points.len());
-        let mut mapped = Vec::with_capacity(points.len());
-        let mut top_offset = None;
-        let mut continuing = false;
-        for index in 0..input_len {
-            let mut row = if index < old_history {
-                let cols = old.display_cols(0, self.cols).unwrap_or(self.cols);
-                let mut row = old.consume_first().expect("retained history row");
-                if row.len() != cols {
-                    row.resize(cols, Cell::default());
-                }
-                row
-            } else {
-                visible.next().expect("retained viewport row")
-            };
-            let absolute = before + (prefix + index) as u64;
-            let independent = index < old_history
-                && !row.wrapped
-                && !continuing
-                && held.peek().is_none_or(|point| point.0 != absolute)
-                && row
-                    .cells
-                    .get(new_cols..)
-                    .is_none_or(|tail| tail.iter().all(is_padding));
-            if independent {
-                row.resize(new_cols, Cell::default());
-                out.push_back(row);
-            } else {
-                let cells = row.reflow_cells();
-                while let Some((_, col, reader, slot)) = held.next_if(|point| point.0 == absolute) {
-                    held_offsets.push((reader, slot, current.read_width + col.min(cells.len())));
-                }
-                if index == old_history {
-                    top_offset = Some(current.read_width);
-                }
-                for (point, p) in points.iter().enumerate() {
-                    if old_history + p.row == index {
-                        let col = p.col + usize::from(p.past_glyph);
-                        cursor_offsets
-                            .push((point, current.read_width + display_width_until(cells, col)));
-                    }
-                }
-                current.push_row(cells);
-                continuing = row.wrapped;
-                if continuing && index + 1 < input_len {
-                    continue;
-                }
-
-                let track =
-                    top_offset.is_some() || !cursor_offsets.is_empty() || !held_offsets.is_empty();
-                if let Some(map) =
-                    append_reflowed_line(&mut out, std::mem::take(&mut current), new_cols, track)
-                {
-                    if let Some(offset) = top_offset.take() {
-                        viewport_top = Some(archived + map.position_for_offset(offset, false).0);
-                    }
-                    for (point, offset) in cursor_offsets.drain(..) {
-                        let (row, col, past) =
-                            map.position_for_offset(offset, points[point].after_print);
-                        mapped.push((point, (archived + row, col, past)));
-                    }
-                    for (reader, slot, offset) in held_offsets.drain(..) {
-                        let (row, col, _) = map.position_for_offset(offset, false);
-                        updated[reader][slot] = Some((before + (archived + row) as u64, col));
-                    }
-                }
-            }
-            // Before the old viewport, all but the last screenful can only
-            // be history at the new geometry. Pack them as we go.
-            if index < old_history && out.len() > new_rows {
-                let count = out.len() - new_rows;
-                for row in out.drain(..count) {
-                    self.archive_row(&row);
-                }
-                archived += count;
-            }
-        }
-        drop(old);
-
-        let floor = mapped
-            .iter()
-            .filter(|(point, _)| points[*point].holds_row)
-            .map(|(_, (row, _, _))| *row)
-            .max();
-        let min_total = viewport_top.unwrap_or(archived) + new_rows;
-        while archived + out.len() > min_total
-            && floor.is_none_or(|floor| archived + out.len() - 1 > floor)
-            && out.back().is_some_and(|row| !row_has_content(row))
-        {
-            out.pop_back();
-        }
-        let total = archived + out.len();
-        let history = out.len().saturating_sub(new_rows);
-        for row in out.drain(..history) {
-            self.archive_row(&row);
-        }
-        while out.len() < new_rows {
-            if self
-                .history
-                .len()
-                .checked_sub(1)
-                .and_then(|last| self.history.display_cols(last, new_cols))
-                .is_some_and(|cols| cols != new_cols)
-            {
-                break;
-            }
-            let Some(mut row) = self.history.pop() else {
-                break;
-            };
-            row.resize(new_cols, Cell::default());
-            out.push_front(row);
-        }
-        let total = total + new_rows.saturating_sub(out.len());
-        while out.len() < new_rows {
-            out.push_back(Row::new(new_cols));
-        }
-
-        let dropped_rows = (self.evicted - before) as usize;
-        for position in updated.iter_mut().flatten() {
-            if position.is_some_and(|(row, _)| row < self.evicted || row >= before + total as u64) {
-                *position = None;
-            }
-        }
-        for (reader, positions) in readers.iter().zip(updated) {
-            *reader.lock().expect("reflow reader positions poisoned") = positions;
-        }
-        self.reflow_generation += 1;
-
-        self.raw = out;
-        self.rows = new_rows;
-        self.cols = new_cols;
-        self.dirty.resize_rows(new_rows);
-        self.dirty.mark_all();
-
-        let visible = self.scrollback_len()..self.total_lines();
-        for (point, (abs_row, col, past_glyph)) in mapped {
-            let on_screen = abs_row
-                .checked_sub(dropped_rows)
-                .is_some_and(|row| visible.contains(&row));
-            let (row, col) =
-                self.visible_cursor_from_abs(abs_row.saturating_sub(dropped_rows), col);
-            let p = &mut points[point];
-            (p.row, p.col, p.past_glyph) = (row, col, past_glyph && on_screen);
-        }
-    }
-
-    /// Rewrap the older rows a client is looking at without decoding the
-    /// archived pages between that view and the live screen.
-    fn reflow_held_history(
-        &mut self,
-        held: &[HeldPoint],
-        (rows, cols): (usize, usize),
-        updated: &mut [ReflowPositions],
-    ) {
-        let before = self.evicted;
-        let mut source = self.history.take();
-        let source_len = source.len();
-        let mut views: Vec<std::ops::Range<usize>> = Vec::new();
-        for &(row, col, _, slot) in held {
-            if slot != 0 {
-                continue;
-            }
-            let range = source.reflow_view(((row - before) as usize, col), rows, cols);
-            if range.is_empty() {
-                continue;
-            }
-            if let Some(last) = views.last_mut().filter(|last| last.end >= range.start) {
-                last.end = last.end.max(range.end);
-            } else {
-                views.push(range);
-            }
-        }
-
-        let mut held = held.iter().copied().peekable();
-        let mut consumed = 0;
-        let mut out = VecDeque::new();
-        let mut offsets = Vec::new();
-        for range in views
-            .into_iter()
-            .chain(std::iter::once(source_len..source_len))
-        {
-            let skip = range.start - consumed;
-            let top = self.evicted.saturating_add(self.history.len() as u64);
-            while let Some((row, col, reader, slot)) =
-                held.next_if(|point| point.0 < before + range.start as u64)
-            {
-                let offset = (row - before) as usize - consumed;
-                let width = source.display_cols(offset, cols).unwrap_or(cols);
-                updated[reader][slot] =
-                    Some((top + offset as u64, col.min(width.saturating_sub(1))));
-            }
-            source.move_prefix_to(skip, &mut self.history);
-
-            let mut line = LogicalLine::default();
-            for index in range.clone() {
-                let row = source.consume_first().expect("held history row");
-                let cells = row.reflow_cells();
-                let source_row = before + index as u64;
-                while let Some((_, col, reader, slot)) = held.next_if(|point| point.0 == source_row)
-                {
-                    offsets.push((reader, slot, line.read_width + col.min(cells.len())));
-                }
-                line.push_row(cells);
-                if row.wrapped && index + 1 < range.end {
-                    continue;
-                }
-                line.open = row.wrapped;
-                let track = !offsets.is_empty();
-                if let Some(map) =
-                    append_reflowed_line(&mut out, std::mem::take(&mut line), cols, track)
-                {
-                    let top = self.evicted.saturating_add(self.history.len() as u64);
-                    for (reader, slot, offset) in offsets.drain(..) {
-                        let (row, col, _) = map.position_for_offset(offset, false);
-                        updated[reader][slot] = Some((top + row as u64, col));
-                    }
-                }
-                while let Some(row) = out.pop_front() {
-                    self.archive_row(&row);
-                }
-            }
-            consumed = range.end;
-        }
-        let dropped = self
-            .history
-            .trim(self.history_limit, self.config.max_scrollback);
-        self.evicted = self.evicted.saturating_add(dropped as u64);
-    }
-
     pub(crate) fn reflow_generation(&self) -> u64 {
         self.reflow_generation
     }
@@ -2148,33 +1903,6 @@ impl Grid {
     }
 }
 
-impl ReflowedLineMap {
-    /// `(abs_row, col, past_glyph)` for a display offset into the logical
-    /// line. Past the content, the offset counts on along the final row and
-    /// clamps to the last column. A position printing left there becomes a
-    /// deferred wrap when it lands on the edge, or when the clamp would put
-    /// it on content; an addressed one never does.
-    fn position_for_offset(&self, offset: usize, after_print: bool) -> (usize, usize, bool) {
-        let last_col = self.cols.saturating_sub(1);
-        if offset >= self.display_width {
-            let target = self.end_col + (offset - self.display_width);
-            if target < self.cols {
-                return (self.end_row, target, false);
-            }
-            let past = after_print && (target == self.cols || self.end_col >= self.cols);
-            return (self.end_row, last_col, past);
-        }
-
-        for cell in &self.cells {
-            if offset >= cell.offset && offset < cell.offset + cell.width {
-                return (cell.row, cell.col + (offset - cell.offset), false);
-            }
-        }
-
-        (self.range.start, 0, false)
-    }
-}
-
 impl Row {
     /// The cells a reflow reads: all of them, less the wide-gap blanks that
     /// still end a soft-wrapped row.
@@ -2202,122 +1930,6 @@ fn display_width_until(cells: &[Cell], col: usize) -> usize {
         .take(col.min(cells.len()))
         .map(|cell| usize::from(cell.width))
         .sum()
-}
-
-fn display_width(cells: &[Cell]) -> usize {
-    cells.iter().map(|cell| usize::from(cell.width)).sum()
-}
-
-/// Lay one logical line out at `cols`.
-///
-/// Content wraps. Padding — the blanks after the last content cell, across
-/// soft wraps, that an erase could have produced ([`is_padding`]) — never
-/// wraps and never adds a row: the final row keeps, in order, as much of it
-/// as fits after the content, and the rest is dropped. A space carrying
-/// anything an erase does not write (a foreground, a flag, a hyperlink) is
-/// content. An open line has no padding: what its last row lacks is marked
-/// as gap, which no later reflow reads as text.
-fn append_reflowed_line(
-    rows: &mut VecDeque<Row>,
-    line: LogicalLine,
-    cols: usize,
-    track_positions: bool,
-) -> Option<ReflowedLineMap> {
-    debug_assert!(cols > 0);
-
-    let LogicalLine {
-        mut cells,
-        mut content_len,
-        pending_defaults,
-        open,
-        ..
-    } = line;
-    if open {
-        cells.extend(std::iter::repeat_n(Cell::default(), pending_defaults));
-        content_len = cells.len();
-    }
-    let padding = cells.split_off(content_len);
-    let display_width = track_positions.then(|| display_width(&cells));
-    let start = rows.len();
-    let mut row = Row::new(cols);
-    let mut col = 0;
-    let mut logical_offset = 0;
-    let mut positions = Vec::new();
-
-    for cell in cells
-        .into_iter()
-        .filter(|cell| !cell.is_wide_continuation())
-    {
-        let width = usize::from(cell.width).max(1);
-        if col >= cols {
-            row.wrapped = true;
-            rows.push_back(row);
-            row = Row::new(cols);
-            col = 0;
-        }
-        if width > cols {
-            let mut blank = cell;
-            blank.reset(blank.style.bg);
-            row[col] = blank;
-            if track_positions {
-                positions.push(ReflowedCellPosition {
-                    offset: logical_offset,
-                    row: rows.len(),
-                    col,
-                    width: 1,
-                });
-            }
-            logical_offset += width;
-            col += 1;
-            continue;
-        }
-        if col + width > cols && col > 0 {
-            row.wrapped = true;
-            row[col] = Cell::wide_gap(Cell::default());
-            rows.push_back(row);
-            row = Row::new(cols);
-            col = 0;
-        }
-
-        if track_positions {
-            positions.push(ReflowedCellPosition {
-                offset: logical_offset,
-                row: rows.len(),
-                col,
-                width,
-            });
-        }
-
-        row[col] = cell;
-        if width == 2 && col + 1 < cols {
-            row[col + 1] = Cell::wide_continuation();
-        }
-        logical_offset += width;
-        col += width.min(cols);
-    }
-
-    let end_row = rows.len();
-    let end_col = col;
-    // `col <= cols`: every placement above ends at or before the edge.
-    let rest = &mut row.cells_mut()[col..];
-    if open {
-        rest.fill(Cell::wide_gap(Cell::default()));
-    }
-    for (slot, cell) in rest.iter_mut().zip(padding) {
-        *slot = cell;
-    }
-    row.wrapped = open;
-    rows.push_back(row);
-    let end = rows.len();
-
-    display_width.map(|display_width| ReflowedLineMap {
-        range: start..end,
-        cells: positions,
-        end_row,
-        end_col,
-        display_width,
-        cols,
-    })
 }
 
 impl Grid {

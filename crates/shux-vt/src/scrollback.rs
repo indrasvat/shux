@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -16,10 +15,6 @@ pub const DEFAULT_HISTORY_BYTES: usize = 50_000_000;
 const PAGE_BYTES: usize = 32 * 1024;
 const PAGE_ROWS: usize = 64;
 const LZ4_BOUND: usize = lz4_flex::block::get_maximum_output_size(PAGE_BYTES);
-
-/// A logical line of up to this many rows is always rewrapped whole. A resize
-/// rewraps only part of a longer one, which bounds the work.
-const MAX_LINE_ROWS: usize = 1_000;
 
 /// Shared reservations for scrollback pages. A page carries its reservation
 /// until every reader releases it, even after eviction or pane close.
@@ -114,14 +109,16 @@ impl Drop for Reservation {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Record {
+pub(crate) struct Record {
     start: usize,
     end: usize,
-    cols: usize,
-    reflow_width: u16,
-    reflow_content: u16,
-    wrapped: bool,
-    tail_meta: CellMeta,
+    pub(crate) cols: usize,
+    /// Cells stored. The rest of the row is default blanks with `tail_meta`.
+    pub(crate) encoded: u16,
+    /// Columns up to the last cell that is not padding.
+    pub(crate) content: u16,
+    pub(crate) wrapped: bool,
+    pub(crate) tail_meta: CellMeta,
 }
 
 impl Record {
@@ -129,21 +126,37 @@ impl Record {
         self.end - self.start + size_of::<Self>()
     }
 
-    fn of(row: &Row, encoded_cols: usize, tail_meta: CellMeta) -> Self {
-        let cells = row.reflow_cells();
-        let content = cells[..encoded_cols.min(cells.len())]
-            .iter()
-            .rposition(|cell| !is_padding(cell))
-            .map_or(0, |index| index + 1);
+    pub(crate) fn new(
+        cols: usize,
+        encoded: usize,
+        content: usize,
+        wrapped: bool,
+        tail_meta: CellMeta,
+    ) -> Self {
+        // A pane is at most `u16::MAX` columns wide.
+        let short = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         Self {
             start: 0,
             end: 0,
-            cols: row.len(),
-            reflow_width: u16::try_from(cells.len()).unwrap_or(u16::MAX),
-            reflow_content: u16::try_from(content).unwrap_or(u16::MAX),
-            wrapped: row.wrapped,
+            cols,
+            encoded: short(encoded),
+            content: short(content),
+            wrapped,
             tail_meta,
         }
+    }
+
+    pub(crate) fn unpack(self, bytes: &[u8]) -> Row {
+        packed_row::decode(bytes, self.cols, self.wrapped, self.tail_meta)
+            .expect("a row this process packed")
+    }
+
+    pub(crate) fn of(row: &Row, encoded: usize, tail_meta: CellMeta) -> Self {
+        let content = row.cells[..encoded]
+            .iter()
+            .rposition(|cell| !is_padding(cell))
+            .map_or(0, |index| index + 1);
+        Self::new(row.len(), encoded, content, row.wrapped, tail_meta)
     }
 }
 
@@ -175,7 +188,7 @@ impl Page {
         }
     }
 
-    fn append(&mut self, mut record: Record, bytes: &[u8], content_cols: usize) -> Option<Record> {
+    fn append(&mut self, mut record: Record, bytes: &[u8]) -> Option<Record> {
         let Payload::Hot(data) = self.payload.get_mut().expect("history page lock") else {
             return None;
         };
@@ -208,7 +221,7 @@ impl Page {
         record.start = data.len();
         record.end = data.len() + bytes.len();
         let can_trim_at = if record.tail_meta == CellMeta::default() {
-            content_cols
+            record.encoded.into()
         } else {
             record.cols
         };
@@ -255,7 +268,7 @@ impl Page {
 }
 
 #[derive(Debug, Clone)]
-struct Slice {
+pub(crate) struct Slice {
     page: Arc<Page>,
     /// Stable index of the first row in the slice inside this ring.
     first: usize,
@@ -320,21 +333,6 @@ impl Scrollback {
         Some((slice, slice.start + position - slice.first))
     }
 
-    pub(crate) fn display_cols(&self, index: usize, cols: usize) -> Option<usize> {
-        let (slice, record) = self.slice_at(index)?;
-        Some(if slice.fits(cols) {
-            cols
-        } else {
-            slice.page.rows[record].cols
-        })
-    }
-
-    /// Whether `row`, or the wrapped row it continues, is not laid out at `cols`.
-    pub(crate) fn stale(&self, row: usize, cols: usize) -> bool {
-        self.display_cols(row, cols) != Some(cols)
-            || row > 0 && self.continues(row - 1) && self.display_cols(row - 1, cols) != Some(cols)
-    }
-
     pub(crate) fn set_budget(&mut self, budget: HistoryBudget) {
         debug_assert!(self.len == 0);
         self.budget = Some(budget);
@@ -351,162 +349,38 @@ impl Scrollback {
         )
     }
 
-    /// The rows a resize rewraps for a live screen of `rows`, leaving `self`
-    /// with them and returning everything older. The cut falls where a fresh
-    /// wrap starts a row too. Pages of fitting hard lines stay archived as
-    /// well, because only their default right padding changes.
-    pub(crate) fn take_reflow_prefix(&mut self, cols: usize, rows: usize) -> Self {
-        let (mut start, mut need) = (self.len, rows);
-        while need > 0 && start > 0 {
-            let line = self.line_start(start, need, cols);
-            need = need.saturating_sub(self.rows_at(line..start, cols));
-            start = line;
-        }
-        let mut prefix = Self {
-            budget: self.budget.clone(),
-            cache: self.cache.clone(),
-            ..Self::default()
-        };
-        self.move_prefix_to(start, &mut prefix);
-        while let Some(front) = self.pages.front().filter(|slice| slice.fits(cols)) {
-            let rows = front.end - front.start;
-            self.move_prefix_to(rows, &mut prefix);
-        }
-        prefix
+    /// Take the oldest page, or what is retained of it.
+    pub(crate) fn pop_slice(&mut self) -> Option<Slice> {
+        let slice = self.pages.pop_front()?;
+        self.len -= slice.rows();
+        self.logical_bytes -= slice.logical_bytes();
+        Some(slice)
     }
 
-    /// The rows to rewrap for a held view of `rows` whose top is column `col`
-    /// of row `top`: whole logical lines, unless one is huge. Empty if none of
-    /// them changes.
-    pub(crate) fn reflow_view(
-        &self,
-        (top, col): (usize, usize),
-        rows: usize,
-        cols: usize,
-    ) -> Range<usize> {
-        let start = self.line_start(top + 1, 1, cols);
-        let mut end = top;
-        let mut rewrap = start < top;
-        // The view's first row can begin before its top, and its first line
-        // gives up the `col` columns above it.
-        let mut need = rows + 1 + col.div_ceil(cols);
-        while let Some((slice, _)) = self.slice_at(end).filter(|_| need > 0) {
-            rewrap |= !slice.fits(cols);
-            let line = end..self.line_end(end);
-            need = need.saturating_sub(self.rows_at(line.clone(), cols));
-            end = line.end;
+    /// Append a whole page unread, within `limits` as in [`Self::push_packed`].
+    pub(crate) fn push_slice(&mut self, mut slice: Slice, limits: (usize, usize)) -> usize {
+        if self.is_off(limits) {
+            return self.take().len + slice.rows();
         }
-        start..if rewrap { end } else { start }
+        slice.first = self.first() + self.len;
+        self.len += slice.rows();
+        self.logical_bytes += slice.logical_bytes();
+        self.pages.push_back(slice);
+        self.trim(limits.0, limits.1)
     }
 
-    fn record(&self, row: usize) -> Option<Record> {
-        self.slice_at(row).map(|(slice, index)| slice.record(index))
+    /// Whether the shared budget would accept another page and `bytes`.
+    pub(crate) fn has_room(&self, bytes: usize) -> bool {
+        self.budget.as_ref().is_none_or(|budget| {
+            let limit = budget.0.limit.load(Ordering::Relaxed);
+            budget.used().saturating_add(2 * PAGE_BYTES + bytes) <= limit
+        })
     }
 
-    fn continues(&self, row: usize) -> bool {
-        self.record(row).is_some_and(|record| record.wrapped)
-    }
-
-    fn text_width(&self, row: usize) -> usize {
-        self.record(row)
-            .map_or(0, |record| record.reflow_width.into())
-    }
-
-    /// The first row of the logical line that row `end - 1` is on. In a huge
-    /// line, the last row that leaves `rows` full rows at `cols` before `end`
-    /// and lies a multiple of `cols` from the line's true start.
-    fn line_start(&self, end: usize, rows: usize, cols: usize) -> usize {
-        let start = (0..end - 1)
-            .rev()
-            .find(|&above| !self.continues(above))
-            .map_or(0, |above| above + 1);
-        if end - start <= MAX_LINE_ROWS {
-            return start;
-        }
-        let mut left: usize = (start..end).map(|row| self.text_width(row)).sum();
-        let (mut offset, mut latest, mut cut) = (0, start, start);
-        for row in start..end {
-            if left < rows * cols {
-                break;
-            }
-            latest = row;
-            if offset % cols == 0 {
-                cut = row;
-            }
-            let width = self.text_width(row);
-            offset += width;
-            left -= width;
-        }
-        // Wide glyphs can leave no such row nearby.
-        if latest - cut > MAX_LINE_ROWS {
-            latest
-        } else {
-            cut
-        }
-    }
-
-    /// The row after the logical line `row` is on, or after its next
-    /// [`MAX_LINE_ROWS`] rows.
-    fn line_end(&self, row: usize) -> usize {
-        let limit = self.len.min(row + MAX_LINE_ROWS);
-        (row..limit)
-            .find(|&row| !self.continues(row))
-            .map_or(limit, |last| last + 1)
-    }
-
-    /// Rows the text in `line` is sure to fill at `cols`, without decoding it.
-    /// Trailing erase-style padding never adds a row, and a line that goes on
-    /// after `line` counts only for its full rows: all of them if `line` is all
-    /// padding. A chunk cut from inside a line counts at least one, so a resize
-    /// never walks a huge line without spending its row budget.
-    fn rows_at(&self, line: Range<usize>, cols: usize) -> usize {
-        let cut = line.start > 0 && self.continues(line.start - 1);
-        let (mut width, mut content, mut open) = (0, 0, false);
-        for record in line.filter_map(|row| self.record(row)) {
-            if record.reflow_content != 0 {
-                content = width + usize::from(record.reflow_content);
-            }
-            width += usize::from(record.reflow_width);
-            open = record.wrapped;
-        }
-        // In a single column, a wide glyph's two cells share one row.
-        let cols = cols.max(2);
-        let rows = if !open {
-            content.div_ceil(cols).max(1)
-        } else if content == 0 {
-            width / cols
-        } else {
-            content / cols
-        };
-        rows.max(usize::from(cut))
-    }
-
-    pub(crate) fn move_prefix_to(&mut self, mut count: usize, dest: &mut Self) {
-        if dest.len == 0 && count == self.len {
-            *dest = self.take();
-            return;
-        }
-        while count > 0 {
-            let front = self.pages.front_mut().expect("history prefix is in range");
-            let rows = count.min(front.end - front.start);
-            let mut prefix = if rows == front.end - front.start {
-                self.pages.pop_front().expect("history prefix page")
-            } else {
-                let mut prefix = front.clone();
-                prefix.end = front.start + rows;
-                prefix.last_wrap_override = None;
-                front.start += rows;
-                front.first += rows;
-                prefix
-            };
-            let bytes = prefix.logical_bytes();
-            self.len -= rows;
-            self.logical_bytes -= bytes;
-            prefix.first = dest.first() + dest.len;
-            dest.len += rows;
-            dest.logical_bytes += bytes;
-            dest.pages.push_back(prefix);
-            count -= rows;
+    /// Compress every page but the one being filled.
+    pub(crate) fn compress_sealed(&self) {
+        for slice in self.pages.iter().rev().skip(1) {
+            slice.page.compress();
         }
     }
 
@@ -588,32 +462,29 @@ impl Scrollback {
         }
     }
 
-    pub(crate) fn push(&mut self, row: &Row, byte_limit: usize, row_limit: usize) -> usize {
-        if row_limit == 0
-            || byte_limit == 0
-            || self
-                .budget
-                .as_ref()
-                .is_some_and(|b| b.0.limit.load(Ordering::Relaxed) == 0)
-        {
-            let gone = self.len + 1;
-            if self.len > 0 {
-                self.take();
-            }
-            return gone;
+    /// Whether no row can be kept at all.
+    fn is_off(&self, (bytes, rows): (usize, usize)) -> bool {
+        let budget = self.budget.as_ref();
+        bytes == 0 || rows == 0 || budget.is_some_and(|b| b.0.limit.load(Ordering::Relaxed) == 0)
+    }
+
+    /// Append an encoded row within `limits`, in bytes and rows. Returns how
+    /// many rows went, the new one included if nothing could hold it.
+    pub(crate) fn push_packed(
+        &mut self,
+        record: Record,
+        bytes: &[u8],
+        limits: (usize, usize),
+    ) -> usize {
+        if self.is_off(limits) {
+            return self.take().len + 1;
         }
-        let mut bytes = std::mem::take(&mut self.scratch);
-        let scratch = self.scratch_reservation.take();
-        bytes.clear();
-        let (content_cols, tail_meta) = packed_row::encode(row, &mut bytes);
-        let record = Record::of(row, content_cols, tail_meta);
         let mut dropped = 0;
         loop {
-            if let Some(record) = self.try_append(record, &bytes, content_cols) {
+            if let Some(record) = self.try_append(record, bytes) {
                 self.len += 1;
                 self.logical_bytes += record.logical_bytes();
-                dropped += self.trim(byte_limit, row_limit);
-                break;
+                return dropped + self.trim(limits.0, limits.1);
             }
             if let Some(budget) = &self.budget
                 && budget.used() != 0
@@ -625,10 +496,21 @@ impl Scrollback {
             if removed == 0 {
                 // No page can accommodate this row. The archive is empty, so
                 // discarding it advances the visible absolute origin by one.
-                dropped += 1;
-                break;
+                return dropped + 1;
             }
         }
+    }
+
+    pub(crate) fn push(&mut self, row: &Row, byte_limit: usize, row_limit: usize) -> usize {
+        let limits = (byte_limit, row_limit);
+        if self.is_off(limits) {
+            return self.take().len + 1;
+        }
+        let mut bytes = std::mem::take(&mut self.scratch);
+        let scratch = self.scratch_reservation.take();
+        bytes.clear();
+        let (encoded, tail_meta) = packed_row::encode(row, &mut bytes);
+        let dropped = self.push_packed(Record::of(row, encoded, tail_meta), &bytes, limits);
         if bytes.capacity() <= PAGE_BYTES {
             if scratch
                 .as_ref()
@@ -650,7 +532,7 @@ impl Scrollback {
         dropped
     }
 
-    fn try_append(&mut self, record: Record, bytes: &[u8], content_cols: usize) -> Option<Record> {
+    fn try_append(&mut self, record: Record, bytes: &[u8]) -> Option<Record> {
         let appended = self.pages.back_mut().and_then(|tail| {
             let end = tail.end;
             let page = Arc::get_mut(&mut tail.page)?;
@@ -664,7 +546,7 @@ impl Scrollback {
             {
                 return None;
             }
-            let record = page.append(record, bytes, content_cols)?;
+            let record = page.append(record, bytes)?;
             tail.end += 1;
             Some(record)
         });
@@ -676,7 +558,7 @@ impl Scrollback {
             .free
             .take()
             .unwrap_or_else(|| Page::new(self.budget.clone()));
-        let record = page.append(record, bytes, content_cols)?;
+        let record = page.append(record, bytes)?;
         self.pages.push_back(Slice {
             page: Arc::new(page),
             first,
@@ -728,7 +610,8 @@ impl Scrollback {
         Some(row)
     }
 
-    fn recycle(&mut self, page: Arc<Page>) {
+    /// Keep a page nobody else reads for the next one to fill.
+    pub(crate) fn recycle(&mut self, page: Arc<Page>) {
         self.forget_cached(&page);
         if let Ok(mut page) = Arc::try_unwrap(page) {
             let payload = page.payload.get_mut().expect("history page lock");
@@ -787,6 +670,31 @@ impl Scrollback {
 }
 
 impl Slice {
+    pub(crate) fn rows(&self) -> usize {
+        self.end - self.start
+    }
+
+    pub(crate) fn into_page(self) -> Arc<Page> {
+        self.page
+    }
+
+    /// Every row's record and packed cells, unpacking a cold page once.
+    pub(crate) fn read(&self, unpacked: &mut Vec<u8>, mut each: impl FnMut(Record, &[u8])) {
+        let payload = self.page.payload.read().expect("history page lock");
+        let data = match &*payload {
+            Payload::Hot(data) => data,
+            Payload::Cold { block, len } => {
+                unpacked.resize(*len, 0);
+                lz4_flex::block::decompress_into(block, unpacked)
+                    .expect("a page this ring compressed");
+                unpacked
+            }
+        };
+        for index in self.start..self.end {
+            let record = self.record(index);
+            each(record, &data[record.start..record.end]);
+        }
+    }
     fn record(&self, index: usize) -> Record {
         let mut record = self.page.rows[index];
         if let Some((_, wrapped)) = self.last_wrap_override.filter(|(i, _)| *i == index) {
@@ -800,7 +708,8 @@ impl Slice {
             + (self.end - self.start) * size_of::<Record>()
     }
 
-    fn fits(&self, cols: usize) -> bool {
+    /// Whether every row is a line of its own that needs at most `cols`.
+    pub(crate) fn fits(&self, cols: usize) -> bool {
         self.last_wrap_override.is_none()
             && !self.page.wrapped
             && self.page.max_content_cols <= cols
@@ -821,93 +730,10 @@ mod tests {
     use super::*;
     use crate::{Cell, Color, VirtualTerminal};
 
-    #[test]
-    fn a_resize_cuts_a_huge_line_without_changing_its_text() {
-        let text: String = (0..200_000u32)
-            .map(|at| {
-                if at % 40 >= 20 {
-                    ' '
-                } else {
-                    (b'a' + (at % 25) as u8) as char
-                }
-            })
-            .collect();
-        let mut vt = VirtualTerminal::new(10, 4);
-        vt.process(text.as_bytes());
-        let held = vt.track_presented_reflow([(8_000, 0); 3]);
-        for cols in [7, 9] {
-            vt.resize(10, cols);
-            let rows: Vec<_> = (0..vt.presented_total_lines())
-                .map(|row| vt.presented_row(row).expect("retained row").into_owned())
-                .collect();
-            let got: String = rows
-                .iter()
-                .flat_map(|row| row.reflow_cells().iter().map(|cell| cell.ch))
-                .collect();
-            assert!(
-                got.trim_end() == text.trim_end(),
-                "text changed at {cols} columns"
-            );
-            let rewrapped = rows.iter().filter(|row| row.len() == cols).count();
-            assert!(rewrapped < 3_000, "rewrapped into {rewrapped} rows");
-            let (top, _) = vt.presented_reflow_anchors(&held)[0].expect("held row");
-            assert!(
-                rows[top..top + 10]
-                    .iter()
-                    .all(|row| row.reflow_cells().len() == cols)
-            );
-        }
-    }
-
     fn row(text: &str) -> Row {
         let mut vt = VirtualTerminal::new(2, 120);
         vt.process(text.as_bytes());
         vt.grid().visible_row(0).clone()
-    }
-
-    fn unfinished_line(cols: usize, head: &str, fill: &str, rows: usize) -> Scrollback {
-        let mut history = Scrollback::default();
-        for at in 0..rows {
-            let mut vt = VirtualTerminal::new(2, cols);
-            vt.process(if at == 0 { head } else { fill }.as_bytes());
-            let mut row = vt.grid().visible_row(0).clone();
-            row.wrapped = true;
-            history.push(&row, usize::MAX, usize::MAX);
-        }
-        history
-    }
-
-    #[test]
-    fn a_resize_takes_only_the_end_of_a_huge_blank_line() {
-        let mut history = unfinished_line(10, "A", "", 20_000);
-        let view = history.reflow_view((0, 0), 10, 11);
-        assert!(view.len() <= 3 * MAX_LINE_ROWS, "view rewraps {view:?}");
-        history.take_reflow_prefix(11, 10);
-        assert!(history.len() <= 3 * MAX_LINE_ROWS, "{}", history.len());
-    }
-
-    #[test]
-    fn a_resize_to_one_column_takes_only_the_rows_it_shows() {
-        let mut history = unfinished_line(1, "a", "a", 5_000);
-        history.take_reflow_prefix(1, 20);
-        assert!(history.len() <= 100, "{}", history.len());
-    }
-
-    #[test]
-    fn growing_taller_rejoins_a_line_wrapped_across_pages() {
-        let mut vt = VirtualTerminal::new(10, 80);
-        vt.process("a\r\n".repeat(PAGE_ROWS - 1).as_bytes());
-        vt.process(format!("{}{}\r\n", "X".repeat(80), "Y".repeat(20)).as_bytes());
-        vt.process(format!("{}b", "b\r\n".repeat(29)).as_bytes());
-        vt.resize(10, 100);
-        vt.resize(31, 100);
-        let torn: Vec<usize> = (0..vt.presented_total_lines())
-            .filter_map(|at| vt.presented_row(at))
-            .map(|row| row.cells.iter().map(|cell| cell.ch).collect::<String>())
-            .filter(|line| line.contains('Y'))
-            .map(|line| line.matches('X').count())
-            .collect();
-        assert_eq!(torn, [80], "the wrapped line is torn");
     }
 
     #[test]

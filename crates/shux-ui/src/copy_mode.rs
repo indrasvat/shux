@@ -330,17 +330,9 @@ impl CopyModeState {
         let (top, anchor_col) = top.unwrap_or((0, 0));
         let (entry_top, entry_anchor_col) = entry_anchor.unwrap_or((top, anchor_col));
         let (cursor_row, cursor_col) = cursor.unwrap_or((top, anchor_col));
-        let cursor_cols = vt
-            .presented_row(cursor_row)
-            .map_or(entry.grid_cols, |row| row.len());
         let col = old
             .col
-            .min(cursor_cols.saturating_sub(entry.shown_cols()))
-            .max(
-                cursor_col
-                    .saturating_add(1)
-                    .saturating_sub(entry.shown_cols()),
-            );
+            .min(entry.grid_cols.saturating_sub(entry.shown_cols()));
         self.view = CopyView {
             entry,
             entry_top,
@@ -493,8 +485,8 @@ pub fn handle_key_deferred(
         match bytes[2] {
             b'A' => return move_by(state, 0, -1).then_updated(),
             b'B' => return move_by(state, 0, 1).then_updated(),
-            b'C' => return move_horizontal(state, vt, 1).then_updated(),
-            b'D' => return move_horizontal(state, vt, -1).then_updated(),
+            b'C' => return move_by(state, 1, 0).then_updated(),
+            b'D' => return move_by(state, -1, 0).then_updated(),
             _ => {}
         }
     }
@@ -508,10 +500,10 @@ pub fn handle_key_deferred(
     }
 
     match bytes[0] {
-        b'h' => move_horizontal(state, vt, -1).then_updated(),
+        b'h' => move_by(state, -1, 0).then_updated(),
         b'j' => move_by(state, 0, 1).then_updated(),
         b'k' => move_by(state, 0, -1).then_updated(),
-        b'l' => move_horizontal(state, vt, 1).then_updated(),
+        b'l' => move_by(state, 1, 0).then_updated(),
         b'/' | b'?' => {
             state.pending_g = false;
             state.wheel_initiated = false;
@@ -800,23 +792,6 @@ fn move_by(state: &mut CopyModeState, dx: isize, dy: isize) -> bool {
     state.cursor != old
 }
 
-fn move_horizontal(state: &mut CopyModeState, vt: &VirtualTerminal, dx: isize) -> bool {
-    let (col, line) = state.cursor;
-    let requested = col.saturating_add_signed(dx);
-    let right = state.view.col + state.view.cols().saturating_sub(1);
-    let live_right = state.view.entry.grid_cols.saturating_sub(state.view.cols());
-    if requested < state.view.col && state.view.col > live_right {
-        state.view.col = requested;
-    } else if requested > right
-        && vt
-            .presented_row(line)
-            .is_some_and(|row| row.len() > state.view.entry.grid_cols && requested < row.len())
-    {
-        state.view.col = state.view.col.saturating_add_signed(dx);
-    }
-    move_by(state, dx, 0)
-}
-
 pub fn scroll_up(state: &mut CopyModeState, lines: usize) -> bool {
     state.pending_g = false;
     state.scroll_to(state.view.top.saturating_sub(lines.max(1)))
@@ -889,11 +864,6 @@ fn extract_rows<'a>(
     for line in start..=end {
         let Some(row) = row_at(line).filter(|r| first < r.len()) else {
             continue;
-        };
-        let last = if line < end && row.len() > v.entry.grid_cols && first == 0 {
-            last.max(row.len() - 1)
-        } else {
-            last
         };
         let join = row.wrapped && first == 0 && last >= row.len() - 1;
         if let Some((lo, hi)) = span(ends, line, first, last) {
