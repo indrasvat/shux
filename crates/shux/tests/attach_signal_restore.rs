@@ -604,17 +604,22 @@ async fn a_client_whose_session_ends_is_hung_up_on() {
     .await;
 }
 
+/// Client output the terminal has not read.
 #[cfg(target_os = "macos")]
-fn output_backed_up(slave: &OwnedFd) -> bool {
-    // The writer waits for queued bytes to drain even while the PTY can accept more.
-    unread_output(slave) > 0
+fn unread_by_terminal(client: &AttachedClient) -> usize {
+    unread_output(&client._slave)
 }
 
+/// Client output the terminal has not read, counted where it waits: at the master.
+// Not POLLOUT on the slave: Linux can report it writable while the writer stays blocked.
 #[cfg(not(target_os = "macos"))]
-fn output_backed_up(slave: &OwnedFd) -> bool {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    let mut fds = [PollFd::new(slave.as_fd(), PollFlags::POLLOUT)];
-    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|ready| ready == 0)
+fn unread_by_terminal(client: &AttachedClient) -> usize {
+    let mut queued: nix::libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int through a pointer to a live local.
+    let ok =
+        unsafe { nix::libc::ioctl(client.master.as_raw_fd(), nix::libc::FIONREAD, &mut queued) };
+    assert_eq!(ok, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+    usize::try_from(queued).unwrap_or(0)
 }
 
 /// A terminal that stops reading (a stalled ssh, a hung emulator) leaves the
@@ -675,13 +680,9 @@ async fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
 
     // Stop reading, then send one render larger than the PTY can buffer.
     client.stop_reading();
-    assert!(
-        !output_backed_up(&client._slave),
-        "the terminal was stalled before the render"
-    );
-    #[cfg(target_os = "macos")]
-    assert_eq!(unread_output(&client._slave), 0, "the marker did not drain");
-    // Several times what a Linux tty queues (about 64 KiB).
+    drain(&client.master, &client.seen);
+    assert_eq!(unread_by_terminal(&client), 0, "the marker did not drain");
+    // Far more than a pty holds, so part of it unread means the client is mid-write.
     const STALLED_BYTES: usize = 1024 * 1024;
     deadline
         .run(framed.send(encode(&AttachServerFrame::Render {
@@ -692,10 +693,7 @@ async fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
         .expect("stalled render deadline")
         .expect("send stalled render");
     // The marker drained, so the queued bytes must be a prefix of this render.
-    #[cfg(target_os = "macos")]
-    let stalled = || (1..STALLED_BYTES).contains(&unread_output(&client._slave));
-    #[cfg(not(target_os = "macos"))]
-    let stalled = || output_backed_up(&client._slave);
+    let stalled = || (1..STALLED_BYTES).contains(&unread_by_terminal(&client));
     assert!(
         poll_until(BUDGET, stalled),
         "the client never blocked on its terminal; this test proves nothing"
