@@ -948,11 +948,44 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
         .expect("send current geometry");
     assert!(poll_until(BUDGET, || find(
         &client.seen(),
-        b"CURRENT-GEOMETRY"
+        b"CURRENT-GEOMETRY\x1b[?2026l"
     )));
     let seen = client.seen();
     assert!(!find(&seen, b"OLD-GEOMETRY"));
     assert!(!find(&seen, b"INTERMEDIATE-GEOMETRY"));
+
+    // CellPixels can answer an earlier SIGWINCH, leaving the last one to
+    // land after the paint. Either it or this one opens a receipt; the other
+    // is then a no-op until another numbered frame is painted.
+    kill(Pid::from_raw(client.child.id() as i32), Signal::SIGWINCH).expect("signal attach");
+    let repaint = loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("no receipt for a same-size signal after a paint")
+            .expect("the client hung up")
+            .expect("read frame");
+        if let Ok(AttachClientFrame::Resize {
+            cols,
+            rows,
+            sequence: next,
+            written_frame,
+        }) = serde_json::from_slice(&frame)
+        {
+            assert_eq!((cols, rows, written_frame), (140, 50, Some(3)));
+            assert_eq!(next, Some(sequence + 1));
+            break next;
+        }
+    };
+    let resized = AttachServerFrame::Resized {
+        cols: 140,
+        rows: 50,
+        sequence: repaint,
+    };
+    framed
+        .send(Bytes::from(serde_json::to_vec(&resized).unwrap()))
+        .await
+        .expect("acknowledge the repaint");
 
     // The host can shrink after the first part of a frame reaches it.
     let first_part = AttachServerFrame::Render {
