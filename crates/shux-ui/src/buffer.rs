@@ -94,6 +94,16 @@ impl RenderCell {
         }
     }
 
+    pub(crate) fn can_erase_as_padding(&self) -> bool {
+        self.ch == ' '
+            && !self.wide_continuation
+            && self.extended.is_none()
+            && RenderAttrs {
+                bold: false,
+                ..self.attrs
+            } == RenderAttrs::default()
+    }
+
     /// Full display text for this render cell.
     pub fn display_text(&self) -> Cow<'_, str> {
         self.extended

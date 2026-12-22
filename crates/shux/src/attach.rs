@@ -59,6 +59,7 @@ type ClientSize = Arc<Mutex<ClientViewport>>;
 struct ClientViewport {
     dimensions: (u16, u16),
     sequence: Option<u64>,
+    resized_at: Option<tokio::time::Instant>,
     resize_quiet_until: Option<tokio::time::Instant>,
     written_frame: Option<u64>,
 }
@@ -72,7 +73,11 @@ impl ClientViewport {
     ) {
         // The client can discover a size just before SIGWINCH reports it.
         // A second receipt of that size does not start or extend a burst.
-        if sequence.is_none() || dimensions != self.dimensions {
+        let changed = dimensions != self.dimensions;
+        if changed {
+            self.resized_at = Some(received);
+        }
+        if sequence.is_none() || changed {
             self.resize_quiet_until = sequence.map(|_| received + RESIZE_QUIET);
         }
         self.dimensions = dimensions;
@@ -84,6 +89,7 @@ fn client_viewport(dimensions: (u16, u16)) -> ClientSize {
     Arc::new(Mutex::new(ClientViewport {
         dimensions,
         sequence: None,
+        resized_at: None,
         resize_quiet_until: None,
         written_frame: None,
     }))
@@ -2269,6 +2275,7 @@ async fn run_render_loop(
             Some((_, size)) => ClientViewport {
                 dimensions: *size,
                 sequence: None,
+                resized_at: None,
                 resize_quiet_until: None,
                 written_frame: None,
             },
@@ -2395,6 +2402,24 @@ async fn run_render_loop(
         let copy_menu = attached.copy_menu.filter(|_| stale_selection.is_none());
         let pane_ids = win.layout.tree.pane_ids();
         let sizing = clients.session_view(attached.session_id, attached.client, &pane_ids);
+        let at = tokio::time::Instant::now();
+        if sizing.driving
+            && let Some(deadline) = viewport.resized_at.map(|at| at + SIZE_CHROME_DELAY)
+            && deadline > at
+        {
+            geometry
+                .pane_sizes_pending
+                .extend(geometry.views.iter().filter_map(|(pid, view)| {
+                    (!sizing.pinned.contains(pid)
+                        && state.resizers.contains_key(pid)
+                        && shux_ui::viewport::size_label(view, false).is_some())
+                    .then_some(*pid)
+                }));
+            if !geometry.pane_sizes_pending.is_empty() {
+                let wake = now().saturating_add((deadline - at).as_nanos() as u64);
+                latch_at = Some(latch_at.map_or(wake, |at| at.min(wake)));
+            }
+        }
         // Peers joining or leaving since the last frame, as one net change;
         // the first frame only takes stock.
         if sizing.sharing.is_some()
@@ -2726,6 +2751,10 @@ const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 /// Time after a size change when a second resize can come during a normal draw.
 // timeout-allow: Keep the attach-specific resize window next to the frame cadence.
 const RESIZE_QUIET: Duration = Duration::from_millis(64);
+
+/// Give a pane time to follow its driver's resize before showing a size mismatch.
+// timeout-allow: Size chrome appears only after a real mismatch has persisted.
+const SIZE_CHROME_DELAY: Duration = Duration::from_millis(250);
 
 /// The shortest gap between a frame and one drawn for a change of peers.
 const PRESENCE_REDRAW: Duration = Duration::from_millis(100);
@@ -5750,6 +5779,108 @@ mod tests {
 
         cancel.cancel();
         render.await.expect("render loop");
+        fixture.stop();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_resize_shows_size_chrome_only_if_the_pane_stays_small() {
+        let fixture = attach_fixture().await;
+        let _pane_io = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let clients = {
+            let mut state = fixture.io_state.lock().await;
+            state
+                .vts
+                .get_mut(&fixture.first_pane)
+                .unwrap()
+                .process(b"\x1b]11;#123456\x07");
+            state.clients.clone()
+        };
+        let host = HostBar::info(fixture.session_id, true);
+        let _host = clients.register(host.clone(), CancellationToken::new());
+        let mut attached = fixture.attached.clone();
+        attached.client = Some(host.id);
+        let config = test_config();
+        let size = client_viewport((100, 30));
+        clients.set_size(host.id, 140, 40);
+        assert!(
+            reconcile_session(
+                &fixture.graph,
+                &fixture.io_state,
+                &config,
+                fixture.session_id
+            )
+            .await
+        );
+        size.lock()
+            .await
+            .resized((140, 40), Some(1), tokio::time::Instant::now());
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let cancel = fixture.cancel.child_token();
+        let render = tokio::spawn(run_render_loop(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            config,
+            SegmentCache::new(),
+            crate::session_meta::SessionMetaCache::new(),
+            crate::onboarding::OnboardingHandle::from_state_for_test(
+                crate::onboarding::OnboardingState {
+                    prefix_discovered: true,
+                    welcome_toast_seen: true,
+                },
+            ),
+            std::time::Instant::now(),
+            Arc::new(Mutex::new(attached)),
+            size,
+            tx,
+            cancel.clone(),
+            false,
+            false,
+            false,
+            Duration::from_secs(3600),
+            WELCOME_TOAST_DWELL,
+            shux_vt::monotonic_now_ns,
+        ));
+
+        let mut screen = shux_vt::VirtualTerminal::new(40, 140);
+        let deadline = shux_testkit::Deadline::start();
+        loop {
+            match deadline.run(rx.recv()).await {
+                Some(Some(AttachServerFrame::Render {
+                    data,
+                    frame: Some(_),
+                })) => {
+                    screen.process(&BASE64.decode(data).unwrap());
+                    break;
+                }
+                Some(Some(_)) => {}
+                _ => panic!("resize frame never arrived"),
+            }
+        }
+        let first = screen.capture_text(None);
+        assert!(first.contains("hello world"));
+        assert!(
+            !first.contains('⤡'),
+            "transient mismatch showed the size label: {first}"
+        );
+        assert_eq!(
+            screen.grid().visible_row(12)[2].style.bg,
+            shux_vt::Color::Rgb(18, 52, 86)
+        );
+
+        // timeout-allow: Let the pane's real-size indicator come back without a resize or output event.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let bytes = recv_render_text(&mut rx).await;
+        screen.process(bytes.as_bytes());
+        assert!(screen.capture_text(None).contains("⤡ 40×6"));
+        let background = shux_core::theme::Theme::DEFAULT.status_bg;
+        assert_eq!(
+            screen.grid().visible_row(12)[2].style.bg,
+            shux_vt::Color::Rgb(background.r, background.g, background.b)
+        );
+
+        cancel.cancel();
+        render.await.unwrap();
         fixture.stop();
     }
 

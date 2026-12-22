@@ -283,11 +283,7 @@ impl<W: Write> RenderBackend<W> {
             // from the last emitted style to reduce output volume)
             self.apply_style(&cell.cell)?;
 
-            let erase_padding = whole_row_width.is_some()
-                && cell.cell.ch == ' '
-                && cell.cell.attrs == blank.attrs
-                && cell.cell.extended.is_none()
-                && !cell.cell.wide_continuation;
+            let erase_padding = whole_row_width.is_some() && cell.cell.can_erase_as_padding();
             if cell.cell == blank || erase_padding {
                 // The host can reflow literal space padding as text on resize.
                 // ECH leaves the cells empty and does not advance the cursor.
@@ -304,6 +300,11 @@ impl<W: Write> RenderBackend<W> {
                 }
                 if whole_row_width.is_some_and(|width| cell.col.checked_add(count) == Some(width)) {
                     self.out.write_all(b"\x1b[K")?;
+                } else if cell.cell.attrs.bold {
+                    // Selected interior cells keep their existing representation.
+                    write!(self.out, "{:width$}", "", width = usize::from(count))?;
+                    cursor = Some((cell.col.saturating_add(count), cell.row));
+                    continue;
                 } else {
                     write!(self.out, "\x1b[{count}X")?;
                 }
@@ -526,6 +527,14 @@ impl<W: Write> RenderBackend<W> {
         self.out.queue(terminal::Clear(terminal::ClearType::All))?;
         self.out.queue(MoveTo(0, 0))?;
         self.out.flush()
+    }
+
+    pub(crate) fn erase_below(&mut self, row: u16) -> io::Result<()> {
+        self.out.queue(MoveTo(0, row))?;
+        self.out.queue(ResetColor)?;
+        self.out
+            .queue(terminal::Clear(terminal::ClearType::FromCursorDown))?;
+        Ok(())
     }
 
     /// Hide the cursor during rendering for cleaner output.

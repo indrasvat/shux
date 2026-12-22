@@ -285,7 +285,7 @@ impl<W: Write> RenderCompositor<W> {
             },
         });
         self.backend.begin_frame();
-        self.render_dirty_and_cursor(&dirty, target_cursor)?;
+        self.render_dirty_and_cursor(&dirty, target_cursor, None)?;
         self.backend.end_frame()?;
 
         let render_time = render_start.elapsed();
@@ -402,6 +402,7 @@ impl<W: Write> RenderCompositor<W> {
         &mut self,
         dirty: &[crate::buffer::DirtyCell],
         target_cursor: Option<CursorTarget>,
+        erase_below: Option<u16>,
     ) -> io::Result<()> {
         let cursor_unknown = !self.cursor_state_known;
         let cursor_visible = self.terminal_cursor.is_some();
@@ -419,7 +420,14 @@ impl<W: Write> RenderCompositor<W> {
         }
 
         let whole_row_width = self.reflows_alternate_screen.then_some(self.buffer.width());
-        self.backend.render_cells(dirty, whole_row_width)?;
+        if let Some(row) = erase_below {
+            let (body, footer) = dirty.split_at(dirty.partition_point(|cell| cell.row < row));
+            self.backend.render_cells(body, whole_row_width)?;
+            self.backend.erase_below(row)?;
+            self.backend.render_cells(footer, whole_row_width)?;
+        } else {
+            self.backend.render_cells(dirty, whole_row_width)?;
+        }
 
         if let Some(target) = target_cursor {
             if self.terminal_cursor_visual != Some(target.visual) {
@@ -527,7 +535,7 @@ impl<W: Write> RenderCompositor<W> {
         for (pid, rect) in pane_rects {
             if let (Some(vt), Some(view)) = (frame.vts.get(pid), geometry.views.get(pid)) {
                 self.pane_views.insert(*pid, *view);
-                self.compose_pane(*view, vt);
+                self.compose_pane(*view, vt, geometry.pane_sizes_pending.contains(pid));
                 if self.images.enabled() {
                     placements.extend(crate::kitty_emit::keyed(*pid, view, vt.grid()));
                 }
@@ -639,6 +647,29 @@ impl<W: Write> RenderCompositor<W> {
         }
 
         overlay(&mut self.buffer);
+        if borders_on && self.reflows_alternate_screen {
+            let edge = content.x + content.width - 1;
+            for (_, rect) in pane_rects
+                .iter()
+                .filter(|(_, rect)| rect.x + rect.width == edge)
+            {
+                for y in rect.y..rect.y + rect.height {
+                    // Carry a trailing fill through the blank border column so
+                    // iTerm2 remembers it as one EL when it reflows the row.
+                    if let Some(padding) = self
+                        .buffer
+                        .cell(edge - 1, y)
+                        .filter(|cell| cell.bg.is_some() && cell.can_erase_as_padding())
+                        && self
+                            .buffer
+                            .cell(edge, y)
+                            .is_some_and(|cell| cell == &RenderCell::default())
+                    {
+                        self.buffer.set_cell(edge, y, padding.clone());
+                    }
+                }
+            }
+        }
         let compose_time = compose_start.elapsed();
 
         // 5. Diff + render.
@@ -676,7 +707,14 @@ impl<W: Write> RenderCompositor<W> {
             });
         let target_cursor = target_cursor.filter(|_| !self.cursor_hidden);
         self.backend.begin_frame();
-        self.render_dirty_and_cursor(&dirty, target_cursor)?;
+        // iTerm2 can expose more rows before it sends the new PTY size.
+        // Clear those rows before drawing the footer inside this update.
+        let erase_below = (full_redraw
+            && self.reflows_alternate_screen
+            && self.config.status_bar_height > 0
+            && frame.status_bar.is_some())
+        .then(|| self.buffer.height().saturating_sub(1));
+        self.render_dirty_and_cursor(&dirty, target_cursor, erase_below)?;
         // Pictures go out AFTER the cells: a terminal that treats an image as a
         // cell attachment erases the slice under any later text write.
         if self
@@ -706,13 +744,25 @@ impl<W: Write> RenderCompositor<W> {
     }
 
     /// Compose a single pane's VT grid into the framebuffer through `view`.
-    fn compose_pane(&mut self, view: PaneViewport, vt: &shux_vt::VirtualTerminal) {
+    fn compose_pane(
+        &mut self,
+        view: PaneViewport,
+        vt: &shux_vt::VirtualTerminal,
+        size_pending: bool,
+    ) {
         let rect = view.rect;
         let grid = vt.grid();
         let defaults = vt.default_colors();
         let (shown_rows, shown_cols) = (view.shown_rows(), view.shown_cols());
         let surplus = RenderCell {
-            bg: Some(self.config.border_colors.surplus),
+            bg: if size_pending {
+                crate::vt_convert::vt_color_to_crossterm_with_default(
+                    shux_vt::Color::Default,
+                    defaults.bg,
+                )
+            } else {
+                Some(self.config.border_colors.surplus)
+            },
             ..RenderCell::default()
         };
         for r in 0..usize::from(rect.height) {
@@ -1080,6 +1130,183 @@ mod tests {
                 assert_eq!(omit.get(col), regular.get(col), "cell {col},{row}");
             }
         }
+    }
+
+    #[test]
+    fn reflowing_terminal_erases_colored_pane_padding_through_the_open_right_edge() {
+        const WIDTH: u16 = 36;
+        const HEIGHT: u16 = 6;
+        let right = PaneId::new();
+        let left = PaneId::new();
+
+        for split in [false, true] {
+            let leaf = LayoutNode::Leaf { pane: right };
+            let layout = if split {
+                LayoutNode::split(
+                    shux_core::layout::Direction::Vertical,
+                    0.5,
+                    LayoutNode::Leaf { pane: left },
+                    leaf,
+                )
+            } else {
+                leaf
+            };
+            let config = CompositorConfig::default();
+            let content = Rect::new(0, 0, WIDTH, HEIGHT);
+            let rects = layout.compute_rects(pane_viewport(content, config.border_style, false));
+            let vts: HashMap<_, _> = rects
+                .iter()
+                .map(|&(pane, rect)| {
+                    let width = usize::from(rect.width);
+                    let mut vt = VirtualTerminal::new(usize::from(rect.height), width);
+                    let (color, title) = if pane == right {
+                        (24, "right")
+                    } else {
+                        (52, "left")
+                    };
+                    let reversed = " ".repeat(width - "reverse".len());
+                    vt.process(
+                        format!(
+                            "\x1b[1;1H\x1b[48;5;{color}m{title}\x1b[K\x1b[2;1H界\x1b[K\x1b[m\
+                             \x1b[3;1H\x1b[7mreverse{reversed}\x1b[m\x1b[4;1Hselected"
+                        )
+                        .as_bytes(),
+                    );
+                    (pane, vt)
+                })
+                .collect();
+            let panes = vts.iter().map(|(&pane, vt)| (pane, vt)).collect();
+            let mut compositor = RenderCompositor::new(WIDTH, HEIGHT, Vec::new(), config);
+            compositor.set_reflows_alternate_screen(true);
+            compositor
+                .render_multi_pane_with(
+                    MultiPaneFrame {
+                        layout: &layout,
+                        zoom: None,
+                        focused: right,
+                        vts: &panes,
+                        chrome: None,
+                        status_bar: None,
+                        geometry: None,
+                    },
+                    |buffer| {
+                        for &(pane, rect) in &rects {
+                            let view = PaneViewport::of(rect, &vts[&pane], 0);
+                            let selection = crate::copy_mode::Selection {
+                                anchor: Some((0, 3)),
+                                cursor: (rect.width - 1, 3),
+                            };
+                            crate::copy_mode::compose_selection_overlay(
+                                buffer,
+                                &view,
+                                &selection,
+                                &shux_core::theme::Theme::DEFAULT,
+                            );
+                        }
+                    },
+                )
+                .unwrap();
+            let output = String::from_utf8_lossy(compositor.inner());
+            assert!(
+                output.contains("right\x1b[K"),
+                "colored row ends with ECH and a separate default erase: {output:?}"
+            );
+            assert!(
+                output.contains("selected\x1b[K"),
+                "right-edge selection must erase its colored padding: {output:?}"
+            );
+            let mut screen = VirtualTerminal::new(usize::from(HEIGHT), usize::from(WIDTH));
+            screen.process(compositor.inner());
+            let grid = screen.grid();
+            for &(pane, rect) in &rects {
+                let x = usize::from(rect.x);
+                let y = usize::from(rect.y);
+                let last = x + usize::from(rect.width) - 1;
+                assert_eq!(
+                    grid.visible_row(y)[x].ch,
+                    if pane == right { 'r' } else { 'l' }
+                );
+                assert_eq!(
+                    grid.visible_row(y)[last].style.bg,
+                    shux_vt::Color::Indexed(if pane == right { 24 } else { 52 })
+                );
+                assert_eq!(grid.visible_row(y + 1)[x].ch, '界');
+                assert!(grid.visible_row(y + 1)[x + 1].is_wide_continuation());
+                assert!(
+                    grid.visible_row(y + 2)[last]
+                        .style
+                        .flags
+                        .contains(shux_vt::CellFlags::INVERSE)
+                );
+                let selection = grid.visible_row(y + 3);
+                assert_eq!(selection[x].ch, 's');
+                assert_eq!(selection[last].style.bg, selection[x].style.bg);
+                if pane == right {
+                    let gutter = [0, 1, 2, 3].map(|row| &grid.visible_row(y + row)[last + 1]);
+                    assert!(gutter.iter().all(|cell| cell.ch == ' '));
+                    assert_eq!(
+                        gutter.map(|cell| cell.style.bg),
+                        [
+                            shux_vt::Color::Indexed(24),
+                            shux_vt::Color::Indexed(24),
+                            shux_vt::Color::Default,
+                            selection[x].style.bg,
+                        ]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reflowing_terminal_full_paint_clears_the_footer_on_a_host_that_already_grew() {
+        let pane = PaneId::new();
+        let layout = LayoutNode::leaf(pane);
+        let mut bar = StatusBar::new();
+        bar.left
+            .push(crate::statusbar::StatusSegment::plain("current footer"));
+        bar.bg = Some(crossterm::style::Color::Blue);
+        let config = CompositorConfig {
+            status_bar_height: 1,
+            ..Default::default()
+        };
+        let mut compositor = RenderCompositor::new(28, 8, Vec::new(), config);
+        compositor.set_reflows_alternate_screen(true);
+        let mut host = VirtualTerminal::new(12, 28);
+        host.process(b"\x1b[11;1H\x1b[44mold footer\x1b[K\x1b[m");
+        let panes = HashMap::new();
+        let frame = || MultiPaneFrame {
+            layout: &layout,
+            zoom: None,
+            focused: pane,
+            vts: &panes,
+            chrome: None,
+            status_bar: Some(&bar),
+            geometry: None,
+        };
+        compositor.render_multi_pane(frame()).unwrap();
+
+        let paint = compositor.inner();
+        let wire = String::from_utf8_lossy(paint);
+        let erase = wire
+            .find("\x1b[J")
+            .expect("full paint must erase below its footer");
+        let footer = wire.find("footer").unwrap();
+        assert!(wire.find("\x1b[?2026h").unwrap() < erase && erase < footer);
+        assert_eq!(wire.matches("\x1b[?2026h").count(), 1);
+        assert_eq!(wire.matches("\x1b[?2026l").count(), 1);
+        host.process(paint);
+        let text = host.capture_text(None);
+        assert!(text.contains("current footer"));
+        assert!(!text.contains("old footer"));
+        assert_eq!(
+            host.grid().visible_row(10)[0].style.bg,
+            shux_vt::Color::Default
+        );
+
+        let painted = paint.len();
+        compositor.render_multi_pane(frame()).unwrap();
+        assert_eq!(compositor.inner().len(), painted, "idle paint wrote bytes");
     }
 
     #[test]
