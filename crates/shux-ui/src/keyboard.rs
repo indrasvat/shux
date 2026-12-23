@@ -62,12 +62,12 @@ impl KeyEncoding {
     /// a held key told from one typed again.
     pub fn widened(self, disambiguate: bool, repeats: bool) -> Self {
         let mut kitty = self.kitty;
+        // ALTERNATES too: only the terminal knows what its layout makes of Shift.
         if disambiguate && self.ambiguous() {
-            // Only the terminal knows what its layout makes of Shift.
             kitty |= DISAMBIGUATE | ALTERNATES;
         }
         if repeats {
-            kitty |= DISAMBIGUATE | EVENTS;
+            kitty |= DISAMBIGUATE | ALTERNATES | EVENTS;
         }
         Self { kitty, ..self }
     }
@@ -809,7 +809,7 @@ mod tests {
         };
         assert_eq!(modify.widened(true, false), modify);
         // Any may need a held leader told from a tapped one.
-        assert_eq!(kitty(5).widened(false, true), kitty(7));
+        assert_eq!(kitty(1).widened(false, true), kitty(7));
         assert_eq!(for_pane(b"\x1b[105;5u", modify, true), b"\x1b[27;5;105~");
     }
 
