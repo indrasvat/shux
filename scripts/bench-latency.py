@@ -275,7 +275,7 @@ def typing(mux: Mux, keys: int, floods: int = 0, own: int = 0, every: float | No
 
 def paging(mux: Mux, keys: int) -> tuple[list[float], dict]:
     """Page through copy mode 1,500 rows back while the pane prints 50 rows a second."""
-    client = mux.attach(mux.create(pane("history", 4500, 50)), 120, 38)
+    client = mux.attach(mux.create(pane("history", 6000, 50)), 120, 38)
     try:
         client.wait_for(b"pane-ready", 30)
         client.watch(0.5)
