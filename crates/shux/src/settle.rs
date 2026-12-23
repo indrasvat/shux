@@ -245,8 +245,13 @@ pub(crate) async fn wait_settled_frame_stability(
         ))
     };
 
+    // The hold is measured on the clock that wakes the loop.
+    let waited_ns =
+        |now: tokio::time::Instant| now.saturating_duration_since(accept).as_nanos() as u64;
+
     let (seed_rev, seed_hash) = read_frame(rx).await?;
-    let mut stability = FrameStability::seed(seed_rev, seed_hash, shux_vt::monotonic_now_ns());
+    let seeded_ns = waited_ns(tokio::time::Instant::now());
+    let mut stability = FrameStability::seed(seed_rev, seed_hash, seeded_ns);
 
     let waited_ms = |now: tokio::time::Instant| -> u64 {
         now.saturating_duration_since(accept)
@@ -264,10 +269,10 @@ pub(crate) async fn wait_settled_frame_stability(
                 *rx = settle_reacquire_watch(io, pane_id).await?;
             }
             let (rev, hash) = read_frame(rx).await?;
-            stability.observe(rev, hash, shux_vt::monotonic_now_ns());
+            stability.observe(rev, hash, waited_ns(tokio::time::Instant::now()));
         }
-        let now_ns = shux_vt::monotonic_now_ns();
         let now_inst = tokio::time::Instant::now();
+        let now_ns = waited_ns(now_inst);
         if stability.is_settled(stable_frames, hold_ms, now_ns) {
             return Ok(serde_json::json!({
                 "settled": true,
@@ -577,10 +582,6 @@ mod tests {
             ));
             assert!(futures::poll!(wait.as_mut()).is_pending());
 
-            let parked_ns = shux_vt::monotonic_now_ns();
-            shux_testkit::wait_until("the hold window to run out", || {
-                shux_vt::monotonic_now_ns() > parked_ns + HOLD_MS * 1_000_000
-            });
             let repainted = {
                 let mut state = io.lock().await;
                 let vt = state.vts.get_mut(&pane).expect("vt");
@@ -594,10 +595,7 @@ mod tests {
             };
             tokio::time::advance(Duration::from_millis(2 * HOLD_MS)).await;
 
-            // Let the restarted window run out on the real clock it reads.
-            tokio::time::resume();
             let answer = wait.await.expect("an answer");
-            tokio::time::pause();
             check(&answer, repainted);
         }
     }
