@@ -39,6 +39,22 @@ impl Env {
     /// [`Self::attached`], with `env_vars` before the client's command line
     /// and `redirect` after it, `{root}` in it naming the test's root.
     fn attached_with(config_toml: &str, env_vars: &str, redirect: &str) -> Self {
+        Self::attached_with_target(
+            config_toml,
+            env_vars,
+            redirect,
+            &["/bin/sh", "-c", TARGET_SCRIPT],
+            Some("INDEXED"),
+        )
+    }
+
+    fn attached_with_target(
+        config_toml: &str,
+        env_vars: &str,
+        redirect: &str,
+        target_argv: &[&str],
+        wait_needle: Option<&str>,
+    ) -> Self {
         let root = tempfile::tempdir().expect("temp root");
         for sub in ["runtime", "config/shux", "state", "work"] {
             std::fs::create_dir_all(root.path().join(sub)).expect("mkdir");
@@ -56,7 +72,7 @@ impl Env {
         env.ok(&[
             "pane", "set-size", "-s", "host", "--cols", "100", "--rows", "40",
         ]);
-        env.session_with_argv("target", &["/bin/sh", "-c", TARGET_SCRIPT]);
+        env.session_with_argv("target", target_argv);
 
         let bin = env.bin.display().to_string();
         let root = env.root.path().display().to_string();
@@ -70,7 +86,9 @@ impl Env {
         // Only the attached UI draws the pane count; the shell's echo of the
         // command line cannot contain it.
         env.wait_for("1 pane");
-        env.wait_for("INDEXED");
+        if let Some(needle) = wait_needle {
+            env.wait_for(needle);
+        }
         env
     }
 
@@ -387,4 +405,401 @@ fn the_copy_mode_cursor_keeps_the_character_under_it() {
         row.contains("漢字WIDE"),
         "the cursor blanked the wide glyph under it: {row:?}"
     );
+}
+
+/// Real attach client + real daemon: leader shows `LEADER ^A` within one frame
+/// and cancels on `Esc`, lock mode shows `LOCKED · F12 to unlock` and passes
+/// leader keys straight through until `F12`, and `Prefix x` on a busy pane
+/// prompts `[y/N]`, cancels on `n`, and closes on `y`.
+#[test]
+fn leader_lock_mode_and_busy_kill_confirm_e2e() {
+    let env = Env::attached(
+        "[keys]\nprefix = \"ctrl-a\"\nprefix_timeout_ms = 0\n[keybindings]\n\"alt-g\" = \"lock\"\n",
+    );
+
+    // 1. Leader armed shows in status bar; Esc cancels cleanly.
+    env.send_keys("\x01");
+    env.wait_for("LEADER ^A");
+    env.send_keys("\x1b");
+    wait_until("LEADER badge to clear on Esc", || {
+        !env.screen().contains("LEADER ^A")
+    });
+
+    // 2. Lock mode shows LOCKED + unlock hint, passes leader through, F12 leaves.
+    env.send_keys("\x01g");
+    env.wait_for("LOCKED");
+    assert!(
+        env.screen().contains("F12"),
+        "lock badge missing unlock key:\n{}",
+        env.screen()
+    );
+    // While locked, Ctrl+A ? must NOT open the help overlay.
+    env.send_keys("\x01?");
+    // Unlock with F12, then confirm help wasn't opened while locked.
+    env.send_keys("\x1b[24~");
+    wait_until("LOCKED badge to clear on F12", || {
+        !env.screen().contains("LOCKED")
+    });
+    assert!(
+        !env.screen().contains("keybindings (prefix"),
+        "leader opened help while locked:\n{}",
+        env.screen()
+    );
+
+    // 3. Busy pane (running `sleep 900`) prompts on Prefix x; n cancels; y closes.
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("n");
+    wait_until("confirm prompt to clear on n", || {
+        !env.screen().contains("[y/N]")
+    });
+    assert!(
+        env.screen().contains("INDEXED"),
+        "pane closed even though user pressed n"
+    );
+
+    // Locking with the prompt open drops it: the next `y` is the pane's.
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("\x1bg");
+    env.wait_for("LOCKED");
+    env.send_keys("y");
+    env.send_keys("\x1b[24~");
+    wait_until("LOCKED badge to clear on F12", || {
+        !env.screen().contains("LOCKED")
+    });
+    env.send_keys("\x01?");
+    env.wait_for("keybindings (prefix");
+    env.send_keys("q");
+    wait_until("help to close", || !env.screen().contains("keybindings"));
+
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("y");
+    env.wait_for("[session 'target' ended]");
+}
+
+/// Default config passes Alt+x and Alt+Enter through without killing or
+/// splitting; hot-reloading `[keys] preset = "alt"` restores them.
+#[test]
+fn default_keys_pass_alt_through_and_alt_preset_restores_them_e2e() {
+    let env = Env::attached("[keys]\nprefix = \"ctrl-a\"\n");
+
+    // Alt+x and Alt+Enter do nothing to shux under default preset.
+    env.send_keys("\x1bx\x1b\r");
+    // Fence behind help toggle so those keys were processed by the attach client.
+    env.send_keys("\x01?");
+    env.wait_for("keybindings (prefix = ^A)");
+    assert!(
+        !env.screen().contains("Alt preset active"),
+        "default preset advertised Alt preset"
+    );
+    env.send_keys("q");
+    wait_until("help to close", || !env.screen().contains("keybindings"));
+    assert!(
+        env.screen().contains("1 pane"),
+        "Alt+Enter or Alt+x acted under default preset:\n{}",
+        env.screen()
+    );
+
+    // Enable the opt-in Alt preset via hot reload: Alt+Enter now splits.
+    env.write_config("[keys]\nprefix = \"ctrl-a\"\npreset = \"alt\"\n");
+    env.send_keys("\x01?");
+    env.wait_for("Alt preset active");
+    env.send_keys("q");
+    wait_until("help to close", || !env.screen().contains("keybindings"));
+
+    env.send_keys("\x1b\r");
+    env.wait_for("2 panes");
+}
+
+/// A `sleep` argument no other test process uses, so `ps` finds only ours.
+fn unique_sleep(n: u32) -> String {
+    (1_000_000 + std::process::id() * 2 + n).to_string()
+}
+
+/// Waits until `sleep {secs}` runs in its terminal's foreground and, when it is
+/// not its group's leader, until the leader has exited. The shell's echo of the
+/// typed command proves neither.
+fn wait_for_foreground_sleep(secs: &str) {
+    wait_until("sleep to be the live foreground job", || {
+        let out = Command::new("ps")
+            .args(["-axo", "pid=,pgid=,stat=,command="])
+            .output()
+            .expect("ps");
+        let table = String::from_utf8_lossy(&out.stdout);
+        let rows: Vec<Vec<&str>> = table
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        rows.iter().any(|r| {
+            r.len() == 5
+                && r[2].contains('+')
+                && r[3..] == ["sleep", secs]
+                && (r[0] == r[1] || !rows.iter().any(|l| l[0] == r[1] && !l[2].starts_with('Z')))
+        })
+    });
+}
+
+/// An idle shell closes at once on `Prefix x`, while a pane with a Ctrl-Z
+/// stopped job, a shell running a script, or an `exec`ed program asks first.
+#[test]
+fn idle_shell_closes_at_once_and_stopped_job_prompts_e2e() {
+    let env = Env::attached_with_target(
+        "[keys]\nprefix = \"ctrl-a\"\n",
+        "",
+        "",
+        &["/bin/bash", "--norc", "--noprofile", "-i"],
+        None,
+    );
+
+    // Split to create a second idle shell pane, then close it immediately with Prefix x.
+    env.send_keys("\x01|");
+    env.wait_for("2 panes");
+    // Wait for the new shell to be ready before closing it at once.
+    env.send_keys("printf 'ID%sLE\\n' ''\n");
+    env.wait_for("IDLE");
+    env.send_keys("\x01x");
+    env.wait_for("1 pane");
+    assert!(
+        !env.screen().contains("[y/N]"),
+        "idle shell prompted before closing:\n{}",
+        env.screen()
+    );
+
+    // Start a sleep and suspend it with Ctrl-Z; Prefix x MUST prompt.
+    let stopped = unique_sleep(0);
+    env.send_keys(&format!("sleep {stopped}\n"));
+    wait_for_foreground_sleep(&stopped);
+    env.send_keys("\x1a");
+    env.wait_for("Stopped");
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("n");
+    wait_until("prompt dismissed", || !env.screen().contains("[y/N]"));
+
+    // Running a shell script (non-interactive shell with script operand) MUST prompt.
+    let script = env.root.path().join("work/job.sh");
+    std::fs::write(&script, "printf 'SCR%sIPT\\n' ''; exec sleep 300\n").expect("write script");
+    let script_s = script.display().to_string();
+    env.ok(&["pane", "split", "-s", "target", "--", "/bin/sh", &script_s]);
+    env.wait_for("2 panes");
+    env.wait_for("SCRIPT");
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("y");
+    env.wait_for("1 pane");
+
+    // Replacing the shell with `exec sleep 300` keeps leader in front, MUST still prompt.
+    let execed = unique_sleep(1);
+    env.send_keys(&format!("exec sleep {execed}\n"));
+    wait_for_foreground_sleep(&execed);
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("y");
+    env.wait_for("[session 'target' ended]");
+}
+
+/// Real-pane OSC 52 coverage:
+/// 1. Two selections (`c` and `p`) written in one chunk both reach the attached client.
+/// 2. An unfocused pane's OSC 52 write is dropped and never reaches the client.
+/// 3. With `[clipboard] osc52 = "off"`, even a focused pane's OSC 52 write is dropped.
+#[test]
+fn osc52_real_pane_multi_selection_focus_and_off_policy_e2e() {
+    let env =
+        Env::attached_with_target("[keys]\nprefix = \"ctrl-a\"\n", "", "", &["/bin/sh"], None);
+
+    // Record raw PTY bytes emitted by the attached client on the host pane.
+    let raw_path = env.root.path().join("raw.bin");
+    let mut recorder = env
+        .shux()
+        .args([
+            "pane",
+            "record",
+            "-s",
+            "host",
+            "-p",
+            &env.host_pane,
+            "--to",
+            &raw_path.display().to_string(),
+            "--force",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn pane record");
+
+    // Wait until the recorder is actively capturing output.
+    wait_until("recorder file created", || raw_path.exists());
+    env.send_keys("printf 'REC%sRDY\\n' ''\n");
+    wait_until("recorder streaming bytes", || {
+        std::fs::read(&raw_path)
+            .map(|b| b.windows(6).any(|w| w == b"RECRDY"))
+            .unwrap_or(false)
+    });
+
+    // Split into 2 panes: pane_a (unfocused) and pane_b (focused).
+    let pane_a = env
+        .ok(&["--format", "json", "pane", "list", "-s", "target"])
+        .pipe_json_first_id();
+    env.ok(&["pane", "split", "-s", "target", "--", "/bin/sh"]);
+    env.wait_for("2 panes");
+
+    // 1. Focused pane writes BOTH `c` and `p` selections in one chunk -> both must arrive.
+    env.send_keys("printf '\\033]52;c;Y2xpcA==\\007\\033]52;p;cHJpbQ==\\007MULTI%sOK\\n' ''\n");
+    env.wait_for("MULTIOK");
+    wait_until("both OSC 52 selections recorded", || {
+        let bytes = std::fs::read(&raw_path).unwrap_or_default();
+        let has_c = bytes
+            .windows(b"\x1b]52;c;Y2xpcA==\x07".len())
+            .any(|w| w == b"\x1b]52;c;Y2xpcA==\x07");
+        let has_p = bytes
+            .windows(b"\x1b]52;p;cHJpbQ==\x07".len())
+            .any(|w| w == b"\x1b]52;p;cHJpbQ==\x07");
+        has_c && has_p
+    });
+
+    // 2. Unfocused pane_a writes OSC 52 -> MUST be dropped.
+    // Split the base64 argument so shell echo never contains the payload or OSC 52 bytes.
+    env.ok(&[
+        "pane",
+        "send-keys",
+        "-s",
+        "target",
+        "-p",
+        &pane_a,
+        "--text",
+        "printf '\\033]52;c;%s%s\\007UNFOC%sDONE\\n' dW5mb2 N1c2Vk ''",
+    ]);
+    env.ok(&[
+        "pane",
+        "send-keys",
+        "-s",
+        "target",
+        "-p",
+        &pane_a,
+        "--data",
+        "Cg==",
+    ]);
+    wait_until("unfocused pane finished printing", || {
+        env.ok(&["pane", "capture", "-s", "target", "-p", &pane_a])
+            .contains("UNFOCDONE")
+    });
+    // Fence behind a focused-pane marker so any leaked event would have flushed.
+    env.send_keys("printf 'FENCE%sONE\\n' ''\n");
+    wait_until("fence recorded", || {
+        std::fs::read(&raw_path)
+            .map(|b| b.windows(8).any(|w| w == b"FENCEONE"))
+            .unwrap_or(false)
+    });
+    let raw = std::fs::read(&raw_path).expect("read raw");
+    let unfoc_seq = b"\x1b]52;c;dW5mb2N1c2Vk\x07";
+    assert!(
+        !raw.windows(unfoc_seq.len()).any(|w| w == unfoc_seq),
+        "unfocused pane leaked OSC 52 bytes to client"
+    );
+
+    let _ = recorder.kill();
+    let _ = recorder.wait();
+
+    // 3. Policy `osc52 = "off"`: focused pane writes OSC 52 -> MUST be dropped.
+    let env_off = Env::attached_with_target(
+        "[keys]\nprefix = \"ctrl-a\"\n[clipboard]\nosc52 = \"off\"\n",
+        "",
+        "",
+        &["/bin/sh"],
+        None,
+    );
+    let raw_off = env_off.root.path().join("raw-off.bin");
+    let mut rec_off = env_off
+        .shux()
+        .args([
+            "pane",
+            "record",
+            "-s",
+            "host",
+            "-p",
+            &env_off.host_pane,
+            "--to",
+            &raw_off.display().to_string(),
+            "--force",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn pane record off");
+    wait_until("off recorder file created", || raw_off.exists());
+    env_off.send_keys("printf 'OFF%sRDY\\n' ''\n");
+    wait_until("off recorder streaming", || {
+        std::fs::read(&raw_off)
+            .map(|b| b.windows(6).any(|w| w == b"OFFRDY"))
+            .unwrap_or(false)
+    });
+    env_off.send_keys("printf '\\033]52;c;%s%s\\007OFF%sDONE\\n' b2ZmcG 9saWN5 ''\n");
+    wait_until("off marker recorded", || {
+        std::fs::read(&raw_off)
+            .map(|b| b.windows(7).any(|w| w == b"OFFDONE"))
+            .unwrap_or(false)
+    });
+    let raw_off_bytes = std::fs::read(&raw_off).expect("read raw off");
+    let off_seq = b"\x1b]52;c;b2ZmcG9saWN5\x07";
+    assert!(
+        !raw_off_bytes.windows(off_seq.len()).any(|w| w == off_seq),
+        "osc52 = off leaked OSC 52 bytes to client"
+    );
+    let _ = rec_off.kill();
+    let _ = rec_off.wait();
+}
+
+/// Pipeline where the group leader exits immediately (`true | sleep 300`) while
+/// the pane title is a folder name: the close prompt must name the live group
+/// member (`sleep`), never the pane title or shell.
+#[test]
+fn pipeline_close_prompt_names_live_group_member_not_title_e2e() {
+    let env = Env::attached_with_target(
+        "[keys]\nprefix = \"ctrl-a\"\n",
+        "",
+        "",
+        &["/bin/bash", "--norc", "--noprofile", "-i"],
+        None,
+    );
+
+    // Set the pane's OSC title to a directory name (as prompts/starship do).
+    env.send_keys("printf '\\033]2;my-folder\\007TIT%sSET\\n' ''\n");
+    env.wait_for("TITSET");
+
+    // Start a pipeline whose leader (`true`) exits at once while `sleep` stays alive.
+    let secs = unique_sleep(0);
+    env.send_keys(&format!("true | sleep {secs}\n"));
+    wait_for_foreground_sleep(&secs);
+
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    let screen = env.screen();
+    assert!(
+        screen.contains("'sleep'"),
+        "expected prompt to name live group member 'sleep', got:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Close 'my-folder'") && !screen.contains("Close pane running 'my-folder'"),
+        "prompt used pane title instead of live group member:\n{screen}"
+    );
+    env.send_keys("y");
+    env.wait_for("[session 'target' ended]");
+}
+
+trait FirstPaneId {
+    fn pipe_json_first_id(&self) -> String;
+}
+
+impl FirstPaneId for str {
+    fn pipe_json_first_id(&self) -> String {
+        let v: serde_json::Value = serde_json::from_str(self).expect("pane list json");
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(|p| p.get("id"))
+            .and_then(|s| s.as_str())
+            .expect("first pane id")
+            .to_string()
+    }
 }

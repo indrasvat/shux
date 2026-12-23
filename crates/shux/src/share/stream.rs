@@ -546,7 +546,8 @@ async fn serve(
                     }
                     AttachServerFrame::Bell
                     | AttachServerFrame::Notice { .. }
-                    | AttachServerFrame::DetachAck => {}
+                    | AttachServerFrame::DetachAck
+                    | AttachServerFrame::Unlock => {}
                 }
             }
         }

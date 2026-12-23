@@ -964,7 +964,12 @@ pub(crate) async fn run_rpc_server(
     publish_daemon_config(config_handle.clone());
     // Before any server accepts: a pane spawned before the walker's first
     // pass must already follow the config.
-    io_state.lock().await.program_status_enabled = config_handle.current().program_status.enabled;
+    {
+        let cfg = config_handle.current();
+        let mut guard = io_state.lock().await;
+        guard.program_status_enabled = cfg.program_status.enabled;
+        guard.clipboard_config = cfg.clipboard;
+    }
     tokio::spawn(crate::program_status::run_config_walker(
         config_handle.clone(),
         io_state.clone(),

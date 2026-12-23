@@ -13,8 +13,9 @@ use nix::sys::signal::Signal;
 use crossterm::{
     Command, cursor,
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{
@@ -29,6 +30,7 @@ pub struct TerminalGuard {
     alternate_screen: bool,
     mouse_capture: bool,
     bracketed_paste: bool,
+    focus_change: bool,
     kitty_keyboard: bool,
     /// Off for a plain attach, which never styled the cursor: then `leave`
     /// restores no shape or colour the user may have set themselves.
@@ -46,6 +48,7 @@ impl TerminalGuard {
             alternate_screen: false,
             mouse_capture: false,
             bracketed_paste: false,
+            focus_change: false,
             kitty_keyboard: false,
             restore_cursor_style: true,
             active: true,
@@ -72,6 +75,11 @@ impl TerminalGuard {
         // indistinguishable from typing and its keys reach shux's bindings.
         execute!(io::stdout(), EnableBracketedPaste)?;
         guard.bracketed_paste = true;
+
+        // Ask the outer terminal for focus-in/focus-out events (DEC mode 1004)
+        // so panes whose apps opted into mode 1004 receive them.
+        execute!(io::stdout(), EnableFocusChange)?;
+        guard.focus_change = true;
 
         // Try to enable Kitty keyboard protocol for improved key detection.
         // This silently fails on terminals that do not support it.
@@ -105,6 +113,9 @@ impl TerminalGuard {
         let _ = execute!(out, CloseInterruptedFrame);
         if self.kitty_keyboard {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        if self.focus_change {
+            let _ = execute!(out, DisableFocusChange);
         }
         if self.bracketed_paste {
             let _ = execute!(out, DisableBracketedPaste);
@@ -327,6 +338,7 @@ fn restore_after_panic(out: &mut impl io::Write) {
     let _ = execute!(out, CloseInterruptedFrame);
     let _ = disable_raw_mode();
     let _ = execute!(out, LeaveAlternateScreen);
+    let _ = execute!(out, DisableFocusChange);
     let _ = execute!(out, DisableBracketedPaste);
     let _ = execute!(out, DisableMouseCapture);
     let _ = execute!(out, cursor::SetCursorStyle::DefaultUserShape);
@@ -437,6 +449,7 @@ mod tests {
             alternate_screen: true,
             mouse_capture: true,
             bracketed_paste: true,
+            focus_change: true,
             kitty_keyboard: true,
             restore_cursor_style: true,
             active: true,
@@ -446,7 +459,7 @@ mod tests {
         let (before, after) = output
             .split_once("\x1b[?1049l")
             .expect("leave alternate screen");
-        for sequence in ["\x1b[<1u", "\x1b[?1000l", "\x1b[?2004l"] {
+        for sequence in ["\x1b[<1u", "\x1b[?1000l", "\x1b[?1004l", "\x1b[?2004l"] {
             assert!(
                 before.contains(sequence),
                 "missing {sequence:?}: {output:?}"
@@ -486,6 +499,7 @@ mod tests {
             alternate_screen: false,
             mouse_capture: false,
             bracketed_paste: false,
+            focus_change: false,
             kitty_keyboard: false,
             restore_cursor_style: true,
             active: false,
@@ -513,6 +527,10 @@ mod tests {
         assert!(
             out.starts_with("\x1b\\\x1b[?2026l"),
             "the restore can land inside an open frame: {out:?}"
+        );
+        assert!(
+            out.contains("\x1b[?1004l"),
+            "panic restore left focus reporting on: {out:?}"
         );
     }
 

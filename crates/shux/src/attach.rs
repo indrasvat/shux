@@ -39,7 +39,7 @@ use shux_core::theme::Theme;
 use shux_pty::handle::PtySize;
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, ActionKind, AttachClientFrame, AttachHello, AttachReady,
-    AttachServerFrame, MouseButton as ProtoMouseButton, MouseKind, clamp_viewport,
+    AttachServerFrame, KeyModeState, MouseButton as ProtoMouseButton, MouseKind, clamp_viewport,
 };
 use shux_rpc::create_codec;
 use shux_ui::viewport::PaneViewport;
@@ -178,6 +178,18 @@ fn drop_queued(queued: &mut VecDeque<BytesMut>, paste_in_copy_mode: &mut Option<
             *paste_in_copy_mode = more.then_some(true);
         }
     }
+}
+
+/// Hold the latest OSC 52 write of each selection, for at most eight selections.
+fn queue_clipboard(queue: &mut VecDeque<Arc<[u8]>>, sequence: Arc<[u8]>) {
+    // `ESC ] 52 ; <selection>` is everything before the last `;`.
+    let selection = |s: &[u8]| s.iter().rposition(|&b| b == b';').unwrap_or(s.len());
+    let new = &sequence[..selection(&sequence)];
+    queue.retain(|held| &held[..selection(held)] != new);
+    if queue.len() == 8 {
+        queue.pop_front();
+    }
+    queue.push_back(sequence);
 }
 
 /// A pane's open paste, as one piece of input sees it.
@@ -701,10 +713,15 @@ async fn serve_connection(
         removed.clone(),
         on_remove,
     );
+    clients.set_clipboard_capable(registered.id(), !read_only && !hello.plain);
     // Panes take the driver's size: this client's only if it is the first.
     // A watcher never sizes, so it never starts a sizing pass either.
     if !read_only {
         reconcile_session(&graph, &io_state, &config, session.session_id).await;
+        io_state
+            .lock()
+            .await
+            .reconcile_session_focus(&graph.snapshot(), session.session_id);
     }
 
     // Step 3: Send AttachReady::Ok.
@@ -717,6 +734,7 @@ async fn serve_connection(
         plain: hello.plain,
         read_only,
         resize_sync: true,
+        key_mode: true,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready)?))
@@ -741,6 +759,14 @@ async fn serve_connection(
         cancel,
     )
     .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingKill {
+    pane_id: PaneId,
+    incarnation: u64,
+    program: Option<String>,
+    ends_session: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -781,6 +807,21 @@ struct AttachedSession {
     /// The prefix the client reported with `AttachClientFrame::Prefix`.
     /// Hints name it; `None` means the daemon config's prefix.
     client_prefix: Option<String>,
+    /// Whether the client enabled the legacy `Alt-*` root preset.
+    client_alt_preset: bool,
+    /// The unlock key notation the client reported with `AttachClientFrame::Prefix`.
+    client_unlock: Option<String>,
+    /// Client's current key mode (`Normal`, `Armed`, `Locked`).
+    key_mode: KeyModeState,
+    /// Leader key (for `Armed`) or unlock key (for `Locked`) in config notation.
+    key_mode_key: Option<String>,
+    /// Compact live prefix-binding hints for `Armed`.
+    key_mode_hints: Option<String>,
+    /// Pending single-key confirmation for closing a busy pane.
+    confirm_kill: Option<PendingKill>,
+    /// Width in columns of the painted `[LOCKED ...]` pill at col 0 on the
+    /// bottom row, so clicking it unlocks the client.
+    lock_badge_cols: u16,
     /// True until the welcome toast has been up for its dwell (~3s) or a
     /// key or action ends it, as the toast promises. Either way
     /// `welcome_toast_seen: true` is persisted so the next attach skips it.
@@ -893,6 +934,13 @@ fn attached_to(
         copy_menu: None,
         last_action: None,
         client_prefix: None,
+        client_alt_preset: false,
+        client_unlock: None,
+        key_mode: KeyModeState::Normal,
+        key_mode_key: None,
+        key_mode_hints: None,
+        confirm_kill: None,
+        lock_badge_cols: 0,
         action_error: None,
         // Whether the toast actually renders is decided at attach
         // time by reading the onboarding state file; this stays
@@ -1139,9 +1187,13 @@ pub(crate) async fn run_size_reconciler(
     config: ConfigHandle,
     cancel: CancellationToken,
 ) {
-    let (clients, bus) = {
+    let (clients, bus, focus_retry) = {
         let io = io_state.lock().await;
-        (io.clients.clone(), io.event_bus.clone())
+        (
+            io.clients.clone(),
+            io.event_bus.clone(),
+            io.focus_retry.clone(),
+        )
     };
     let mut changed = clients.changed();
     // A counter, not a subscription: a burst of other events (clients coming
@@ -1149,6 +1201,7 @@ pub(crate) async fn run_size_reconciler(
     let mut layout = bus.map(|bus| {
         bus.watch_filtered(vec![
             "pane.created".into(),
+            "pane.focused".into(),
             "pane.exited".into(),
             "pane.zoomed".into(),
             "window.".into(),
@@ -1159,6 +1212,7 @@ pub(crate) async fn run_size_reconciler(
         let mut redraw = false;
         tokio::select! {
             () = cancel.cancelled() => return,
+            () = focus_retry.notified() => {}
             r = changed.changed() => {
                 if r.is_err() {
                     return;
@@ -1176,14 +1230,18 @@ pub(crate) async fn run_size_reconciler(
                 redraw = true;
             }
         }
-        let sessions: Vec<SessionId> = graph.snapshot().sessions.keys().copied().collect();
-        // A session however it went (killed, its last pane exited) takes its
-        // last sizing with it.
-        io_state
-            .lock()
-            .await
-            .layout_basis
-            .retain(|s, _| sessions.contains(s));
+        let sessions: Vec<SessionId> = {
+            let mut io = io_state.lock().await;
+            let snap = graph.snapshot();
+            let sessions: Vec<SessionId> = snap.sessions.keys().copied().collect();
+            // A session however it went (killed, its last pane exited) takes its
+            // last sizing with it.
+            io.layout_basis.retain(|s, _| sessions.contains(s));
+            for &session in &sessions {
+                io.reconcile_session_focus(&snap, session);
+            }
+            sessions
+        };
         for session in sessions {
             redraw |= reconcile_session(&graph, &io_state, &config, session).await;
         }
@@ -1319,13 +1377,19 @@ async fn run_attach_loop(
     let registry_id = registered.id();
     // A browser viewer publishes no client events: the gateway reports its
     // viewers, and a reconnecting one would flood the history.
-    let (clients, bus) = {
+    let (clients, bus, mut clipboard_rx) = {
         let io = io_state.lock().await;
+        let rx =
+            (!read_only && !hello.plain && !session.browser).then(|| io.clipboard_tx.subscribe());
         (
             io.clients.clone(),
             io.event_bus.clone().filter(|_| !session.browser),
+            rx,
         )
     };
+    let mut last_oversize_notice: Option<std::time::Instant> = None;
+    // Clipboard writes a full outbound queue has not taken yet.
+    let mut pending_clipboard: VecDeque<Arc<[u8]>> = VecDeque::new();
     let (cols0, rows0) = client_size.lock().await.dimensions;
     if let Some(bus) = &bus {
         bus.publish(shux_core::event::EventData::ClientConnected {
@@ -1434,6 +1498,59 @@ async fn run_attach_loop(
                 break;
             }
             _ = alive_tick.tick() => {}
+            room = out_tx.reserve(), if !pending_clipboard.is_empty() => {
+                match room {
+                    Ok(room) => {
+                        if let Some(sequence) = pending_clipboard.pop_front() {
+                            room.send(AttachServerFrame::Render {
+                                data: BASE64.encode(&*sequence),
+                                frame: None,
+                            });
+                        }
+                    }
+                    Err(_) => pending_clipboard.clear(),
+                }
+            }
+            clip = async {
+                match &mut clipboard_rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match clip {
+                    Ok(crate::pane_io::ClipboardEvent::Write {
+                        session_id,
+                        target_client,
+                        sequence,
+                    }) if session_id == session.session_id
+                        && target_client == Some(registry_id) =>
+                    {
+                        queue_clipboard(&mut pending_clipboard, sequence);
+                    }
+                    Ok(crate::pane_io::ClipboardEvent::Oversize {
+                        session_id,
+                        target_client,
+                    }) if session_id == session.session_id
+                        && target_client == Some(registry_id) =>
+                    {
+                        let now = std::time::Instant::now();
+                        let quiet = last_oversize_notice
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3));
+                        if quiet {
+                            last_oversize_notice = Some(now);
+                            render_session.lock().await.last_action = Some((
+                                "clipboard write dropped (over size limit)".into(),
+                                now,
+                            ));
+                            own_redraw.notify_one();
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        clipboard_rx = None;
+                    }
+                    _ => {}
+                }
+            }
             result = async {
                 match &mut pending_search {
                     Some(search) => (&mut search.task).await.ok().flatten(),
@@ -1545,7 +1662,7 @@ async fn run_attach_loop(
                         // A key, or a paste's first piece, goes to the pane
                         // focused now; a paste stays with the pane it began in.
                         if paste.is_none() || pasting.is_none() {
-                            sync_focus(&graph, &mut session, &render_session).await;
+                            sync_focus(&graph, &io_state, &mut session, &render_session).await;
                         }
                         // Help-overlay capture: while the cheat sheet
                         // is on screen, every keystroke either dismisses
@@ -1571,6 +1688,61 @@ async fn run_attach_loop(
                                 }
                                 continue;
                             }
+                        }
+                        // Busy-pane kill confirmation: single key confirms ('y'/'Y');
+                        // any other key or paste cancels and is swallowed.
+                        let pending_kill = render_session.lock().await.confirm_kill.take();
+                        if let Some(pending) = pending_kill {
+                            let confirmed =
+                                paste.is_none() && matches!(bytes.as_slice(), b"y" | b"Y");
+                            if confirmed && pty_write.is_some() {
+                                let focused_matches =
+                                    render_session.lock().await.active_pane_id == pending.pane_id;
+                                let inc_matches = io_state
+                                    .lock()
+                                    .await
+                                    .incarnations
+                                    .get(&pending.pane_id)
+                                    .copied()
+                                    == Some(pending.incarnation);
+                                if focused_matches && inc_matches {
+                                    match kill_pane_by_id(&graph, pending.pane_id, &io_state).await
+                                    {
+                                        Ok(()) => {
+                                            let mut s = render_session.lock().await;
+                                            s.action_error = None;
+                                            s.last_action = Some((
+                                                "pane closed".into(),
+                                                std::time::Instant::now(),
+                                            ));
+                                            drop(s);
+                                            clients
+                                                .mark_input(registry_id, tokio::time::Instant::now());
+                                            reconcile_session(
+                                                &graph,
+                                                &io_state,
+                                                &config,
+                                                session.session_id,
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                error = %format!("{e:#}"),
+                                                "attach: confirmed kill failed"
+                                            );
+                                            render_session.lock().await.action_error =
+                                                Some(action_failure_notice(ActionKind::KillPane, &e));
+                                        }
+                                    }
+                                }
+                            } else if let Some(more) = paste {
+                                // Swallow trailing chunks of a multi-chunk paste
+                                // that cancelled the kill confirmation.
+                                paste_in_copy_mode = more.then_some(true);
+                            }
+                            wake(read_only, &own_redraw, &io_state).await;
+                            continue;
                         }
                         // A paste is text, not keys: one that begins in a copy
                         // mode that still maps is swallowed whole, and one
@@ -1686,6 +1858,11 @@ async fn run_attach_loop(
                                         if removed.is_cancelled() {
                                             continue;
                                         }
+                                        // Record the inputting client BEFORE sending so a fast
+                                        // OSC 52 reply routes to this client, not the previous driver.
+                                        if !hello.plain {
+                                            state.last_input_client.insert(target, registry_id);
+                                        }
                                         send_input(write, &mut state, target, permit, bytes, paste, client_id);
                                     }
                                     // Typing is what makes a client the driver.
@@ -1752,7 +1929,7 @@ async fn run_attach_loop(
                         refuse(&render_session).await;
                     }
                     AttachClientFrame::Action { kind, args } => {
-                        sync_focus(&graph, &mut session, &render_session).await;
+                        sync_focus(&graph, &io_state, &mut session, &render_session).await;
                         // The user pressed prefix + key — onboarding hint
                         // can dismiss. Cheap idempotent write; first call
                         // persists, subsequent ones short-circuit. A watcher
@@ -1768,6 +1945,17 @@ async fn run_attach_loop(
                         // left pending must not be spent by a later click.
                         if kind == ActionKind::EnterCopyMode {
                             gesture_input = false;
+                        }
+                        render_session.lock().await.confirm_kill = None;
+                        if kind == ActionKind::KillPane
+                            && !render_session.lock().await.help_visible
+                            && let Some(pending) =
+                                classify_kill_target(&graph, &io_state, session.active_pane_id)
+                                    .await
+                        {
+                            render_session.lock().await.confirm_kill = Some(pending);
+                            own_redraw.notify_one();
+                            continue;
                         }
                         let action_result = handle_action(
                             kind,
@@ -1824,7 +2012,26 @@ async fn run_attach_loop(
                     } => {
                         // Another client may have moved focus since this
                         // one last heard: a click compares against it.
-                        sync_focus(&graph, &mut session, &render_session).await;
+                        sync_focus(&graph, &io_state, &mut session, &render_session).await;
+                        if kind == MouseKind::Down {
+                            let (dismissed_confirm, unlock_clicked) = {
+                                let mut s = render_session.lock().await;
+                                let dismissed = s.confirm_kill.take().is_some();
+                                let rows = client_size.lock().await.dimensions.1;
+                                let clicked = button == ProtoMouseButton::Left
+                                    && s.key_mode == KeyModeState::Locked
+                                    && row == rows.saturating_sub(1)
+                                    && col < s.lock_badge_cols;
+                                (dismissed, clicked)
+                            };
+                            if dismissed_confirm {
+                                own_redraw.notify_one();
+                            }
+                            if unlock_clicked {
+                                let _ = out_tx.try_send(AttachServerFrame::Unlock);
+                                continue;
+                            }
+                        }
                         // Modal guard: swallow mouse events while the
                         // help overlay is visible. Otherwise a click or
                         // drag on the cheat sheet would leak through to
@@ -2006,14 +2213,75 @@ async fn run_attach_loop(
                         // Authoritative signal: user has discovered the
                         // prefix even if they bail without sending an
                         // Action (Ctrl+Space → Escape, etc). The OOTB
-                        // hint dismisses forever.
+                        // hint and welcome box dismiss immediately.
                         if !read_only {
                             onboarding.mark_prefix_discovered().await;
+                            if std::mem::take(&mut render_session.lock().await.show_welcome_toast) {
+                                onboarding.mark_welcome_toast_seen().await;
+                                own_redraw.notify_one();
+                            }
                         }
                     }
-                    AttachClientFrame::Prefix { prefix } => {
-                        render_session.lock().await.client_prefix = Some(prefix);
+                    AttachClientFrame::Prefix {
+                        prefix,
+                        alt_preset,
+                        unlock,
+                    } => {
+                        let mut s = render_session.lock().await;
+                        s.client_prefix = Some(prefix);
+                        s.client_alt_preset = alt_preset;
+                        s.client_unlock = unlock;
+                        drop(s);
+                        own_redraw.notify_one();
+                    }
+                    AttachClientFrame::KeyMode { mode, key, hints } => {
+                        if read_only && mode == KeyModeState::Locked {
+                            {
+                                let mut s = render_session.lock().await;
+                                s.key_mode = KeyModeState::Normal;
+                                s.key_mode_key = None;
+                                s.key_mode_hints = None;
+                            }
+                            refuse(&render_session).await;
+                            continue;
+                        }
+                        let locked = mode == KeyModeState::Locked;
+                        if locked {
+                            // Keys held behind a search were typed before the lock.
+                            pending_search = None;
+                            drop_queued(&mut queued_copy_keys, &mut paste_in_copy_mode);
+                        }
+                        let toast_dismissed = {
+                            let mut s = render_session.lock().await;
+                            if locked {
+                                s.help_visible = false;
+                                s.copy_mode = None;
+                                s.mouse_selection = None;
+                                s.copy_menu = None;
+                                s.confirm_kill = None;
+                            }
+                            s.key_mode = mode;
+                            s.key_mode_key = key;
+                            s.key_mode_hints = hints;
+                            if mode == KeyModeState::Armed {
+                                s.confirm_kill = None;
+                                std::mem::take(&mut s.show_welcome_toast)
+                            } else {
+                                false
+                            }
+                        };
+                        if toast_dismissed && !read_only {
+                            onboarding.mark_welcome_toast_seen().await;
+                        }
                         wake(read_only, &own_redraw, &io_state).await;
+                    }
+                    AttachClientFrame::Focus { gained } => {
+                        if !read_only && clients.set_focused(registry_id, gained).is_some() {
+                            io_state
+                                .lock()
+                                .await
+                                .reconcile_session_focus(&graph.snapshot(), session.session_id);
+                        }
                     }
                     AttachClientFrame::CellPixels { width, height } => {
                         render_session.lock().await.cell_pixels = Some((width, height));
@@ -2032,7 +2300,7 @@ async fn run_attach_loop(
         // clobbered by a `*rs = session.clone()`. Keep the local
         // `session` in lockstep too so its `session_id` stays valid for
         // the next iteration's snapshot lookup.
-        let still_alive = sync_focus(&graph, &mut session, &render_session).await;
+        let still_alive = sync_focus(&graph, &io_state, &mut session, &render_session).await;
         if !still_alive {
             end_reason = "session_destroyed";
             final_frame = Some(AttachServerFrame::SessionEnded {
@@ -2065,7 +2333,9 @@ async fn run_attach_loop(
     // The next voter takes the panes the moment this one is gone.
     if !read_only {
         reconcile_session(&graph, &io_state, &config, session.session_id).await;
-        io_state.lock().await.render_pulse.clone().bump();
+        let mut io = io_state.lock().await;
+        io.reconcile_session_focus(&graph.snapshot(), session.session_id);
+        io.render_pulse.clone().bump();
     }
 
     drop(pending_search);
@@ -2553,18 +2823,28 @@ async fn run_render_loop(
             && onboarding_state
                 .as_ref()
                 .is_some_and(|o| !o.welcome_toast_seen);
+        let mut stale_confirm = false;
+        let confirm_kill = attached.confirm_kill.as_ref().filter(|p| {
+            let valid = p.pane_id == attached.active_pane_id && snap.panes.contains_key(&p.pane_id);
+            if !valid {
+                stale_confirm = true;
+            }
+            valid
+        });
+        let mut lock_badge_cols = 0u16;
         let bar = match &onboarding_state {
             None => None,
             Some(onboarding_state) => {
                 let session_meta = meta_cache.get(attached.session_id).await;
                 let last_action_ref = attached.last_action.as_ref().map(|(s, i)| (s.as_str(), *i));
+                let session_name = snap
+                    .sessions
+                    .get(&attached.session_id)
+                    .map_or(attached.name.as_str(), |s| s.name.as_str());
                 let render_ctx = StatusBarCtx {
                     session_id: attached.session_id,
                     // The graph, not the name cached at attach: a rename shows at once.
-                    session_name: snap
-                        .sessions
-                        .get(&attached.session_id)
-                        .map_or(attached.name.as_str(), |s| s.name.as_str()),
+                    session_name,
                     active_window_id: attached.active_window_id,
                     active_pane_id: attached.active_pane_id,
                     session_meta: &session_meta,
@@ -2578,7 +2858,9 @@ async fn run_render_loop(
                     last_action: last_action_ref,
                     action_error: attached.action_error.as_deref(),
                 };
-                let has_notice = attached.action_error.is_some()
+                let has_notice = confirm_kill.is_some()
+                    || attached.key_mode == KeyModeState::Armed
+                    || attached.action_error.is_some()
                     || last_action_ref.is_some_and(|(_, at)| {
                         at.elapsed() < crate::statusbar_build::ACTION_FEEDBACK_DWELL
                     });
@@ -2642,8 +2924,48 @@ async fn run_render_loop(
                         cols,
                     );
                 }
-                if has_notice {
+                if let Some(pending) = confirm_kill {
+                    crate::statusbar_build::apply_confirm_kill(
+                        &mut bar,
+                        pending.program.as_deref(),
+                        session_name,
+                        pending.ends_session,
+                        &live_theme,
+                        cols,
+                        no_color,
+                    );
+                } else if attached.key_mode == KeyModeState::Armed {
+                    let armed_label = attached
+                        .key_mode_key
+                        .as_deref()
+                        .map(prefix_display)
+                        .unwrap_or_else(|| prefix_label.clone());
+                    crate::statusbar_build::apply_leader_armed(
+                        &mut bar,
+                        &armed_label,
+                        attached.key_mode_hints.as_deref(),
+                        &live_theme,
+                        cols,
+                        no_color,
+                    );
+                } else if has_notice {
                     crate::statusbar_build::make_room_for_notice(&mut bar, cols);
+                }
+                if attached.key_mode == KeyModeState::Locked {
+                    let unlock_label = prefix_display(
+                        attached
+                            .key_mode_key
+                            .as_deref()
+                            .or(live_cfg.keys.unlock.as_deref())
+                            .unwrap_or(shux_core::config::DEFAULT_UNLOCK_KEY),
+                    );
+                    lock_badge_cols = crate::statusbar_build::apply_locked_badge(
+                        &mut bar,
+                        &unlock_label,
+                        &live_theme,
+                        cols,
+                        no_color,
+                    );
                 }
                 if no_color {
                     crate::statusbar_build::monochrome(&mut bar);
@@ -2695,7 +3017,21 @@ async fn run_render_loop(
                 compose_copy_menu(buf, menu.col, menu.row, &live_theme);
             }
             if attached.help_visible {
-                compose_help(buf, &live_theme, &prefix_label, attached.read_only);
+                let unlock_label = prefix_display(
+                    attached
+                        .client_unlock
+                        .as_deref()
+                        .or(live_cfg.keys.unlock.as_deref())
+                        .unwrap_or(shux_core::config::DEFAULT_UNLOCK_KEY),
+                );
+                compose_help(
+                    buf,
+                    &live_theme,
+                    &prefix_label,
+                    &unlock_label,
+                    attached.client_alt_preset,
+                    attached.read_only,
+                );
             }
             if toast_up && !toast_expired {
                 compose_welcome_toast(buf, &live_theme, &prefix_label, nerd_fonts);
@@ -2716,8 +3052,15 @@ async fn run_render_loop(
         drop(state);
         // Only once `io_state` is released: the input task takes the session
         // before `io_state`, so holding both the other way round deadlocks.
-        if toast_expired {
-            session.lock().await.show_welcome_toast = false;
+        if toast_expired || stale_confirm || lock_badge_cols != attached.lock_badge_cols {
+            let mut s = session.lock().await;
+            if toast_expired {
+                s.show_welcome_toast = false;
+            }
+            if stale_confirm {
+                s.confirm_kill = None;
+            }
+            s.lock_badge_cols = lock_badge_cols;
         }
         // Only the copy mode found unmappable: one opened since stays.
         if let Some((seen, replacement)) = modal_replaced {
@@ -4091,7 +4434,8 @@ async fn release_app_gesture(
             continue;
         };
         if let Some(bytes) = encode_mouse_report(cb, true, sgr, last.0, last.1) {
-            forward_bytes_to_pane(write, io_state, pane_id, bytes, Lane::Urgent, client).await;
+            forward_bytes_to_pane(write, io_state, pane_id, bytes, Lane::Urgent, None, client)
+                .await;
         }
     }
 }
@@ -4196,7 +4540,8 @@ async fn handle_app_mouse(
             };
             if let (Some(pid), true) = (live, tracked) {
                 let redraw = action == ButtonAction::Press
-                    && select_pane_on_press(graph, session, attached.active_pane_id, pid).await;
+                    && select_pane_on_press(graph, io_state, session, attached.active_pane_id, pid)
+                        .await;
                 let input = action == ButtonAction::Press && pid != attached.active_pane_id;
                 return Ok(AppMouse::Consumed { redraw, input });
             }
@@ -4327,7 +4672,8 @@ async fn handle_app_mouse(
         // and motion is dropped. It reached no app, so it is no input: taking
         // the panes for it would resize everyone's view for a click on nothing.
         let redraw = action == ButtonAction::Press
-            && select_pane_on_press(graph, session, attached.active_pane_id, pane_id).await;
+            && select_pane_on_press(graph, io_state, session, attached.active_pane_id, pane_id)
+                .await;
         return Ok(AppMouse::Consumed {
             redraw,
             input: false,
@@ -4355,7 +4701,14 @@ async fn handle_app_mouse(
             let on_grid = usize::from(local_col) <= cols && usize::from(local_row) <= rows;
             if !on_grid && !pin {
                 let redraw = action == ButtonAction::Press
-                    && select_pane_on_press(graph, session, attached.active_pane_id, pane_id).await;
+                    && select_pane_on_press(
+                        graph,
+                        io_state,
+                        session,
+                        attached.active_pane_id,
+                        pane_id,
+                    )
+                    .await;
                 return Ok(AppMouse::Consumed {
                     redraw,
                     input: false,
@@ -4380,7 +4733,8 @@ async fn handle_app_mouse(
         // shux selection under a running TUI is not a better answer than
         // nothing happening.
         let redraw = action == ButtonAction::Press
-            && select_pane_on_press(graph, session, attached.active_pane_id, pane_id).await;
+            && select_pane_on_press(graph, io_state, session, attached.active_pane_id, pane_id)
+                .await;
         return Ok(AppMouse::Consumed {
             redraw,
             input: moves_focus,
@@ -4388,7 +4742,7 @@ async fn handle_app_mouse(
     };
 
     let redraw = action == ButtonAction::Press
-        && select_pane_on_press(graph, session, attached.active_pane_id, pane_id).await;
+        && select_pane_on_press(graph, io_state, session, attached.active_pane_id, pane_id).await;
 
     // A release must reach an app that saw its press; motion is worth
     // dropping.
@@ -4397,7 +4751,17 @@ async fn handle_app_mouse(
         ButtonAction::Release => Lane::Urgent,
         ButtonAction::Drag => Lane::Main,
     };
-    if !forward_bytes_to_pane(write, io_state, pane_id, bytes, lane, attached.client).await {
+    if !forward_bytes_to_pane(
+        write,
+        io_state,
+        pane_id,
+        bytes,
+        lane,
+        Some(attached.session_id),
+        attached.client,
+    )
+    .await
+    {
         // Dropped on the floor. Opening a gesture now would hand the app a
         // release with no press behind it.
         return Ok(AppMouse::Consumed {
@@ -4449,13 +4813,22 @@ async fn handle_app_mouse(
 /// cleared here or it renders forever.
 async fn select_pane_on_press(
     graph: &GraphHandle,
+    io_state: &Arc<Mutex<PaneIoState>>,
     session: &Arc<Mutex<AttachedSession>>,
     active_pane_id: PaneId,
     pane_id: PaneId,
 ) -> bool {
     let mut redraw = false;
     if pane_id != active_pane_id && graph.focus_pane(pane_id).await.is_ok() {
-        session.lock().await.active_pane_id = pane_id;
+        let session_id = {
+            let mut s = session.lock().await;
+            s.active_pane_id = pane_id;
+            s.session_id
+        };
+        io_state
+            .lock()
+            .await
+            .reconcile_session_focus(&graph.snapshot(), session_id);
         redraw = true;
     }
     let mut s = session.lock().await;
@@ -4478,6 +4851,7 @@ fn focused_pane(graph: &GraphHandle, session: SessionId) -> Option<PaneId> {
 /// session is gone.
 async fn sync_focus(
     graph: &GraphHandle,
+    io_state: &Arc<Mutex<PaneIoState>>,
     session: &mut AttachedSession,
     render_session: &Arc<Mutex<AttachedSession>>,
 ) -> bool {
@@ -4485,23 +4859,33 @@ async fn sync_focus(
     let Some(s) = snap.sessions.get(&session.session_id) else {
         return false;
     };
+    let prev_local = (session.active_window_id, session.active_pane_id);
     session.active_window_id = s.active_window;
     if let Some(w) = snap.windows.get(&s.active_window) {
         session.active_pane_id = w.active_pane;
     }
-    let mut rs = render_session.lock().await;
-    // Focus moved under this client: what it was selecting or copying is in
-    // a pane it no longer shows focused, and a later yank must not copy from
-    // the new one.
-    if (rs.active_window_id, rs.active_pane_id)
-        != (session.active_window_id, session.active_pane_id)
-    {
-        rs.copy_mode = None;
-        rs.mouse_selection = None;
-        rs.copy_menu = None;
+    let moved_local = prev_local != (session.active_window_id, session.active_pane_id);
+    let focus_changed = {
+        let mut rs = render_session.lock().await;
+        // Focus moved under this client: what it was selecting or copying is in
+        // a pane it no longer shows focused, and a later yank must not copy from
+        // the new one.
+        let moved = (rs.active_window_id, rs.active_pane_id)
+            != (session.active_window_id, session.active_pane_id);
+        if moved {
+            rs.copy_mode = None;
+            rs.mouse_selection = None;
+            rs.copy_menu = None;
+            rs.confirm_kill = None;
+        }
+        rs.active_window_id = session.active_window_id;
+        rs.active_pane_id = session.active_pane_id;
+        moved || moved_local
+    };
+    if focus_changed {
+        let mut io = io_state.lock().await;
+        io.reconcile_session_focus(&graph.snapshot(), session.session_id);
     }
-    rs.active_window_id = session.active_window_id;
-    rs.active_pane_id = session.active_pane_id;
     true
 }
 
@@ -4626,6 +5010,7 @@ async fn forward_bytes_to_pane(
     pane_id: PaneId,
     bytes: Vec<u8>,
     lane: Lane,
+    session: Option<SessionId>,
     client: Option<shux_core::event::ClientId>,
 ) -> bool {
     let mut state = io_state.lock().await;
@@ -4647,6 +5032,13 @@ async fn forward_bytes_to_pane(
         state
             .mouse_release_written
             .insert((pane_id, client), written);
+    }
+    // Record app-forwarded mouse input (press/drag/release) for OSC 52 routing
+    // before sending so mouse-triggered clipboard writes return to this client.
+    if let (Some(sid), Some(cid)) = (session, client)
+        && state.clients.is_clipboard_capable(sid, cid)
+    {
+        state.last_input_client.insert(pane_id, cid);
     }
     state.send_outside_paste(pane_id, permit, bytes)
 }
@@ -4758,7 +5150,8 @@ async fn handle_wheel(
             if let Some(bytes) = cell.and_then(|(local_col, local_row)| {
                 encode_mouse_wheel(up, sgr, local_col, local_row)
             }) {
-                forward_bytes_to_pane(write, io_state, pane_id, bytes, Lane::Main, None).await;
+                forward_bytes_to_pane(write, io_state, pane_id, bytes, Lane::Main, None, None)
+                    .await;
             }
         }
         (WheelRouting::ArrowKeys, Some(write)) => {
@@ -4767,7 +5160,7 @@ async fn handle_wheel(
             for _ in 0..3 {
                 bytes.extend_from_slice(seq);
             }
-            forward_bytes_to_pane(write, io_state, pane_id, bytes, Lane::Main, None).await;
+            forward_bytes_to_pane(write, io_state, pane_id, bytes, Lane::Main, None, None).await;
         }
         (WheelRouting::Scrollback, _) | (_, None) => {
             // This tier is only reached while copy mode is INACTIVE (an active
@@ -5240,13 +5633,124 @@ async fn zoom(graph: &GraphHandle, attached: &AttachedSession) -> anyhow::Result
     Ok(())
 }
 
+/// Decide whether closing `pane_id` from an attach client needs confirmation.
+/// Returns `None` for an exited pane or an idle shell; `Some(PendingKill)`
+/// when a foreground program, direct non-shell command, alt-screen app,
+/// running OSC 133 command, or stopped job is present.
+async fn classify_kill_target(
+    graph: &GraphHandle,
+    io_state: &Arc<Mutex<PaneIoState>>,
+    pane_id: PaneId,
+) -> Option<PendingKill> {
+    let snap = graph.snapshot();
+    let pane = snap.panes.get(&pane_id)?;
+    if pane.exit_status.is_some() {
+        return None;
+    }
+    let win = snap.windows.get(&pane.window_id);
+    let sess = win.and_then(|w| snap.sessions.get(&w.session_id));
+    let ends_session = sess.is_some_and(|s| s.windows.len() == 1)
+        && win.is_some_and(|w| w.layout.tree.pane_ids().len() == 1);
+
+    let pane_command = pane.command.clone();
+    let (incarnation, front, leader_pid) = {
+        let state = io_state.lock().await;
+        let pane_is_shell =
+            pane_command.is_empty() || crate::run_framing::interactive_shell(&pane_command);
+        let front = state.front(pane_id, pane_is_shell);
+        let incarnation = state.incarnations.get(&pane_id).copied().unwrap_or(0);
+        let leader_pid = state.pty_pids.get(&pane_id).copied();
+        (incarnation, front, leader_pid)
+    };
+    // If live pane state cannot be inspected, fail safe by asking rather than
+    // silently closing a potentially busy pane.
+    let Some(front) = front else {
+        return Some(PendingKill {
+            pane_id,
+            incarnation,
+            program: None,
+            ends_session,
+        });
+    };
+
+    // Inspect live foreground argv, group members, and stopped-job state off
+    // the async runtime. Never accept `p.leader` blindly (`bash deploy.sh` and
+    // `exec python train.py` keep the leader in front), and never fall back to
+    // the pane title (which prompts often set to the folder name).
+    let fg_group = front.program.map(|p| p.group);
+    let Ok((fg_is_interactive_shell, has_stopped, fg_program, leader_program)) =
+        tokio::task::spawn_blocking(move || {
+            let fg_is_shell = fg_group.is_some_and(crate::run_framing::group_is_a_shell);
+            let stopped = leader_pid.is_some_and(crate::procinfo::has_stopped_child);
+            let fg_prog = fg_group.filter(|_| !fg_is_shell).and_then(|g| {
+                u32::try_from(g)
+                    .ok()
+                    .and_then(crate::procinfo::program)
+                    .or_else(|| {
+                        // Pipeline leader may have already exited (e.g. `ls /usr/bin | less`);
+                        // inspect live members of the foreground process group.
+                        let members = crate::proc_usage::Members::read().of(g);
+                        members
+                            .into_iter()
+                            .filter_map(|pid| u32::try_from(pid).ok())
+                            .find_map(crate::procinfo::program)
+                    })
+            });
+            let leader_prog = leader_pid.and_then(crate::procinfo::program);
+            (fg_is_shell, stopped, fg_prog, leader_prog)
+        })
+        .await
+    else {
+        return Some(PendingKill {
+            pane_id,
+            incarnation,
+            program: None,
+            ends_session,
+        });
+    };
+
+    let idle_shell = front.pane_is_shell
+        && fg_is_interactive_shell
+        && !front.full_screen
+        && front.shell != shux_vt::ShellState::Running
+        && !has_stopped;
+    if idle_shell {
+        return None;
+    }
+
+    let program = fg_program
+        .or_else(|| has_stopped.then(|| "stopped job".to_string()))
+        .or_else(|| {
+            (!front.pane_is_shell).then(|| {
+                pane_command
+                    .first()
+                    .and_then(|c| std::path::Path::new(c).file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .or(leader_program)
+            })?
+        });
+
+    Some(PendingKill {
+        pane_id,
+        incarnation,
+        program,
+        ends_session,
+    })
+}
+
 async fn kill_pane(
     graph: &GraphHandle,
     attached: &AttachedSession,
     io_state: &Arc<Mutex<PaneIoState>>,
 ) -> anyhow::Result<()> {
-    let pane_id = attached.active_pane_id;
+    kill_pane_by_id(graph, attached.active_pane_id, io_state).await
+}
 
+async fn kill_pane_by_id(
+    graph: &GraphHandle,
+    pane_id: PaneId,
+    io_state: &Arc<Mutex<PaneIoState>>,
+) -> anyhow::Result<()> {
     // tmux-style cascade: the pane, then its window if that empties, then
     // the session if that empties, in one graph step so nothing (a split
     // from another client) lands between the steps. When the session goes,
@@ -5254,7 +5758,7 @@ async fn kill_pane(
     let before = graph.snapshot();
     if let Err(e) = graph.destroy_pane_and_empty_parents(pane_id).await {
         warn!(error = %e, "kill_pane: destroy failed");
-        return Ok(());
+        return Err(e.into());
     }
     let after = graph.snapshot();
     let gone: Vec<PaneId> = before
@@ -6445,6 +6949,13 @@ mod tests {
             copy_menu: None,
             last_action: None,
             client_prefix: None,
+            client_alt_preset: false,
+            client_unlock: None,
+            key_mode: KeyModeState::Normal,
+            key_mode_key: None,
+            key_mode_hints: None,
+            confirm_kill: None,
+            lock_badge_cols: 0,
             action_error: None,
             show_welcome_toast: true,
             shown: ShownFrames::default(),
@@ -16719,6 +17230,8 @@ mod tests {
         viewer
             .send(&AttachClientFrame::Prefix {
                 prefix: "ctrl-b".into(),
+                alt_preset: false,
+                unlock: None,
             })
             .await;
         let viewport = current_viewport(&client_viewport((90, 24)), &test_config()).await;
@@ -17095,6 +17608,785 @@ mod tests {
             session.lock().await.copy_mode.is_some(),
             "scrollback the client still saw under its pointer was closed"
         );
+        fixture.stop();
+    }
+
+    /// Focus events (DEC mode 1004): sent only to the focused pane when its app
+    /// enabled mode 1004, on outer FocusLost/FocusGained, on pane switches, and
+    /// respecting multi-client focus + read-only isolation.
+    #[tokio::test]
+    async fn focus_events_route_only_to_focused_mode_1004_panes_across_switches_and_clients() {
+        let fixture = attach_fixture().await;
+        let (reply1_tx, mut reply1_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (reply2_tx, mut reply2_rx) = mpsc::channel::<Vec<u8>>(16);
+        {
+            let mut io = fixture.io_state.lock().await;
+            let mut vt1 = shux_vt::VirtualTerminal::new(24, 80);
+            vt1.process(b"\x1b[?1004h");
+            let mut vt2 = shux_vt::VirtualTerminal::new(24, 80);
+            vt2.process(b"\x1b[?1004h");
+            io.vts.insert(fixture.first_pane, vt1);
+            io.vts.insert(fixture.second_pane, vt2);
+            io.incarnations.insert(fixture.first_pane, 1);
+            io.incarnations.insert(fixture.second_pane, 1);
+            io.replies.insert(fixture.first_pane, reply1_tx);
+            io.replies.insert(fixture.second_pane, reply2_tx);
+        }
+
+        let mut c1 = Client::attach(&fixture, 80).await;
+        // First client attached while focused: first_pane recorded focused (no spurious I);
+        // second_pane is unfocused, so it learns O.
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply2_rx.recv())
+                .await
+                .expect("unfocused pane O"),
+            Some(b"\x1b[O".to_vec())
+        );
+        assert!(reply1_rx.try_recv().is_err(), "focused pane got spurious I");
+
+        // Outer FocusLost -> focused pane gets O; unfocused pane gets nothing.
+        c1.send(&AttachClientFrame::Focus { gained: false }).await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("focused pane O"),
+            Some(b"\x1b[O".to_vec())
+        );
+        assert!(reply2_rx.try_recv().is_err());
+
+        // Outer FocusGained -> focused pane gets I.
+        c1.send(&AttachClientFrame::Focus { gained: true }).await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("focused pane I"),
+            Some(b"\x1b[I".to_vec())
+        );
+
+        // Second writable client attaches: c1 losing focus must NOT send O while c2 is focused.
+        let mut c2 = Client::attach(&fixture, 80).await;
+        c1.send(&AttachClientFrame::Focus { gained: false }).await;
+        // Fence c1's frame behind a KeyMode so FocusLost has been processed.
+        c1.send(&AttachClientFrame::Prefix {
+            prefix: "ctrl-space".into(),
+            alt_preset: false,
+            unlock: None,
+        })
+        .await;
+        c1.send(&AttachClientFrame::KeyMode {
+            mode: KeyModeState::Armed,
+            key: Some("ctrl-space".into()),
+            hints: None,
+        })
+        .await;
+        assert!(c1.frames_until(|_, t| t.contains("LEADER")).await);
+        assert!(
+            reply1_rx.try_recv().is_err(),
+            "c1 FocusLost sent O while c2 still focused"
+        );
+
+        // c2 also loses focus -> now session loses focus and pane 1 gets O.
+        c2.send(&AttachClientFrame::Focus { gained: false }).await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("both unfocused -> O"),
+            Some(b"\x1b[O".to_vec())
+        );
+        c2.send(&AttachClientFrame::Focus { gained: true }).await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("c2 regained -> I"),
+            Some(b"\x1b[I".to_vec())
+        );
+
+        // Switching focus to pane 2 sends O to pane 1 and I to pane 2.
+        c2.send(&AttachClientFrame::Action {
+            kind: ActionKind::FocusNext,
+            args: shux_rpc::attach::ActionArgs::default(),
+        })
+        .await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("old pane O"),
+            Some(b"\x1b[O".to_vec())
+        );
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply2_rx.recv())
+                .await
+                .expect("new pane I"),
+            Some(b"\x1b[I".to_vec())
+        );
+
+        // Read-only client losing focus sends nothing.
+        let ro_onboarding =
+            crate::onboarding::OnboardingHandle::from_state_for_test(Default::default());
+        let mut ro = Client::watch(&fixture, 80, 24, ro_onboarding).await;
+        ro.send(&AttachClientFrame::Focus { gained: false }).await;
+        ro.send(&AttachClientFrame::Action {
+            kind: ActionKind::ToggleHelp,
+            args: shux_rpc::attach::ActionArgs::default(),
+        })
+        .await;
+        assert!(ro.frames_until(|_, t| t.contains("read-only")).await);
+        assert!(reply2_rx.try_recv().is_err());
+
+        ro.stop().await;
+        c2.stop().await;
+        c1.stop().await;
+        fixture.stop();
+    }
+
+    /// Locking closes whatever was taking keys, so the next one is the pane's.
+    #[tokio::test]
+    async fn locking_closes_help_and_copy_mode_so_keys_reach_the_pane() {
+        let fixture = attach_fixture().await;
+        let (mut rx1, _, _) = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        let mut client = Client::attach(&fixture, 80).await;
+
+        for (overlay, key) in [
+            (ActionKind::ToggleHelp, b"a"),
+            (ActionKind::EnterCopyMode, b"b"),
+        ] {
+            client
+                .send(&AttachClientFrame::Action {
+                    kind: overlay,
+                    args: shux_rpc::attach::ActionArgs::default(),
+                })
+                .await;
+            client
+                .send(&AttachClientFrame::KeyMode {
+                    mode: KeyModeState::Locked,
+                    key: Some("f12".into()),
+                    hints: None,
+                })
+                .await;
+            client.key(key).await;
+            let got = tokio::time::timeout(shux_testkit::BUDGET, rx1.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{overlay:?} kept the key while locked"))
+                .expect("pane input");
+            assert_eq!(got, key);
+        }
+
+        client.stop().await;
+        fixture.stop();
+    }
+
+    /// A terminal that falls behind still gets the latest copy of each
+    /// selection once it reads again.
+    #[tokio::test]
+    async fn a_slow_client_still_receives_the_latest_clipboard_writes() {
+        let fixture = attach_fixture().await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let onboarding =
+            crate::onboarding::OnboardingHandle::from_state_for_test(Default::default());
+        let mut client = Client::attach_as(
+            &fixture,
+            80,
+            24,
+            onboarding,
+            ClientOpts {
+                buffer: 1024,
+                ..ClientOpts::default()
+            },
+        )
+        .await;
+        client.key(b"x").await;
+
+        let clipboard = fixture.io_state.lock().await.clipboard_tx.clone();
+        let target = fixture
+            .io_state
+            .lock()
+            .await
+            .clipboard_target(fixture.session_id, fixture.first_pane);
+        let osc52 = |selection: char, n: usize| -> Arc<[u8]> {
+            Arc::from(format!("\x1b]52;{selection};{n:08}\x07").into_bytes())
+        };
+        let last = OUTBOUND_FRAMES * 3;
+        let writes = (0..last)
+            .map(|n| osc52('c', n))
+            .chain([osc52('p', last), osc52('c', last)]);
+        for sequence in writes {
+            let _ = clipboard.send(crate::pane_io::ClipboardEvent::Write {
+                session_id: fixture.session_id,
+                target_client: target,
+                sequence,
+            });
+            shux_testkit::wait_until_async("the attach to take the write", || {
+                std::future::ready(clipboard.is_empty())
+            })
+            .await;
+        }
+
+        let mut missing = vec![osc52('c', last), osc52('p', last)];
+        assert!(
+            client
+                .frames_until(|frame, _| {
+                    if let AttachServerFrame::Render { data, frame: None } = frame
+                        && let Ok(bytes) = BASE64.decode(data)
+                    {
+                        missing.retain(|want| **want != *bytes);
+                    }
+                    missing.is_empty()
+                })
+                .await,
+            "the latest writes never arrived: {missing:?}"
+        );
+
+        client.stop().await;
+        fixture.stop();
+    }
+
+    /// A focus report that finds the pane's queue full is sent once it has room.
+    #[tokio::test]
+    async fn a_focus_report_that_found_the_queue_full_is_sent_later() {
+        let fixture = attach_fixture().await;
+        let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(1);
+        reply_tx.try_send(b"queued".to_vec()).expect("fill queue");
+        let cancel = fixture.cancel.child_token();
+        let reconciler = tokio::spawn(run_size_reconciler(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            test_config(),
+            cancel.clone(),
+        ));
+        {
+            let mut io = fixture.io_state.lock().await;
+            let mut vt = shux_vt::VirtualTerminal::new(24, 80);
+            vt.process(b"\x1b[?1004h");
+            io.vts.insert(fixture.first_pane, vt);
+            io.replies.insert(fixture.first_pane, reply_tx);
+            io.reconcile_session_focus(&fixture.graph.snapshot(), fixture.session_id);
+        }
+
+        for want in [b"queued".as_slice(), b"\x1b[O"] {
+            let got = tokio::time::timeout(shux_testkit::BUDGET, reply_rx.recv())
+                .await
+                .expect("the dropped focus report was never sent");
+            assert_eq!(got.as_deref(), Some(want));
+        }
+
+        cancel.cancel();
+        reconciler.await.expect("reconciler");
+        fixture.stop();
+    }
+
+    /// OSC 52 routing: when client B types into the focused pane within 1s of
+    /// client A typing (inside driver `SETTLE`), an OSC 52 write routes ONLY to
+    /// B, never to A, and never to `--plain` or `--read-only` clients.
+    #[tokio::test]
+    async fn osc52_routes_to_last_inputting_client_not_driver_or_plain_viewer() {
+        let fixture = attach_fixture().await;
+        let (mut rx1, _, _) = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+
+        let mut client_a = Client::attach(&fixture, 80).await;
+        let mut client_b = Client::attach(&fixture, 80).await;
+        let plain_onboarding =
+            crate::onboarding::OnboardingHandle::from_state_for_test(Default::default());
+        let mut plain_c = Client::attach_as(
+            &fixture,
+            80,
+            24,
+            plain_onboarding,
+            ClientOpts {
+                plain: true,
+                ..ClientOpts::default()
+            },
+        )
+        .await;
+
+        // A types first (becomes driver within 1s SETTLE window).
+        client_a.key(b"a").await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, rx1.recv_input())
+                .await
+                .expect("a input")
+                .expect("a chunk")
+                .bytes,
+            b"a"
+        );
+        // B types immediately after (within SETTLE) — B is recorded as last_input_client.
+        client_b.key(b"b").await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, rx1.recv_input())
+                .await
+                .expect("b input")
+                .expect("b chunk")
+                .bytes,
+            b"b"
+        );
+        // Plain client C types after B — MUST NOT hijack clipboard routing because
+        // plain clients never subscribe to OSC 52.
+        plain_c.key(b"c").await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, rx1.recv_input())
+                .await
+                .expect("c input")
+                .expect("c chunk")
+                .bytes,
+            b"c"
+        );
+
+        // Emit a focused-pane clipboard event using the daemon's production `clipboard_target`.
+        let seq: Arc<[u8]> = Arc::from(&b"\x1b]52;c;aGVsbG8=\x07"[..]);
+        {
+            let io = fixture.io_state.lock().await;
+            let target = io.clipboard_target(fixture.session_id, fixture.first_pane);
+            let _ = io.clipboard_tx.send(crate::pane_io::ClipboardEvent::Write {
+                session_id: fixture.session_id,
+                target_client: target,
+                sequence: seq.clone(),
+            });
+        }
+
+        // Only B receives the OSC 52 frame.
+        assert!(
+            client_b
+                .frames_until(|frame, _| match frame {
+                    AttachServerFrame::Render { data, frame: None } => {
+                        BASE64.decode(data).is_ok_and(|b| b == *seq)
+                    }
+                    _ => false,
+                })
+                .await,
+            "client B did not receive OSC 52"
+        );
+
+        // App-forwarded mouse click from client A updates last_input_client back to A.
+        {
+            let mut io = fixture.io_state.lock().await;
+            io.vts
+                .get_mut(&fixture.first_pane)
+                .unwrap()
+                .process(b"\x1b[?1000h\x1b[?1006h");
+        }
+        client_a
+            .send(&AttachClientFrame::KeyMode {
+                mode: KeyModeState::Armed,
+                key: Some("ctrl-space".into()),
+                hints: None,
+            })
+            .await;
+        assert!(client_a.frames_until(|_, t| t.contains("LEADER")).await);
+        client_a
+            .send(&AttachClientFrame::Mouse {
+                kind: MouseKind::Down,
+                button: ProtoMouseButton::Left,
+                col: 2,
+                row: 2,
+                shift: false,
+                alt: false,
+                ctrl: false,
+                frame: client_a.written_frame,
+            })
+            .await;
+        let mouse_bytes = tokio::time::timeout(shux_testkit::BUDGET, rx1.recv_input())
+            .await
+            .expect("mouse input")
+            .expect("mouse chunk")
+            .bytes;
+        assert!(
+            mouse_bytes.starts_with(b"\x1b[<"),
+            "expected SGR mouse report, got {mouse_bytes:?}"
+        );
+        {
+            let io = fixture.io_state.lock().await;
+            let target = io.clipboard_target(fixture.session_id, fixture.first_pane);
+            let _ = io.clipboard_tx.send(crate::pane_io::ClipboardEvent::Write {
+                session_id: fixture.session_id,
+                target_client: target,
+                sequence: seq.clone(),
+            });
+        }
+        assert!(
+            client_a
+                .frames_until(|frame, _| match frame {
+                    AttachServerFrame::Render { data, frame: None } => {
+                        BASE64.decode(data).is_ok_and(|b| b == *seq)
+                    }
+                    _ => false,
+                })
+                .await,
+            "client A did not receive OSC 52 after app mouse click"
+        );
+
+        // Fence plain_c behind KeyMode and verify it never saw OSC 52.
+        plain_c
+            .send(&AttachClientFrame::KeyMode {
+                mode: KeyModeState::Armed,
+                key: Some("ctrl-space".into()),
+                hints: None,
+            })
+            .await;
+        let mut saw_osc52 = false;
+        assert!(
+            plain_c
+                .frames_until(|frame, text| {
+                    if let AttachServerFrame::Render { data, frame: None } = frame
+                        && BASE64
+                            .decode(data)
+                            .is_ok_and(|b| b.starts_with(b"\x1b]52;"))
+                    {
+                        saw_osc52 = true;
+                    }
+                    text.contains("LEADER")
+                })
+                .await,
+            "plain_c fence"
+        );
+        assert!(!saw_osc52, "plain_c unexpectedly received OSC 52");
+
+        plain_c.stop().await;
+        client_b.stop().await;
+        client_a.stop().await;
+        fixture.stop();
+    }
+
+    /// Busy-pane kill confirm: focus moving between prompt and `y` must NOT kill
+    /// either pane; clicking the `[LOCKED]` badge sends `AttachServerFrame::Unlock`.
+    #[tokio::test]
+    async fn busy_kill_confirm_guards_focus_race_and_lock_badge_click_unlocks() {
+        let fixture = attach_fixture().await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        {
+            let mut io = fixture.io_state.lock().await;
+            // Put first_pane into alt-screen so classify_kill_target treats it as busy.
+            io.vts
+                .get_mut(&fixture.first_pane)
+                .unwrap()
+                .process(b"\x1b[?1049h");
+            io.incarnations.insert(fixture.first_pane, 1);
+            io.incarnations.insert(fixture.second_pane, 1);
+        }
+
+        let mut c = Client::attach(&fixture, 80).await;
+        c.send(&AttachClientFrame::Action {
+            kind: ActionKind::KillPane,
+            args: shux_rpc::attach::ActionArgs::default(),
+        })
+        .await;
+        assert!(
+            c.frames_until(|_, t| t.contains("[y/N]")).await,
+            "busy pane must prompt before killing"
+        );
+        assert!(
+            fixture
+                .graph
+                .snapshot()
+                .panes
+                .contains_key(&fixture.first_pane)
+        );
+
+        // Another caller moves focus to second_pane before `y` arrives -> nothing killed!
+        fixture
+            .graph
+            .focus_pane(fixture.second_pane)
+            .await
+            .expect("move focus");
+        c.key(b"y").await;
+        c.send(&AttachClientFrame::KeyMode {
+            mode: KeyModeState::Locked,
+            key: Some("f12".into()),
+            hints: None,
+        })
+        .await;
+        assert!(
+            c.frames_until(|_, t| t.contains("LOCKED · F12")).await,
+            "lock badge did not render"
+        );
+        assert!(
+            fixture
+                .graph
+                .snapshot()
+                .panes
+                .contains_key(&fixture.first_pane),
+            "first_pane was killed after focus moved"
+        );
+        assert!(
+            fixture
+                .graph
+                .snapshot()
+                .panes
+                .contains_key(&fixture.second_pane),
+            "second_pane was killed by stale confirm"
+        );
+
+        // Clicking col 2 of the bottom status row (inside LOCKED badge) emits Unlock.
+        c.send(&AttachClientFrame::Mouse {
+            kind: MouseKind::Down,
+            button: ProtoMouseButton::Left,
+            col: 2,
+            row: 23,
+            shift: false,
+            alt: false,
+            ctrl: false,
+            frame: c.written_frame,
+        })
+        .await;
+        assert!(
+            c.frames_until(|f, _| matches!(f, AttachServerFrame::Unlock))
+                .await,
+            "clicking LOCKED badge did not emit Unlock"
+        );
+
+        c.stop().await;
+        fixture.stop();
+    }
+
+    /// Cancelling a busy-pane kill confirm with a multi-chunk paste swallows
+    /// every chunk (chunk 2 must not leak into the pane PTY).
+    #[tokio::test]
+    async fn multi_chunk_paste_cancelling_kill_confirm_swallows_all_chunks() {
+        let fixture = attach_fixture().await;
+        let (mut rx1, _, _) = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        {
+            let mut io = fixture.io_state.lock().await;
+            io.vts
+                .get_mut(&fixture.first_pane)
+                .unwrap()
+                .process(b"\x1b[?1049h");
+            io.incarnations.insert(fixture.first_pane, 1);
+        }
+
+        let mut c = Client::attach(&fixture, 80).await;
+        c.send(&AttachClientFrame::Action {
+            kind: ActionKind::KillPane,
+            args: shux_rpc::attach::ActionArgs::default(),
+        })
+        .await;
+        assert!(c.frames_until(|_, t| t.contains("[y/N]")).await);
+
+        // Paste split across 2 chunks cancels the prompt; both chunks are dropped.
+        c.paste(b"chunk-one-", true).await;
+        c.paste(b"chunk-two-must-not-leak", false).await;
+        // Normal key afterwards reaches the pane, proving no paste bytes preceded it.
+        c.key(b"z").await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, rx1.recv_input())
+                .await
+                .expect("after-paste key")
+                .expect("chunk")
+                .bytes,
+            b"z"
+        );
+
+        c.stop().await;
+        fixture.stop();
+    }
+
+    /// On a read-only attach, requesting `Locked` after `Armed` clears the
+    /// `LEADER` badge and renders the read-only refusal notice.
+    #[tokio::test]
+    async fn read_only_lock_request_clears_leader_and_shows_refusal() {
+        let fixture = attach_fixture().await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let onboarding =
+            crate::onboarding::OnboardingHandle::from_state_for_test(Default::default());
+        let mut ro = Client::watch(&fixture, 80, 24, onboarding).await;
+
+        ro.send(&AttachClientFrame::KeyMode {
+            mode: KeyModeState::Armed,
+            key: Some("ctrl-space".into()),
+            hints: None,
+        })
+        .await;
+        assert!(ro.frames_until(|_, t| t.contains("LEADER")).await);
+
+        ro.send(&AttachClientFrame::KeyMode {
+            mode: KeyModeState::Locked,
+            key: None,
+            hints: None,
+        })
+        .await;
+        assert!(
+            ro.frames_until(|_, t| !t.contains("LEADER") && t.contains("read-only"))
+                .await,
+            "LEADER badge stayed stuck or read-only notice never rendered"
+        );
+
+        ro.stop().await;
+        fixture.stop();
+    }
+
+    /// Clicking into a mouse-using mode-1004 pane AND graph-level RPC focus
+    /// changes (`pane.split`, `pane.kill`) deliver `\x1b[O` and `\x1b[I`.
+    #[tokio::test]
+    async fn focus_events_reconcile_on_app_mouse_click_and_graph_rpc_changes() {
+        let fixture = attach_fixture().await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let (mut rx2, _, _) = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        let (reply1_tx, mut reply1_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (reply2_tx, mut reply2_rx) = mpsc::channel::<Vec<u8>>(16);
+        {
+            let mut io = fixture.io_state.lock().await;
+            io.vts
+                .get_mut(&fixture.first_pane)
+                .unwrap()
+                .process(b"\x1b[?1004h");
+            // Pane 2 uses both mouse tracking and mode 1004 (like nvim with mouse=a).
+            io.vts
+                .get_mut(&fixture.second_pane)
+                .unwrap()
+                .process(b"\x1b[?1000h\x1b[?1006h\x1b[?1004h");
+            io.incarnations.insert(fixture.first_pane, 1);
+            io.incarnations.insert(fixture.second_pane, 1);
+            io.replies.insert(fixture.first_pane, reply1_tx);
+            io.replies.insert(fixture.second_pane, reply2_tx);
+        }
+
+        let reconciler_cancel = fixture.cancel.child_token();
+        let reconciler = tokio::spawn(run_size_reconciler(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            test_config(),
+            reconciler_cancel.clone(),
+        ));
+
+        let mut c = Client::attach(&fixture, 80).await;
+        // Initial reconcile marks pane 2 unfocused.
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply2_rx.recv())
+                .await
+                .expect("pane2 initial O"),
+            Some(b"\x1b[O".to_vec())
+        );
+        // Ensure the client has rendered a numbered frame so click coordinates resolve.
+        c.send(&AttachClientFrame::KeyMode {
+            mode: KeyModeState::Armed,
+            key: Some("ctrl-space".into()),
+            hints: None,
+        })
+        .await;
+        assert!(c.frames_until(|_, t| t.contains("LEADER")).await);
+        c.send(&AttachClientFrame::KeyMode {
+            mode: KeyModeState::Normal,
+            key: None,
+            hints: None,
+        })
+        .await;
+
+        // Click inside pane 2 (right half of 80x24 vertical split).
+        c.send(&AttachClientFrame::Mouse {
+            kind: MouseKind::Down,
+            button: ProtoMouseButton::Left,
+            col: 60,
+            row: 5,
+            shift: false,
+            alt: false,
+            ctrl: false,
+            frame: c.written_frame,
+        })
+        .await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("pane1 O on app mouse click"),
+            Some(b"\x1b[O".to_vec())
+        );
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply2_rx.recv())
+                .await
+                .expect("pane2 I on app mouse click"),
+            Some(b"\x1b[I".to_vec())
+        );
+        let mouse_bytes = tokio::time::timeout(shux_testkit::BUDGET, rx2.recv_input())
+            .await
+            .expect("mouse click forwarded to pane2")
+            .expect("chunk")
+            .bytes;
+        assert!(mouse_bytes.starts_with(b"\x1b[<"), "{mouse_bytes:?}");
+
+        // Graph-level RPC `pane.kill` of pane 2 moves focus back to pane 1 -> reconciler sends I.
+        fixture
+            .graph
+            .destroy_pane_and_empty_parents(fixture.second_pane)
+            .await
+            .expect("kill pane2");
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("pane1 I after RPC pane.kill"),
+            Some(b"\x1b[I".to_vec())
+        );
+
+        reconciler_cancel.cancel();
+        let _ = reconciler.await;
+        c.stop().await;
+        fixture.stop();
+    }
+
+    /// Safety rule (`pane_io.rs:867`): a pane that did NOT enable DEC mode 1004
+    /// must never receive `\x1b[I` or `\x1b[O` across outer focus changes or
+    /// pane switches.
+    #[tokio::test]
+    async fn focus_events_never_reach_pane_without_mode_1004() {
+        let fixture = attach_fixture().await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        let (reply1_tx, mut reply1_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (reply2_tx, mut reply2_rx) = mpsc::channel::<Vec<u8>>(16);
+        {
+            let mut io = fixture.io_state.lock().await;
+            // Only pane 1 opts into mode 1004; pane 2 leaves it off.
+            io.vts
+                .get_mut(&fixture.first_pane)
+                .unwrap()
+                .process(b"\x1b[?1004h");
+            io.incarnations.insert(fixture.first_pane, 1);
+            io.incarnations.insert(fixture.second_pane, 1);
+            io.replies.insert(fixture.first_pane, reply1_tx);
+            io.replies.insert(fixture.second_pane, reply2_tx);
+        }
+
+        let mut c = Client::attach(&fixture, 80).await;
+        c.send(&AttachClientFrame::Focus { gained: false }).await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("pane1 O"),
+            Some(b"\x1b[O".to_vec())
+        );
+        c.send(&AttachClientFrame::Focus { gained: true }).await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("pane1 I"),
+            Some(b"\x1b[I".to_vec())
+        );
+        c.send(&AttachClientFrame::Action {
+            kind: ActionKind::FocusNext,
+            args: shux_rpc::attach::ActionArgs::default(),
+        })
+        .await;
+        assert_eq!(
+            tokio::time::timeout(shux_testkit::BUDGET, reply1_rx.recv())
+                .await
+                .expect("pane1 O on switch"),
+            Some(b"\x1b[O".to_vec())
+        );
+        // Outer blur/focus while pane 2 (no mode 1004) is focused.
+        c.send(&AttachClientFrame::Focus { gained: false }).await;
+        c.send(&AttachClientFrame::Focus { gained: true }).await;
+        c.send(&AttachClientFrame::KeyMode {
+            mode: KeyModeState::Armed,
+            key: Some("ctrl-space".into()),
+            hints: None,
+        })
+        .await;
+        assert!(c.frames_until(|_, t| t.contains("LEADER")).await);
+        assert!(
+            reply2_rx.try_recv().is_err(),
+            "pane without mode 1004 received a focus event"
+        );
+
+        c.stop().await;
         fixture.stop();
     }
 }

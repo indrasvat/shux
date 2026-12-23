@@ -42,6 +42,8 @@ pub struct Cursor {
     pub extended: Option<Arc<ExtendedAttrs>>,
     /// Cursor shape.
     pub shape: CursorShape,
+    /// Whether the cursor blinks (DECSCUSR 1, 3, 5).
+    pub blinking: bool,
     /// Whether the cursor is visible.
     pub visible: bool,
     /// While hidden: the [`crate::monotonic_now_ns`] reading at the end of the
@@ -66,6 +68,7 @@ impl Cursor {
             style: CellStyle::default(),
             extended: None,
             shape: CursorShape::Block,
+            blinking: false,
             visible: true,
             hidden_since_ns: 0,
             auto_wrap_pending: false,

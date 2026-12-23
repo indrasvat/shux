@@ -105,6 +105,20 @@ pub(crate) enum CommandStart {
     Changed,
 }
 
+/// Clipboard event produced by a pane's VT when an app emits OSC 52.
+#[derive(Debug, Clone)]
+pub(crate) enum ClipboardEvent {
+    Write {
+        session_id: shux_core::model::SessionId,
+        target_client: Option<shux_core::event::ClientId>,
+        sequence: std::sync::Arc<[u8]>,
+    },
+    Oversize {
+        session_id: shux_core::model::SessionId,
+        target_client: Option<shux_core::event::ClientId>,
+    },
+}
+
 /// Shared state for pane I/O operations (PTY writes, VT state, command tracking).
 ///
 /// This is the bridge between the RPC handlers and the per-pane PTY read loops.
@@ -112,6 +126,24 @@ pub(crate) enum CommandStart {
 pub struct PaneIoState {
     /// Per-pane write channels: send bytes to the pane's PTY read/write task.
     pub writers: HashMap<shux_core::model::PaneId, PaneWriter>,
+    /// Per-pane terminal-reply channels (focus reports, etc.). Queued through
+    /// `PendingWrites::push` so they wait for any open bracketed paste to end
+    /// and never mark user-typed input.
+    pub(crate) replies: HashMap<shux_core::model::PaneId, mpsc::Sender<Vec<u8>>>,
+    /// Last focus state (`(incarnation, gained)`) sent to each pane whose app
+    /// enabled DEC mode 1004.
+    pub(crate) last_focus_sent: HashMap<shux_core::model::PaneId, (u64, bool)>,
+    /// Wakes the size reconciler when a full queue that held back a focus
+    /// report has room again.
+    pub(crate) focus_retry: std::sync::Arc<tokio::sync::Notify>,
+    /// Last writable attach client that sent input to each pane (recorded in
+    /// `send_input` before `permit.send` so OSC 52 replies route to that client).
+    pub(crate) last_input_client: HashMap<shux_core::model::PaneId, shux_core::event::ClientId>,
+    /// Broadcast channel delivering validated OSC 52 writes from pane VTs to
+    /// the targeted attach client.
+    pub(crate) clipboard_tx: tokio::sync::broadcast::Sender<ClipboardEvent>,
+    /// Active `[clipboard]` config, kept in sync on startup and hot-reload.
+    pub(crate) clipboard_config: shux_core::config::ClipboardConfig,
     /// Per-pane resize channels: send `ResizeRequest` to trigger
     /// TIOCSWINSZ + VT resize. Use `ResizeRequest { ack: None }` for
     /// fire-and-forget; `ack: Some(tx)` for synchronous RPCs that must
@@ -325,6 +357,12 @@ impl PaneIoState {
     pub fn new() -> Self {
         Self {
             writers: HashMap::new(),
+            replies: HashMap::new(),
+            last_focus_sent: HashMap::new(),
+            focus_retry: Default::default(),
+            last_input_client: HashMap::new(),
+            clipboard_tx: tokio::sync::broadcast::channel(16).0,
+            clipboard_config: shux_core::config::ClipboardConfig::default(),
             resizers: HashMap::new(),
             resize_hold: Default::default(),
             requested_sizes: HashMap::new(),
@@ -749,6 +787,9 @@ impl PaneIoState {
                 token.cancel();
             }
             self.writers.remove(pane_id);
+            self.replies.remove(pane_id);
+            self.last_focus_sent.remove(pane_id);
+            self.last_input_client.remove(pane_id);
             // A command still running in the pane is answered now, not at
             // its timeout.
             self.forget_command(*pane_id);
@@ -782,6 +823,90 @@ impl PaneIoState {
             }
         }
         (self.render_pulse.clone(), done)
+    }
+
+    /// Choose which attached client should receive an OSC 52 write emitted by
+    /// `pane_id` in `session_id`: the last writable non-plain client that sent
+    /// input to `pane_id`, falling back to the session's clipboard-capable driver.
+    pub(crate) fn clipboard_target(
+        &self,
+        session_id: shux_core::model::SessionId,
+        pane_id: shux_core::model::PaneId,
+    ) -> Option<shux_core::event::ClientId> {
+        self.last_input_client
+            .get(&pane_id)
+            .copied()
+            .filter(|&cid| self.clients.is_clipboard_capable(session_id, cid))
+            .or_else(|| self.clients.clipboard_driver_for(session_id))
+    }
+
+    /// Reconcile DEC mode 1004 focus events for every pane in `session_id`.
+    ///
+    /// Desired state for a pane is `session_focused && active_pane == Some(pane_id)`.
+    /// - If a pane does not have mode 1004 enabled, clear its recorded state.
+    /// - If mode 1004 was just enabled while focused, record focused without
+    ///   sending a spurious `\x1b[I`; if enabled while unfocused, send `\x1b[O`.
+    /// - Otherwise, emit `\x1b[I` / `\x1b[O` through the pane's reply queue
+    ///   whenever the desired state transitions.
+    pub(crate) fn reconcile_session_focus(
+        &mut self,
+        snap: &shux_core::graph::SessionGraphSnapshot,
+        session_id: shux_core::model::SessionId,
+    ) {
+        let Some(sess) = snap.sessions.get(&session_id) else {
+            return;
+        };
+        let active_pane = snap.windows.get(&sess.active_window).map(|w| w.active_pane);
+        let session_focused = self.clients.session_focused(session_id);
+
+        for &win_id in &sess.windows {
+            let Some(win) = snap.windows.get(&win_id) else {
+                continue;
+            };
+            for pane_id in win.layout.tree.pane_ids() {
+                let Some(vt) = self.vts.get(&pane_id) else {
+                    self.last_focus_sent.remove(&pane_id);
+                    continue;
+                };
+                if !vt.modes().focus_events {
+                    self.last_focus_sent.remove(&pane_id);
+                    continue;
+                }
+                let incarnation = self.incarnations.get(&pane_id).copied().unwrap_or(0);
+                let desired = session_focused && active_pane == Some(pane_id);
+                let prev = self
+                    .last_focus_sent
+                    .get(&pane_id)
+                    .copied()
+                    .filter(|&(inc, _)| inc == incarnation)
+                    .map(|(_, gained)| gained);
+
+                let emit = match prev {
+                    None => (!desired).then_some(b"\x1b[O".as_slice()),
+                    Some(old) if old != desired => Some(if desired {
+                        b"\x1b[I".as_slice()
+                    } else {
+                        b"\x1b[O".as_slice()
+                    }),
+                    Some(_) => None,
+                };
+                if let Some(bytes) = emit
+                    && let Some(tx) = self.replies.get(&pane_id)
+                    && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(bytes.to_vec())
+                {
+                    // Left unrecorded, so a later pass sends what is true then;
+                    // one is asked for as soon as the queue has room.
+                    let (tx, retry) = (tx.clone(), self.focus_retry.clone());
+                    tokio::spawn(async move {
+                        if tx.reserve().await.is_ok() {
+                            retry.notify_one();
+                        }
+                    });
+                    continue;
+                }
+                self.last_focus_sent.insert(pane_id, (incarnation, desired));
+            }
+        }
     }
 
     /// Publish a pane's lens ContentRevision on its watch channel, but only when

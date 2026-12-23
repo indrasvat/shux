@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "tool": "scripts/vt-neutrality.sh",
+  "base": "9a1299e1775c3fb0db6cd3387edb05ffc780a8cf",
+  "head": "a8f95dbf33fc10f765ca2134b17af4fc0ffccb15",
+  "dirty": false,
+  "toolchain_key": "7c089089045adc63",
+  "base_cache_hit": false,
+  "fuzz_seconds_per_target": 15,
+  "status": "pass",
+  "metrics": 54,
+  "layers": {
+    "colour-probe": {
+      "status": "pass",
+      "cases": 9,
+      "failed": []
+    },
+    "corpus-ab": {
+      "status": "pass",
+      "cases": 19,
+      "failed": []
+    },
+    "corpus-goldens": {
+      "status": "pass",
+      "cases": 19,
+      "failed": []
+    },
+    "fuzz": {
+      "status": "pass",
+      "cases": 1,
+      "failed": []
+    },
+    "leaks": {
+      "status": "pass",
+      "cases": 2,
+      "failed": []
+    },
+    "live-ab": {
+      "status": "pass",
+      "cases": 15,
+      "failed": []
+    }
+  },
+  "metrics_dir": "neutrality"
+}

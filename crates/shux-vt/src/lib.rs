@@ -57,7 +57,10 @@ pub use parser::{MouseMode, ScrollRegion, TerminalModes, VtHandler};
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub use program_status::fuzzing;
-pub use program_status::{StatusPublication, StatusRecords, as_of as program_status_as_of};
+pub use program_status::{
+    DEFAULT_OSC52_MAX_BYTES, Osc52Write, StatusPublication, StatusRecords,
+    as_of as program_status_as_of,
+};
 pub use scrollback::{DEFAULT_HISTORY_BYTES, HistoryBudget, HistoryCompression};
 pub use settle::{FrameStability, frame_stability_hash};
 
@@ -148,6 +151,11 @@ pub struct VirtualTerminal {
     resume_reports: std::collections::VecDeque<Vec<u8>>,
     /// What `resume_reports` costs to hold: each body plus its `Vec`.
     resume_held: usize,
+    /// Latest validated OSC 52 clipboard writes not yet taken by the pane's owner,
+    /// keeping the latest write per selection (bounded to prevent unbounded growth).
+    pending_clipboard: Vec<Osc52Write>,
+    /// Set when an OSC 52 write exceeded the configured cap since the last drain.
+    clipboard_oversize: bool,
     commands: commands::CommandBoundaries,
     /// The absolute row the last prompt started on.
     prompt_row: Option<u64>,
@@ -347,6 +355,8 @@ impl VirtualTerminal {
             status_scanner: program_status::OscStatusScanner::default(),
             resume_reports: std::collections::VecDeque::new(),
             resume_held: 0,
+            pending_clipboard: Vec::new(),
+            clipboard_oversize: false,
             commands: commands::CommandBoundaries::default(),
             prompt_row: None,
             primary_defaults: TerminalDefaultColors::default(),
@@ -637,7 +647,7 @@ impl VirtualTerminal {
                 }
             }
             // Taken out before slicing, in `process_with_responses`.
-            CutAction::Resume { .. } => {}
+            CutAction::Resume { .. } | CutAction::Clipboard(_) | CutAction::ClipboardOversize => {}
             CutAction::Report { payload, bel } => {
                 let Some(ps) = self.program_status.as_mut() else {
                     return;
@@ -815,6 +825,23 @@ impl VirtualTerminal {
     pub fn take_resume_reports(&mut self) -> Vec<Vec<u8>> {
         self.resume_held = 0;
         std::mem::take(&mut self.resume_reports).into()
+    }
+
+    /// Validated OSC 52 clipboard writes received since the last call, keeping
+    /// the latest write per selection in arrival order.
+    pub fn take_clipboard_writes(&mut self) -> Vec<Osc52Write> {
+        std::mem::take(&mut self.pending_clipboard)
+    }
+
+    /// Whether an OSC 52 clipboard write was dropped for exceeding the size cap
+    /// since the last call.
+    pub fn take_clipboard_oversize(&mut self) -> bool {
+        std::mem::take(&mut self.clipboard_oversize)
+    }
+
+    /// Update the decoded byte limit for OSC 52 clipboard writes.
+    pub fn set_osc52_max_bytes(&mut self, max_bytes: usize) {
+        self.status_scanner.set_osc52_max_bytes(max_bytes);
     }
 
     /// The text-free view the daemon forwards to the session graph. Every
@@ -1132,6 +1159,21 @@ impl VirtualTerminal {
                     };
                     self.resume_held -= cost(&oldest);
                 }
+                false
+            }
+            program_status::CutAction::Clipboard(write) => {
+                const MAX_PENDING_CLIPBOARD_SELECTIONS: usize = 8;
+                let write = std::mem::take(write);
+                self.pending_clipboard
+                    .retain(|existing| existing.selection != write.selection);
+                if self.pending_clipboard.len() >= MAX_PENDING_CLIPBOARD_SELECTIONS {
+                    self.pending_clipboard.remove(0);
+                }
+                self.pending_clipboard.push(write);
+                false
+            }
+            program_status::CutAction::ClipboardOversize => {
+                self.clipboard_oversize = true;
                 false
             }
             _ => true,
@@ -5194,13 +5236,85 @@ mod tests {
     #[test]
     fn test_cursor_shape() {
         let mut vt = VirtualTerminal::new(24, 80);
-        assert_eq!(vt.cursor().shape, CursorShape::Block);
-        vt.process(b"\x1b[5 q"); // Bar cursor.
-        assert_eq!(vt.cursor().shape, CursorShape::Bar);
-        vt.process(b"\x1b[3 q"); // Underline cursor.
-        assert_eq!(vt.cursor().shape, CursorShape::Underline);
-        vt.process(b"\x1b[1 q"); // Block cursor.
-        assert_eq!(vt.cursor().shape, CursorShape::Block);
+        assert_eq!(
+            (vt.cursor().shape, vt.cursor().blinking),
+            (CursorShape::Block, false)
+        );
+
+        for (code, shape, blinking) in [
+            (1u8, CursorShape::Block, true),
+            (2, CursorShape::Block, false),
+            (3, CursorShape::Underline, true),
+            (4, CursorShape::Underline, false),
+            (5, CursorShape::Bar, true),
+            (6, CursorShape::Bar, false),
+        ] {
+            vt.process(format!("\x1b[{code} q").as_bytes());
+            assert_eq!(
+                (vt.cursor().shape, vt.cursor().blinking),
+                (shape, blinking),
+                "DECSCUSR {code}"
+            );
+            let reply = vt.process_with_responses(b"\x1bP$q q\x1b\\");
+            assert_eq!(
+                reply,
+                vec![format!("\x1bP1$r{code} q\x1b\\").into_bytes()],
+                "DECRQSS for {code}"
+            );
+        }
+
+        // Unknown DECSCUSR values leave cursor style untouched.
+        vt.process(b"\x1b[99 q");
+        assert_eq!(
+            (vt.cursor().shape, vt.cursor().blinking),
+            (CursorShape::Bar, false)
+        );
+
+        // Explicit 0 and omitted parameter reset to steady default block.
+        vt.process(b"\x1b[0 q");
+        assert_eq!(
+            (vt.cursor().shape, vt.cursor().blinking),
+            (CursorShape::Block, false)
+        );
+        vt.process(b"\x1b[3 q");
+        vt.process(b"\x1b[ q");
+        assert_eq!(
+            (vt.cursor().shape, vt.cursor().blinking),
+            (CursorShape::Block, false)
+        );
+    }
+
+    #[test]
+    fn test_vt_osc52_write_and_read_refusal() {
+        let mut vt = VirtualTerminal::new(24, 80);
+        let rev0 = vt.content_revision();
+        let responses = vt.process_with_responses(b"\x1b]52;c;?\x07");
+        assert!(responses.is_empty(), "OSC 52 read must never answer");
+        assert!(vt.take_clipboard_writes().is_empty());
+
+        // Single chunk writing both `c` and `p`, plus an update to `c`, keeps
+        // the latest write per selection without dropping `p`.
+        let responses = vt.process_with_responses(
+            b"\x1b]52;c;b2xk\x07\x1b]52;p;cHJpbQ==\x07\x1b]52;c;aGVsbG8=\x07",
+        );
+        assert!(responses.is_empty());
+        assert_eq!(vt.content_revision(), rev0, "OSC 52 is Class B (no bump)");
+        let writes = vt.take_clipboard_writes();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].to_sequence(), b"\x1b]52;p;cHJpbQ==\x07");
+        assert_eq!(writes[1].to_sequence(), b"\x1b]52;c;aGVsbG8=\x07");
+        assert!(vt.take_clipboard_writes().is_empty());
+
+        // Distinct selections are bounded to 8 entries (oldest dropped).
+        let mut many = Vec::new();
+        for sel in ["0", "1", "2", "3", "4", "5", "6", "7", "c", "p"] {
+            many.extend_from_slice(format!("\x1b]52;{sel};aGk=\x07").as_bytes());
+        }
+        vt.process(&many);
+        let bounded = vt.take_clipboard_writes();
+        assert_eq!(bounded.len(), 8);
+        assert_eq!(bounded[0].selection, "2");
+        assert_eq!(bounded[7].selection, "p");
     }
 
     #[test]

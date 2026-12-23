@@ -654,6 +654,7 @@ async fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
         plain: false,
         read_only: false,
         resize_sync: false,
+        key_mode: false,
     };
     deadline
         .run(framed.send(Bytes::from(serde_json::to_vec(&ready).unwrap())))
@@ -758,6 +759,7 @@ async fn a_signal_during_the_restore_ends_a_client_whose_terminal_stopped_readin
         plain: false,
         read_only: false,
         resize_sync: false,
+        key_mode: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -857,6 +859,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
         plain: false,
         read_only: false,
         resize_sync: true,
+        key_mode: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -1149,6 +1152,7 @@ async fn a_connection_cut_mid_frame_is_reported_as_lost() {
         plain: false,
         read_only: false,
         resize_sync: false,
+        key_mode: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))
@@ -1200,6 +1204,7 @@ async fn plain_unconfirmed_by_the_daemon_fails_without_touching_the_terminal() {
         plain: false,
         read_only: false,
         resize_sync: false,
+        key_mode: false,
     };
     framed
         .send(Bytes::from(serde_json::to_vec(&ready).unwrap()))

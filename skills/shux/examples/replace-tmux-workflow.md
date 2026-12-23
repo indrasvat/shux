@@ -100,8 +100,10 @@ shux session attach review          # human attach (interactive multiplexer)
 
 ## tmux `prefix + arrow` to navigate panes
 
-shux's attached client uses Alt+h/j/k/l for directional pane focus
-by default. From outside the attached client, drive programmatically:
+shux's attached client uses `Prefix h/j/k/l` (`Ctrl+Space` then `h/j/k/l`)
+by default so `Alt`/`Option` keys pass straight to apps (opt into legacy bare
+`Alt+h/j/k/l` with `[keys] preset = "alt"` in `config.toml`). From outside the
+attached client, drive programmatically:
 
 ```bash
 shux pane focus-dir -s name --direction right

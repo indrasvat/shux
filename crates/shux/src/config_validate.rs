@@ -38,6 +38,8 @@ mod strict {
         #[serde(default)]
         pub appearance: Appearance,
         #[serde(default)]
+        pub clipboard: Clipboard,
+        #[serde(default)]
         pub keys: Keys,
         #[serde(default)]
         pub keybindings: HashMap<String, String>,
@@ -138,9 +140,26 @@ mod strict {
 
     #[derive(Debug, Default, Deserialize)]
     #[serde(deny_unknown_fields)]
+    pub struct Clipboard {
+        #[serde(default)]
+        pub osc52: Option<shux_core::config::Osc52Policy>,
+        #[serde(default)]
+        pub max_bytes: Option<usize>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct Keys {
         #[serde(default)]
         pub prefix: Option<String>,
+        #[serde(default)]
+        pub prefix2: Option<String>,
+        #[serde(default)]
+        pub prefix_timeout_ms: Option<u64>,
+        #[serde(default)]
+        pub preset: Option<shux_core::config::KeyPreset>,
+        #[serde(default)]
+        pub unlock: Option<String>,
     }
 
     #[derive(Debug, Default, Deserialize)]
@@ -389,15 +408,38 @@ pub fn validate(path: &Path) -> std::io::Result<Vec<Diagnostic>> {
                     });
                 }
             }
-            let prefix = cfg.keys.prefix.as_deref().unwrap_or("ctrl-space");
-            if let Err(err) = shux_ui::KeybindingRegistry::with_overrides(prefix, &cfg.keybindings)
-            {
+            let defaults = shux_core::config::KeysConfig::default();
+            let keys = shux_core::config::KeysConfig {
+                prefix: cfg.keys.prefix.clone().unwrap_or(defaults.prefix),
+                prefix2: cfg.keys.prefix2.clone(),
+                prefix_timeout_ms: cfg
+                    .keys
+                    .prefix_timeout_ms
+                    .unwrap_or(defaults.prefix_timeout_ms),
+                preset: cfg.keys.preset.unwrap_or(defaults.preset),
+                unlock: cfg.keys.unlock.clone(),
+            };
+            if let Err(err) = shux_ui::KeybindingRegistry::from_config(&keys, &cfg.keybindings) {
                 diags.push(Diagnostic {
                     file: path.to_path_buf(),
                     line: None,
                     column: None,
                     context: "keybindings".to_string(),
                     message: format!("{err:?}"),
+                });
+            }
+            if let Some(max_bytes) = cfg.clipboard.max_bytes
+                && (max_bytes == 0 || max_bytes > shux_core::config::MAX_OSC52_MAX_BYTES)
+            {
+                diags.push(Diagnostic {
+                    file: path.to_path_buf(),
+                    line: None,
+                    column: None,
+                    context: "clipboard.max_bytes".to_string(),
+                    message: format!(
+                        "max_bytes must be between 1 and {}",
+                        shux_core::config::MAX_OSC52_MAX_BYTES
+                    ),
                 });
             }
             if let Some(fallbacks) = cfg.appearance.font_fallbacks.as_ref() {
@@ -534,6 +576,40 @@ prefix = "ctrl-a"
         );
         let diags = validate(f.path()).unwrap();
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    }
+
+    #[test]
+    fn validate_accepts_new_keys_and_clipboard_sections() {
+        let f = write_tmp(
+            r#"
+[keys]
+prefix = "ctrl-space"
+prefix2 = "ctrl-b"
+prefix_timeout_ms = 1500
+preset = "alt"
+unlock = "ctrl-g"
+
+[keybindings]
+"alt-x" = "none"
+"prefix g" = "lock"
+
+[clipboard]
+osc52 = "write"
+max_bytes = 262144
+"#,
+        );
+        let diags = validate(f.path()).unwrap();
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    }
+
+    #[test]
+    fn validate_rejects_bad_clipboard_and_duplicate_leader() {
+        let bad_cap = write_tmp("[clipboard]\nmax_bytes = 0\n");
+        assert_eq!(validate(bad_cap.path()).unwrap().len(), 1);
+        let huge_cap = write_tmp("[clipboard]\nmax_bytes = 99999999\n");
+        assert_eq!(validate(huge_cap.path()).unwrap().len(), 1);
+        let dup_leader = write_tmp("[keys]\nprefix = \"ctrl-b\"\nprefix2 = \"ctrl-b\"\n");
+        assert_eq!(validate(dup_leader.path()).unwrap().len(), 1);
     }
 
     #[test]

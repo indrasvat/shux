@@ -168,20 +168,8 @@ pub(crate) struct ProcInfo {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn info(pid: u32) -> Option<ProcInfo> {
-    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: proc_pidinfo writes at most `size` bytes into `bsd`, a zeroed
-    // proc_bsdinfo we own.
-    let ret = unsafe {
-        libc::proc_pidinfo(
-            i32::try_from(pid).ok()?,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut bsd).cast(),
-            size,
-        )
-    };
-    (ret == size).then(|| ProcInfo {
+    let bsd = bsdinfo(i32::try_from(pid).ok()?)?;
+    Some(ProcInfo {
         ppid: bsd.pbi_ppid,
         uid: bsd.pbi_uid,
         start: bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec,
@@ -202,19 +190,8 @@ pub(crate) fn program(pid: u32) -> Option<String> {
 /// The terminal `pid` runs on: its controlling terminal.
 #[cfg(target_os = "macos")]
 pub(crate) fn tty(pid: u32) -> Option<std::path::PathBuf> {
-    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: as in `info`.
-    let ret = unsafe {
-        libc::proc_pidinfo(
-            i32::try_from(pid).ok()?,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut bsd).cast(),
-            size,
-        )
-    };
-    if ret != size || bsd.e_tdev == u32::MAX {
+    let bsd = bsdinfo(i32::try_from(pid).ok()?)?;
+    if bsd.e_tdev == u32::MAX {
         return None;
     }
     // SAFETY: devname returns NULL or a NUL-terminated name in a static
@@ -334,6 +311,98 @@ pub(crate) fn info(_pid: u32) -> Option<ProcInfo> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn argv(_pid: u32) -> Option<Vec<OsString>> {
     None
+}
+
+#[cfg(target_os = "macos")]
+fn bsdinfo(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
+    // SAFETY: libc::proc_bsdinfo is a C POD struct where all-zero bits is valid.
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `bsd`.
+    let ret =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bsd).cast(), size) };
+    (ret == size).then_some(bsd)
+}
+
+/// Whether any child process in `leader_pid`'s session/tty is currently
+/// stopped (e.g. suspended via Ctrl-Z).
+#[cfg(target_os = "macos")]
+pub(crate) fn has_stopped_child(leader_pid: u32) -> bool {
+    let Ok(leader_i32) = i32::try_from(leader_pid) else {
+        return false;
+    };
+    let Some(leader_bsd) = bsdinfo(leader_i32) else {
+        return false;
+    };
+    if leader_bsd.e_tdev == u32::MAX {
+        return false;
+    }
+    let tty_dev = leader_bsd.e_tdev;
+    // SAFETY: passing null buffer queries the number of PIDs.
+    let pid_count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if pid_count <= 0 {
+        return false;
+    }
+    let count = (pid_count as usize) + 64;
+    let mut pids = vec![0 as libc::pid_t; count];
+    // SAFETY: `pids` holds `count` elements.
+    let actual = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if actual <= 0 {
+        return false;
+    }
+    // SSTOP = 4 on Darwin (sys/proc.h).
+    pids[..(actual as usize).min(pids.len())]
+        .iter()
+        .copied()
+        .filter(|&pid| pid > 0 && pid != leader_i32)
+        .any(|pid| bsdinfo(pid).is_some_and(|bsd| bsd.e_tdev == tty_dev && bsd.pbi_status == 4))
+}
+
+/// Whether any child process on `leader_pid`'s controlling tty is stopped
+/// (`'T'` in `/proc/<pid>/stat`, e.g. suspended via Ctrl-Z).
+#[cfg(target_os = "linux")]
+pub(crate) fn has_stopped_child(leader_pid: u32) -> bool {
+    let stat_tty_and_state = |pid: u32| -> Option<(char, i32)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let tty_nr: i32 = fields.nth(3)?.parse().ok()?;
+        Some((state, tty_nr))
+    };
+    let Some((_, leader_tty)) = stat_tty_and_state(leader_pid) else {
+        return false;
+    };
+    if leader_tty == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == leader_pid {
+            continue;
+        }
+        if let Some((state, tty_nr)) = stat_tty_and_state(pid)
+            && tty_nr == leader_tty
+            && state == 'T'
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn has_stopped_child(_leader_pid: u32) -> bool {
+    false
 }
 
 /// Now, on the clock [`ProcInfo::start`] is read on.

@@ -69,13 +69,13 @@ pub struct ClientConfig {
     pub socket_path: String,
     /// Session name to attach to.
     pub session_name: String,
-    /// Prefix key notation from `[keys].prefix`.
-    pub prefix: String,
+    /// Key configuration (`[keys]` section: prefix, prefix2, timeout, preset, unlock).
+    pub keys: shux_core::config::KeysConfig,
     /// Prefix key for keybindings (default: Ctrl+Space).
     pub prefix_key: KeyEvent,
     /// User keybinding overrides from `[keybindings]`.
     pub keybindings: std::collections::HashMap<String, String>,
-    /// The live config `prefix` and `keybindings` were read from. When set,
+    /// The live config `keys` and `keybindings` were read from. When set,
     /// the attach loop rebuilds its bindings whenever it reloads.
     pub live_config: Option<shux_core::config::ConfigHandle>,
     /// Ask the daemon for text and colour only (`session attach --plain`).
@@ -91,7 +91,7 @@ impl Default for ClientConfig {
         Self {
             socket_path: String::new(),
             session_name: String::from("default"),
-            prefix: "ctrl-space".to_string(),
+            keys: shux_core::config::KeysConfig::default(),
             prefix_key: KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
             keybindings: std::collections::HashMap::new(),
             live_config: None,

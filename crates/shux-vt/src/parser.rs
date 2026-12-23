@@ -1766,15 +1766,33 @@ impl<'a> vte::Perform for VtHandler<'a> {
                 }
             }
             // DECSCUSR -- Set Cursor Style (CSI Ps SP q).
-            ('q', [b' ']) => {
-                self.cursor.shape = match p(0, 1) {
-                    0 | 1 => CursorShape::Block,
-                    2 => CursorShape::Block, // steady block
-                    3 | 4 => CursorShape::Underline,
-                    5 | 6 => CursorShape::Bar,
-                    _ => CursorShape::Block,
-                };
-            }
+            ('q', [b' ']) => match p(0, 0) {
+                0 | 2 => {
+                    self.cursor.shape = CursorShape::Block;
+                    self.cursor.blinking = false;
+                }
+                1 => {
+                    self.cursor.shape = CursorShape::Block;
+                    self.cursor.blinking = true;
+                }
+                3 => {
+                    self.cursor.shape = CursorShape::Underline;
+                    self.cursor.blinking = true;
+                }
+                4 => {
+                    self.cursor.shape = CursorShape::Underline;
+                    self.cursor.blinking = false;
+                }
+                5 => {
+                    self.cursor.shape = CursorShape::Bar;
+                    self.cursor.blinking = true;
+                }
+                6 => {
+                    self.cursor.shape = CursorShape::Bar;
+                    self.cursor.blinking = false;
+                }
+                _ => {}
+            },
             // XTVERSION -- Report xterm name and version (CSI > Ps q).
             ('q', [b'>']) => {
                 if params_vec.is_empty() || params_vec == [0] {
@@ -2308,10 +2326,13 @@ fn decrqss_response(payload: &[u8], handler: &VtHandler<'_>) -> Option<Vec<u8>> 
             handler.scroll_region.bottom + 1
         ),
         b" q" => {
-            let shape = match handler.cursor.shape {
-                CursorShape::Block => 1,
-                CursorShape::Underline => 3,
-                CursorShape::Bar => 5,
+            let shape = match (handler.cursor.shape, handler.cursor.blinking) {
+                (CursorShape::Block, true) => 1,
+                (CursorShape::Block, false) => 2,
+                (CursorShape::Underline, true) => 3,
+                (CursorShape::Underline, false) => 4,
+                (CursorShape::Bar, true) => 5,
+                (CursorShape::Bar, false) => 6,
             };
             format!("{shape} q")
         }

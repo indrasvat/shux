@@ -72,31 +72,46 @@ pub fn action_feedback_label(kind: shux_rpc::attach::ActionKind) -> Option<&'sta
     })
 }
 
-/// Render a config-format prefix string (`ctrl-space`, `ctrl-b`,
-/// `alt-w`) into the conventional short label (`^Sp`, `^B`, `M-W`).
+/// Render a config-format key string (`ctrl-space`, `ctrl-b`,
+/// `alt-w`, `f12`, `ctrl-alt-f12`) into a compact label (`^Sp`, `^B`,
+/// `M-W`, `F12`, `^M-F12`).
 pub fn prefix_display(prefix: &str) -> String {
-    let lower = prefix.trim().to_lowercase();
-    let (modifier, key) = match lower.split_once('-') {
-        Some((m, k)) => (m, k),
-        None => return prefix.to_string(),
-    };
-    let mod_short = match modifier {
-        "ctrl" => "^",
-        "alt" => "M-",
-        "shift" => "S-",
-        "super" | "cmd" => "Cmd-",
-        m => return format!("{m}-{key}"),
-    };
-    let key_short: &str = match key {
-        "space" => "Sp",
-        "tab" => "Tab",
-        "enter" | "return" => "Enter",
-        k if k.len() == 1 => {
-            return format!("{mod_short}{}", k.to_ascii_uppercase());
+    let trimmed = prefix.trim();
+    let lower = trimmed.to_lowercase();
+    let parts: Vec<&str> = lower.split(['-', '+']).filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return trimmed.to_string();
+    }
+    if parts.len() == 1 {
+        return format_key_part(parts[0], trimmed);
+    }
+    let mut out = String::new();
+    for &modifier in &parts[..parts.len() - 1] {
+        match modifier {
+            "ctrl" | "control" => out.push('^'),
+            "alt" | "meta" => out.push_str("M-"),
+            "shift" => out.push_str("S-"),
+            "super" | "cmd" => out.push_str("Cmd-"),
+            _ => return lower,
         }
-        k => k,
-    };
-    format!("{mod_short}{key_short}")
+    }
+    let key = parts[parts.len() - 1];
+    out.push_str(&format_key_part(key, key));
+    out
+}
+
+fn format_key_part(lower: &str, original: &str) -> String {
+    match lower {
+        "space" => "Sp".to_string(),
+        "tab" => "Tab".to_string(),
+        "enter" | "return" => "Enter".to_string(),
+        "esc" | "escape" => "Esc".to_string(),
+        k if k.starts_with('f') && k.len() >= 2 && k[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            k.to_ascii_uppercase()
+        }
+        k if k.len() == 1 => k.to_ascii_uppercase(),
+        _ => original.to_string(),
+    }
 }
 
 /// Compact uptime: `up 2h17m`, `up 42m`, `up 8s`. Drops seconds once
@@ -615,6 +630,231 @@ fn shortened(text: &str, max: usize) -> Option<String> {
     (!kept.is_empty()).then(|| format!("{kept}…"))
 }
 
+/// Colour a status pill: inverted accent/warning/error background with dark text,
+/// or bracketed bold plain text when `no_color` is active.
+fn mode_pill(text: &str, bg: Rgb, theme: &Theme, no_color: bool) -> StatusSegment {
+    if no_color {
+        StatusSegment {
+            text: format!("[{text}]"),
+            fg: None,
+            bg: None,
+            bold: true,
+            group: 0,
+        }
+    } else {
+        StatusSegment {
+            text: format!(" {text} "),
+            fg: Some(Color::Rgb {
+                r: theme.status_bg.r,
+                g: theme.status_bg.g,
+                b: theme.status_bg.b,
+            }),
+            bg: Some(Color::Rgb {
+                r: bg.r,
+                g: bg.g,
+                b: bg.b,
+            }),
+            bold: true,
+            group: 0,
+        }
+    }
+}
+
+fn sharing_reserved_width(bar: &StatusBar) -> usize {
+    let w: usize = bar
+        .right
+        .iter()
+        .filter(|s| s.group == BADGE)
+        .map(|s| StatusBar::segments_width(std::slice::from_ref(s)))
+        .sum();
+    if w == 0 { 0 } else { w + 1 }
+}
+
+/// Show the inline kill-confirmation prompt in the centre zone, keeping the
+/// right-side sharing badge intact and never truncating `[y/N]`.
+pub fn apply_confirm_kill(
+    bar: &mut StatusBar,
+    program: Option<&str>,
+    session_name: &str,
+    ends_session: bool,
+    theme: &Theme,
+    cols: u16,
+    no_color: bool,
+) {
+    let clean_prog = program
+        .map(shux_core::model::sanitize_title)
+        .filter(|s| !s.is_empty());
+    let clean_sess = shux_core::model::sanitize_title(session_name);
+    let room = usize::from(cols).saturating_sub(sharing_reserved_width(bar));
+
+    let mut candidates = Vec::new();
+    match (clean_prog.as_deref(), ends_session) {
+        (Some(p), true) => {
+            candidates.push(format!("Close '{p}' and end session '{clean_sess}'? [y/N]"));
+            candidates.push(format!("Close '{p}' (ends session)? [y/N]"));
+            // Wrapper overhead: 2 pad/brackets + "Close '' (ends session)? [y/N]" (30 cols).
+            let name_budget = room.saturating_sub(32);
+            if name_budget >= 2
+                && let Some(short) = shortened(p, name_budget)
+            {
+                candidates.push(format!("Close '{short}' (ends session)? [y/N]"));
+            }
+            candidates.push(format!("Close '{p}'? [y/N]"));
+        }
+        (None, true) => {
+            candidates.push(format!(
+                "Close busy pane and end session '{clean_sess}'? [y/N]"
+            ));
+            candidates.push("Close pane (ends session)? [y/N]".to_string());
+        }
+        (Some(p), false) => {
+            candidates.push(format!("Close pane running '{p}'? [y/N]"));
+            candidates.push(format!("Close '{p}'? [y/N]"));
+        }
+        (None, false) => {
+            candidates.push("Close busy pane? [y/N]".to_string());
+            candidates.push("Close pane? [y/N]".to_string());
+        }
+    }
+    if let Some(p) = clean_prog.as_deref() {
+        // Wrapper overhead: 2 pad/brackets + "Close ''? [y/N]" (15 cols).
+        let name_budget = room.saturating_sub(17);
+        if name_budget >= 2
+            && let Some(short) = shortened(p, name_budget)
+        {
+            candidates.push(format!("Close '{short}'? [y/N]"));
+        }
+    }
+    candidates.push("Close? [y/N]".to_string());
+
+    let chosen = candidates
+        .into_iter()
+        .map(|text| mode_pill(&text, theme.status_error, theme, no_color))
+        .find(|seg| StatusBar::segments_width(std::slice::from_ref(seg)) <= room)
+        .unwrap_or_else(|| mode_pill("Close? [y/N]", theme.status_error, theme, no_color));
+
+    bar.center = vec![chosen];
+    make_room_for_notice(bar, cols);
+}
+
+/// Show the armed-leader badge and compact live hints in the centre zone so
+/// the left session name never shifts on every leader press, while keeping
+/// any right-side sharing badge intact.
+pub fn apply_leader_armed(
+    bar: &mut StatusBar,
+    key_label: &str,
+    hints: Option<&str>,
+    theme: &Theme,
+    cols: u16,
+    no_color: bool,
+) {
+    let left_w = StatusBar::segments_width(&bar.left);
+    let left_reserved = left_w + usize::from(left_w > 0);
+    let room = usize::from(cols)
+        .saturating_sub(sharing_reserved_width(bar))
+        .saturating_sub(left_reserved);
+    let pill = mode_pill(
+        &format!("LEADER {key_label}"),
+        theme.status_accent,
+        theme,
+        no_color,
+    );
+    let pill_w = StatusBar::segments_width(std::slice::from_ref(&pill));
+    let fg = Color::Rgb {
+        r: theme.status_fg.r,
+        g: theme.status_fg.g,
+        b: theme.status_fg.b,
+    };
+
+    let mut segs = vec![pill];
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(raw) = hints.filter(|h| !h.is_empty()) {
+        candidates.push(raw.to_string());
+        let parts: Vec<&str> = raw.split(" · ").collect();
+        if parts.len() > 2 && parts.last() == Some(&"esc cancel") {
+            let actions = &parts[..parts.len() - 1];
+            for keep in (1..actions.len()).rev() {
+                let mut joined = actions[..keep].join(" · ");
+                joined.push_str(" · esc cancel");
+                candidates.push(joined);
+            }
+        }
+    }
+    candidates.push("? help · esc cancel".to_string());
+    candidates.push("esc cancel".to_string());
+    for hint in candidates {
+        let hint_seg = StatusSegment::styled(format!(" {hint} "), fg, false);
+        if pill_w + StatusBar::segments_width(std::slice::from_ref(&hint_seg)) <= room {
+            segs.push(hint_seg);
+            break;
+        }
+    }
+    bar.center = segs;
+    make_room_for_notice(bar, cols);
+}
+
+/// Prepend the lock-mode pill at column 0 of the left zone. Never dropped;
+/// sheds words cleanly down to the unlock key on narrow widths and preserves
+/// any right-side sharing badge. Returns the badge's width in columns so a
+/// click on it can unlock.
+pub fn apply_locked_badge(
+    bar: &mut StatusBar,
+    unlock_label: &str,
+    theme: &Theme,
+    cols: u16,
+    no_color: bool,
+) -> u16 {
+    let cols_usize = usize::from(cols);
+    let reserved = sharing_reserved_width(bar);
+    let avail = cols_usize.saturating_sub(reserved);
+    let rungs = [
+        format!("LOCKED · {unlock_label} to unlock"),
+        format!("LOCKED · {unlock_label} unlock"),
+        format!("LOCKED · {unlock_label}"),
+        format!("LOCK·{unlock_label}"),
+        unlock_label.to_string(),
+    ];
+    let badge = rungs
+        .into_iter()
+        .map(|t| mode_pill(&t, theme.status_attention, theme, no_color))
+        .find(|seg| StatusBar::segments_width(std::slice::from_ref(seg)) <= avail)
+        .unwrap_or_else(|| {
+            let max_text = avail.saturating_sub(2);
+            let text = shortened(unlock_label, max_text)
+                .unwrap_or_else(|| unlock_label.chars().take(avail.max(1)).collect());
+            mode_pill(&text, theme.status_attention, theme, no_color)
+        });
+
+    let badge_w = StatusBar::segments_width(std::slice::from_ref(&badge));
+    let mut badge = badge;
+    badge.group = BADGE;
+    bar.left.insert(0, badge);
+
+    // Trim lower-priority segments so the badge and any sharing badge stay intact.
+    let width = StatusBar::segments_width;
+    let gaps = |b: &StatusBar| {
+        (usize::from(width(&b.left) > 0)
+            + usize::from(width(&b.center) > 0)
+            + usize::from(width(&b.right) > 0))
+        .saturating_sub(1)
+    };
+    while width(&bar.left) + width(&bar.center) + width(&bar.right) + gaps(bar) > cols_usize {
+        if let Some(at) = bar.right.iter().rposition(|s| s.group != BADGE) {
+            let removed = bar.right.remove(at);
+            if removed.group != 0 {
+                bar.right.retain(|s| s.group != removed.group);
+            }
+        } else if !bar.center.is_empty() {
+            bar.center.clear();
+        } else if bar.left.len() > 1 {
+            pop_unit(&mut bar.left);
+        } else {
+            break;
+        }
+    }
+    u16::try_from(badge_w).unwrap_or(u16::MAX)
+}
+
 /// Clear segments, innermost first, right zone before left, until a transient
 /// notice in the centre fits whole: it is shown for a moment and says
 /// something the user has to read, so it outranks both zones for that moment.
@@ -1131,8 +1371,118 @@ mod tests {
         assert_eq!(prefix_display("ctrl-b"), "^B");
         assert_eq!(prefix_display("alt-w"), "M-W");
         assert_eq!(prefix_display("super-tab"), "Cmd-Tab");
+        assert_eq!(prefix_display("f12"), "F12");
+        assert_eq!(prefix_display("ctrl-alt-f12"), "^M-F12");
+        assert_eq!(prefix_display("escape"), "Esc");
         // Unrecognized modifier falls through with the canonical form.
         assert_eq!(prefix_display("hyper-x"), "hyper-x");
+    }
+
+    #[test]
+    fn leader_armed_keeps_session_stationary_and_preserves_sharing() {
+        let mut b = bar(" ◆ work ", " #1/1 bash ", "up 4m");
+        append_sharing(
+            &mut b,
+            Some(sharing(Seat::Host, 1, 0)),
+            &Theme::DEFAULT,
+            80,
+            "◉",
+            false,
+        );
+        apply_leader_armed(
+            &mut b,
+            "^Sp",
+            Some("|/- split · x close · g lock · esc cancel"),
+            &Theme::DEFAULT,
+            80,
+            false,
+        );
+        let row: String = b.render_row(80).iter().map(|c| c.ch).collect();
+        assert!(row.starts_with(" ◆ work "), "left shifted: {row:?}");
+        assert!(row.contains("LEADER ^Sp"), "{row:?}");
+        assert!(row.contains("|/- split"), "lost real action hint: {row:?}");
+        assert!(row.contains("◉"), "sharing badge lost: {row:?}");
+
+        // Without sharing at 80 cols, progressive trimming keeps real actions instead
+        // of jumping straight to `? help · esc cancel`.
+        let mut b80 = bar(" ◆ demo ", " #1/1 bash ", "up 4m");
+        apply_leader_armed(
+            &mut b80,
+            "^Sp",
+            Some("|/- split · hjkl focus · x close · g lock · ? help · esc cancel"),
+            &Theme::DEFAULT,
+            80,
+            false,
+        );
+        let row80: String = b80.render_row(80).iter().map(|c| c.ch).collect();
+        assert!(row80.contains("|/- split"), "{row80:?}");
+        assert!(row80.contains("g lock"), "{row80:?}");
+        assert!(row80.contains("esc cancel"), "{row80:?}");
+    }
+
+    #[test]
+    fn confirm_kill_names_program_session_end_and_never_truncates_yn() {
+        let mut b = bar(" ◆ work ", " #1/1 nvim ", "up 4m");
+        apply_confirm_kill(
+            &mut b,
+            Some("nvim"),
+            "work",
+            true,
+            &Theme::DEFAULT,
+            80,
+            false,
+        );
+        let row: String = b.render_row(80).iter().map(|c| c.ch).collect();
+        assert!(
+            row.contains("Close 'nvim' and end session 'work'? [y/N]"),
+            "{row:?}"
+        );
+
+        // Narrow 24-col bar keeps shortened program name and full [y/N].
+        let mut narrow = bar(" ◆ work ", " #1/1 ", "up 4m");
+        apply_confirm_kill(
+            &mut narrow,
+            Some("superlongprogram"),
+            "work",
+            false,
+            &Theme::DEFAULT,
+            24,
+            false,
+        );
+        let row24: String = narrow.render_row(24).iter().map(|c| c.ch).collect();
+        assert!(row24.contains("[y/N]"), "{row24:?}");
+        assert!(
+            row24.contains("super"),
+            "preferred generic over shortened name: {row24:?}"
+        );
+    }
+
+    #[test]
+    fn locked_badge_survives_narrow_widths_and_long_keys_and_keeps_sharing() {
+        for (cols, key) in [(120, "F12"), (50, "F12"), (24, "F12"), (14, "^M-F12")] {
+            let mut b = bar(" ◆ work ", " #1/1 bash ", "up 4m");
+            if cols >= 24 {
+                append_sharing(
+                    &mut b,
+                    Some(sharing(Seat::Host, 1, 0)),
+                    &Theme::DEFAULT,
+                    cols,
+                    "◉",
+                    false,
+                );
+            }
+            let width = apply_locked_badge(&mut b, key, &Theme::DEFAULT, cols, false);
+            assert!(width > 0 && width <= cols, "cols={cols} width={width}");
+            let row: String = b.render_row(cols).iter().map(|c| c.ch).collect();
+            assert!(
+                row.contains(key),
+                "unlock key missing at {cols} cols: {row:?}"
+            );
+            if cols >= 24 {
+                assert!(row.contains("LOCK"), "{row:?}");
+                assert!(row.contains("◉"), "sharing lost at {cols} cols: {row:?}");
+            }
+        }
     }
 
     #[test]

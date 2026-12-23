@@ -123,7 +123,7 @@ pub(crate) async fn run_attach(
     let cfg = shux_ui::ClientConfig {
         socket_path: attach_path.to_string_lossy().to_string(),
         session_name: session_name.clone(),
-        prefix: cfg_snapshot.keys.prefix.clone(),
+        keys: cfg_snapshot.keys.clone(),
         prefix_key: crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char(' '),
             crossterm::event::KeyModifiers::CONTROL,

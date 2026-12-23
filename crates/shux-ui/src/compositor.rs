@@ -125,6 +125,7 @@ pub struct MultiPaneFrame<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CursorVisual {
     shape: shux_vt::CursorShape,
+    blinking: bool,
     color: Option<shux_vt::Rgb>,
 }
 
@@ -281,6 +282,7 @@ impl<W: Write> RenderCompositor<W> {
             y,
             visual: CursorVisual {
                 shape: shux_vt::CursorShape::Block,
+                blinking: false,
                 color: None,
             },
         });
@@ -431,7 +433,8 @@ impl<W: Write> RenderCompositor<W> {
 
         if let Some(target) = target_cursor {
             if self.terminal_cursor_visual != Some(target.visual) {
-                self.backend.set_cursor_shape(target.visual.shape)?;
+                self.backend
+                    .set_cursor_shape(target.visual.shape, target.visual.blinking)?;
                 self.backend.set_cursor_color(target.visual.color)?;
                 self.terminal_cursor_visual = Some(target.visual);
             }
@@ -701,6 +704,7 @@ impl<W: Write> RenderCompositor<W> {
                     y,
                     visual: CursorVisual {
                         shape: vt.cursor().shape,
+                        blinking: vt.cursor().blinking,
                         color: vt.default_colors().cursor,
                     },
                 })
@@ -1477,12 +1481,34 @@ mod tests {
 
         let output = String::from_utf8_lossy(compositor.inner());
         assert!(
-            output.contains("\x1b[4 q"),
-            "missing underline cursor shape: {output:?}"
+            output.contains("\x1b[3 q"),
+            "missing blinking underline cursor shape: {output:?}"
         );
         assert!(
             output.contains("\x1b]12;#00ff80\x1b\\"),
             "missing cursor color: {output:?}"
+        );
+
+        // Switching from blinking (3) to steady (4) updates the host cursor.
+        vt.process(b"\x1b[4 q");
+        let mut vts2 = HashMap::new();
+        vts2.insert(pid, &vt);
+        compositor.inner_mut().clear();
+        compositor
+            .render_multi_pane(MultiPaneFrame {
+                layout: &layout,
+                zoom: None,
+                focused: pid,
+                vts: &vts2,
+                chrome: None,
+                status_bar: None,
+                geometry: None,
+            })
+            .unwrap();
+        let output2 = String::from_utf8_lossy(compositor.inner());
+        assert!(
+            output2.contains("\x1b[4 q"),
+            "missing steady underline transition: {output2:?}"
         );
     }
 

@@ -141,19 +141,33 @@ Sightline writes reports, captures, raw color evidence, and PNG snapshots under
 `shux` skill includes a helper that downloads only the minimal Sightline package
 into a user-scoped cache.
 
-Inside the TUI, the prefix key is `Ctrl+Space` by default:
+Inside the TUI, shux takes **no keys without the leader** by default so
+Option/Alt and Meta shortcuts reach apps (`claude`, `emacs`, `vim`, readline)
+unchanged. The leader key is `Ctrl+Space` by default (it shows `LEADER ^Sp` in
+the status bar while armed, times out after 2 s, and `Esc` cancels):
 
 | Key | Action |
 |---|---|
 | `Ctrl+Space \|`/`-` | split vertical / horizontal |
 | `Ctrl+Space h`/`j`/`k`/`l` | focus left / down / up / right |
 | `Ctrl+Space z` | toggle zoom |
+| `Ctrl+Space x` | close pane (asks first if a program is running; idle shells close at once) |
+| `Ctrl+Space 1`–`9` | switch to window 1–9 |
+| `Ctrl+Space g` | lock mode (passes every key, including the leader, to the pane; `F12` or clicking `LOCKED` leaves) |
+| `Ctrl+Space Ctrl+Space` | send literal leader key to the pane |
 | `Ctrl+Space d` | detach |
 | click any pane | focus it |
 | drag a border | resize |
 | scroll wheel | scroll the pane's scrollback (or the app under the cursor when it uses the mouse) |
 | drag pane text | select visible text and copy on release |
 | right-click selected text | open inline Copy / Clear menu |
+
+To restore the previous leaderless `Alt-*` shortcuts (`Alt+Enter`, `Alt+hjkl`,
+`Alt+1..9`, etc.), set `preset = "alt"` under `[keys]` in
+`~/.config/shux/config.toml` (see [`docs/configuration.md`](docs/configuration.md#keys)).
+Individual bindings can be removed with `"<key>" = "none"` under `[keybindings]`.
+Apps in the focused pane can copy to your clipboard via OSC 52 by default (reads
+are always refused); configure this under `[clipboard]`.
 
 The scroll wheel just works: over a normal pane it scrolls shux's scrollback;
 over a mouse-aware app (`vim`, `htop`, `less --mouse`) it scrolls the app; and

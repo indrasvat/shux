@@ -92,6 +92,11 @@ pub enum AttachReady {
         /// The daemon sends `Resized` before the complete frame for a resize.
         #[serde(default)]
         resize_sync: bool,
+        /// The daemon understands `KeyMode` frames and renders armed leader /
+        /// lock indicators in the status bar. Without this, the client refuses
+        /// to enter lock mode so the user is never trapped invisibly.
+        #[serde(default)]
+        key_mode: bool,
     },
     Error {
         code: String,
@@ -131,6 +136,18 @@ pub enum AttachServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<u64>,
     },
+    /// Server asks the client to leave lock mode (e.g. clicking the LOCKED badge).
+    Unlock,
+}
+
+/// Client's current key-handling mode, mirrored to the daemon for status bar display.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyModeState {
+    #[default]
+    Normal,
+    Armed,
+    Locked,
 }
 
 /// Frames sent from client to daemon.
@@ -203,7 +220,27 @@ pub enum AttachClientFrame {
     /// notation. Sent when streaming starts and again whenever the client's
     /// config reload changes it, so the hints the daemon draws name the key
     /// that actually works. A daemon that has none uses its own config's.
-    Prefix { prefix: String },
+    Prefix {
+        prefix: String,
+        /// Whether the legacy Alt-* root preset is active on this client.
+        #[serde(default)]
+        alt_preset: bool,
+        /// Active lock-mode unlock key notation on this client (e.g. `"f12"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unlock: Option<String>,
+    },
+    /// Client's key mode changed (normal, armed leader, or locked).
+    KeyMode {
+        mode: KeyModeState,
+        /// Leader key that armed (for `Armed`) or unlock key (for `Locked`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        /// Compact hint string built from the client's live prefix bindings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hints: Option<String>,
+    },
+    /// Host terminal gained or lost focus (DEC mode 1004).
+    Focus { gained: bool },
     /// The size in pixels of one of the client's cells, as its terminal
     /// reports it. Sent when streaming starts and after each resize, by a
     /// client whose terminal knows; a picture placed partway into a cell is
@@ -394,6 +431,7 @@ mod tests {
             plain: false,
             read_only: false,
             resize_sync: false,
+            key_mode: false,
         };
         let s = serde_json::to_string(&ok).unwrap();
         assert!(s.contains("\"kind\":\"ok\""));

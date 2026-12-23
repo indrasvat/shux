@@ -23,7 +23,7 @@ use feed::{Ask, Feed, Update};
 use screen::{Daemon, Effect, Screen};
 use words::Row;
 
-pub type Keys = mpsc::Receiver<(Event, Option<u64>)>;
+pub type Keys = mpsc::Receiver<(Event, Option<u64>, std::time::Instant)>;
 
 /// How a screen ended.
 #[derive(Debug)]
@@ -150,7 +150,7 @@ impl Ui {
             self.draw(out).await;
             tokio::select! {
                 ev = keys.recv() => {
-                    let Some((event, _)) = ev else { return Exit::Closed };
+                    let Some((event, _, _)) = ev else { return Exit::Closed };
                     if let Some(exit) = self.event(event) {
                         return exit;
                     }
@@ -396,7 +396,7 @@ pub async fn unless_given_up<F: std::future::Future>(
     keys: &mut Keys,
 ) -> Option<F::Output> {
     let gave_up = async {
-        while let Some((event, _)) = keys.recv().await {
+        while let Some((event, _, _)) = keys.recv().await {
             if let Event::Key(k) = event
                 && k.kind == KeyEventKind::Press
                 && matches!(
@@ -451,10 +451,12 @@ mod tests {
     async fn esc_gives_up_on_a_jump_that_does_not_end() {
         let (tx, mut keys) = mpsc::channel(4);
         let key = |c| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
-        tx.send((key(KeyCode::Char('j')), None))
+        tx.send((key(KeyCode::Char('j')), None, std::time::Instant::now()))
             .await
             .expect("send");
-        tx.send((key(KeyCode::Esc), None)).await.expect("send");
+        tx.send((key(KeyCode::Esc), None, std::time::Instant::now()))
+            .await
+            .expect("send");
         let went = shux_testkit::Deadline::start()
             .run(unless_given_up(std::future::pending::<()>(), &mut keys))
             .await;

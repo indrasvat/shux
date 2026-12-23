@@ -116,6 +116,14 @@ pub(crate) async fn run_config_walker(
         // Arm before reading, so a reload between the two is not missed.
         let changed = notify.notified();
         let enabled = config.current().program_status.enabled;
+        let clipboard = config.current().clipboard;
+        {
+            let mut guard = io.lock().await;
+            guard.clipboard_config = clipboard;
+            for vt in guard.vts.values_mut() {
+                vt.set_osc52_max_bytes(clipboard.effective_max_bytes());
+            }
+        }
         let flushes = apply_enabled(&io, enabled).await;
         for (flusher, generation) in flushes {
             flusher.flush(generation).await;

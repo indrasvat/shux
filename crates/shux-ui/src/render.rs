@@ -550,14 +550,21 @@ impl<W: Write> RenderBackend<W> {
     }
 
     /// Set the host terminal cursor shape to match the focused pane's VT cursor.
-    pub fn set_cursor_shape(&mut self, shape: shux_vt::CursorShape) -> io::Result<()> {
+    pub fn set_cursor_shape(
+        &mut self,
+        shape: shux_vt::CursorShape,
+        blinking: bool,
+    ) -> io::Result<()> {
         if self.plain {
             return Ok(());
         }
-        let style = match shape {
-            shux_vt::CursorShape::Block => SetCursorStyle::SteadyBlock,
-            shux_vt::CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
-            shux_vt::CursorShape::Bar => SetCursorStyle::SteadyBar,
+        let style = match (shape, blinking) {
+            (shux_vt::CursorShape::Block, true) => SetCursorStyle::BlinkingBlock,
+            (shux_vt::CursorShape::Block, false) => SetCursorStyle::SteadyBlock,
+            (shux_vt::CursorShape::Underline, true) => SetCursorStyle::BlinkingUnderScore,
+            (shux_vt::CursorShape::Underline, false) => SetCursorStyle::SteadyUnderScore,
+            (shux_vt::CursorShape::Bar, true) => SetCursorStyle::BlinkingBar,
+            (shux_vt::CursorShape::Bar, false) => SetCursorStyle::SteadyBar,
         };
         self.out.queue(style)?;
         self.out.flush()
@@ -915,7 +922,9 @@ mod tests {
                 cell,
             }])
             .unwrap();
-        backend.set_cursor_shape(shux_vt::CursorShape::Bar).unwrap();
+        backend
+            .set_cursor_shape(shux_vt::CursorShape::Bar, false)
+            .unwrap();
         backend.set_cursor_color(Some([9, 9, 9])).unwrap();
         backend.set_cursor_color(None).unwrap();
 
@@ -1042,13 +1051,21 @@ mod tests {
         let mut backend = RenderBackend::new(&mut output);
 
         backend
-            .set_cursor_shape(shux_vt::CursorShape::Underline)
+            .set_cursor_shape(shux_vt::CursorShape::Underline, false)
+            .unwrap();
+        backend
+            .set_cursor_shape(shux_vt::CursorShape::Bar, true)
+            .unwrap();
+        backend
+            .set_cursor_shape(shux_vt::CursorShape::Block, true)
             .unwrap();
         backend.set_cursor_color(Some([0, 255, 128])).unwrap();
         backend.set_cursor_color(None).unwrap();
 
         let rendered = String::from_utf8(output).unwrap();
         assert!(rendered.contains("\x1b[4 q"));
+        assert!(rendered.contains("\x1b[5 q"));
+        assert!(rendered.contains("\x1b[1 q"));
         assert!(rendered.contains("\x1b]12;#00ff80\x1b\\"));
         assert!(rendered.contains("\x1b]112\x1b\\"));
     }
