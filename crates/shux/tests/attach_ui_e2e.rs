@@ -788,6 +788,110 @@ fn pipeline_close_prompt_names_live_group_member_not_title_e2e() {
     env.wait_for("[session 'target' ended]");
 }
 
+impl Env {
+    /// Give the attach client's terminal this size, as a window resize does.
+    fn resize_terminal(&self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.to_string(), rows.to_string());
+        self.ok(&[
+            "pane", "set-size", "-s", "host", "--cols", &cols, "--rows", &rows,
+        ]);
+    }
+
+    /// The first column without a background after `needle` on the host.
+    fn fill_end(&self, needle: &str) -> Option<u64> {
+        let glance = self.ok(&[
+            "--format",
+            "json",
+            "pane",
+            "glance",
+            "-p",
+            &self.host_pane,
+            "--cells",
+        ]);
+        let glance: serde_json::Value = serde_json::from_str(&glance).expect("glance json");
+        let rows = glance["result"]["cells"]["rows"].as_array().expect("rows");
+        rows.iter().find_map(|row| {
+            let mut runs = row["runs"].as_array().expect("runs").iter().map(|run| {
+                let text = run[1].as_str().unwrap_or_default();
+                let at = run[0].as_u64().expect("run column");
+                (at, text, !run[2]["bg"].is_null())
+            });
+            let (start, text, true) = runs.find(|(_, text, _)| text.contains(needle))? else {
+                return None;
+            };
+            let mut end = start + text.chars().count() as u64;
+            for (at, text, filled) in runs {
+                if !filled || at != end {
+                    break;
+                }
+                end += text.chars().count() as u64;
+            }
+            Some(end)
+        })
+    }
+}
+
+/// Growing the terminal at the end of copy mode fills the new rows with older
+/// lines, and shrinking it back returns to the rows shown before.
+#[test]
+fn growing_the_terminal_at_the_end_of_copy_mode_shows_older_rows() {
+    let env = Env::attached_with_target(
+        &keys_config("ctrl-a"),
+        "",
+        "",
+        &[
+            "/bin/sh",
+            "-c",
+            "i=1; while [ $i -le 90 ]; do printf 'ROW%03d\\n' $i; i=$((i+1)); done; exec sleep 900",
+        ],
+        Some("ROW090"),
+    );
+    env.resize_terminal(100, 20);
+    let top_row = || env.screen().lines().nth(1).unwrap_or_default().to_string();
+    wait_until("the pane to take 17 rows", || top_row().contains("ROW075"));
+    env.send_keys("\x01[");
+    env.wait_for("PgUp/PgDn");
+
+    env.resize_terminal(100, 34);
+    env.wait_for("ROW062");
+    let screen = env.screen();
+    let shown = screen.lines().filter(|l| l.contains("ROW")).count();
+    assert_eq!(shown, 29, "blank rows below the last line:\n{screen}");
+
+    env.resize_terminal(100, 20);
+    wait_until("the rows held before the grow", || {
+        top_row().contains("ROW075")
+    });
+}
+
+/// iTerm2 gets no right border and a prompt no wider than its text. The prompt
+/// covers the spaces typed at the end of a query, and the copy menu covers
+/// only the columns a click on it reaches.
+#[test]
+fn iterm2_overlays_are_as_wide_as_what_they_stand_for() {
+    let env = Env::attached_with(
+        &keys_config("ctrl-a"),
+        "NO_COLOR= TMUX= STY= ZELLIJ= TERM=xterm-256color TERM_PROGRAM=iTerm.app",
+        "",
+    );
+
+    // The menu opens at the click unless that runs it off the screen: here it
+    // ends on the pane's last column, beside the border that is not drawn.
+    env.send_keys("\x1b[<0;3;2M\x1b[<32;95;2M\x1b[<0;95;2m");
+    env.wait_for("copied selection");
+    env.send_keys("\x1b[<2;90;2M\x1b[<2;90;2m");
+    env.wait_for("Clear");
+    let menu = ["Copy", "Clear"].map(|label| env.fill_end(label));
+    assert_eq!(menu, [Some(99), Some(99)], "{}", env.screen());
+
+    env.send_keys("\x1b[<0;2;30M\x1b[<0;2;30m");
+    wait_until("the menu to close", || !env.screen().contains("Clear"));
+    env.send_keys("\x01[/ab   ");
+    wait_until("the prompt to cover the query's trailing spaces", || {
+        env.fill_end("/ab") == Some(1 + " /ab   ".len() as u64)
+    });
+}
+
 trait FirstPaneId {
     fn pipe_json_first_id(&self) -> String;
 }

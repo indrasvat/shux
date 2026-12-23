@@ -613,7 +613,8 @@ fn wrap_once(lines: &[String], cols: usize) -> Vec<WrappedRow> {
 
 /// Print `lines` at `start` (rows, cols), hold a copy view `scrolled` rows up
 /// if asked, then resize through `steps`. Every row on screen, and every row
-/// the copy view shows, must be what wrapping the text once would give.
+/// the copy view shows, must be what wrapping the text once would give, with no
+/// blank rows below the text while older rows exist.
 fn check_resizes(
     lines: &[String],
     start: (usize, usize),
@@ -673,7 +674,9 @@ fn check_resizes(
         let top = want
             .iter()
             .rposition(|row| (row.line, row.start) <= held)
-            .expect("the held text");
+            .expect("the held text")
+            // Past the end it shows older rows; the hint covers its last one.
+            .min((want.len() + 1).saturating_sub(rows));
         for (n, want) in want[top..].iter().take(rows).enumerate() {
             let got = vt.presented_row(copy.view.top + n).expect("a held row");
             check("held", n, &got, want);
