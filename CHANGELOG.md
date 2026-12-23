@@ -1,3 +1,10 @@
+# [0.76.0](https://github.com/indrasvat/shux/compare/v0.75.2...v0.76.0) (2026-12-23)
+
+
+### Features
+
+* **attach:** leader-only defaults, visible leader, lock mode, OSC 52, and focus events ([#415](https://github.com/indrasvat/shux/issues/415)) ([f49e48c](https://github.com/indrasvat/shux/commit/f49e48cc730409d45f7c8cd5061a2254b80f7e31)), closes [#410](https://github.com/indrasvat/shux/issues/410) [#410](https://github.com/indrasvat/shux/issues/410) [#410](https://github.com/indrasvat/shux/issues/410) [#410](https://github.com/indrasvat/shux/issues/410) [#410](https://github.com/indrasvat/shux/issues/410)
+
 ## [0.75.2](https://github.com/indrasvat/shux/compare/v0.75.1...v0.75.2) (2026-12-23)
 
 
