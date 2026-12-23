@@ -558,3 +558,209 @@ fn idle_shell_closes_at_once_and_stopped_job_prompts_e2e() {
     env.send_keys("y");
     env.wait_for("[session 'target' ended]");
 }
+
+/// Real-pane OSC 52 coverage:
+/// 1. Two selections (`c` and `p`) written in one chunk both reach the attached client.
+/// 2. An unfocused pane's OSC 52 write is dropped and never reaches the client.
+/// 3. With `[clipboard] osc52 = "off"`, even a focused pane's OSC 52 write is dropped.
+#[test]
+fn osc52_real_pane_multi_selection_focus_and_off_policy_e2e() {
+    let env =
+        Env::attached_with_target("[keys]\nprefix = \"ctrl-a\"\n", "", "", &["/bin/sh"], None);
+
+    // Record raw PTY bytes emitted by the attached client on the host pane.
+    let raw_path = env.root.path().join("raw.bin");
+    let mut recorder = env
+        .shux()
+        .args([
+            "pane",
+            "record",
+            "-s",
+            "host",
+            "-p",
+            &env.host_pane,
+            "--to",
+            &raw_path.display().to_string(),
+            "--force",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn pane record");
+
+    // Wait until the recorder is actively capturing output.
+    wait_until("recorder file created", || raw_path.exists());
+    env.send_keys("printf 'REC%sRDY\\n' ''\n");
+    wait_until("recorder streaming bytes", || {
+        std::fs::read(&raw_path)
+            .map(|b| b.windows(6).any(|w| w == b"RECRDY"))
+            .unwrap_or(false)
+    });
+
+    // Split into 2 panes: pane_a (unfocused) and pane_b (focused).
+    let pane_a = env
+        .ok(&["--format", "json", "pane", "list", "-s", "target"])
+        .pipe_json_first_id();
+    env.ok(&["pane", "split", "-s", "target", "--", "/bin/sh"]);
+    env.wait_for("2 panes");
+
+    // 1. Focused pane writes BOTH `c` and `p` selections in one chunk -> both must arrive.
+    env.send_keys("printf '\\033]52;c;Y2xpcA==\\007\\033]52;p;cHJpbQ==\\007MULTI%sOK\\n' ''\n");
+    env.wait_for("MULTIOK");
+    wait_until("both OSC 52 selections recorded", || {
+        let bytes = std::fs::read(&raw_path).unwrap_or_default();
+        let has_c = bytes
+            .windows(b"\x1b]52;c;Y2xpcA==\x07".len())
+            .any(|w| w == b"\x1b]52;c;Y2xpcA==\x07");
+        let has_p = bytes
+            .windows(b"\x1b]52;p;cHJpbQ==\x07".len())
+            .any(|w| w == b"\x1b]52;p;cHJpbQ==\x07");
+        has_c && has_p
+    });
+
+    // 2. Unfocused pane_a writes OSC 52 -> MUST be dropped.
+    // Split the base64 argument so shell echo never contains the payload or OSC 52 bytes.
+    env.ok(&[
+        "pane",
+        "send-keys",
+        "-s",
+        "target",
+        "-p",
+        &pane_a,
+        "--text",
+        "printf '\\033]52;c;%s%s\\007UNFOC%sDONE\\n' dW5mb2 N1c2Vk ''",
+    ]);
+    env.ok(&[
+        "pane",
+        "send-keys",
+        "-s",
+        "target",
+        "-p",
+        &pane_a,
+        "--data",
+        "Cg==",
+    ]);
+    wait_until("unfocused pane finished printing", || {
+        env.ok(&["pane", "capture", "-s", "target", "-p", &pane_a])
+            .contains("UNFOCDONE")
+    });
+    // Fence behind a focused-pane marker so any leaked event would have flushed.
+    env.send_keys("printf 'FENCE%sONE\\n' ''\n");
+    wait_until("fence recorded", || {
+        std::fs::read(&raw_path)
+            .map(|b| b.windows(8).any(|w| w == b"FENCEONE"))
+            .unwrap_or(false)
+    });
+    let raw = std::fs::read(&raw_path).expect("read raw");
+    let unfoc_seq = b"\x1b]52;c;dW5mb2N1c2Vk\x07";
+    assert!(
+        !raw.windows(unfoc_seq.len()).any(|w| w == unfoc_seq),
+        "unfocused pane leaked OSC 52 bytes to client"
+    );
+
+    let _ = recorder.kill();
+    let _ = recorder.wait();
+
+    // 3. Policy `osc52 = "off"`: focused pane writes OSC 52 -> MUST be dropped.
+    let env_off = Env::attached_with_target(
+        "[keys]\nprefix = \"ctrl-a\"\n[clipboard]\nosc52 = \"off\"\n",
+        "",
+        "",
+        &["/bin/sh"],
+        None,
+    );
+    let raw_off = env_off.root.path().join("raw-off.bin");
+    let mut rec_off = env_off
+        .shux()
+        .args([
+            "pane",
+            "record",
+            "-s",
+            "host",
+            "-p",
+            &env_off.host_pane,
+            "--to",
+            &raw_off.display().to_string(),
+            "--force",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn pane record off");
+    wait_until("off recorder file created", || raw_off.exists());
+    env_off.send_keys("printf 'OFF%sRDY\\n' ''\n");
+    wait_until("off recorder streaming", || {
+        std::fs::read(&raw_off)
+            .map(|b| b.windows(6).any(|w| w == b"OFFRDY"))
+            .unwrap_or(false)
+    });
+    env_off.send_keys("printf '\\033]52;c;%s%s\\007OFF%sDONE\\n' b2ZmcG 9saWN5 ''\n");
+    wait_until("off marker recorded", || {
+        std::fs::read(&raw_off)
+            .map(|b| b.windows(7).any(|w| w == b"OFFDONE"))
+            .unwrap_or(false)
+    });
+    let raw_off_bytes = std::fs::read(&raw_off).expect("read raw off");
+    let off_seq = b"\x1b]52;c;b2ZmcG9saWN5\x07";
+    assert!(
+        !raw_off_bytes.windows(off_seq.len()).any(|w| w == off_seq),
+        "osc52 = off leaked OSC 52 bytes to client"
+    );
+    let _ = rec_off.kill();
+    let _ = rec_off.wait();
+}
+
+/// Pipeline where the group leader exits immediately (`true | sleep 300`) while
+/// the pane title is a folder name: the close prompt must name the live group
+/// member (`sleep`), never the pane title or shell.
+#[test]
+fn pipeline_close_prompt_names_live_group_member_not_title_e2e() {
+    let env = Env::attached_with_target(
+        "[keys]\nprefix = \"ctrl-a\"\n",
+        "",
+        "",
+        &["/bin/bash", "--norc", "--noprofile", "-i"],
+        None,
+    );
+
+    // Set the pane's OSC title to a directory name (as prompts/starship do).
+    env.send_keys("printf '\\033]2;my-folder\\007TIT%sSET\\n' ''\n");
+    env.wait_for("TITSET");
+
+    // Start a pipeline whose leader (`true`) exits at once while `sleep` stays alive.
+    env.send_keys("true | sleep 300\n");
+    wait_until("pipeline started", || {
+        env.ok(&["pane", "capture", "-s", "target"])
+            .contains("true | sleep 300")
+    });
+
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    let screen = env.screen();
+    assert!(
+        screen.contains("'sleep'"),
+        "expected prompt to name live group member 'sleep', got:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Close 'my-folder'") && !screen.contains("Close pane running 'my-folder'"),
+        "prompt used pane title instead of live group member:\n{screen}"
+    );
+    env.send_keys("y");
+    env.wait_for("[session 'target' ended]");
+}
+
+trait FirstPaneId {
+    fn pipe_json_first_id(&self) -> String;
+}
+
+impl FirstPaneId for str {
+    fn pipe_json_first_id(&self) -> String {
+        let v: serde_json::Value = serde_json::from_str(self).expect("pane list json");
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(|p| p.get("id"))
+            .and_then(|s| s.as_str())
+            .expect("first pane id")
+            .to_string()
+    }
+}

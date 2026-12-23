@@ -1,0 +1,56 @@
+# Attached-client keys, close prompts, lock mode, clipboard and focus
+
+Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings in
+`~/.config/shux/config.toml` (hot-reloaded).
+
+## Keys and leader
+
+- **Leader-only by default.** No bare or `Alt-*` shortcuts are intercepted without the
+  leader, so `Alt+x`, `Alt+Enter`, `Alt+1..9`, etc. pass straight to applications.
+- **Visible leader + timeout.** Pressing the leader (`Ctrl+Space` by default) arms it
+  and highlights `LEADER ^Sp` with live hints in the status bar within one frame. It
+  clears automatically after `[keys].prefix_timeout_ms` (default `2000`; `0` disables
+  timeout). Unbound keys and `Esc` after the leader are swallowed; pressing the leader
+  twice sends the literal leader key to the pane.
+- **Second leader.** Set `[keys].prefix2` (e.g. `"ctrl-b"`) for an optional second
+  leader key.
+- **Restore legacy Alt keys.** Set `[keys] preset = "alt"` to opt back into the 26
+  legacy `Alt-*` root bindings (`Alt+Enter`, `Alt+hjkl`, `Alt+arrows`, `Alt+|`, `Alt+\`,
+  `Alt+-`, `Alt+z`, `Alt+x`, `Alt+Tab`, `Alt+n`/`p`, `Alt+1..9`).
+- **Unbind any key.** Under `[keybindings]`, map any key or `"prefix <key>"` to
+  `"none"` or `"unbind"` (e.g. `"alt-x" = "none"`, `"prefix x" = "none"`).
+
+## Busy-pane close confirmation
+
+- `Prefix x` closes an idle shell or an exited pane immediately.
+- When the pane is busy (a non-shell foreground program or pipeline member, a shell
+  running a script or `-c`, an `exec`'d program, an alternate-screen app, a running
+  OSC 133 command, or a Ctrl-Z stopped job), the status bar prompts
+  `Close '<program>'? [y/N]` (or `Close busy pane? [y/N]`, noting when closing ends the
+  session). Press `y` to close; any other key, paste or click cancels.
+- RPC and CLI kills (`shux pane kill`, `pane.kill`) keep their immediate behaviour.
+
+## Lock mode
+
+- `Prefix g` enters lock mode: every key — including the leader and any `Alt-*` preset
+  bindings — passes straight to the focused pane.
+- The status bar keeps a `LOCKED · <key> to unlock` pill at column 0 (clickable to
+  unlock). Leave lock mode in one step with `[keys].unlock` (default `"f12"`,
+  automatically falling back if `"f12"` is configured as a leader).
+
+## OSC 52 clipboard (`[clipboard]`)
+
+- `osc52 = "write"` (default) forwards validated OSC 52 clipboard writes from the
+  **focused** pane to the attached client's terminal; `osc52 = "off"` disables forwarding.
+- `max_bytes` caps decoded payload size (default `1048576` = 1 MiB, hard max 4 MiB).
+  Oversize, malformed, empty, or unfocused-pane writes are dropped.
+- **Reads (`?`) are always refused** and never answered with clipboard contents.
+- With multiple attached clients, writes route only to the last writable, non-`--plain`
+  client that sent input to that pane (never `--read-only`, `--plain`, or share guests).
+
+## Focus events and cursor
+
+- Attach enables DEC mode 1004 on the outer terminal and turns it off on every exit
+  path; `\x1b[I` / `\x1b[O` reach only the focused pane and only when its app enabled
+  mode 1004 (including across pane switches).
+- Blinking cursor shapes (`DECSCUSR` 1, 3, 5) stay blinking through attach and `DECRQSS`.

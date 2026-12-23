@@ -151,8 +151,9 @@ pub struct VirtualTerminal {
     resume_reports: std::collections::VecDeque<Vec<u8>>,
     /// What `resume_reports` costs to hold: each body plus its `Vec`.
     resume_held: usize,
-    /// Latest validated OSC 52 clipboard write not yet taken by the pane's owner.
-    pending_clipboard: Option<Osc52Write>,
+    /// Latest validated OSC 52 clipboard writes not yet taken by the pane's owner,
+    /// keeping the latest write per selection (bounded to prevent unbounded growth).
+    pending_clipboard: Vec<Osc52Write>,
     /// Set when an OSC 52 write exceeded the configured cap since the last drain.
     clipboard_oversize: bool,
     commands: commands::CommandBoundaries,
@@ -354,7 +355,7 @@ impl VirtualTerminal {
             status_scanner: program_status::OscStatusScanner::default(),
             resume_reports: std::collections::VecDeque::new(),
             resume_held: 0,
-            pending_clipboard: None,
+            pending_clipboard: Vec::new(),
             clipboard_oversize: false,
             commands: commands::CommandBoundaries::default(),
             prompt_row: None,
@@ -826,9 +827,10 @@ impl VirtualTerminal {
         std::mem::take(&mut self.resume_reports).into()
     }
 
-    /// Latest validated OSC 52 clipboard write received since the last call.
-    pub fn take_clipboard_write(&mut self) -> Option<Osc52Write> {
-        self.pending_clipboard.take()
+    /// Validated OSC 52 clipboard writes received since the last call, keeping
+    /// the latest write per selection in arrival order.
+    pub fn take_clipboard_writes(&mut self) -> Vec<Osc52Write> {
+        std::mem::take(&mut self.pending_clipboard)
     }
 
     /// Whether an OSC 52 clipboard write was dropped for exceeding the size cap
@@ -1160,7 +1162,14 @@ impl VirtualTerminal {
                 false
             }
             program_status::CutAction::Clipboard(write) => {
-                self.pending_clipboard = Some(std::mem::take(write));
+                const MAX_PENDING_CLIPBOARD_SELECTIONS: usize = 8;
+                let write = std::mem::take(write);
+                self.pending_clipboard
+                    .retain(|existing| existing.selection != write.selection);
+                if self.pending_clipboard.len() >= MAX_PENDING_CLIPBOARD_SELECTIONS {
+                    self.pending_clipboard.remove(0);
+                }
+                self.pending_clipboard.push(write);
                 false
             }
             program_status::CutAction::ClipboardOversize => {
@@ -5281,14 +5290,31 @@ mod tests {
         let rev0 = vt.content_revision();
         let responses = vt.process_with_responses(b"\x1b]52;c;?\x07");
         assert!(responses.is_empty(), "OSC 52 read must never answer");
-        assert_eq!(vt.take_clipboard_write(), None);
+        assert!(vt.take_clipboard_writes().is_empty());
 
-        let responses = vt.process_with_responses(b"\x1b]52;c;aGVsbG8=\x07");
+        // Single chunk writing both `c` and `p`, plus an update to `c`, keeps
+        // the latest write per selection without dropping `p`.
+        let responses = vt.process_with_responses(
+            b"\x1b]52;c;b2xk\x07\x1b]52;p;cHJpbQ==\x07\x1b]52;c;aGVsbG8=\x07",
+        );
         assert!(responses.is_empty());
         assert_eq!(vt.content_revision(), rev0, "OSC 52 is Class B (no bump)");
-        let write = vt.take_clipboard_write().expect("valid OSC 52 write");
-        assert_eq!(write.to_sequence(), b"\x1b]52;c;aGVsbG8=\x07");
-        assert_eq!(vt.take_clipboard_write(), None);
+        let writes = vt.take_clipboard_writes();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].to_sequence(), b"\x1b]52;p;cHJpbQ==\x07");
+        assert_eq!(writes[1].to_sequence(), b"\x1b]52;c;aGVsbG8=\x07");
+        assert!(vt.take_clipboard_writes().is_empty());
+
+        // Distinct selections are bounded to 8 entries (oldest dropped).
+        let mut many = Vec::new();
+        for sel in ["0", "1", "2", "3", "4", "5", "6", "7", "c", "p"] {
+            many.extend_from_slice(format!("\x1b]52;{sel};aGk=\x07").as_bytes());
+        }
+        vt.process(&many);
+        let bounded = vt.take_clipboard_writes();
+        assert_eq!(bounded.len(), 8);
+        assert_eq!(bounded[0].selection, "2");
+        assert_eq!(bounded[7].selection, "p");
     }
 
     #[test]

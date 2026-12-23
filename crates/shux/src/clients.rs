@@ -302,14 +302,6 @@ impl ClientRegistry {
             .is_some_and(|e| e.info.session_id == session && e.clipboard_capable)
     }
 
-    /// Whether `id` is eligible for OSC 52 writes in whatever session it belongs to.
-    pub fn is_clipboard_capable_id(&self, id: ClientId) -> bool {
-        self.state()
-            .clients
-            .get(&id)
-            .is_some_and(|e| e.clipboard_capable)
-    }
-
     /// The elected writable, non-plain client for `session`, if any. Prefers the
     /// session's current driver when it is clipboard-capable, otherwise falls
     /// back to the most recently active clipboard-capable client.

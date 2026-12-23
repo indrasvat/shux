@@ -121,7 +121,7 @@ const SECTIONS: &[Section] = &[
         entries: &[
             Entry {
                 key: "Prefix g",
-                desc: "Lock mode (pass all keys; F12 unlocks)",
+                desc: "Lock mode (pass all keys; {unlock} unlocks)",
             },
             Entry {
                 key: "Prefix d / r / Prefix",
@@ -206,6 +206,7 @@ pub fn compose_help(
     buf: &mut FrameBuffer,
     theme: &Theme,
     prefix_label: &str,
+    unlock_label: &str,
     alt_preset: bool,
     read_only: bool,
 ) {
@@ -220,7 +221,10 @@ pub fn compose_help(
             SECTIONS,
         )
     };
-    let body = build_body_lines(sections);
+    let body: Vec<String> = build_body_lines(sections)
+        .into_iter()
+        .map(|line| line.replace("{unlock}", unlock_label))
+        .collect();
     let footer = if !read_only && alt_preset {
         "  Esc or q to dismiss · Alt preset active"
     } else {
@@ -243,9 +247,25 @@ pub fn compose_help(
         return;
     }
     if width + 2 > cols || height + 2 > rows {
+        let actions = format!(
+            " {prefix_label} |/- split · hjkl focus · x close · g lock · d detach · Esc closes "
+        );
+        let size_note = format!(
+            " Full help needs a taller window ({}×{}) · Esc or q closes ",
+            width + 2,
+            height + 2
+        );
+        if display_width(&actions) + 2 <= cols {
+            let w = display_width(&actions);
+            buf.paint_row(((cols - w) / 2) as u16, 0, w as u16, &actions, &border);
+            if rows >= 5 && display_width(&size_note) + 2 <= cols {
+                let sw = display_width(&size_note);
+                buf.paint_row(((cols - sw) / 2) as u16, 1, sw as u16, &size_note, &border);
+            }
+            return;
+        }
         let candidates = [
-            format!(" {prefix_label} |/- split · hjkl · x close · g lock · d detach · Esc closes "),
-            format!(" {prefix_label} ? help too small · Esc/q closes "),
+            format!(" {prefix_label} ? full help needs taller window · Esc closes "),
             format!(" {prefix_label} + ?  for help "),
         ];
         if let Some(hint) = candidates.iter().find(|h| display_width(h) + 2 <= cols) {
@@ -364,7 +384,7 @@ mod tests {
 
     fn help(cols: u16, rows: u16, prefix: &str) -> FrameBuffer {
         let mut frame = FrameBuffer::new(cols, rows);
-        compose_help(&mut frame, &Theme::DEFAULT, prefix, false, false);
+        compose_help(&mut frame, &Theme::DEFAULT, prefix, "F12", false, false);
         frame
     }
 
@@ -406,8 +426,13 @@ mod tests {
         assert!(s.contains('╭'), "missing border");
 
         let mut alt_frame = FrameBuffer::new(100, 40);
-        compose_help(&mut alt_frame, &Theme::DEFAULT, "^Sp", true, false);
-        assert!(text(&alt_frame).contains("Alt preset active"));
+        compose_help(&mut alt_frame, &Theme::DEFAULT, "^Sp", "^G", true, false);
+        let alt_text = text(&alt_frame);
+        assert!(alt_text.contains("Alt preset active"));
+        assert!(
+            alt_text.contains("^G unlocks"),
+            "help must name configured unlock key: {alt_text:?}"
+        );
     }
 
     #[test]
@@ -417,9 +442,11 @@ mod tests {
         assert!(!s.contains("Pane focus"));
         assert!(s.contains("for help"));
 
-        // 80x24: compact action strip names real actions and how to close.
+        // 80x24: compact action strip names real verbs and notes taller window.
         let s80 = text(&help(80, 24, "^Sp"));
         assert!(s80.contains("|/- split"), "{s80:?}");
+        assert!(s80.contains("hjkl focus"), "{s80:?}");
+        assert!(s80.contains("taller window"), "{s80:?}");
         assert!(s80.contains("Esc closes"), "{s80:?}");
     }
 

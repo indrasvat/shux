@@ -225,6 +225,9 @@ pub enum AttachClientFrame {
         /// Whether the legacy Alt-* root preset is active on this client.
         #[serde(default)]
         alt_preset: bool,
+        /// Active lock-mode unlock key notation on this client (e.g. `"f12"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unlock: Option<String>,
     },
     /// Client's key mode changed (normal, armed leader, or locked).
     KeyMode {

@@ -69,10 +69,12 @@ pub struct KeybindingRegistry {
 }
 
 impl KeybindingRegistry {
+    #[cfg(test)]
     pub fn new(prefix: &str) -> Result<Self, KeybindingError> {
         Self::with_overrides(prefix, &HashMap::new())
     }
 
+    #[cfg(test)]
     pub fn with_overrides(
         prefix: &str,
         overrides: &HashMap<String, String>,

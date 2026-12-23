@@ -168,20 +168,8 @@ pub(crate) struct ProcInfo {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn info(pid: u32) -> Option<ProcInfo> {
-    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: proc_pidinfo writes at most `size` bytes into `bsd`, a zeroed
-    // proc_bsdinfo we own.
-    let ret = unsafe {
-        libc::proc_pidinfo(
-            i32::try_from(pid).ok()?,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut bsd).cast(),
-            size,
-        )
-    };
-    (ret == size).then(|| ProcInfo {
+    let bsd = bsdinfo(i32::try_from(pid).ok()?)?;
+    Some(ProcInfo {
         ppid: bsd.pbi_ppid,
         uid: bsd.pbi_uid,
         start: bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec,
@@ -202,19 +190,8 @@ pub(crate) fn program(pid: u32) -> Option<String> {
 /// The terminal `pid` runs on: its controlling terminal.
 #[cfg(target_os = "macos")]
 pub(crate) fn tty(pid: u32) -> Option<std::path::PathBuf> {
-    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: as in `info`.
-    let ret = unsafe {
-        libc::proc_pidinfo(
-            i32::try_from(pid).ok()?,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut bsd).cast(),
-            size,
-        )
-    };
-    if ret != size || bsd.e_tdev == u32::MAX {
+    let bsd = bsdinfo(i32::try_from(pid).ok()?)?;
+    if bsd.e_tdev == u32::MAX {
         return None;
     }
     // SAFETY: devname returns NULL or a NUL-terminated name in a static
@@ -362,11 +339,11 @@ pub(crate) fn has_stopped_child(leader_pid: u32) -> bool {
     }
     let tty_dev = leader_bsd.e_tdev;
     // SAFETY: passing null buffer queries the number of PIDs.
-    let bytes_needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if bytes_needed <= 0 {
+    let pid_count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if pid_count <= 0 {
         return false;
     }
-    let count = (bytes_needed as usize) + 64;
+    let count = (pid_count as usize) + 64;
     let mut pids = vec![0 as libc::pid_t; count];
     // SAFETY: `pids` holds `count` elements.
     let actual = unsafe {

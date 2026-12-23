@@ -511,7 +511,7 @@ async fn run_pane_pty_task(
                             let mut marks_moved = false;
                             let mut resume_reports = Vec::new();
                             let mut cleared = None;
-                            let mut clipboard_write = None;
+                            let mut clipboard_writes = Vec::new();
                             let mut clipboard_oversize = false;
                             let mut focus_mode_changed = false;
                             let (vt_title, terminal_responses, rev_state, alt_switched, status) =
@@ -532,7 +532,7 @@ async fn run_pane_pty_task(
                                     let clears = vt.primary_grid().scrollback_clears();
                                     cleared = Some((clears_before, clears));
                                     resume_reports = vt.take_resume_reports();
-                                    clipboard_write = vt.take_clipboard_write();
+                                    clipboard_writes = vt.take_clipboard_writes();
                                     clipboard_oversize = vt.take_clipboard_oversize();
                                     focus_mode_changed = vt.modes().focus_events != focus_before;
                                     marks_moved = vt.boundary_marks() != marks_before;
@@ -578,7 +578,8 @@ async fn run_pane_pty_task(
                             if !resume_reports.is_empty() {
                                 crate::program_resume::on_reports(&mut state, pane_id, resume_reports);
                             }
-                            let need_clipboard = (clipboard_write.is_some() || clipboard_oversize)
+                            let need_clipboard = (!clipboard_writes.is_empty()
+                                || clipboard_oversize)
                                 && state.clipboard_config.osc52
                                     == shux_core::config::Osc52Policy::Write;
                             if focus_mode_changed || need_clipboard {
@@ -601,7 +602,7 @@ async fn run_pane_pty_task(
                                     {
                                         let target_client =
                                             state.clipboard_target(session_id, pane_id);
-                                        if let Some(write) = clipboard_write {
+                                        for write in clipboard_writes {
                                             let _ = state.clipboard_tx.send(
                                                 crate::pane_io::ClipboardEvent::Write {
                                                     session_id,
@@ -611,7 +612,8 @@ async fn run_pane_pty_task(
                                                     ),
                                                 },
                                             );
-                                        } else if clipboard_oversize {
+                                        }
+                                        if clipboard_oversize {
                                             let _ = state.clipboard_tx.send(
                                                 crate::pane_io::ClipboardEvent::Oversize {
                                                     session_id,

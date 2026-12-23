@@ -49,8 +49,8 @@ Pick shux instead of the alternatives when **any** of these apply:
 - A person should watch a session live in a browser, read-only, through a
   private expiring link: `shux share` (needs cloudflared; always `shux share stop` after).
 
-Attached users get leader-only keys (`Ctrl+Space`, visible when armed; `[keys] preset = "alt"`
-restores Alt keys; `Prefix g` locks), click/drag mouse, and focused-pane OSC 52 writes.
+A person attached to shux clicks panes to focus, drags borders to resize and drags text to copy (OSC 52);
+prefix copy mode is for scrollback and search. Keys, prompts, lock & clipboard: [references/attach.md](references/attach.md).
 
 ## Where shux artifacts live: `.shux/`
 

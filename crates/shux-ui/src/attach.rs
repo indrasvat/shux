@@ -550,6 +550,7 @@ async fn run_loop(
         &mut sink,
         &keys.0.prefix,
         keys.0.preset == shux_core::config::KeyPreset::Alt,
+        router.unlock_notation(),
     )
     .await;
     // A resize that landed before the signal watch saw it still converges.
@@ -603,11 +604,15 @@ async fn run_loop(
                 let prev_unlock = router.unlock_notation().to_string();
                 if let Some(next) = rebind(config.live_config.as_ref(), &mut keys) {
                     router.replace_bindings(next, prefix_timeout(keys.0.prefix_timeout_ms));
-                    if keys.0.prefix != prev_prefix || keys.0.preset != prev_preset {
+                    if keys.0.prefix != prev_prefix
+                        || keys.0.preset != prev_preset
+                        || router.unlock_notation() != prev_unlock
+                    {
                         send_prefix(
                             &mut sink,
                             &keys.0.prefix,
                             keys.0.preset == shux_core::config::KeyPreset::Alt,
+                            router.unlock_notation(),
                         )
                         .await;
                     }
@@ -1162,13 +1167,14 @@ fn prefix_timeout(timeout_ms: u64) -> Option<Duration> {
 
 /// Tell the daemon which prefix this client uses. Best effort, like input:
 /// a dead connection shows up as the stream ending.
-async fn send_prefix<SinkT>(sink: &mut SinkT, prefix: &str, alt_preset: bool)
+async fn send_prefix<SinkT>(sink: &mut SinkT, prefix: &str, alt_preset: bool, unlock: &str)
 where
     SinkT: futures::Sink<Bytes> + Unpin,
 {
     let frame = AttachClientFrame::Prefix {
         prefix: prefix.to_string(),
         alt_preset,
+        unlock: Some(unlock.to_string()),
     };
     if let Ok(bytes) = serde_json::to_vec(&frame) {
         sink.send(Bytes::from(bytes)).await.ok();
