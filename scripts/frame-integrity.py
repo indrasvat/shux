@@ -498,8 +498,12 @@ def vim_scenario(
         client.wait_while_drawing("frame-done-")
     else:
         client.wait_for_text("vim-finished")
-    if not vim_finished.exists():
-        raise RuntimeError("Vim did not exit after the resize sweep")
+    # The flood can end before Vim has read its quit command.
+    expires = time.monotonic() + 8
+    while not vim_finished.exists():
+        if time.monotonic() > expires:
+            raise RuntimeError("Vim did not exit after the resize sweep")
+        client.read_for(TICK)
 
 
 def scroll_vim(client: AttachPty) -> None:
