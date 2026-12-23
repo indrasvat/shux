@@ -24,7 +24,8 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
   a lone Esc reaches the program up to 10 ms late.
 - **A leader or binding a plain terminal cannot tell apart** (`ctrl-;`,
   `ctrl-shift-enter`) works over every program where the terminal has the kitty keyboard
-  protocol. The program still gets each key in the form it asked for.
+  protocol. The program still gets each key in the form it asked for. Not `shift-space`:
+  Ghostty and kitty type a plain space for it unless the program asks for every key.
 - **Unbind any key.** Under `[keybindings]`, map any key or `"prefix <key>"` to
   `"none"` or `"unbind"` (e.g. `"alt-x" = "none"`, `"prefix x" = "none"`).
 

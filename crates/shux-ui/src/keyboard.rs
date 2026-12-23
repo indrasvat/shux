@@ -19,6 +19,11 @@ const ALTERNATES: u8 = 4;
 const ALL_KEYS: u8 = 8;
 const TEXT: u8 = 16;
 
+// Keys by their numbers in the protocol.
+const MENU: u32 = 57363;
+/// The one keypad key kitty has no other form of.
+const KEYPAD_SEPARATOR: u32 = 57416;
+
 // The protocol's modifier bits, once the 1 it adds is taken off.
 const SHIFT: u16 = 1;
 const ALT: u16 = 2;
@@ -80,34 +85,40 @@ enum Form {
     Tilde,
 }
 
-/// A key sent as an escape sequence of its own.
+/// A key the terminal sent as an escape sequence of its own.
 #[derive(Debug, Clone, Copy)]
 struct Sequence<'a> {
     form: Form,
+    /// `ESC O`, not `CSI`.
+    ss3: bool,
     /// The key's Unicode code, or the number before a `~`.
     code: u32,
-    /// The code with its alternates, as sent.
-    codes: &'a str,
+    /// What Shift makes of the key on the user's layout.
     shifted: Option<char>,
+    /// The key in its place on a US layout, where it is another.
+    base: Option<char>,
     mods: u16,
-    /// 1 press, 2 repeat, 3 release.
-    event: u16,
+    /// 1 press, 2 repeat, 3 release, where the terminal said.
+    event: Option<u16>,
     text: &'a str,
 }
 
 impl<'a> Sequence<'a> {
-    fn parse(token: &'a [u8]) -> Option<Self> {
-        if let &[ESC, b'O', x @ (b'A'..=b'D' | b'F' | b'H' | b'P'..=b'S')] = token {
-            return Some(Self::key(Form::Letter(x), 1, 0));
+    fn read(token: &'a [u8]) -> Option<Self> {
+        if let &[ESC, b'O', x @ (b'A'..=b'F' | b'H' | b'P'..=b'S')] = token {
+            return Some(Self {
+                ss3: true,
+                ..Self::key(Form::Letter(x), 1, 0)
+            });
         }
         let (&last, params) = token.strip_prefix(b"\x1b[")?.split_last()?;
         let params = std::str::from_utf8(params).ok()?;
         let mut fields = params.split(';');
-        let codes = fields.next()?;
-        let mut sub = codes.split(':');
         let number = |s: Option<&str>| s?.parse::<u32>().ok();
-        let first = sub.next();
-        let shifted = number(sub.next()).and_then(char::from_u32);
+        let mut codes = fields.next()?.split(':');
+        let first = codes.next();
+        let mut alternate = || number(codes.next()).and_then(char::from_u32);
+        let (shifted, base) = (alternate(), alternate());
         let (second, third) = (fields.next(), fields.next().unwrap_or(""));
         if fields.next().is_some() {
             return None;
@@ -118,46 +129,53 @@ impl<'a> Sequence<'a> {
             mods => u16::try_from(number(mods)?).ok()?.saturating_sub(1),
         };
         let event = match held.next() {
-            None | Some("") => 1,
-            event => u16::try_from(number(event)?).ok()?,
+            None | Some("") => None,
+            event => Some(u16::try_from(number(event)?).ok()?),
         };
         let code = number(first);
-        let (form, code) = match last {
-            b'u' => (Form::Unicode, code?),
-            b'~' if code == Some(27) && !third.is_empty() => (Form::Modify, number(Some(third))?),
-            b'~' => (Form::Tilde, code?),
-            b'A'..=b'D' | b'F' | b'H' | b'P'..=b'S' if matches!(first, Some("" | "1")) => {
-                (Form::Letter(last), 1)
-            }
-            _ => return None,
-        };
-        let text = if form == Form::Unicode { third } else { "" };
-        let printable = |c: &str| {
-            let c = c.parse().ok().and_then(char::from_u32);
-            c.is_some_and(|c| !c.is_control())
-        };
-        if !text.is_empty() && !text.split(':').all(printable) {
-            return None;
-        }
-        Some(Self {
-            form,
-            code,
-            codes,
+        let key = |form, code| Self {
             shifted,
-            mods,
-            event: if form == Form::Modify { 1 } else { event },
-            text,
-        })
+            base,
+            event,
+            ..Self::key(form, code, mods)
+        };
+        match last {
+            b'u' => {
+                let printable = |c: &str| {
+                    let c = c.parse().ok().and_then(char::from_u32);
+                    c.is_some_and(|c| !c.is_control())
+                };
+                let text = third.is_empty() || third.split(':').all(printable);
+                text.then_some(Self {
+                    text: third,
+                    ..key(Form::Unicode, code?)
+                })
+            }
+            b'~' if code == Some(27) && !third.is_empty() => {
+                // The character, where the other forms have the key.
+                let c = char::from_u32(number(Some(third))?)?;
+                Some(Self {
+                    shifted: (mods & SHIFT != 0).then_some(c),
+                    ..Self::key(Form::Modify, unshifted(c) as u32, mods)
+                })
+            }
+            b'~' => Some(key(Form::Tilde, code?)),
+            b'A'..=b'F' | b'H' | b'P'..=b'S' if matches!(first, Some("" | "1")) => {
+                Some(key(Form::Letter(last), 1))
+            }
+            _ => None,
+        }
     }
 
     fn key(form: Form, code: u32, mods: u16) -> Self {
         Self {
             form,
+            ss3: false,
             code,
-            codes: "",
             shifted: None,
+            base: None,
             mods,
-            event: 1,
+            event: None,
             text: "",
         }
     }
@@ -167,82 +185,100 @@ impl<'a> Sequence<'a> {
         self.mods & !LOCKS
     }
 
-    /// A modifier or lock key by itself, reported only when every key is.
+    fn released(&self) -> bool {
+        self.event == Some(3)
+    }
+
+    /// Enter, Tab or Backspace with nothing held: typed as itself unless every
+    /// key is reported.
+    fn is_early(&self) -> bool {
+        self.is_character() && matches!(self.code, 9 | 13 | 127) && self.held() == 0
+    }
+
+    fn is_character(&self) -> bool {
+        matches!(self.form, Form::Unicode | Form::Modify)
+    }
+
+    /// A modifier or lock key by itself.
     fn is_modifier(&self) -> bool {
         self.form == Form::Unicode && matches!(self.code, 57358..=57360 | 57441..=57454)
     }
 
-    /// The character this types: a letter in the case Shift and Caps Lock make
-    /// of it, a symbol as shifted by the terminal, or on a US layout.
-    fn typed(&self) -> Option<char> {
-        let c = char::from_u32(self.code).filter(|&c| is_text(c))?;
-        let shift = self.mods & SHIFT != 0;
-        if c.is_alphabetic() {
-            let upper = shift != (self.mods & CAPS_LOCK != 0 && self.held() & !SHIFT == 0);
-            return Some(if upper {
-                self.shifted.unwrap_or_else(|| shifted(c))
-            } else {
-                c
-            });
-        }
-        Some(if shift && self.form == Form::Unicode {
+    /// A modifier by itself, which is told of only where every key is. Ghostty
+    /// counts Scroll Lock as any other key, told apart with the rest.
+    fn is_untold_modifier(&self, all: bool, apart: bool) -> bool {
+        self.is_modifier() && !all && !(apart && self.code == 57359)
+    }
+
+    /// The key's character, as Shift makes it, on a US layout where the
+    /// terminal does not say.
+    fn character(&self, shift: bool) -> Option<char> {
+        let c = char::from_u32(self.code).filter(|&c| is_text(c) && self.is_character())?;
+        Some(if shift {
             self.shifted.unwrap_or_else(|| shifted(c))
         } else {
             c
         })
     }
 
-    /// Text, with at most Shift held: typed as itself unless every key is
-    /// reported.
-    fn is_plain_text(&self) -> bool {
-        self.held() & !SHIFT == 0 && (self.typed().is_some() || !self.text.is_empty())
+    /// The character this types, in the case Shift and Caps Lock make of it.
+    fn typed(&self) -> Option<char> {
+        let shift = self.mods & SHIFT != 0;
+        let caps = self.mods & CAPS_LOCK != 0 && self.held() & !SHIFT == 0;
+        let caps = caps && char::from_u32(self.code).is_some_and(char::is_alphabetic);
+        self.character(shift != caps)
+    }
+
+    /// The bytes of a key that types itself whatever the modes, unless every
+    /// key is reported: text, with at most Shift held, and [`Self::is_early`].
+    fn plain(&self) -> Option<Vec<u8>> {
+        if self.is_early() {
+            return Some(vec![self.code as u8]);
+        }
+        if self.held() & !SHIFT != 0 {
+            return None;
+        }
+        if self.text.is_empty() {
+            return self.typed().map(|c| c.to_string().into_bytes());
+        }
+        let text = self.text.split(':');
+        let text: Option<String> = text.map(|c| char::from_u32(c.parse().ok()?)).collect();
+        text.map(String::into_bytes)
     }
 
     /// The bytes a terminal in legacy mode types, by the kitty protocol's
     /// table; `None` if legacy mode has none for this key.
     fn legacy(&self, application_cursor: bool) -> Option<Vec<u8>> {
         let held = self.held();
-        let plain = held == 0;
-        match self.form {
-            Form::Letter(x @ b'P'..=b'S') if plain => return Some(vec![ESC, b'O', x]),
-            Form::Letter(x) if plain => {
-                let lead = if application_cursor { b'O' } else { b'[' };
-                return Some(vec![ESC, lead, x]);
-            }
-            Form::Tilde if plain && self.code == 13 => return Some(b"\x1bOR".to_vec()),
-            Form::Letter(_) | Form::Tilde => return Some(self.bare()),
-            Form::Unicode | Form::Modify => {}
-        }
-        if let Some(key) = keypad(self.code) {
-            return Self {
-                mods: self.mods,
-                ..key
-            }
-            .legacy(application_cursor);
-        }
-        if held & !SHIFT == 0 && !self.text.is_empty() {
-            return self
-                .text
-                .split(':')
-                .map(|c| char::from_u32(c.parse().ok()?))
-                .collect::<Option<String>>()
-                .map(String::into_bytes);
-        }
-        if held & !(SHIFT | ALT | CTRL) != 0 {
-            return None;
-        }
         let (shift, ctrl) = (held & SHIFT != 0, held & CTRL != 0);
+        match self.form {
+            Form::Letter(x) if self.mods == 0 => {
+                let ss3 = application_cursor || matches!(x, b'P'..=b'S');
+                return Some(vec![ESC, if ss3 { b'O' } else { b'[' }, x]);
+            }
+            Form::Tilde if self.mods == 0 && self.code == 13 => return Some(b"\x1bOR".to_vec()),
+            Form::Letter(_) | Form::Tilde => return Some(self.sequence(false)),
+            _ if self.code == MENU => {
+                return Some(Self::key(Form::Tilde, 29, self.mods).sequence(false));
+            }
+            _ => {}
+        }
         let body = match self.code {
-            13 => vec![b'\r'],
-            27 => vec![ESC],
-            127 if ctrl => vec![0x08],
-            127 => vec![0x7f],
+            13 | 27 => vec![self.code as u8],
+            127 => vec![if ctrl { 0x08 } else { 0x7f }],
             9 if shift => b"\x1b[Z".to_vec(),
             9 => vec![b'\t'],
+            _ if held & !(SHIFT | ALT | CTRL) != 0 => return None,
             _ => {
-                let c = self.typed()?;
-                if ctrl && shift && c.is_alphabetic() {
+                let key = self.character(false)?;
+                let shifts = shift && !(ctrl && key.is_ascii_lowercase());
+                let mut c = self.character(shifts)?;
+                let chord = held & (ALT | CTRL) == ALT | CTRL;
+                if shift && c == key && (c != ' ' || chord) {
                     return None;
+                }
+                if !c.is_ascii() {
+                    c = self.base.filter(|base| !shift && base.is_ascii())?;
                 }
                 match ctrl.then(|| control(c)).flatten() {
                     Some(byte) => vec![byte],
@@ -254,98 +290,160 @@ impl<'a> Sequence<'a> {
         Some([lead, &body].concat())
     }
 
-    /// The key with its modifiers and nothing else.
-    fn bare(&self) -> Vec<u8> {
-        self.with(self.code.to_string(), false, "")
+    /// The bytes xterm's `modifyOtherKeys` 2 has for this key, if it has any.
+    fn modified(&self) -> Option<Vec<u8>> {
+        let held = self.held();
+        let code = match self.code {
+            127 if held == CTRL => return Some(vec![0x08]),
+            code @ (9 | 13 | 27 | 127) if held != 0 && self.is_character() => code,
+            _ => {
+                let c = self.character(false)?;
+                let upper = held & SHIFT != 0 || (self.mods & CAPS_LOCK != 0 && c.is_alphabetic());
+                self.character(upper).filter(|_| held != 0)? as u32
+            }
+        };
+        Some(format!("\x1b[27;{};{code}~", held + 1).into_bytes())
     }
 
-    fn with(&self, codes: String, event: bool, text: &str) -> Vec<u8> {
-        let (first, last) = match self.form {
-            Form::Unicode | Form::Modify => (codes, 'u'),
-            Form::Tilde => (codes, '~'),
-            Form::Letter(x) => ("1".into(), char::from(x)),
-        };
-        let mut out = format!("\x1b[{first}");
-        if self.mods != 0 || (event && self.event != 1) || !text.is_empty() {
-            out += &format!(";{}", self.mods + 1);
-            if event && self.event != 1 {
-                out += &format!(":{}", self.event);
+    /// The key as `CSI`, with all it carries but, unless wanted, `alternates`.
+    fn sequence(&self, alternates: bool) -> Vec<u8> {
+        let mut out = String::from("\x1b[");
+        let mut second = String::new();
+        if self.mods != 0 || self.event.is_some() {
+            second = format!(";{}", self.mods + 1);
+            if let Some(event) = self.event {
+                second += &format!(":{event}");
             }
-        } else if matches!(self.form, Form::Letter(_)) {
-            out.truncate(2);
+        } else if !self.text.is_empty() {
+            second = ";".into();
         }
-        if !text.is_empty() {
-            out += &format!(";{text}");
+        let last = match self.form {
+            Form::Letter(x) => char::from(x),
+            Form::Tilde => '~',
+            Form::Unicode | Form::Modify => 'u',
+        };
+        if !(matches!(self.form, Form::Letter(_)) && second.is_empty()) {
+            out += &self.code.to_string();
+        }
+        if alternates {
+            let (shifted, base) = self.alternates();
+            let shifted = shifted.map(|c| (c as u32).to_string());
+            if let Some(base) = base {
+                out += &format!(":{}:{}", shifted.unwrap_or_default(), base as u32);
+            } else if let Some(shifted) = shifted {
+                out += &format!(":{shifted}");
+            }
+        }
+        out += &second;
+        if !self.text.is_empty() {
+            out += &format!(";{}", self.text);
         }
         out.push(last);
         out.into_bytes()
     }
 
-    /// Whether a terminal can type this form for this key in legacy mode:
-    /// kitty for a key its table has nothing for, Ghostty for more.
-    fn typed_in_legacy_mode(&self) -> bool {
-        match self.form {
-            Form::Modify => matches!(self.code, 9 | 13 | 27 | 127),
-            Form::Unicode => {
-                let bare = self.event == 1 && self.shifted.is_none() && self.text.is_empty();
-                bare && self.held() & CTRL != 0
-                    && char::from_u32(self.code)
-                        .filter(|&c| is_text(c))
-                        .is_some_and(|c| {
-                            (c.is_alphabetic() && self.held() & SHIFT != 0)
-                                || matches!(c, 'i' | 'm' | '[' | '@')
-                                || control(c).is_none()
-                        })
-            }
-            // The function keys whose unmodified forms some terminals use for
-            // other keys.
-            Form::Letter(b'P'..=b'S') => true,
-            Form::Letter(_) => false,
-            Form::Tilde => true,
-        }
+    fn alternates(&self) -> (Option<char>, Option<char>) {
+        let other = |c: &char| *c as u32 != self.code;
+        (self.shifted.filter(other), self.base.filter(other))
     }
 
-    fn for_kitty(&self, token: &[u8], asked: KeyEncoding) -> Vec<u8> {
-        let flag = |bit| asked.kitty & bit != 0;
-        if (self.event == 3 && !flag(EVENTS)) || (self.is_modifier() && !flag(ALL_KEYS)) {
+    /// The key in the form a program that asked for `asked` reads, as kitty
+    /// would type it; empty if such a program is not told of it.
+    fn write(&self, asked: KeyEncoding) -> Vec<u8> {
+        let flag = |bits| asked.kitty & bits != 0;
+        let untold = self.is_untold_modifier(flag(ALL_KEYS), flag(DISAMBIGUATE));
+        if untold || (self.released() && !flag(EVENTS)) {
             return Vec::new();
         }
-        if self.form == Form::Modify {
-            if asked.modify_other_keys > 0 {
-                return token.to_vec();
-            }
-            let code = char::from_u32(self.code).map_or(self.code, |c| unshifted(c) as u32);
-            let key = Self {
-                form: Form::Unicode,
-                code,
-                ..*self
+        let modify = asked.kitty == 0 && asked.modify_other_keys == 2;
+        let mut key = *self;
+        if !flag(DISAMBIGUATE | ALL_KEYS)
+            && (modify || self.code != KEYPAD_SEPARATOR)
+            && let Some(plain) = keypad(self.code)
+        {
+            // Ghostty types these as if nothing were held.
+            let bare = modify && matches!(self.code, 57399..=57414);
+            key = Self {
+                mods: if bare { 0 } else { self.mods },
+                event: self.event,
+                ..plain
             };
-            return key.for_kitty(&key.bare(), asked);
         }
-        if self.form == Form::Unicode && !flag(ALL_KEYS) {
-            let c0 = matches!(self.code, 9 | 13 | 127) && self.held() == 0;
-            if c0 && self.event == 3 {
-                return Vec::new();
-            }
-            if (c0 || self.is_plain_text())
-                && self.event != 3
-                && let Some(bytes) = self.legacy(false)
-            {
+        if !flag(ALL_KEYS)
+            && let Some(bytes) = key.plain()
+        {
+            if !self.released() {
                 return bytes;
             }
+            if key.is_early() {
+                return Vec::new();
+            }
         }
-        let extra = (self.codes.contains(':') && !flag(ALTERNATES))
-            || (self.event != 1 && !flag(EVENTS))
-            || (!self.text.is_empty() && !flag(TEXT));
-        if !extra {
-            return token.to_vec();
+        if modify && let Some(bytes) = key.modified() {
+            return bytes;
         }
-        let codes = if flag(ALTERNATES) {
-            self.codes.to_string()
-        } else {
-            self.code.to_string()
+        // Alternates alone do not bring in the locks.
+        if !flag(!ALTERNATES) {
+            key.mods = key.held();
+        }
+        if !flag(EVENTS) {
+            key.event = None;
+        }
+        if !flag(TEXT) {
+            key.text = "";
+        }
+        let alternates = flag(ALTERNATES) && key.alternates() != (None, None);
+        let legacy = match key.code {
+            _ if flag(DISAMBIGUATE | ALL_KEYS) => false,
+            27 if key.is_character() && key.mods == 0 => true,
+            _ if !flag(EVENTS) && key.character(false).is_none() => true,
+            // Text stays itself while nothing more is to be said of it.
+            _ => {
+                key.character(false).is_some()
+                    && key.event.is_none_or(|event| event == 1)
+                    && !alternates
+                    && key.mods & LOCKS == 0
+            }
         };
-        self.with(codes, flag(EVENTS), if flag(TEXT) { self.text } else { "" })
+        legacy
+            .then(|| key.legacy(asked.application_cursor))
+            .flatten()
+            .unwrap_or_else(|| key.sequence(alternates))
+    }
+
+    /// Whether some terminal in the modes `asked` types the key in this form.
+    fn is_typed_in(&self, asked: KeyEncoding) -> bool {
+        let flag = |bits| asked.kitty & bits != 0;
+        let more = (self.event.is_some() && !flag(EVENTS))
+            || (self.alternates() != (None, None)
+                && self.form == Form::Unicode
+                && !flag(ALTERNATES))
+            || (!self.text.is_empty() && !flag(TEXT))
+            || (self.mods & LOCKS != 0 && asked.kitty == 0)
+            || self.is_untold_modifier(flag(ALL_KEYS), asked.kitty != 0);
+        if more {
+            return false;
+        }
+        if asked.kitty != 0 {
+            let itself = self.plain().is_some() && (!self.released() || self.is_early());
+            return self.form != Form::Modify && (flag(ALL_KEYS) || !itself);
+        }
+        match self.form {
+            // Ghostty types these in legacy mode too.
+            Form::Modify => asked.modify_other_keys > 0 || matches!(self.code, 9 | 13 | 27 | 127),
+            Form::Letter(b'A'..=b'H') => self.mods != 0 || self.ss3 == asked.application_cursor,
+            // Some terminals use the unmodified ones for other keys.
+            Form::Letter(_) | Form::Tilde => true,
+            Form::Unicode if self.code == KEYPAD_SEPARATOR => self.held() != 0,
+            Form::Unicode => {
+                // Ghostty, for a key Ctrl makes no byte of, or that of another.
+                let own = |c| matches!(c, 'i' | 'm' | '[' | '@') || control(c).is_none();
+                let ctrl = self.held() & CTRL != 0 && self.character(false).is_some_and(own);
+                keypad(self.code).is_none()
+                    && self.plain().is_none()
+                    && (ctrl || self.legacy(false).is_none())
+            }
+        }
     }
 }
 
@@ -353,52 +451,39 @@ impl<'a> Sequence<'a> {
 /// for `asked` reads it; empty if such a program is not told of it.
 /// `widened` says the terminal was asked for more than that.
 pub fn for_pane(token: &[u8], asked: KeyEncoding, widened: bool) -> Vec<u8> {
-    let Some(key) = Sequence::parse(token) else {
+    let Some(key) = Sequence::read(token) else {
         return token.to_vec();
     };
-    if asked.kitty != 0 {
-        return key.for_kitty(token, asked);
-    }
-    if key.event == 3 || key.is_modifier() {
-        return Vec::new();
-    }
-    if asked.modify_other_keys > 0 && key.form == Form::Modify {
+    // A terminal that took what it was asked for beyond `asked` types neither.
+    let ignored = key.form == Form::Modify || key.ss3;
+    if (!widened || ignored) && key.is_typed_in(asked) {
         return token.to_vec();
     }
-    if asked.modify_other_keys == 2
-        && key.form == Form::Unicode
-        && !key.is_plain_text()
-        && (widened || !key.typed_in_legacy_mode())
-    {
-        let ctrl_backspace = key.code == 127 && key.held() == CTRL;
-        if key.held() != 0 && !ctrl_backspace && keypad(key.code).is_none() {
-            let code = key.typed().map_or(key.code, |c| c as u32);
-            return format!("\x1b[27;{};{code}~", key.held() + 1).into_bytes();
-        }
-    } else if !widened && key.typed_in_legacy_mode() {
-        return if key.event == 1 {
-            token.to_vec()
-        } else {
-            key.bare()
-        };
-    }
-    key.legacy(asked.application_cursor)
-        .unwrap_or_else(|| key.bare())
+    key.write(asked)
 }
 
 /// `token` for shux's own screens over a pane, which read legacy keys; empty
 /// for a key those have none for.
 pub fn for_overlay(token: &[u8]) -> Vec<u8> {
-    match Sequence::parse(token) {
-        _ if !is_press(token) => Vec::new(),
-        Some(key) => key.legacy(false).unwrap_or_default(),
-        None => token.to_vec(),
+    let Some(key) = Sequence::read(token) else {
+        return token.to_vec();
+    };
+    if key.released() || key.is_modifier() {
+        return Vec::new();
     }
+    let key = Sequence {
+        mods: key.mods,
+        ..keypad(key.code).unwrap_or(key)
+    };
+    let mods = key.held();
+    key.plain()
+        .or_else(|| Sequence { mods, ..key }.legacy(false))
+        .unwrap_or_default()
 }
 
 /// Whether `token` types something: not a release, nor a modifier by itself.
 pub fn is_press(token: &[u8]) -> bool {
-    Sequence::parse(token).is_none_or(|key| key.event != 3 && !key.is_modifier())
+    Sequence::read(token).is_none_or(|key| !key.released() && !key.is_modifier())
 }
 
 /// Whether a legacy terminal types `key` as it does some other key, or not at
@@ -426,8 +511,10 @@ pub fn needs_disambiguation(key: KeyPress) -> bool {
             _ => return false,
         },
     };
-    Sequence::key(form, code, mods)
-        .legacy(false)
+    let key_of = Sequence::key(form, code, mods);
+    key_of
+        .plain()
+        .or_else(|| key_of.legacy(false))
         .and_then(|bytes| decode(&bytes))
         .and_then(KeyPress::from_crossterm)
         .is_none_or(|typed| typed.canonical() != key)
@@ -449,7 +536,7 @@ pub fn decode(token: &[u8]) -> Option<KeyEvent> {
         [ESC, b'[', b'Z'] => Some(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
         // The Linux console's F1 to F5.
         [ESC, b'[', b'[', x @ b'A'..=b'E'] => Some(KeyCode::F(x - b'A' + 1).into()),
-        [ESC, b'[' | b'O', _, ..] => event_of(&Sequence::parse(token)?),
+        [ESC, b'[' | b'O', _, ..] => event_of(&Sequence::read(token)?),
         [ESC, ref rest @ ..] => {
             let mut key = decode(rest)?;
             key.modifiers |= KeyModifiers::ALT;
@@ -528,8 +615,8 @@ fn event_of(key: &Sequence) -> Option<KeyEvent> {
         },
     };
     let kind = match key.event {
-        2 => KeyEventKind::Repeat,
-        3 => KeyEventKind::Release,
+        Some(2) => KeyEventKind::Repeat,
+        Some(3) => KeyEventKind::Release,
         _ => KeyEventKind::Press,
     };
     Some(KeyEvent::new_with_kind(code, mods, kind))
@@ -596,11 +683,18 @@ fn is_text(c: char) -> bool {
 fn keypad(code: u32) -> Option<Sequence<'static>> {
     const TEXT: &[u8; 15] = b"0123456789./*-+";
     let key = |form, code| Some(Sequence::key(form, code, 0));
+    // Shift makes nothing else of it.
+    let text = |c: char| {
+        Some(Sequence {
+            shifted: Some(c),
+            ..Sequence::key(Form::Unicode, c.into(), 0)
+        })
+    };
     match code {
-        57399..=57413 => key(Form::Unicode, TEXT[(code - 57399) as usize].into()),
+        57399..=57413 => text(TEXT[(code - 57399) as usize].into()),
         57414 => key(Form::Unicode, 13),
-        57415 => key(Form::Unicode, '='.into()),
-        57416 => key(Form::Unicode, ','.into()),
+        57415 => text('='),
+        57416 => text(','),
         57417 => key(Form::Letter(b'D'), 1),
         57418 => key(Form::Letter(b'C'), 1),
         57419 => key(Form::Letter(b'A'), 1),
@@ -611,6 +705,7 @@ fn keypad(code: u32) -> Option<Sequence<'static>> {
         57424 => key(Form::Letter(b'F'), 1),
         57425 => key(Form::Tilde, 2),
         57426 => key(Form::Tilde, 3),
+        57427 => key(Form::Letter(b'E'), 1),
         _ => None,
     }
 }

@@ -112,7 +112,7 @@ Unless a program asks for more, a terminal sends the same byte for `Ctrl+I` and
 has the terminal tell keys apart, and hands each program the form it asked for, the
 plain one if it asked for nothing. That needs a terminal with the kitty keyboard
 protocol (Ghostty, kitty, WezTerm, foot, recent iTerm2); elsewhere the binding never
-fires. See [Keys reach the program unchanged](users.md#keys-reach-the-program-unchanged).
+fires. Do not use `Shift+Space`: Ghostty and kitty type a plain space for it. See [Keys reach the program unchanged](users.md#keys-reach-the-program-unchanged).
 
 ## Scrollback
 
