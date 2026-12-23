@@ -35,10 +35,11 @@ has attached to, there is no terminal to share:
   columns. The other panes of that window fill their share too.
 - That terminal is at most 500x150, so an extreme ratio is only approached.
 
-`stty size` and `window snapshot` show these sizes. Closing the last uneven
-split leaves the survivors at the sizes they have. Once a client has attached,
-detaching leaves the panes at the sizes it gave them, and a pane split after
-that is 80x24 until the next attach.
+`stty size` and `window snapshot` show these sizes. They are set when a pane is
+split (or a template applied); closing a pane or `pane resize` leaves the sizes
+as they are until the next split. Once a client has attached, detaching leaves
+the panes at the sizes it gave them, and a pane split after that is 80x24 until
+the next attach. A daemon restart forgets that a client attached.
 
 ## Keybindings
 

@@ -671,7 +671,9 @@ the PTY read source before VT processing and before sampled
 // In a session no client has attached to: while every split is 0.5, panes stay
 // 80x24. A window with another ratio is sized as on the smallest terminal giving
 // every pane 80x24, 500x150 at most (vertical 0.3: 80 and 185 cols).
-// After a client has attached and left, sizes stay; a new split's pane is 80x24.
+// Sizes change only on a split or state.apply, not on pane.resize or pane.kill.
+// After a client has attached and left, sizes stay; a new split's pane is 80x24
+// (a daemon restart forgets the client).
 
 // pane.focus / pane.focus_direction
 { "pane_id": "uuid" }

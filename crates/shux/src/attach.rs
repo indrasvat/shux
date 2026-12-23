@@ -1200,39 +1200,36 @@ fn unattended_sizes(
         .collect()
 }
 
-/// Size every window of a session no client has ever sized from its layout;
-/// true if any pane was asked to change. Once sized, the last sizing stays.
-async fn size_unattended(
-    graph: &GraphHandle,
-    io_state: &Arc<Mutex<PaneIoState>>,
-    session: SessionId,
-    mut done: Option<&mut Vec<oneshot::Receiver<()>>>,
-) -> bool {
-    let snap = graph.snapshot();
-    let mut state = io_state.lock().await;
-    if state.clients.driver(session).is_some() || state.layout_basis.contains_key(&session) {
-        return false;
-    }
-    let mut resized = false;
-    for window in snap.windows.values().filter(|w| w.session_id == session) {
-        let sizes = unattended_sizes(&state, &window.layout);
-        resized |= queue_sizes(&mut state, sizes, done.as_deref_mut());
-    }
-    resized
-}
-
-/// [`size_unattended`], returning once the panes hold their sizes, so a
-/// command that follows a split reads them.
+/// Size the panes of a session no client has ever sized from its ratios, and
+/// return once they hold their sizes, so a command that follows a split reads
+/// them. Only a split calls this: nothing else resizes such a session.
 pub(crate) async fn settle_unattended(
     graph: &GraphHandle,
     io_state: &Arc<Mutex<PaneIoState>>,
     session: SessionId,
 ) {
     let mut done = Vec::new();
-    size_unattended(graph, io_state, session, Some(&mut done)).await;
-    for ack in done {
-        // An error means the pane is gone: nothing left to wait for.
-        let _ = ack.await;
+    {
+        let mut state = io_state.lock().await;
+        if state.clients.driver(session).is_some() || state.layout_basis.contains_key(&session) {
+            return;
+        }
+        // Read under the lock, so a later call cannot queue an older layout.
+        let snap = graph.snapshot();
+        for window in snap.windows.values().filter(|w| w.session_id == session) {
+            let sizes = unattended_sizes(&state, &window.layout);
+            queue_sizes(&mut state, sizes, Some(&mut done));
+        }
+    }
+    let applied = async {
+        for ack in done {
+            // An error means the pane is gone: nothing left to wait for.
+            let _ = ack.await;
+        }
+    };
+    let patience = crate::patience::peer_patience();
+    if tokio::time::timeout(patience, applied).await.is_err() {
+        tracing::warn!(%session, "a pane has not applied its size in {patience:?}; it is queued");
     }
 }
 
@@ -1304,8 +1301,8 @@ pub(crate) async fn reconcile_session(
     let _turn = clients.sizing_turn().await;
     let Some(driver) = clients.driver(session) else {
         // Nobody sizes it now. The last sizing stays as the snapshot default
-        // until the session goes; one never sized takes its ratios.
-        return size_unattended(graph, io_state, session, None).await;
+        // until the session goes.
+        return false;
     };
     let Some(window) = graph
         .snapshot()
@@ -1351,7 +1348,6 @@ pub(crate) async fn run_size_reconciler(
             "pane.focused".into(),
             "pane.exited".into(),
             "pane.zoomed".into(),
-            "pane.resized".into(),
             "window.".into(),
             "session.killed".into(),
         ])
@@ -6207,6 +6203,39 @@ mod tests {
 
     use super::*;
     use tokio::net::UnixStream;
+
+    /// A session no client has sized, split unevenly: (harness, session, pane).
+    async fn unsized_uneven_split() -> (crate::rpc::test_harness::RpcHarness, SessionId, PaneId) {
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let (session, _window, pane) = h.seed_session("unsized").await;
+        h.seed_io(pane, b"").await;
+        let split = shux_core::layout::Direction::Vertical;
+        let new = h.graph.split_pane(pane, split, 0.3).await.unwrap();
+        h.seed_io(new, b"").await;
+        (h, session, pane)
+    }
+
+    /// Only the split that asks for a ratio sizes by it: a pass that resized
+    /// whenever it woke would shrink restored panes, and grow a pane for a
+    /// split that then failed to spawn.
+    #[tokio::test]
+    async fn the_reconciler_leaves_a_never_sized_session_alone() {
+        let (h, session, _) = unsized_uneven_split().await;
+        assert!(!reconcile_session(&h.graph, &h.io, &h.config, session).await);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pane_that_never_applies_its_size_does_not_hold_the_split_reply() {
+        let (h, session, pane) = unsized_uneven_split().await;
+        let (silent, _unread) = mpsc::channel(8);
+        h.io.lock().await.resizers.insert(pane, silent);
+        let patience = crate::patience::peer_patience();
+        tokio::time::timeout(patience * 2, settle_unattended(&h.graph, &h.io, session))
+            .await
+            .expect("settle waited past its deadline");
+        h.stop().await;
+    }
 
     /// Attach must close the spawn race without resurrecting a pane that
     /// genuinely finished (issue #125 follow-up).
