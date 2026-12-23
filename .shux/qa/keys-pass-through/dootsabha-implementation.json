@@ -1,0 +1,120 @@
+{
+  "note": "The commits were rebased afterwards, onto #416 and #417, so the snapshots are not in this history.",
+  "rounds": [
+    {
+      "what": "the client half",
+      "reviewers": [
+        {
+          "provider": "grok",
+          "model": "grok-4.7-build"
+        }
+      ],
+      "verdict": "FIX",
+      "snapshot": "b9d7e2f02d3ab70c7953dfd7bc26c4498a49b050",
+      "duration_ms": 1270427,
+      "findings": [
+        {
+          "id": "f1",
+          "severity": "P0",
+          "file": "crates/shux-ui/src/attach.rs",
+          "claim": "With the default config the outer terminal stays in legacy keyboard mode, so the OS repeat of the leader is another press. That press takes the double-tap path: the pane is sent the leader byte and the leader disarms.",
+          "outcome": "fixed, test seen failing first"
+        },
+        {
+          "id": "f2",
+          "severity": "P2",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "When disambiguation widens a legacy pane, the terminal is given flag 1 only, so a Shift+Alt symbol arrives as an unshifted codepoint and is turned into the US shifted character.",
+          "outcome": "fixed, test seen failing first"
+        },
+        {
+          "id": "f3",
+          "severity": "P2",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "application_keypad is stored on KeyEncoding and never read. A kitty keypad key translated for a DECKPAM pane becomes the digit, and an application-keypad SS3 sequence is not parsed, so it is not translated the other way.",
+          "outcome": "dismissed: the keypad follows what the bare terminals send"
+        }
+      ]
+    },
+    {
+      "what": "the daemon and VT half",
+      "reviewers": [
+        {
+          "provider": "grok",
+          "model": "grok-4.7-build"
+        }
+      ],
+      "verdict": "FIX",
+      "snapshot": "b9d7e2f02d3ab70c7953dfd7bc26c4498a49b050",
+      "duration_ms": 885634,
+      "findings": [
+        {
+          "id": "f1",
+          "severity": "P1",
+          "file": "crates/shux-rpc/src/attach.rs",
+          "claim": "Prefix.keys is Option<ClientKeys> without #[serde(default)], so an older client's Prefix frame fails to deserialize and the daemon drops the whole frame. client_prefix, alt_preset, and unlock stay at attach defaults.",
+          "outcome": "not a defect: a missing Option field reads as None; a_prefix_frame_without_the_newer_fields_is_read shows it"
+        }
+      ]
+    },
+    {
+      "what": "recheck of the fixes",
+      "reviewers": [
+        {
+          "provider": "grok",
+          "model": "grok-4.7-build"
+        }
+      ],
+      "verdict": "FIX",
+      "snapshot": "96ebeb012f938a985e9ebeda0d0a8b71f7fa44ec",
+      "duration_ms": 814184,
+      "findings": [
+        {
+          "id": "f1",
+          "severity": "P0",
+          "file": "crates/shux-ui/src/attach.rs",
+          "claim": "With the default config the outer terminal stays in legacy keyboard mode, so the OS repeat of the leader is another press. That press takes the double-tap path: the pane is sent the leader byte and the leader disarms.",
+          "outcome": "fixed: the vote says still_open, and its evidence describes the fix working"
+        },
+        {
+          "id": "f2",
+          "severity": "P2",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "When disambiguation widens a legacy pane, the terminal is given flag 1 only, so a Shift+Alt symbol arrives as an unshifted codepoint and is turned into the US shifted character.",
+          "outcome": "fixed: the vote says still_open, and its evidence describes the fix working"
+        },
+        {
+          "id": "f3",
+          "severity": "P2",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "application_keypad is stored on KeyEncoding and never read. A kitty keypad key translated for a DECKPAM pane becomes the digit, and an application-keypad SS3 sequence is not parsed, so it is not translated the other way.",
+          "outcome": "dismissed"
+        },
+        {
+          "id": "f4",
+          "severity": "P2",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "While the leader is down, widened() turns on kitty disambiguation and event types but not alternates, so a shifted symbol is rebuilt from the US table for every pane that did not already ask for alternates.",
+          "outcome": "fixed, test seen failing first"
+        }
+      ]
+    },
+    {
+      "what": "what the rebase onto #416 added",
+      "reviewers": [
+        {
+          "provider": "antigravity",
+          "model": "Gemini Neon (High)"
+        }
+      ],
+      "findings": [
+        {
+          "severity": "P1",
+          "file": "crates/shux/src/attach.rs",
+          "claim": "a binding on a key with no legacy bytes loses its early frame",
+          "outcome": "not real: bindings arrive as actions, not keys. The same condition did keep such keys from cancelling the close prompt, fixed in 4e4f295 with a test seen failing first"
+        }
+      ]
+    }
+  ]
+}
