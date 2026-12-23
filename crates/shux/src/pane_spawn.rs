@@ -2211,6 +2211,12 @@ mod tests {
             for chunk in sent {
                 writer.send(chunk).await.unwrap();
             }
+            // In order: with the last one taken, the Ctrl-C has been handled,
+            // in the mode it was typed in.
+            shux_testkit::wait_until_async("the pane to take its input", || async {
+                writer.queued() == 0
+            })
+            .await;
             shux_testkit::open_gate(&gate);
             shows("DONE").await;
             assert_eq!(
@@ -2259,9 +2265,13 @@ mod tests {
     async fn send_keys_delivers_every_interrupt_key_past_held_input() {
         let h = crate::rpc::test_harness::RpcHarness::new();
         let (_s, _w, pane) = h.seed_session("keys").await;
-        let script = r#"$SIG{INT} = sub { syswrite STDOUT, "<int>" };
+        // Blocked except while it waits: perl leaves a signal that lands just
+        // before a sleep until that sleep ends.
+        let script = r#"use POSIX; my $keys = POSIX::SigSet->new(SIGINT, SIGTSTP);
+            sigprocmask(SIG_BLOCK, $keys);
+            $SIG{INT} = sub { syswrite STDOUT, "<int>" };
             $SIG{TSTP} = sub { syswrite STDOUT, "<stop>" };
-            syswrite STDOUT, "READY"; sleep 1000 while 1;"#;
+            syswrite STDOUT, "READY"; sigsuspend(POSIX::SigSet->new) while 1;"#;
         spawn_pane_pty_unshared(
             pane,
             "/tmp".into(),
