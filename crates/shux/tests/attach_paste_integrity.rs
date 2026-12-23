@@ -450,10 +450,10 @@ fn a_signal_key_reaches_a_program_that_is_not_reading() {
         let (got, done) = (h.work.path().join("got"), h.work.path().join("done"));
         // Blocked except in the wait, so the signal cannot come before it.
         let script = format!(
-            r#"use POSIX; $SIG{{{key}}} = sub {{}};
+            r#"use POSIX; $SIG{{{key}}} = sub {{ $signalled = 1 }};
             sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIG{key}));
             system "stty sane -echo"; syswrite STDOUT, "WAIT" . "ING";
-            sigsuspend(POSIX::SigSet->new);
+            sigsuspend(POSIX::SigSet->new) until $signalled;
             exec "stty raw; head -c 4 > {got}; : > {done}; exec cat";"#,
             got = got.display(),
             done = done.display(),
