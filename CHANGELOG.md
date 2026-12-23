@@ -1,3 +1,10 @@
+## [0.75.1](https://github.com/indrasvat/shux/compare/v0.75.0...v0.75.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **attach:** exit when the terminal has already closed ([#411](https://github.com/indrasvat/shux/issues/411)) ([0c81a68](https://github.com/indrasvat/shux/commit/0c81a685c5c8620a24f0a5336597bffbe023fafd)), closes [#406](https://github.com/indrasvat/shux/issues/406)
+
 # [0.75.0](https://github.com/indrasvat/shux/compare/v0.74.4...v0.75.0) (2026-12-23)
 
 
