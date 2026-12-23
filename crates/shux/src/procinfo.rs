@@ -336,6 +336,107 @@ pub(crate) fn argv(_pid: u32) -> Option<Vec<OsString>> {
     None
 }
 
+/// Whether any child process in `leader_pid`'s session/tty is currently
+/// stopped (e.g. suspended via Ctrl-Z).
+#[cfg(target_os = "macos")]
+pub(crate) fn has_stopped_child(leader_pid: u32) -> bool {
+    // SAFETY: libc::proc_bsdinfo is a C POD struct where all-zero bits is valid.
+    let mut leader_bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let Ok(leader_i32) = i32::try_from(leader_pid) else {
+        return false;
+    };
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `leader_bsd`.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            leader_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut leader_bsd).cast(),
+            size,
+        )
+    };
+    if ret != size || leader_bsd.e_tdev == u32::MAX {
+        return false;
+    }
+    let tty_dev = leader_bsd.e_tdev;
+    // SAFETY: passing null buffer queries the number of PIDs.
+    let bytes_needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if bytes_needed <= 0 {
+        return false;
+    }
+    let count = (bytes_needed as usize) + 64;
+    let mut pids = vec![0 as libc::pid_t; count];
+    // SAFETY: `pids` holds `count` elements.
+    let actual = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if actual <= 0 {
+        return false;
+    }
+    for &pid in &pids[..(actual as usize).min(pids.len())] {
+        if pid <= 0 || pid == leader_i32 {
+            continue;
+        }
+        // SAFETY: libc::proc_bsdinfo is a C POD struct where all-zero bits is valid.
+        let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let r = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bsd).cast(), size)
+        };
+        // SSTOP = 4 on Darwin (sys/proc.h).
+        if r == size && bsd.e_tdev == tty_dev && bsd.pbi_status == 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any child process on `leader_pid`'s controlling tty is stopped
+/// (`'T'` in `/proc/<pid>/stat`, e.g. suspended via Ctrl-Z).
+#[cfg(target_os = "linux")]
+pub(crate) fn has_stopped_child(leader_pid: u32) -> bool {
+    let stat_tty_and_state = |pid: u32| -> Option<(char, i32)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let tty_nr: i32 = fields.nth(3)?.parse().ok()?;
+        Some((state, tty_nr))
+    };
+    let Some((_, leader_tty)) = stat_tty_and_state(leader_pid) else {
+        return false;
+    };
+    if leader_tty == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == leader_pid {
+            continue;
+        }
+        if let Some((state, tty_nr)) = stat_tty_and_state(pid)
+            && tty_nr == leader_tty
+            && state == 'T'
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn has_stopped_child(_leader_pid: u32) -> bool {
+    false
+}
+
 /// Now, on the clock [`ProcInfo::start`] is read on.
 #[cfg(target_os = "macos")]
 pub(crate) fn start_clock() -> Option<u64> {

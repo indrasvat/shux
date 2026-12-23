@@ -73,6 +73,9 @@ struct Entry {
     on_remove: Option<Box<dyn FnOnce() + Send>>,
     /// Registration order: before anyone types, the first voter drives.
     seq: u64,
+    /// Whether this client's host terminal currently has OS focus. Only
+    /// meaningful for writable (`votes`) clients.
+    focused: bool,
 }
 
 impl State {
@@ -235,6 +238,7 @@ impl ClientRegistry {
             let seq = s.next_seq;
             s.next_seq += 1;
             let entry = Entry {
+                focused: votes,
                 info,
                 end,
                 on_remove,
@@ -257,6 +261,41 @@ impl ClientRegistry {
             .values()
             .filter(|e| e.info.session_id == session && !e.info.votes)
             .count()
+    }
+
+    /// Update a writable client's outer-terminal focus state. Never calls
+    /// `mark_input` (focus changes must not resize panes). Returns the
+    /// client's session if the focus state changed.
+    pub fn set_focused(&self, id: ClientId, focused: bool) -> Option<SessionId> {
+        let mut s = self.state();
+        let entry = s.clients.get_mut(&id)?;
+        if !entry.info.votes || entry.focused == focused {
+            return None;
+        }
+        entry.focused = focused;
+        Some(entry.info.session_id)
+    }
+
+    /// Whether at least one writable client attached to `session` has focus.
+    pub fn session_focused(&self, session: SessionId) -> bool {
+        self.state()
+            .clients
+            .values()
+            .any(|e| e.info.session_id == session && e.info.votes && e.focused)
+    }
+
+    /// Whether `id` is currently attached to `session` as a writable client.
+    pub fn is_writable_attached(&self, session: SessionId, id: ClientId) -> bool {
+        self.state()
+            .clients
+            .get(&id)
+            .is_some_and(|e| e.info.session_id == session && e.info.votes)
+    }
+
+    /// The currently elected writable driver for `session`, if any.
+    pub fn driver_for(&self, session: SessionId) -> Option<ClientId> {
+        let s = self.state();
+        s.voters_and_elected(session).1
     }
 
     pub fn list(&self) -> Vec<ClientInfo> {

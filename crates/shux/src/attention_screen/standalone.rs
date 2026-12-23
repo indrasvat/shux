@@ -91,7 +91,7 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>, all: bool) -> anyh
     let mut signals = shux_ui::terminal::ShutdownSignals::install()?;
     shux_ui::terminal::install_panic_hook();
     let mut guard = shux_ui::terminal::TerminalGuard::enter()?;
-    let (tx, mut keys) = tokio::sync::mpsc::channel::<(Event, Option<u64>)>(64);
+    let (tx, mut keys) = tokio::sync::mpsc::channel::<(Event, Option<u64>, std::time::Instant)>(64);
     std::thread::spawn(move || read_keys(tx));
     let mut out = tokio::io::stdout();
     let after = loop {
@@ -150,7 +150,7 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>, all: bool) -> anyh
     }
 }
 
-fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>)>) {
+fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>, std::time::Instant)>) {
     // Stdin and stdout both, since macOS polls either as invalid when it is
     // `/dev/tty`. Asked once: a hung-up terminal can stop answering as one.
     let stdin = std::io::stdin();
@@ -159,7 +159,10 @@ fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>)>) {
         match crossterm::event::poll(crate::timeouts::ATTENTION_KEY_POLL) {
             Ok(true) => match crossterm::event::read() {
                 Ok(ev) => {
-                    if tx.blocking_send((ev, None)).is_err() {
+                    if tx
+                        .blocking_send((ev, None, std::time::Instant::now()))
+                        .is_err()
+                    {
                         return;
                     }
                 }

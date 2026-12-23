@@ -148,6 +148,28 @@ pub(crate) struct StatusCut {
     pub(crate) action: CutAction,
 }
 
+/// A validated OSC 52 clipboard write emitted by a program in a pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc52Write {
+    /// Sanitized selection targets (e.g. `"c"` or `"p"`). Never empty.
+    pub selection: String,
+    /// Canonical standard base64 payload (decoded length `<= max_bytes`).
+    pub payload_b64: String,
+}
+
+impl Osc52Write {
+    /// Wire sequence ready to emit to an outer terminal.
+    pub fn to_sequence(&self) -> Vec<u8> {
+        format!("\x1b]52;{};{}\x07", self.selection, self.payload_b64).into_bytes()
+    }
+}
+
+/// Default decoded byte cap for OSC 52 clipboard writes (1 MiB).
+pub const DEFAULT_OSC52_MAX_BYTES: usize = 1_048_576;
+
+/// Maximum length of the selection parameter (`Pc`) in OSC 52.
+const MAX_OSC52_SELECTION_BYTES: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CutAction {
     /// Payload after `7501;`, and the terminator to mirror in a reply.
@@ -165,6 +187,10 @@ pub(crate) enum CutAction {
     /// OSC 7577: the body after `7577;` exactly as received, control bytes
     /// included, because its mac covers those bytes.
     Resume { raw: Vec<u8> },
+    /// OSC 52 validated clipboard write.
+    Clipboard(Osc52Write),
+    /// OSC 52 clipboard write dropped for exceeding the configured byte cap.
+    ClipboardOversize,
 }
 
 /// Body bytes kept past [`MAX_SEQUENCE_BYTES`]: enough to know a `133;C` or
@@ -183,19 +209,40 @@ enum ScanState {
     OscEsc,
 }
 
-/// Locates OSC 7501 and OSC 133 A/C/D sequences across arbitrarily-chunked
-/// reads, following vte 0.15's string grammar exactly.
-#[derive(Debug, Default)]
+/// Locates OSC 7501, OSC 133 A/C/D, OSC 7577, and OSC 52 sequences across
+/// arbitrarily-chunked reads, following vte 0.15's string grammar exactly.
+#[derive(Debug)]
 pub(crate) struct OscStatusScanner {
     state: ScanState,
     /// The OSC body as vte would retain it: ignored C0 bytes are not stored.
     body: Vec<u8>,
-    /// The same body as received, for OSC 7577; empty once poisoned.
+    /// The same body as received, for OSC 7577; empty once poisoned or OSC 52.
     raw: Vec<u8>,
     /// Wire length of the current sequence, from `ESC ]` on.
     raw_len: usize,
-    /// Past [`MAX_SEQUENCE_BYTES`]: tracked to its end, never cut.
+    /// Past [`MAX_SEQUENCE_BYTES`] for non-OSC-52: tracked to its end, never cut.
     poisoned: bool,
+    /// True once the current OSC body starts with `52;`.
+    in_osc52: bool,
+    /// True once an OSC 52 sequence exceeded its configured byte cap.
+    osc52_oversize: bool,
+    /// Maximum decoded clipboard payload size in bytes.
+    osc52_max_bytes: usize,
+}
+
+impl Default for OscStatusScanner {
+    fn default() -> Self {
+        Self {
+            state: ScanState::Ground,
+            body: Vec::new(),
+            raw: Vec::new(),
+            raw_len: 0,
+            poisoned: false,
+            in_osc52: false,
+            osc52_oversize: false,
+            osc52_max_bytes: DEFAULT_OSC52_MAX_BYTES,
+        }
+    }
 }
 
 /// Bytes vte executes or ignores while staying in Escape
@@ -205,6 +252,18 @@ fn stays_in_escape(b: u8) -> bool {
 }
 
 impl OscStatusScanner {
+    pub(crate) fn set_osc52_max_bytes(&mut self, max_bytes: usize) {
+        self.osc52_max_bytes = max_bytes.max(1);
+    }
+
+    fn osc52_max_body_bytes(&self) -> usize {
+        // "52;" (3) + selection (<= 16) + ";" (1) + base64 payload (ceil(n/3)*4)
+        let max_b64 = self.osc52_max_bytes.div_ceil(3).saturating_mul(4);
+        3usize
+            .saturating_add(MAX_OSC52_SELECTION_BYTES)
+            .saturating_add(1)
+            .saturating_add(max_b64)
+    }
     /// Every relevant OSC that *completes* within `chunk`, in stream order.
     pub(crate) fn scan(&mut self, chunk: &[u8]) -> Vec<StatusCut> {
         if self.state == ScanState::Ground && memchr::memchr(0x1b, chunk).is_none() {
@@ -283,6 +342,8 @@ impl OscStatusScanner {
         self.raw.clear();
         self.raw_len = 0;
         self.poisoned = false;
+        self.in_osc52 = false;
+        self.osc52_oversize = false;
     }
 
     /// Payload bytes between terminators. vte drops these C0 bytes without
@@ -293,7 +354,73 @@ impl OscStatusScanner {
             .iter()
             .copied()
             .filter(|&b| !matches!(b, 0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f));
-        if self.poisoned || self.raw_len > MAX_SEQUENCE_BYTES {
+
+        if self.in_osc52 {
+            if self.osc52_oversize {
+                return;
+            }
+            let cap = self.osc52_max_body_bytes();
+            for b in kept {
+                if self.body.len() >= cap {
+                    self.osc52_oversize = true;
+                    self.body = Vec::new();
+                    return;
+                }
+                self.body.push(b);
+            }
+            return;
+        }
+
+        if self.poisoned {
+            let room = POISONED_PREFIX.saturating_sub(self.body.len());
+            if room > 0 {
+                self.body.extend(kept.take(room));
+            }
+            return;
+        }
+
+        // Detect OSC 52 as soon as the first 3 filtered bytes arrive, before
+        // MAX_SEQUENCE_BYTES can poison a large clipboard write delivered in one chunk.
+        if self.body.len() < 3 {
+            let mut iter = kept;
+            while self.body.len() < 3 {
+                let Some(b) = iter.next() else {
+                    if self.raw_len <= MAX_SEQUENCE_BYTES {
+                        self.raw.extend_from_slice(span);
+                    } else {
+                        self.raw = Vec::new();
+                    }
+                    return;
+                };
+                self.body.push(b);
+            }
+            if self.body.starts_with(b"52;") {
+                self.in_osc52 = true;
+                self.raw = Vec::new();
+                let cap = self.osc52_max_body_bytes();
+                for b in iter {
+                    if self.body.len() >= cap {
+                        self.osc52_oversize = true;
+                        self.body = Vec::new();
+                        return;
+                    }
+                    self.body.push(b);
+                }
+                return;
+            }
+            if self.raw_len > MAX_SEQUENCE_BYTES {
+                self.raw = Vec::new();
+                let room = POISONED_PREFIX.saturating_sub(self.body.len());
+                self.body.extend(iter.take(room));
+                self.poisoned = true;
+                return;
+            }
+            self.body.extend(iter);
+            self.raw.extend_from_slice(span);
+            return;
+        }
+
+        if self.raw_len > MAX_SEQUENCE_BYTES {
             // Filled up to the prefix whatever the reads: the same bytes
             // classify the same way however they were cut.
             self.raw = Vec::new();
@@ -308,7 +435,13 @@ impl OscStatusScanner {
     }
 
     fn finish(&mut self, end: usize, bel: bool, cuts: &mut Vec<StatusCut>) {
-        let action = if self.poisoned || self.raw_len > MAX_SEQUENCE_BYTES {
+        let action = if self.in_osc52 {
+            if self.osc52_oversize {
+                Some(CutAction::ClipboardOversize)
+            } else {
+                parse_osc52(&self.body, self.osc52_max_bytes)
+            }
+        } else if self.poisoned || self.raw_len > MAX_SEQUENCE_BYTES {
             // Only a command boundary survives; a D's exit counts only when
             // its field ended inside the prefix. A body short of the prefix
             // was not cut: the excess was ignored control bytes.
@@ -335,6 +468,54 @@ impl OscStatusScanner {
         }
         self.reset(ScanState::Ground);
     }
+}
+
+/// Parse and validate an OSC 52 body (`"52;<selection>;<payload>"`).
+///
+/// - Reads (`?`) are always refused and return `None`.
+/// - Empty payloads are dropped (`None`).
+/// - Selection targets must be empty (normalized to `"c"`) or a subset of
+///   `c, p, q, s, 0..=7` up to 16 bytes.
+/// - Payload must be valid standard base64 (with or without `=` padding) and
+///   decode to at most `max_bytes`; canonical padded base64 is returned.
+fn parse_osc52(body: &[u8], max_bytes: usize) -> Option<CutAction> {
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+
+    let rest = body.strip_prefix(b"52;")?;
+    let sep = rest.iter().position(|&b| b == b';')?;
+    let sel_bytes = &rest[..sep];
+    let payload = &rest[sep + 1..];
+
+    if sel_bytes.len() > MAX_OSC52_SELECTION_BYTES
+        || !sel_bytes
+            .iter()
+            .all(|b| matches!(b, b'c' | b'p' | b'q' | b's' | b'0'..=b'7'))
+    {
+        return None;
+    }
+    if payload.is_empty() || payload == b"?" {
+        return None;
+    }
+
+    let decoded = if payload.contains(&b'=') {
+        STANDARD.decode(payload).ok()?
+    } else {
+        STANDARD_NO_PAD.decode(payload).ok()?
+    };
+    if decoded.len() > max_bytes {
+        return Some(CutAction::ClipboardOversize);
+    }
+
+    let selection = if sel_bytes.is_empty() {
+        "c".to_string()
+    } else {
+        String::from_utf8(sel_bytes.to_vec()).ok()?
+    };
+    Some(CutAction::Clipboard(Osc52Write {
+        selection,
+        payload_b64: STANDARD.encode(&decoded),
+    }))
 }
 
 fn classify(body: &[u8], bel: bool) -> Option<CutAction> {
@@ -460,7 +641,11 @@ pub mod fuzzing {
     /// matched and kept as the raw bytes, which its mac covers, where vte only
     /// keeps them filtered. Its tests are in `tests/program_resume.rs`.
     pub(crate) fn vte_sees(action: CutAction) -> Option<CutAction> {
-        (!matches!(action, CutAction::Resume { .. })).then_some(action)
+        (!matches!(
+            action,
+            CutAction::Resume { .. } | CutAction::Clipboard(_) | CutAction::ClipboardOversize
+        ))
+        .then_some(action)
     }
 
     /// The same, decided by vte itself fed one byte at a time.
@@ -869,5 +1054,95 @@ mod tests {
             assert_eq!(reference(b"\x1b]7501;?\x1b_G\x1b\\"), []);
             assert_eq!(reference(b"\x1b]7501;?\x18"), []);
         }
+    }
+
+    #[test]
+    fn osc52_parses_bel_st_unpadded_wrapped_and_split_at_every_byte() {
+        let seq_bel = b"\x1b]52;c;aGVsbG8=\x07";
+        let seq_st = b"\x1b]52;;aGVs\nbG8\x1b\\";
+        let want = CutAction::Clipboard(Osc52Write {
+            selection: "c".into(),
+            payload_b64: "aGVsbG8=".into(),
+        });
+        assert_eq!(cuts(&[seq_bel]), std::slice::from_ref(&want));
+        assert_eq!(cuts(&[seq_st]), std::slice::from_ref(&want));
+
+        // Split at every possible single-byte boundary and bytewise.
+        for seq in [&seq_bel[..], &seq_st[..]] {
+            for split in 0..=seq.len() {
+                assert_eq!(
+                    cuts(&[&seq[..split], &seq[split..]]),
+                    std::slice::from_ref(&want)
+                );
+            }
+            let bytewise: Vec<&[u8]> = seq.chunks(1).collect();
+            assert_eq!(cuts(&bytewise), std::slice::from_ref(&want));
+        }
+    }
+
+    #[test]
+    fn osc52_always_refuses_reads_empty_bad_base64_and_bad_selection() {
+        for bad in [
+            &b"\x1b]52;c;?\x07"[..],
+            b"\x1b]52;c;?\x1b\\",
+            b"\x1b]52;;?\x07",
+            b"\x1b]52;p;?\x07",
+            b"\x1b]52;c;\x07",
+            b"\x1b]52;c;not!valid*base64\x07",
+            b"\x1b]52;c;abcde\x07",      // invalid length 1 mod 4
+            b"\x1b]52;c;aG=s\x07",       // misplaced padding
+            b"\x1b]52;xyz;aGVsbG8=\x07", // invalid selection chars
+            b"\x1b]52;ccccccccccccccccc;aGVsbG8=\x07", // selection > 16
+            b"\x1b]52;c\x07",            // missing second semicolon
+        ] {
+            assert_eq!(
+                cuts(&[bad]),
+                [],
+                "must drop {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn osc52_enforces_size_cap_and_recovers_after_oversize_or_abort() {
+        let mut s = OscStatusScanner::default();
+        s.set_osc52_max_bytes(8);
+        // 8 decoded bytes = "12345678" -> "MTIzNDU2Nzg=" (accepted)
+        let ok = b"\x1b]52;c;MTIzNDU2Nzg=\x07";
+        assert_eq!(
+            s.scan(ok).into_iter().map(|c| c.action).collect::<Vec<_>>(),
+            [CutAction::Clipboard(Osc52Write {
+                selection: "c".into(),
+                payload_b64: "MTIzNDU2Nzg=".into(),
+            })]
+        );
+        // 9 decoded bytes -> oversize, then a valid write right after still parses.
+        let huge = format!("\x1b]52;c;{}\x07\x1b]52;p;aGk=\x07", "AAAA".repeat(10_000));
+        let actions: Vec<_> = s
+            .scan(huge.as_bytes())
+            .into_iter()
+            .map(|c| c.action)
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                CutAction::ClipboardOversize,
+                CutAction::Clipboard(Osc52Write {
+                    selection: "p".into(),
+                    payload_b64: "aGk=".into(),
+                }),
+            ]
+        );
+        // Aborted OSC (CAN, SUB, ESC [) followed immediately by valid OSC 52.
+        let aborted = b"\x1b]52;c;AAAA\x18\x1b]52;c;AAAA\x1a\x1b]52;c;AAAA\x1b[\x1b]52;c;aGk=\x07";
+        let actions: Vec<_> = s.scan(aborted).into_iter().map(|c| c.action).collect();
+        assert_eq!(
+            actions,
+            [CutAction::Clipboard(Osc52Write {
+                selection: "c".into(),
+                payload_b64: "aGk=".into(),
+            })]
+        );
     }
 }

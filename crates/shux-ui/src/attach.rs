@@ -36,7 +36,7 @@ use tokio_util::codec::Framed;
 
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, ActionArgs, ActionKind, AttachClientFrame, AttachHello, AttachReady,
-    AttachServerFrame, MouseButton, MouseKind, clamp_viewport,
+    AttachServerFrame, KeyModeState, MouseButton, MouseKind, clamp_viewport,
 };
 use shux_rpc::create_codec;
 
@@ -270,6 +270,7 @@ pub(crate) async fn handshake(
             plain: got_plain,
             read_only: got_read_only,
             resize_sync,
+            key_mode,
             ..
         } => {
             let asked = ClientConfig {
@@ -290,6 +291,7 @@ pub(crate) async fn handshake(
                 },
                 size: (cols, rows),
                 resize_sync,
+                key_mode,
             }))
         }
         AttachReady::Error { code, message } => {
@@ -306,15 +308,21 @@ struct Input {
     /// is, so a mouse event names the frame on screen when it happened, not
     /// one written while it waited in the channel.
     written: WrittenFrame,
+    /// Latest host focus state observed by the input thread, even while a
+    /// modal (the attention screen) drains the key channel.
+    focused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Input {
     fn start() -> Self {
-        let (key_tx, keys) = tokio::sync::mpsc::channel::<(Event, Option<u64>)>(64);
+        let (key_tx, keys) =
+            tokio::sync::mpsc::channel::<(Event, Option<u64>, std::time::Instant)>(64);
         // Decided once: a hung-up terminal can stop answering as a terminal.
         let terminal = input_terminal();
         let written = WrittenFrame::default();
+        let focused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let reader_frame = written.clone();
+        let reader_focused = focused.clone();
         std::thread::spawn(move || {
             loop {
                 // Long, because the wait ends in a busy loop over its last
@@ -323,7 +331,19 @@ impl Input {
                 match crossterm::event::poll(Duration::from_secs(1)) {
                     Ok(true) => match crossterm::event::read() {
                         Ok(ev) => {
-                            if key_tx.blocking_send((ev, reader_frame.current())).is_err() {
+                            let at = std::time::Instant::now();
+                            match &ev {
+                                Event::FocusGained => {
+                                    reader_focused.store(true, std::sync::atomic::Ordering::Release)
+                                }
+                                Event::FocusLost => reader_focused
+                                    .store(false, std::sync::atomic::Ordering::Release),
+                                _ => {}
+                            }
+                            if key_tx
+                                .blocking_send((ev, reader_frame.current(), at))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -340,7 +360,11 @@ impl Input {
                 }
             }
         });
-        Self { keys, written }
+        Self {
+            keys,
+            written,
+            focused,
+        }
     }
 }
 
@@ -499,25 +523,35 @@ async fn run_loop(
     let (mut sink, mut stream) = (&mut conn.framed).split();
     let mut output = ScreenOutput::open();
     let mut pending: Option<ScreenWrite> = None;
-    let mut prefix_active = false;
     // True once we've sent a PrefixTapped frame for this attach.
     // One-shot — no need to spam the wire on every prefix-arm.
     let mut prefix_announced = false;
-    let mut bindings = KeybindingRegistry::with_overrides(&config.prefix, &config.keybindings)
+    let initial_bindings = KeybindingRegistry::from_config(&config.keys, &config.keybindings)
         .map_err(|e| anyhow::anyhow!("invalid keybinding config: {e:?}"))?;
+    let mut router = KeyRouter::new(
+        initial_bindings,
+        prefix_timeout(config.keys.prefix_timeout_ms),
+        conn.key_mode,
+        config.read_only,
+    );
     let reload = config
         .live_config
         .as_ref()
         .map(|c| c.change_notify())
         .unwrap_or_default();
     let mut reload_listener = Box::pin(reload.notified());
-    let mut keys = (config.prefix.clone(), config.keybindings.clone());
+    let mut keys = (config.keys.clone(), config.keybindings.clone());
     // `keys` was read before the listener existed; a save in between is
     // caught here, and every later one wakes the listener.
     if let Some(next) = rebind(config.live_config.as_ref(), &mut keys) {
-        bindings = next;
+        router.replace_bindings(next, prefix_timeout(keys.0.prefix_timeout_ms));
     }
-    send_prefix(&mut sink, &keys.0).await;
+    send_prefix(
+        &mut sink,
+        &keys.0.prefix,
+        keys.0.preset == shux_core::config::KeyPreset::Alt,
+    )
+    .await;
     // A resize that landed before the signal watch saw it still converges.
     report_size(&mut sink, &mut last_size, false).await?;
     // Backstop for a size change no signal announced.
@@ -526,6 +560,8 @@ async fn run_loop(
 
     let key_rx = &mut input.keys;
     let written_frame = &input.written;
+    let input_focused = &input.focused;
+    let mut last_sent_focus = true;
 
     loop {
         if show_attention && !multipart && !holding_update && pending.is_none() {
@@ -543,44 +579,78 @@ async fn run_loop(
             {
                 return Ok(end);
             }
+            // The attention screen drained `key_rx` on close; sync any focus
+            // transition the input thread observed while it was open.
+            let now_focused = input_focused.load(std::sync::atomic::Ordering::Acquire);
+            if now_focused != last_sent_focus {
+                last_sent_focus = now_focused;
+                send_focus(&mut sink, now_focused).await;
+            }
         }
         let geometry = pending.as_ref().and_then(|write| write.geometry);
         let paints_frame = pending.as_ref().is_some_and(|write| write.frame.is_some());
         let ends_update = pending.as_ref().is_some_and(|write| write.end.is_some());
         let current_sequence = last_size.sequence;
+        let leader_deadline = router.armed_deadline();
         tokio::select! {
             biased;
             () = &mut reload_listener => {
                 reload_listener = Box::pin(reload.notified());
-                let prefix = keys.0.clone();
+                let prev_prefix = keys.0.prefix.clone();
+                let prev_preset = keys.0.preset;
+                let prev_unlock = keys.0.unlock.clone();
                 if let Some(next) = rebind(config.live_config.as_ref(), &mut keys) {
-                    bindings = next;
-                    if keys.0 != prefix {
-                        send_prefix(&mut sink, &keys.0).await;
+                    router.replace_bindings(next, prefix_timeout(keys.0.prefix_timeout_ms));
+                    if keys.0.prefix != prev_prefix || keys.0.preset != prev_preset {
+                        send_prefix(
+                            &mut sink,
+                            &keys.0.prefix,
+                            keys.0.preset == shux_core::config::KeyPreset::Alt,
+                        )
+                        .await;
+                    }
+                    if router.is_locked() && keys.0.unlock != prev_unlock && router.key_mode_supported() {
+                        send_key_mode(
+                            &mut sink,
+                            KeyModeState::Locked,
+                            Some(keys.0.unlock.clone()),
+                            None,
+                        )
+                        .await;
                     }
                 }
             }
 
             // Keep subsequent keys for Attention while the current frame finishes.
+            // Ahead of the leader timeout timer so a key stamped before the
+            // deadline still resolves as a leader key.
             ev = key_rx.recv(), if !show_attention => {
-                let (event, event_frame) = match ev {
+                let (event, event_frame, event_at) = match ev {
                     Some(e) => e,
                     None => return Ok(ExitReason::Error("input thread died".into())),
                 };
                 match event {
                     Event::Key(key) => {
-                        // Ignore key release events — crossterm 0.29 emits Press AND
-                        // Release on macOS, which would double every keystroke.
-                        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                            continue;
+                        let out = router.handle_key(key, event_at);
+                        if out.armed_first_tap && !prefix_announced {
+                            prefix_announced = true;
+                            let frame = AttachClientFrame::PrefixTapped;
+                            if let Ok(bytes) = serde_json::to_vec(&frame) {
+                                sink.send(Bytes::from(bytes)).await.ok();
+                            }
                         }
-                        if prefix_active {
-                            prefix_active = false;
-                            // Prefix-prefix: send the literal prefix key
-                            // (e.g. Ctrl+Space → NUL byte) to the PTY so
-                            // nested shells / vim / emacs can receive it.
-                            if bindings.is_prefix_key(key) {
-                                let bytes = encode_key_event(key);
+                        if let Some((mode, key_label, hints)) = out.key_mode {
+                            send_key_mode(&mut sink, mode, key_label, hints).await;
+                        }
+                        match out.effect {
+                            KeyEffect::Swallow => {}
+                            KeyEffect::Attention => {
+                                show_attention = attention_available;
+                            }
+                            KeyEffect::Binding(target) => {
+                                send_binding_target(&mut sink, &target, event_frame).await?;
+                            }
+                            KeyEffect::Input(bytes) => {
                                 if !bytes.is_empty() {
                                     let frame = AttachClientFrame::Input {
                                         data: BASE64.encode(&bytes),
@@ -588,59 +658,16 @@ async fn run_loop(
                                     let payload = serde_json::to_vec(&frame)?;
                                     sink.send(Bytes::from(payload)).await.ok();
                                 }
-                                continue;
                             }
-                            if let Some(target) = bindings.resolve_prefix(key) {
-                                if *target == BindingTarget::Attention {
-                                    show_attention = attention_available;
-                                    continue;
-                                }
-                                send_binding_target(&mut sink, target, event_frame).await?;
-                                continue;
-                            }
-                            // Unbound prefix-key: fall through and forward
-                            // as a normal PTY input so the user doesn't
-                            // lose the keystroke. (e.g. Prefix → Ctrl+C
-                            // sends Ctrl+C to the running process.)
-                        } else if bindings.is_prefix_key(key) {
-                            // First tap of the prefix: arm and consume.
-                            // Tell the daemon the first time we arm so
-                            // the OOTB onboarding hint dismisses even
-                            // if the user immediately hits Escape /
-                            // unbound key (no Action frame would have
-                            // fired in that case — see codex review of
-                            // PR #43).
-                            if !prefix_announced {
-                                prefix_announced = true;
-                                let frame = AttachClientFrame::PrefixTapped;
-                                if let Ok(bytes) = serde_json::to_vec(&frame) {
-                                    sink.send(Bytes::from(bytes)).await.ok();
-                                }
-                            }
-                            prefix_active = true;
-                            continue;
-                        }
-                        // Bare-key Tier-1 actions (Alt+key etc.).
-                        if let Some(target) = bindings.resolve_root(key) {
-                            if *target == BindingTarget::Attention {
-                                show_attention = attention_available;
-                                continue;
-                            }
-                            send_binding_target(&mut sink, target, event_frame).await?;
-                            continue;
-                        }
-                        // Otherwise forward as PTY input bytes.
-                        let bytes = encode_key_event(key);
-                        if !bytes.is_empty() {
-                            let frame = AttachClientFrame::Input {
-                                data: BASE64.encode(&bytes),
-                            };
-                            let payload = serde_json::to_vec(&frame)?;
-                            sink.send(Bytes::from(payload)).await.ok();
                         }
                     }
                     Event::Resize(..) => {}
                     Event::Mouse(m) => {
+                        if matches!(m.kind, MouseEventKind::Down(_))
+                            && let Some((mode, key_label, hints)) = router.disarm()
+                        {
+                            send_key_mode(&mut sink, mode, key_label, hints).await;
+                        }
                         // Translate crossterm's MouseEvent into our protocol
                         // shape and forward. The daemon decides what each
                         // event means (click → focus pane, drag on border →
@@ -672,6 +699,9 @@ async fn run_loop(
                         sink.send(Bytes::from(bytes)).await.ok();
                     }
                     Event::Paste(text) => {
+                        if let Some((mode, key_label, hints)) = router.disarm() {
+                            send_key_mode(&mut sink, mode, key_label, hints).await;
+                        }
                         let mut rest = text.as_str();
                         loop {
                             let mut at = rest.len().min(PASTE_CHUNK);
@@ -690,7 +720,32 @@ async fn run_loop(
                             }
                         }
                     }
-                    Event::FocusGained | Event::FocusLost => {}
+                    Event::FocusGained => {
+                        last_sent_focus = true;
+                        send_focus(&mut sink, true).await;
+                    }
+                    Event::FocusLost => {
+                        if let Some((mode, key_label, hints)) = router.disarm() {
+                            send_key_mode(&mut sink, mode, key_label, hints).await;
+                        }
+                        last_sent_focus = false;
+                        send_focus(&mut sink, false).await;
+                    }
+                }
+            }
+
+            () = async {
+                match leader_deadline {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "leader arm timeout timer"
+                    )]
+                    Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some((mode, key_label, hints)) = router.expire(std::time::Instant::now()) {
+                    send_key_mode(&mut sink, mode, key_label, hints).await;
                 }
             }
 
@@ -805,6 +860,11 @@ async fn run_loop(
                         let (wanted_cols, wanted_rows) = last_size.dimensions;
                         if sequence == last_size.sequence && (cols, rows) == clamp_viewport(wanted_cols, wanted_rows) {
                             accepted_resize = sequence;
+                        }
+                    }
+                    AttachServerFrame::Unlock => {
+                        if let Some((mode, key_label, hints)) = router.unlock() {
+                            send_key_mode(&mut sink, mode, key_label, hints).await;
                         }
                     }
                     AttachServerFrame::Notice { text: _ } => {}
@@ -1075,15 +1135,18 @@ fn cell_pixels() -> Option<(u16, u16)> {
 /// bindings that work.
 fn rebind(
     live: Option<&shux_core::config::ConfigHandle>,
-    keys: &mut (String, std::collections::HashMap<String, String>),
+    keys: &mut (
+        shux_core::config::KeysConfig,
+        std::collections::HashMap<String, String>,
+    ),
 ) -> Option<KeybindingRegistry> {
     let live = live?.current();
-    if (&live.keys.prefix, &live.keybindings) == (&keys.0, &keys.1) {
+    if (&live.keys, &live.keybindings) == (&keys.0, &keys.1) {
         return None;
     }
-    match KeybindingRegistry::with_overrides(&live.keys.prefix, &live.keybindings) {
+    match KeybindingRegistry::from_config(&live.keys, &live.keybindings) {
         Ok(next) => {
-            *keys = (live.keys.prefix.clone(), live.keybindings.clone());
+            *keys = (live.keys.clone(), live.keybindings.clone());
             Some(next)
         }
         Err(e) => {
@@ -1093,17 +1156,288 @@ fn rebind(
     }
 }
 
+fn prefix_timeout(timeout_ms: u64) -> Option<Duration> {
+    (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms))
+}
+
 /// Tell the daemon which prefix this client uses. Best effort, like input:
 /// a dead connection shows up as the stream ending.
-async fn send_prefix<SinkT>(sink: &mut SinkT, prefix: &str)
+async fn send_prefix<SinkT>(sink: &mut SinkT, prefix: &str, alt_preset: bool)
 where
     SinkT: futures::Sink<Bytes> + Unpin,
 {
     let frame = AttachClientFrame::Prefix {
         prefix: prefix.to_string(),
+        alt_preset,
     };
     if let Ok(bytes) = serde_json::to_vec(&frame) {
         sink.send(Bytes::from(bytes)).await.ok();
+    }
+}
+
+async fn send_key_mode<SinkT>(
+    sink: &mut SinkT,
+    mode: KeyModeState,
+    key: Option<String>,
+    hints: Option<String>,
+) where
+    SinkT: futures::Sink<Bytes> + Unpin,
+{
+    let frame = AttachClientFrame::KeyMode { mode, key, hints };
+    if let Ok(bytes) = serde_json::to_vec(&frame) {
+        sink.send(Bytes::from(bytes)).await.ok();
+    }
+}
+
+async fn send_focus<SinkT>(sink: &mut SinkT, gained: bool)
+where
+    SinkT: futures::Sink<Bytes> + Unpin,
+{
+    let frame = AttachClientFrame::Focus { gained };
+    if let Ok(bytes) = serde_json::to_vec(&frame) {
+        sink.send(Bytes::from(bytes)).await.ok();
+    }
+}
+
+type KeyModeUpdate = (KeyModeState, Option<String>, Option<String>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyEffect {
+    Swallow,
+    Attention,
+    Binding(BindingTarget),
+    Input(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct KeyOutcome {
+    armed_first_tap: bool,
+    key_mode: Option<KeyModeUpdate>,
+    effect: KeyEffect,
+}
+
+/// Pure client-side key state machine: normal, armed leader (with timeout),
+/// and lock mode. Separated from the socket loop so timeout races, repeat
+/// handling, unbound-key swallowing, and capability gating are directly tested.
+struct KeyRouter {
+    bindings: KeybindingRegistry,
+    timeout: Option<Duration>,
+    key_mode_supported: bool,
+    read_only: bool,
+    armed_deadline: Option<Option<std::time::Instant>>,
+    locked: bool,
+}
+
+impl KeyRouter {
+    fn new(
+        bindings: KeybindingRegistry,
+        timeout: Option<Duration>,
+        key_mode_supported: bool,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            bindings,
+            timeout,
+            key_mode_supported,
+            read_only,
+            armed_deadline: None,
+            locked: false,
+        }
+    }
+
+    fn replace_bindings(&mut self, bindings: KeybindingRegistry, timeout: Option<Duration>) {
+        self.bindings = bindings;
+        self.timeout = timeout;
+    }
+
+    fn armed_deadline(&self) -> Option<std::time::Instant> {
+        self.armed_deadline.flatten()
+    }
+
+    fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    fn key_mode_supported(&self) -> bool {
+        self.key_mode_supported
+    }
+
+    fn disarm(&mut self) -> Option<KeyModeUpdate> {
+        if self.armed_deadline.take().is_some() && self.key_mode_supported {
+            Some((KeyModeState::Normal, None, None))
+        } else {
+            None
+        }
+    }
+
+    fn unlock(&mut self) -> Option<KeyModeUpdate> {
+        if std::mem::take(&mut self.locked) && self.key_mode_supported {
+            Some((KeyModeState::Normal, None, None))
+        } else {
+            None
+        }
+    }
+
+    fn expire(&mut self, now: std::time::Instant) -> Option<KeyModeUpdate> {
+        if let Some(Some(deadline)) = self.armed_deadline
+            && now >= deadline
+        {
+            self.armed_deadline = None;
+            if self.key_mode_supported {
+                return Some((KeyModeState::Normal, None, None));
+            }
+        }
+        None
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, at: std::time::Instant) -> KeyOutcome {
+        let mut key_mode = None;
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return KeyOutcome {
+                armed_first_tap: false,
+                key_mode: None,
+                effect: KeyEffect::Swallow,
+            };
+        }
+
+        if self.locked {
+            if key.kind == KeyEventKind::Press && self.bindings.is_unlock_key(key) {
+                self.locked = false;
+                if self.key_mode_supported {
+                    key_mode = Some((KeyModeState::Normal, None, None));
+                }
+                return KeyOutcome {
+                    armed_first_tap: false,
+                    key_mode,
+                    effect: KeyEffect::Swallow,
+                };
+            }
+            return KeyOutcome {
+                armed_first_tap: false,
+                key_mode: None,
+                effect: KeyEffect::Input(encode_key_event(key)),
+            };
+        }
+
+        // Compare the key's arrival timestamp against the deadline so a key
+        // pressed before timeout but dequeued later still resolves as a leader key.
+        if let Some(Some(deadline)) = self.armed_deadline
+            && at >= deadline
+        {
+            self.armed_deadline = None;
+            if self.key_mode_supported {
+                key_mode = Some((KeyModeState::Normal, None, None));
+            }
+        }
+
+        if self.armed_deadline.is_some() {
+            // Holding the leader key down repeats; ignore repeat so it doesn't
+            // alternate between arming and sending NUL to the pane.
+            if key.kind == KeyEventKind::Repeat && self.bindings.is_prefix_key(key) {
+                return KeyOutcome {
+                    armed_first_tap: false,
+                    key_mode: None,
+                    effect: KeyEffect::Swallow,
+                };
+            }
+            self.armed_deadline = None;
+            if self.key_mode_supported {
+                key_mode = Some((KeyModeState::Normal, None, None));
+            }
+            if self.bindings.is_prefix_key(key) {
+                return KeyOutcome {
+                    armed_first_tap: false,
+                    key_mode,
+                    effect: KeyEffect::Input(encode_key_event(key)),
+                };
+            }
+            if let Some(target) = self.bindings.resolve_prefix(key).cloned() {
+                return self.dispatch_target(target, key_mode);
+            }
+            // Swallow Esc and every unbound or tombstoned key after the leader.
+            return KeyOutcome {
+                armed_first_tap: false,
+                key_mode,
+                effect: KeyEffect::Swallow,
+            };
+        }
+
+        if key.kind == KeyEventKind::Press
+            && let Some(matched) = self.bindings.matching_prefix_notation(key)
+        {
+            let matched = matched.to_string();
+            let hints = self.bindings.leader_hints();
+            let deadline = self.timeout.map(|d| at + d);
+            self.armed_deadline = Some(deadline);
+            if self.key_mode_supported {
+                key_mode = Some((KeyModeState::Armed, Some(matched), Some(hints)));
+            }
+            return KeyOutcome {
+                armed_first_tap: true,
+                key_mode,
+                effect: KeyEffect::Swallow,
+            };
+        }
+
+        if let Some(target) = self.bindings.resolve_root(key).cloned() {
+            return self.dispatch_target(target, key_mode);
+        }
+
+        KeyOutcome {
+            armed_first_tap: false,
+            key_mode,
+            effect: KeyEffect::Input(encode_key_event(key)),
+        }
+    }
+
+    fn dispatch_target(
+        &mut self,
+        target: BindingTarget,
+        mut key_mode: Option<KeyModeUpdate>,
+    ) -> KeyOutcome {
+        match target {
+            BindingTarget::Attention => KeyOutcome {
+                armed_first_tap: false,
+                key_mode,
+                effect: KeyEffect::Attention,
+            },
+            BindingTarget::ToggleLock => {
+                if self.read_only {
+                    // Send Locked so the daemon displays its standard read-only refusal.
+                    if self.key_mode_supported {
+                        key_mode = Some((KeyModeState::Locked, None, None));
+                    }
+                    return KeyOutcome {
+                        armed_first_tap: false,
+                        key_mode,
+                        effect: KeyEffect::Swallow,
+                    };
+                }
+                if self.key_mode_supported {
+                    self.locked = true;
+                    key_mode = Some((
+                        KeyModeState::Locked,
+                        Some(self.bindings.unlock_notation().to_string()),
+                        None,
+                    ));
+                }
+                KeyOutcome {
+                    armed_first_tap: false,
+                    key_mode,
+                    effect: KeyEffect::Swallow,
+                }
+            }
+            BindingTarget::None => KeyOutcome {
+                armed_first_tap: false,
+                key_mode,
+                effect: KeyEffect::Swallow,
+            },
+            other => KeyOutcome {
+                armed_first_tap: false,
+                key_mode,
+                effect: KeyEffect::Binding(other),
+            },
+        }
     }
 }
 
@@ -1127,8 +1461,10 @@ where
             },
         },
         BindingTarget::Detach => AttachClientFrame::Detach,
-        // Opened by the client itself; nothing goes to the daemon.
-        BindingTarget::Attention => return Ok(()),
+        // Handled locally by the client; nothing goes to the daemon.
+        BindingTarget::Attention | BindingTarget::ToggleLock | BindingTarget::None => {
+            return Ok(());
+        }
     };
     let bytes = serde_json::to_vec(&frame)?;
     sink.send(Bytes::from(bytes))
@@ -1804,5 +2140,145 @@ mod tests {
                 "{off:?} did not force images off"
             );
         }
+    }
+
+    fn key_press(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    fn synthetic_origin() -> std::time::Instant {
+        // why: an origin handed to KeyRouter, which reads no clock; later instants are synthetic offsets
+        // ast-grep-ignore: test-wall-clock-unit
+        std::time::Instant::now()
+    }
+
+    #[test]
+    fn router_prefix_esc_and_unbound_keys_swallow_zero_bytes() {
+        let keys = shux_core::config::KeysConfig::default();
+        let overrides = std::collections::HashMap::from([("prefix x".into(), "none".into())]);
+        let reg = KeybindingRegistry::from_config(&keys, &overrides).unwrap();
+        let mut r = KeyRouter::new(reg, Some(Duration::from_secs(2)), true, false);
+        let t0 = synthetic_origin();
+
+        // Arm with Ctrl+Space
+        let out = r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
+        assert!(out.armed_first_tap);
+        assert_eq!(out.effect, KeyEffect::Swallow);
+        assert!(matches!(
+            out.key_mode,
+            Some((KeyModeState::Armed, Some(_), Some(_)))
+        ));
+
+        // Esc cancels without sending 0x1b to the pane.
+        let out = r.handle_key(key_press(KeyCode::Esc, KeyModifiers::NONE), t0);
+        assert_eq!(out.effect, KeyEffect::Swallow);
+        assert_eq!(out.key_mode, Some((KeyModeState::Normal, None, None)));
+
+        // Unbound / tombstoned ("prefix x" = "none") also swallows instead of typing 'x'.
+        r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
+        let out = r.handle_key(key_press(KeyCode::Char('x'), KeyModifiers::NONE), t0);
+        assert_eq!(out.effect, KeyEffect::Swallow);
+        assert_eq!(out.key_mode, Some((KeyModeState::Normal, None, None)));
+    }
+
+    #[test]
+    fn router_timestamp_before_deadline_still_resolves_as_leader_key() {
+        let reg = KeybindingRegistry::new("ctrl-space").unwrap();
+        let mut r = KeyRouter::new(reg, Some(Duration::from_millis(500)), true, false);
+        let t0 = synthetic_origin();
+
+        r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
+        // Key stamped at t0 + 499ms resolves as leader even if handled later.
+        let out = r.handle_key(
+            key_press(KeyCode::Char('z'), KeyModifiers::NONE),
+            t0 + Duration::from_millis(499),
+        );
+        assert_eq!(
+            out.effect,
+            KeyEffect::Binding(BindingTarget::Action(
+                ActionKind::ToggleZoom,
+                ActionArgs::default()
+            ))
+        );
+
+        // Key stamped at/after t0 + 500ms expires first and forwards normally.
+        r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
+        let out = r.handle_key(
+            key_press(KeyCode::Char('z'), KeyModifiers::NONE),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(out.effect, KeyEffect::Input(b"z".to_vec()));
+        assert_eq!(out.key_mode, Some((KeyModeState::Normal, None, None)));
+    }
+
+    #[test]
+    fn router_repeat_leader_ignored_and_double_tap_sends_literal() {
+        let keys = shux_core::config::KeysConfig {
+            prefix: "ctrl-space".into(),
+            prefix2: Some("ctrl-b".into()),
+            ..Default::default()
+        };
+        let reg = KeybindingRegistry::from_config(&keys, &Default::default()).unwrap();
+        let mut r = KeyRouter::new(reg, Some(Duration::from_secs(2)), true, false);
+        let t0 = synthetic_origin();
+
+        let ctrl_space = key_press(KeyCode::Char(' '), KeyModifiers::CONTROL);
+        r.handle_key(ctrl_space, t0);
+        let mut repeat = ctrl_space;
+        repeat.kind = KeyEventKind::Repeat;
+        let out = r.handle_key(repeat, t0);
+        assert_eq!(out.effect, KeyEffect::Swallow);
+        assert!(r.armed_deadline().is_some(), "repeat must not disarm");
+
+        // Second fresh press sends literal NUL.
+        let out = r.handle_key(ctrl_space, t0);
+        assert_eq!(out.effect, KeyEffect::Input(vec![0]));
+
+        // prefix2 double-tap sends literal Ctrl+B (0x02).
+        let ctrl_b = key_press(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let armed = r.handle_key(ctrl_b, t0);
+        assert_eq!(
+            armed.key_mode.as_ref().and_then(|(_, k, _)| k.as_deref()),
+            Some("ctrl-b")
+        );
+        let out = r.handle_key(ctrl_b, t0);
+        assert_eq!(out.effect, KeyEffect::Input(vec![2]));
+    }
+
+    #[test]
+    fn router_lock_mode_passes_leader_and_requires_daemon_capability() {
+        let keys = shux_core::config::KeysConfig {
+            preset: shux_core::config::KeyPreset::Alt,
+            ..Default::default()
+        };
+        let reg = KeybindingRegistry::from_config(&keys, &Default::default()).unwrap();
+        let t0 = synthetic_origin();
+
+        // Daemon without key_mode capability cannot lock (never trap invisibly).
+        let mut old = KeyRouter::new(reg.clone(), Some(Duration::from_secs(2)), false, false);
+        old.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
+        let out = old.handle_key(key_press(KeyCode::Char('g'), KeyModifiers::NONE), t0);
+        assert!(!old.is_locked());
+        assert_eq!(out.key_mode, None);
+
+        // Capable daemon locks on Prefix g, passes Ctrl+Space & Alt+x through, unlocks on F12.
+        let mut r = KeyRouter::new(reg, Some(Duration::from_secs(2)), true, false);
+        r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
+        let out = r.handle_key(key_press(KeyCode::Char('g'), KeyModifiers::NONE), t0);
+        assert!(r.is_locked());
+        assert_eq!(
+            out.key_mode,
+            Some((KeyModeState::Locked, Some("f12".into()), None))
+        );
+
+        let out = r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
+        assert_eq!(out.effect, KeyEffect::Input(vec![0]));
+        let out = r.handle_key(key_press(KeyCode::Char('x'), KeyModifiers::ALT), t0);
+        assert_eq!(out.effect, KeyEffect::Input(b"\x1bx".to_vec()));
+
+        let out = r.handle_key(key_press(KeyCode::F(12), KeyModifiers::NONE), t0);
+        assert!(!r.is_locked());
+        assert_eq!(out.effect, KeyEffect::Swallow);
+        assert_eq!(out.key_mode, Some((KeyModeState::Normal, None, None)));
     }
 }

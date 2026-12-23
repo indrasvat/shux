@@ -42,6 +42,8 @@ pub struct Config {
     #[serde(default)]
     pub appearance: AppearanceConfig,
     #[serde(default)]
+    pub clipboard: ClipboardConfig,
+    #[serde(default)]
     pub keys: KeysConfig,
     #[serde(default)]
     pub keybindings: std::collections::HashMap<String, String>,
@@ -146,23 +148,108 @@ fn default_nerd_fonts() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Built-in root (leaderless) keybinding preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyPreset {
+    /// Leader-only: no keys are intercepted without the leader.
+    #[default]
+    Default,
+    /// Restores the legacy bare `Alt-*` root bindings (`Alt-Enter`, `Alt-h/j/k/l`,
+    /// `Alt-arrows`, `Alt-|`, `Alt-\`, `Alt--`, `Alt-z`, `Alt-x`, `Alt-Tab`,
+    /// `Alt-n/p`, `Alt-1..9`).
+    Alt,
+}
+
+/// Default leader timeout in milliseconds before an armed leader clears.
+pub const DEFAULT_PREFIX_TIMEOUT_MS: u64 = 2000;
+
+/// Default maximum decoded OSC 52 clipboard write size (1 MiB).
+pub const DEFAULT_OSC52_MAX_BYTES: usize = 1_048_576;
+
+/// Hard upper bound for decoded OSC 52 clipboard writes (4 MiB), well inside
+/// one attach wire frame after double base64 encoding.
+pub const MAX_OSC52_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Policy for OSC 52 clipboard writes emitted by programs running in panes.
+/// Clipboard reads (`?`) are always refused regardless of policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Osc52Policy {
+    /// Forward validated clipboard writes from the focused pane to the client.
+    #[default]
+    Write,
+    /// Ignore all OSC 52 sequences from pane programs.
+    Off,
+}
+
+/// `[clipboard]`: OSC 52 clipboard policy for pane programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    /// `"write"` (default) or `"off"`. Reads are always refused.
+    pub osc52: Osc52Policy,
+    /// Maximum decoded byte size of a single OSC 52 write.
+    pub max_bytes: usize,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            osc52: Osc52Policy::Write,
+            max_bytes: DEFAULT_OSC52_MAX_BYTES,
+        }
+    }
+}
+
+impl ClipboardConfig {
+    /// Effective decoded byte cap, clamped to `[1, MAX_OSC52_MAX_BYTES]`.
+    pub fn effective_max_bytes(self) -> usize {
+        self.max_bytes.clamp(1, MAX_OSC52_MAX_BYTES)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeysConfig {
-    /// Prefix key, e.g. "ctrl-space", "ctrl-b", "alt-w".
+    /// Primary leader key, e.g. "ctrl-space", "ctrl-b", "alt-w".
     #[serde(default = "default_prefix")]
     pub prefix: String,
+    /// Optional second leader key, e.g. "ctrl-b".
+    #[serde(default)]
+    pub prefix2: Option<String>,
+    /// Milliseconds before an armed leader clears on its own. `0` disables timeout.
+    #[serde(default = "default_prefix_timeout_ms")]
+    pub prefix_timeout_ms: u64,
+    /// Built-in root keybinding preset: `"default"` (leader-only) or `"alt"`.
+    #[serde(default)]
+    pub preset: KeyPreset,
+    /// Single key that leaves lock mode (default: `"f12"`).
+    #[serde(default = "default_unlock_key")]
+    pub unlock: String,
 }
 
 impl Default for KeysConfig {
     fn default() -> Self {
         Self {
             prefix: default_prefix(),
+            prefix2: None,
+            prefix_timeout_ms: default_prefix_timeout_ms(),
+            preset: KeyPreset::Default,
+            unlock: default_unlock_key(),
         }
     }
 }
 
 fn default_prefix() -> String {
     "ctrl-space".to_string()
+}
+
+fn default_prefix_timeout_ms() -> u64 {
+    DEFAULT_PREFIX_TIMEOUT_MS
+}
+
+fn default_unlock_key() -> String {
+    "f12".to_string()
 }
 
 /// OSC 7501 program status: programs in a pane report idle / working / done /
@@ -613,7 +700,37 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.appearance.border_style, "rounded");
         assert_eq!(cfg.keys.prefix, "ctrl-space");
+        assert_eq!(cfg.keys.prefix2, None);
+        assert_eq!(cfg.keys.prefix_timeout_ms, DEFAULT_PREFIX_TIMEOUT_MS);
+        assert_eq!(cfg.keys.preset, KeyPreset::Default);
+        assert_eq!(cfg.keys.unlock, "f12");
+        assert_eq!(cfg.clipboard.osc52, Osc52Policy::Write);
+        assert_eq!(cfg.clipboard.max_bytes, DEFAULT_OSC52_MAX_BYTES);
         assert!(cfg.shell.command.is_empty());
+    }
+
+    #[test]
+    fn test_parse_keys_and_clipboard_options() {
+        let toml = r#"
+            [keys]
+            prefix = "ctrl-space"
+            prefix2 = "ctrl-b"
+            prefix_timeout_ms = 1500
+            preset = "alt"
+            unlock = "ctrl-g"
+
+            [clipboard]
+            osc52 = "off"
+            max_bytes = 65536
+        "#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.keys.prefix, "ctrl-space");
+        assert_eq!(cfg.keys.prefix2.as_deref(), Some("ctrl-b"));
+        assert_eq!(cfg.keys.prefix_timeout_ms, 1500);
+        assert_eq!(cfg.keys.preset, KeyPreset::Alt);
+        assert_eq!(cfg.keys.unlock, "ctrl-g");
+        assert_eq!(cfg.clipboard.osc52, Osc52Policy::Off);
+        assert_eq!(cfg.clipboard.max_bytes, 65536);
     }
 
     #[test]

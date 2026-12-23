@@ -1,15 +1,15 @@
 //! Attach keybinding registry.
 //!
-//! This is the first production slice of task 031: root and prefix
-//! key tables for built-in attach actions, plus user overrides from
-//! config. Copy-mode's internal modal keys stay in `copy_mode.rs`.
+//! Root and prefix key tables for built-in attach actions, plus user overrides
+//! from config. Copy-mode's internal modal keys stay in `copy_mode.rs`.
 
 use std::collections::HashMap;
 
 use crossterm::event::KeyEvent;
+use shux_core::config::{KeyPreset, KeysConfig};
 use shux_rpc::attach::{ActionArgs, ActionKind};
 
-use crate::keys::{KeyPress, parse_key_notation};
+use crate::keys::{KeyPress, KeyValue, Modifiers, parse_key_notation};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindingTarget {
@@ -17,6 +17,10 @@ pub enum BindingTarget {
     Detach,
     /// Opens the attention screen; never sent to the daemon.
     Attention,
+    /// Toggles lock mode (passes all keys through until unlocked); client-only.
+    ToggleLock,
+    /// Tombstone from `[keybindings] "<key>" = "none"` — unbinds a key.
+    None,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +46,11 @@ pub enum BindingTable {
 pub enum KeybindingError {
     InvalidKey(String),
     UnknownAction(String),
+    DuplicateLeader(String),
+    InvalidUnlock(String),
+    ShadowedByLeader {
+        key: String,
+    },
     Conflict {
         table: BindingTable,
         key: String,
@@ -51,30 +60,74 @@ pub enum KeybindingError {
 
 #[derive(Debug, Clone)]
 pub struct KeybindingRegistry {
+    prefix_notation: String,
     prefix_key: KeyPress,
+    prefix2_notation: Option<String>,
+    prefix2_key: Option<KeyPress>,
+    unlock_notation: String,
+    unlock_key: KeyPress,
+    preset: KeyPreset,
     root: HashMap<KeyPress, Binding>,
     prefix: HashMap<KeyPress, Binding>,
 }
 
 impl KeybindingRegistry {
     pub fn new(prefix: &str) -> Result<Self, KeybindingError> {
-        let prefix_key =
-            parse_key_notation(prefix).ok_or_else(|| KeybindingError::InvalidKey(prefix.into()))?;
-        let mut this = Self {
-            prefix_key,
-            root: HashMap::new(),
-            prefix: HashMap::new(),
+        let keys = KeysConfig {
+            prefix: prefix.to_string(),
+            ..Default::default()
         };
-        this.load_defaults()?;
-        Ok(this)
+        Self::from_config(&keys, &HashMap::new())
     }
 
     pub fn with_overrides(
         prefix: &str,
         overrides: &HashMap<String, String>,
     ) -> Result<Self, KeybindingError> {
-        let mut this = Self::new(prefix)?;
-        for (key, action) in overrides {
+        let keys = KeysConfig {
+            prefix: prefix.to_string(),
+            ..Default::default()
+        };
+        Self::from_config(&keys, overrides)
+    }
+
+    pub fn from_config(
+        keys: &KeysConfig,
+        overrides: &HashMap<String, String>,
+    ) -> Result<Self, KeybindingError> {
+        let prefix_key = parse_key_notation(&keys.prefix)
+            .ok_or_else(|| KeybindingError::InvalidKey(keys.prefix.clone()))?;
+        let prefix2_key = match &keys.prefix2 {
+            Some(p2) => {
+                let parsed = parse_key_notation(p2)
+                    .ok_or_else(|| KeybindingError::InvalidKey(p2.clone()))?;
+                if parsed == prefix_key {
+                    return Err(KeybindingError::DuplicateLeader(p2.clone()));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        let unlock_key = parse_key_notation(&keys.unlock)
+            .ok_or_else(|| KeybindingError::InvalidUnlock(keys.unlock.clone()))?;
+        validate_unlock_key(&keys.unlock, unlock_key, prefix_key, prefix2_key)?;
+
+        let mut this = Self {
+            prefix_notation: keys.prefix.clone(),
+            prefix_key,
+            prefix2_notation: keys.prefix2.clone(),
+            prefix2_key,
+            unlock_notation: keys.unlock.clone(),
+            unlock_key,
+            preset: keys.preset,
+            root: HashMap::new(),
+            prefix: HashMap::new(),
+        };
+        this.load_defaults()?;
+        // Sort user overrides for deterministic validation errors across HashMap seeds.
+        let mut entries: Vec<_> = overrides.iter().collect();
+        entries.sort_by_key(|(a, _)| *a);
+        for (key, action) in entries {
             this.bind_user(key, action)?;
         }
         Ok(this)
@@ -84,55 +137,121 @@ impl KeybindingRegistry {
         self.prefix_key
     }
 
+    pub fn prefix2_key(&self) -> Option<KeyPress> {
+        self.prefix2_key
+    }
+
+    pub fn unlock_key(&self) -> KeyPress {
+        self.unlock_key
+    }
+
+    pub fn unlock_notation(&self) -> &str {
+        &self.unlock_notation
+    }
+
+    pub fn preset(&self) -> KeyPreset {
+        self.preset
+    }
+
     pub fn resolve_root(&self, key: KeyEvent) -> Option<&BindingTarget> {
         let key = KeyPress::from_crossterm(key)?;
-        self.root.get(&key).map(|b| &b.target)
+        self.root
+            .get(&key)
+            .map(|b| &b.target)
+            .filter(|t| !matches!(t, BindingTarget::None))
     }
 
     pub fn resolve_prefix(&self, key: KeyEvent) -> Option<&BindingTarget> {
         let key = KeyPress::from_crossterm(key)?;
-        self.prefix.get(&key).map(|b| &b.target)
+        self.prefix
+            .get(&key)
+            .map(|b| &b.target)
+            .filter(|t| !matches!(t, BindingTarget::None))
     }
 
     pub fn is_prefix_key(&self, key: KeyEvent) -> bool {
-        KeyPress::from_crossterm(key) == Some(self.prefix_key)
+        self.matching_prefix_notation(key).is_some()
+    }
+
+    /// Which leader key (`prefix` or `prefix2`) matched `key`, in config notation.
+    pub fn matching_prefix_notation(&self, key: KeyEvent) -> Option<&str> {
+        let kp = KeyPress::from_crossterm(key)?;
+        if kp == self.prefix_key {
+            Some(&self.prefix_notation)
+        } else if self.prefix2_key == Some(kp) {
+            self.prefix2_notation.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Whether `key` leaves lock mode: `[keys].unlock` or any root binding to `lock`.
+    pub fn is_unlock_key(&self, key: KeyEvent) -> bool {
+        let Some(kp) = KeyPress::from_crossterm(key) else {
+            return false;
+        };
+        kp == self.unlock_key
+            || self
+                .root
+                .get(&kp)
+                .is_some_and(|b| b.target == BindingTarget::ToggleLock)
+    }
+
+    /// Key notation currently bound in the prefix table to `target`, if any.
+    /// Used to build live leader-armed hints that reflect user overrides/unbinds.
+    pub fn prefix_hint_key(&self, target: &BindingTarget) -> Option<String> {
+        let mut keys: Vec<String> = self
+            .prefix
+            .values()
+            .filter(|b| &b.target == target)
+            .map(|b| short_prefix_key(b.key))
+            .collect();
+        keys.sort();
+        keys.into_iter().next()
+    }
+
+    /// Compact summary of live prefix bindings for the leader-armed status bar.
+    pub fn leader_hints(&self) -> String {
+        let mut parts = Vec::new();
+        let sv = self.prefix_hint_key(&action(ActionKind::SplitVertical));
+        let sh = self.prefix_hint_key(&action(ActionKind::SplitHorizontal));
+        match (sv, sh) {
+            (Some(v), Some(h)) => parts.push(format!("{v}/{h} split")),
+            (Some(v), None) => parts.push(format!("{v} split")),
+            (None, Some(h)) => parts.push(format!("{h} split")),
+            (None, None) => {}
+        }
+        let has_hjkl = [
+            ('h', ActionKind::FocusLeft),
+            ('j', ActionKind::FocusDown),
+            ('k', ActionKind::FocusUp),
+            ('l', ActionKind::FocusRight),
+        ]
+        .iter()
+        .all(|&(ch, kind)| {
+            self.prefix
+                .get(&KeyPress::new(KeyValue::Char(ch)))
+                .is_some_and(|b| b.target == action(kind))
+        });
+        if has_hjkl {
+            parts.push("hjkl focus".to_string());
+        }
+        if let Some(k) = self.prefix_hint_key(&action(ActionKind::KillPane)) {
+            parts.push(format!("{k} close"));
+        }
+        if let Some(k) = self.prefix_hint_key(&BindingTarget::ToggleLock) {
+            parts.push(format!("{k} lock"));
+        }
+        if let Some(k) = self.prefix_hint_key(&action(ActionKind::ToggleHelp)) {
+            parts.push(format!("{k} help"));
+        }
+        parts.push("esc cancel".to_string());
+        parts.join(" · ")
     }
 
     fn load_defaults(&mut self) -> Result<(), KeybindingError> {
-        for (key, target) in [
-            ("alt-enter", action(ActionKind::SplitSmart)),
-            ("alt-|", action(ActionKind::SplitVertical)),
-            ("alt-\\", action(ActionKind::SplitVertical)),
-            ("alt+minus", action(ActionKind::SplitHorizontal)),
-            ("alt-left", action(ActionKind::FocusLeft)),
-            ("alt-h", action(ActionKind::FocusLeft)),
-            ("alt-right", action(ActionKind::FocusRight)),
-            ("alt-l", action(ActionKind::FocusRight)),
-            ("alt-up", action(ActionKind::FocusUp)),
-            ("alt-k", action(ActionKind::FocusUp)),
-            ("alt-down", action(ActionKind::FocusDown)),
-            ("alt-j", action(ActionKind::FocusDown)),
-            ("alt-z", action(ActionKind::ToggleZoom)),
-            ("alt-x", action(ActionKind::KillPane)),
-            ("alt-tab", action(ActionKind::FocusNext)),
-            ("alt-n", action(ActionKind::NextWindow)),
-            ("alt-p", action(ActionKind::PrevWindow)),
-        ] {
-            self.insert(BindingTable::Root, key, target, BindingSource::BuiltIn)?;
-        }
-        for idx in 1..=9 {
-            self.insert(
-                BindingTable::Root,
-                &format!("alt-{idx}"),
-                BindingTarget::Action(
-                    ActionKind::SwitchToWindow,
-                    ActionArgs {
-                        window_index: Some(idx),
-                        ..Default::default()
-                    },
-                ),
-                BindingSource::BuiltIn,
-            )?;
+        if self.preset == KeyPreset::Alt {
+            self.load_alt_preset()?;
         }
 
         for (key, target) in [
@@ -160,16 +279,90 @@ impl KeybindingRegistry {
             ("[", action(ActionKind::EnterCopyMode)),
             ("d", BindingTarget::Detach),
             ("a", BindingTarget::Attention),
+            ("g", BindingTarget::ToggleLock),
         ] {
             self.insert(BindingTable::Prefix, key, target, BindingSource::BuiltIn)?;
+        }
+        for idx in 1..=9 {
+            self.insert(
+                BindingTable::Prefix,
+                &idx.to_string(),
+                BindingTarget::Action(
+                    ActionKind::SwitchToWindow,
+                    ActionArgs {
+                        window_index: Some(idx),
+                        ..Default::default()
+                    },
+                ),
+                BindingSource::BuiltIn,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn load_alt_preset(&mut self) -> Result<(), KeybindingError> {
+        for (key, target) in [
+            ("alt-enter", action(ActionKind::SplitSmart)),
+            ("alt-|", action(ActionKind::SplitVertical)),
+            ("alt-\\", action(ActionKind::SplitVertical)),
+            ("alt+minus", action(ActionKind::SplitHorizontal)),
+            ("alt-left", action(ActionKind::FocusLeft)),
+            ("alt-h", action(ActionKind::FocusLeft)),
+            ("alt-right", action(ActionKind::FocusRight)),
+            ("alt-l", action(ActionKind::FocusRight)),
+            ("alt-up", action(ActionKind::FocusUp)),
+            ("alt-k", action(ActionKind::FocusUp)),
+            ("alt-down", action(ActionKind::FocusDown)),
+            ("alt-j", action(ActionKind::FocusDown)),
+            ("alt-z", action(ActionKind::ToggleZoom)),
+            ("alt-x", action(ActionKind::KillPane)),
+            ("alt-tab", action(ActionKind::FocusNext)),
+            ("alt-n", action(ActionKind::NextWindow)),
+            ("alt-p", action(ActionKind::PrevWindow)),
+        ] {
+            if let Some(kp) = parse_key_notation(key)
+                && (kp == self.prefix_key || self.prefix2_key == Some(kp))
+            {
+                continue;
+            }
+            self.insert(BindingTable::Root, key, target, BindingSource::BuiltIn)?;
+        }
+        for idx in 1..=9 {
+            let key = format!("alt-{idx}");
+            if let Some(kp) = parse_key_notation(&key)
+                && (kp == self.prefix_key || self.prefix2_key == Some(kp))
+            {
+                continue;
+            }
+            self.insert(
+                BindingTable::Root,
+                &key,
+                BindingTarget::Action(
+                    ActionKind::SwitchToWindow,
+                    ActionArgs {
+                        window_index: Some(idx),
+                        ..Default::default()
+                    },
+                ),
+                BindingSource::BuiltIn,
+            )?;
         }
         Ok(())
     }
 
     fn bind_user(&mut self, key: &str, action_name: &str) -> Result<(), KeybindingError> {
-        let (table, key) = parse_sequence(key, self.prefix_key)?;
+        let (table, key_part) = parse_sequence(key, self.prefix_key, self.prefix2_key)?;
         let target = parse_action(action_name)?;
-        self.insert(table, &key, target, BindingSource::User)
+        if table == BindingTable::Root
+            && target != BindingTarget::None
+            && let Some(kp) = parse_key_notation(&key_part)
+            && (kp == self.prefix_key || self.prefix2_key == Some(kp))
+        {
+            return Err(KeybindingError::ShadowedByLeader {
+                key: key.to_string(),
+            });
+        }
+        self.insert(table, &key_part, target, BindingSource::User)
     }
 
     fn insert(
@@ -206,6 +399,41 @@ impl KeybindingRegistry {
     }
 }
 
+fn validate_unlock_key(
+    raw: &str,
+    unlock: KeyPress,
+    prefix: KeyPress,
+    prefix2: Option<KeyPress>,
+) -> Result<(), KeybindingError> {
+    if unlock == prefix || prefix2 == Some(unlock) {
+        return Err(KeybindingError::InvalidUnlock(format!(
+            "{raw:?} matches a leader key"
+        )));
+    }
+    if let KeyValue::Char(ch) = unlock.key
+        && (unlock.modifiers.is_empty()
+            || unlock.modifiers == Modifiers::NONE.with(Modifiers::SHIFT))
+        && !ch.is_control()
+    {
+        return Err(KeybindingError::InvalidUnlock(format!(
+            "{raw:?} is a plain printable key; use a function or modified key such as f12 or ctrl-g"
+        )));
+    }
+    Ok(())
+}
+
+fn short_prefix_key(key: KeyPress) -> String {
+    if key.modifiers.is_empty() {
+        match key.key {
+            KeyValue::Char(' ') => "Space".to_string(),
+            KeyValue::Char(c) => c.to_string(),
+            KeyValue::Named(n) => n.to_string(),
+        }
+    } else {
+        key.to_string()
+    }
+}
+
 fn action(kind: ActionKind) -> BindingTarget {
     BindingTarget::Action(kind, ActionArgs::default())
 }
@@ -213,15 +441,17 @@ fn action(kind: ActionKind) -> BindingTarget {
 fn parse_sequence(
     sequence: &str,
     prefix_key: KeyPress,
+    prefix2_key: Option<KeyPress>,
 ) -> Result<(BindingTable, String), KeybindingError> {
     let parts: Vec<_> = sequence.split_whitespace().collect();
     match parts.as_slice() {
         [single] => Ok((BindingTable::Root, (*single).to_string())),
         ["prefix", key] => Ok((BindingTable::Prefix, (*key).to_string())),
+        ["prefix2", key] if prefix2_key.is_some() => Ok((BindingTable::Prefix, (*key).to_string())),
         [prefix, key] => {
             let parsed = parse_key_notation(prefix)
                 .ok_or_else(|| KeybindingError::InvalidKey((*prefix).into()))?;
-            if parsed == prefix_key {
+            if parsed == prefix_key || prefix2_key == Some(parsed) {
                 Ok((BindingTable::Prefix, (*key).to_string()))
             } else {
                 Err(KeybindingError::InvalidKey(sequence.into()))
@@ -234,6 +464,8 @@ fn parse_sequence(
 fn parse_action(name: &str) -> Result<BindingTarget, KeybindingError> {
     let normalized = name.replace(['_', '.'], "-").to_ascii_lowercase();
     let target = match normalized.as_str() {
+        "none" | "unbind" => BindingTarget::None,
+        "lock" | "toggle-lock" | "lock-mode" => BindingTarget::ToggleLock,
         "split-smart" | "pane-split-smart" => action(ActionKind::SplitSmart),
         "split-vertical" | "pane-split-vertical" => action(ActionKind::SplitVertical),
         "split-horizontal" | "pane-split-horizontal" => action(ActionKind::SplitHorizontal),
@@ -269,17 +501,198 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_root_binding_resolves_alt_h() {
+    fn default_preset_has_no_root_bindings() {
         let reg = KeybindingRegistry::new("ctrl-space").unwrap();
-        let target = reg.resolve_root(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
-        assert_eq!(target, Some(&action(ActionKind::FocusLeft)));
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Char('|'),
+            KeyCode::Char('\\'),
+            KeyCode::Char('-'),
+            KeyCode::Char('h'),
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Char('l'),
+            KeyCode::Char('z'),
+            KeyCode::Char('x'),
+            KeyCode::Char('n'),
+            KeyCode::Char('p'),
+            KeyCode::Char('1'),
+            KeyCode::Char('9'),
+        ] {
+            assert_eq!(
+                reg.resolve_root(KeyEvent::new(code, KeyModifiers::ALT)),
+                None,
+                "default preset must not intercept Alt+{code:?}"
+            );
+        }
     }
 
     #[test]
-    fn default_prefix_binding_resolves_copy_mode() {
+    fn alt_preset_restores_all_26_legacy_alt_bindings() {
+        let keys = KeysConfig {
+            preset: KeyPreset::Alt,
+            ..Default::default()
+        };
+        let reg = KeybindingRegistry::from_config(&keys, &HashMap::new()).unwrap();
+        for (code, expected) in [
+            (KeyCode::Enter, ActionKind::SplitSmart),
+            (KeyCode::Char('|'), ActionKind::SplitVertical),
+            (KeyCode::Char('\\'), ActionKind::SplitVertical),
+            (KeyCode::Char('-'), ActionKind::SplitHorizontal),
+            (KeyCode::Left, ActionKind::FocusLeft),
+            (KeyCode::Char('h'), ActionKind::FocusLeft),
+            (KeyCode::Right, ActionKind::FocusRight),
+            (KeyCode::Char('l'), ActionKind::FocusRight),
+            (KeyCode::Up, ActionKind::FocusUp),
+            (KeyCode::Char('k'), ActionKind::FocusUp),
+            (KeyCode::Down, ActionKind::FocusDown),
+            (KeyCode::Char('j'), ActionKind::FocusDown),
+            (KeyCode::Char('z'), ActionKind::ToggleZoom),
+            (KeyCode::Char('x'), ActionKind::KillPane),
+            (KeyCode::Tab, ActionKind::FocusNext),
+            (KeyCode::Char('n'), ActionKind::NextWindow),
+            (KeyCode::Char('p'), ActionKind::PrevWindow),
+        ] {
+            assert_eq!(
+                reg.resolve_root(KeyEvent::new(code, KeyModifiers::ALT)),
+                Some(&action(expected)),
+                "alt preset missing Alt+{code:?}"
+            );
+        }
+        for idx in 1..=9u16 {
+            let ch = char::from_digit(u32::from(idx), 10).unwrap();
+            assert_eq!(
+                reg.resolve_root(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT)),
+                Some(&BindingTarget::Action(
+                    ActionKind::SwitchToWindow,
+                    ActionArgs {
+                        window_index: Some(idx),
+                        ..Default::default()
+                    }
+                )),
+                "alt preset missing Alt+{idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn none_action_unbinds_prefix_and_preset_keys() {
+        let keys = KeysConfig {
+            preset: KeyPreset::Alt,
+            ..Default::default()
+        };
+        let overrides = HashMap::from([
+            ("alt-x".to_string(), "none".to_string()),
+            ("prefix x".to_string(), "none".to_string()),
+            ("alt-q".to_string(), "none".to_string()),
+        ]);
+        let reg = KeybindingRegistry::from_config(&keys, &overrides).unwrap();
+        assert_eq!(
+            reg.resolve_root(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)),
+            None
+        );
+        assert_eq!(
+            reg.resolve_prefix(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            None
+        );
+        // Other preset bindings remain intact.
+        assert_eq!(
+            reg.resolve_root(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT)),
+            Some(&action(ActionKind::FocusLeft))
+        );
+    }
+
+    #[test]
+    fn default_prefix_binding_resolves_copy_mode_lock_and_windows() {
         let reg = KeybindingRegistry::new("ctrl-space").unwrap();
-        let target = reg.resolve_prefix(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
-        assert_eq!(target, Some(&action(ActionKind::EnterCopyMode)));
+        assert_eq!(
+            reg.resolve_prefix(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE)),
+            Some(&action(ActionKind::EnterCopyMode))
+        );
+        assert_eq!(
+            reg.resolve_prefix(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
+            Some(&BindingTarget::ToggleLock)
+        );
+        for idx in 1..=9u16 {
+            let ch = char::from_digit(u32::from(idx), 10).unwrap();
+            assert_eq!(
+                reg.resolve_prefix(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                Some(&BindingTarget::Action(
+                    ActionKind::SwitchToWindow,
+                    ActionArgs {
+                        window_index: Some(idx),
+                        ..Default::default()
+                    }
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn prefix2_arms_leader_and_accepts_prefix_overrides() {
+        let keys = KeysConfig {
+            prefix: "ctrl-space".to_string(),
+            prefix2: Some("ctrl-b".to_string()),
+            ..Default::default()
+        };
+        let overrides = HashMap::from([("ctrl-b t".to_string(), "toggle-help".to_string())]);
+        let reg = KeybindingRegistry::from_config(&keys, &overrides).unwrap();
+        let p1 = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+        let p2 = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert_eq!(reg.matching_prefix_notation(p1), Some("ctrl-space"));
+        assert_eq!(reg.matching_prefix_notation(p2), Some("ctrl-b"));
+        assert_eq!(
+            reg.resolve_prefix(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
+            Some(&action(ActionKind::ToggleHelp))
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_leader_bad_unlock_and_shadowed_root() {
+        let dup = KeysConfig {
+            prefix: "ctrl-b".into(),
+            prefix2: Some("ctrl-b".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            KeybindingRegistry::from_config(&dup, &HashMap::new()),
+            Err(KeybindingError::DuplicateLeader(_))
+        ));
+
+        let plain_unlock = KeysConfig {
+            unlock: "x".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            KeybindingRegistry::from_config(&plain_unlock, &HashMap::new()),
+            Err(KeybindingError::InvalidUnlock(_))
+        ));
+
+        let leader_unlock = KeysConfig {
+            prefix: "ctrl-space".into(),
+            unlock: "ctrl-space".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            KeybindingRegistry::from_config(&leader_unlock, &HashMap::new()),
+            Err(KeybindingError::InvalidUnlock(_))
+        ));
+
+        let shadowed_keys = KeysConfig {
+            prefix: "ctrl-space".into(),
+            prefix2: Some("ctrl-b".into()),
+            ..Default::default()
+        };
+        let overrides = HashMap::from([("ctrl-b".to_string(), "next-window".to_string())]);
+        assert!(matches!(
+            KeybindingRegistry::from_config(&shadowed_keys, &overrides),
+            Err(KeybindingError::ShadowedByLeader { .. })
+        ));
     }
 
     #[test]
@@ -294,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn user_override_replaces_builtin() {
+    fn user_override_adds_root_binding_and_replaces_builtin() {
         let overrides = HashMap::from([("alt-h".to_string(), "next-window".to_string())]);
         let reg = KeybindingRegistry::with_overrides("ctrl-space", &overrides).unwrap();
         let target = reg.resolve_root(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
@@ -316,5 +729,18 @@ mod tests {
             KeybindingRegistry::with_overrides("ctrl-space", &overrides),
             Err(KeybindingError::UnknownAction(_))
         ));
+    }
+
+    #[test]
+    fn leader_hints_reflect_unbinds() {
+        let overrides = HashMap::from([
+            ("prefix x".to_string(), "none".to_string()),
+            ("prefix g".to_string(), "none".to_string()),
+        ]);
+        let reg = KeybindingRegistry::with_overrides("ctrl-space", &overrides).unwrap();
+        let hints = reg.leader_hints();
+        assert!(!hints.contains("close"), "{hints}");
+        assert!(!hints.contains("lock"), "{hints}");
+        assert!(hints.contains("esc cancel"), "{hints}");
     }
 }

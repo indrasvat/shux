@@ -66,8 +66,28 @@ fonts = "lazy"
 idle_seconds = 60
 
 [keys]
-# Prefix key (e.g. "ctrl-space", "ctrl-b", "alt-w")
+# Primary leader key (e.g. "ctrl-space", "ctrl-b", "alt-w").
+# By default no keys are intercepted without the leader so apps receive
+# Option/Alt and Meta combinations unchanged.
 prefix = "ctrl-space"
+# Optional second leader key (default: unset).
+# prefix2 = "ctrl-b"
+# Milliseconds before an armed leader clears on its own; 0 disables timeout.
+prefix_timeout_ms = 2000
+# Built-in root keybinding preset: "default" (leader-only) or "alt"
+# (restores the legacy bare Alt-* shortcuts such as Alt-Enter, Alt-hjkl,
+# Alt-x, Alt-1..9).
+preset = "default"
+# Single key that leaves lock mode (entered via Prefix g).
+unlock = "f12"
+
+[clipboard]
+# OSC 52 clipboard writes from programs inside the focused pane:
+# "write" (default) forwards validated writes to the client's terminal;
+# "off" ignores them. Clipboard reads (OSC 52 ; ... ; ?) are always refused.
+osc52 = "write"
+# Maximum decoded clipboard write size in bytes (1..=4194304; default 1 MiB).
+max_bytes = 1048576
 
 [shell]
 # Override the argv a pane runs when no command was given. Empty (the
@@ -134,10 +154,12 @@ allow_root = false
 [keybindings]
 # Optional attach key overrides. Keys use the same notation as prefix:
 # "alt-h" targets the root table; "prefix h" targets the key pressed
-# after the configured prefix. Values are action names, for example:
+# after the configured leader. Use "none" to unbind any key, and "lock"
+# to bind lock mode. Examples:
 #   "alt-h" = "focus-left"
 #   "prefix c" = "new-window"
 #   "prefix [" = "copy-mode"
+#   "prefix x" = "none"
 
 # ─────────────────────────────────────────────────────────────────────
 # Theme: override the built-in Catppuccin Macchiato palette. Every key

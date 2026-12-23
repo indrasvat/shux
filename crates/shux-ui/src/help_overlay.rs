@@ -23,10 +23,9 @@ struct Section {
     entries: &'static [Entry],
 }
 
-// Sections kept dense enough to fit a typical 24-row terminal: ~14 body
-// lines + 4 chrome rows = 18 rows total. Bare (Alt+...) shortcuts get
-// one summary line per category instead of being enumerated, since the
-// prefix bindings are the primary documented path.
+// Sections kept dense enough to fit a 37-row terminal: 20 entries across 6
+// sections. Default keys are leader-only; when the legacy Alt preset is active,
+// the footer notes it without expanding the box.
 const SECTIONS: &[Section] = &[
     Section {
         title: "Pane focus",
@@ -38,10 +37,6 @@ const SECTIONS: &[Section] = &[
             Entry {
                 key: "Prefix o",
                 desc: "Cycle focus to next pane",
-            },
-            Entry {
-                key: "Alt + arrows / Tab",
-                desc: "Same, no prefix needed",
             },
         ],
     },
@@ -62,7 +57,7 @@ const SECTIONS: &[Section] = &[
             },
             Entry {
                 key: "Prefix x",
-                desc: "Kill focused pane",
+                desc: "Close focused pane (asks if busy)",
             },
             Entry {
                 key: "Prefix ←/→/↑/↓",
@@ -74,8 +69,8 @@ const SECTIONS: &[Section] = &[
         title: "Windows",
         entries: &[
             Entry {
-                key: "Prefix c / n / p",
-                desc: "Create / next / previous window",
+                key: "Prefix c / n / p / 1-9",
+                desc: "Create / next / prev / switch window",
             },
             Entry {
                 key: "Prefix a",
@@ -125,8 +120,12 @@ const SECTIONS: &[Section] = &[
         title: "Session & misc",
         entries: &[
             Entry {
-                key: "Prefix d / r",
-                desc: "Detach client / force full redraw",
+                key: "Prefix g",
+                desc: "Lock mode (pass all keys to pane; unlock key leaves)",
+            },
+            Entry {
+                key: "Prefix d / r / Prefix",
+                desc: "Detach / force redraw / send literal leader",
             },
             Entry {
                 key: "Prefix ?",
@@ -203,7 +202,13 @@ const VIEWER_SECTIONS: &[Section] = &[
     },
 ];
 
-pub fn compose_help(buf: &mut FrameBuffer, theme: &Theme, prefix_label: &str, read_only: bool) {
+pub fn compose_help(
+    buf: &mut FrameBuffer,
+    theme: &Theme,
+    prefix_label: &str,
+    alt_preset: bool,
+    read_only: bool,
+) {
     let (title, sections) = if read_only {
         (
             format!(" shux — read-only (prefix = {prefix_label}) "),
@@ -216,6 +221,11 @@ pub fn compose_help(buf: &mut FrameBuffer, theme: &Theme, prefix_label: &str, re
         )
     };
     let body = build_body_lines(sections);
+    let footer = if !read_only && alt_preset {
+        "  Esc or q to dismiss · Alt preset active"
+    } else {
+        "  Esc or q to dismiss"
+    };
     let title_width = display_width(&title);
     let inner_width = body
         .iter()
@@ -223,6 +233,7 @@ pub fn compose_help(buf: &mut FrameBuffer, theme: &Theme, prefix_label: &str, re
         .max()
         .unwrap_or(0)
         .max(title_width)
+        .max(display_width(footer))
         .max(40);
     let width = inner_width + 6;
     let height = body.len() + 4;
@@ -255,7 +266,6 @@ pub fn compose_help(buf: &mut FrameBuffer, theme: &Theme, prefix_label: &str, re
     let normal = tile_style(theme.status_fg, theme.status_bg, false);
     let mut dim = normal.clone();
     dim.attrs.dim = true;
-    let footer = "  Esc or q to dismiss";
     for (index, line) in body.iter().map(String::as_str).chain([footer]).enumerate() {
         let row = y + index as u16 + 1;
         buf.paint_row(x, row, 1, "│", &border);
@@ -350,7 +360,7 @@ mod tests {
 
     fn help(cols: u16, rows: u16, prefix: &str) -> FrameBuffer {
         let mut frame = FrameBuffer::new(cols, rows);
-        compose_help(&mut frame, &Theme::DEFAULT, prefix, false);
+        compose_help(&mut frame, &Theme::DEFAULT, prefix, false, false);
         frame
     }
 
@@ -384,7 +394,16 @@ mod tests {
         assert!(s.contains("Copy mode"), "missing 'Copy mode' section");
         assert!(s.contains("Esc or q"), "missing dismiss hint");
         assert!(s.contains("Prefix a"), "missing the attention screen");
+        assert!(s.contains("Prefix g"), "missing lock mode");
+        assert!(
+            !s.contains("Alt + arrows"),
+            "default help must not advertise Alt keys"
+        );
         assert!(s.contains('╭'), "missing border");
+
+        let mut alt_frame = FrameBuffer::new(100, 40);
+        compose_help(&mut alt_frame, &Theme::DEFAULT, "^Sp", true, false);
+        assert!(text(&alt_frame).contains("Alt preset active"));
     }
 
     #[test]

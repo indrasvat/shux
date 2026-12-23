@@ -33,6 +33,7 @@ struct PtyTaskControl {
     /// See [`PaneIoState::incarnations`].
     incarnation: u64,
     write_rx: PaneInputRx,
+    reply_rx: mpsc::Receiver<Vec<u8>>,
     resize_rx: mpsc::Receiver<ResizeRequest>,
     shutdown: tokio_util::sync::CancellationToken,
     done_tx: oneshot::Sender<()>,
@@ -392,6 +393,7 @@ async fn run_pane_pty_task(
     let PtyTaskControl {
         incarnation,
         mut write_rx,
+        mut reply_rx,
         mut resize_rx,
         shutdown,
         done_tx,
@@ -509,6 +511,9 @@ async fn run_pane_pty_task(
                             let mut marks_moved = false;
                             let mut resume_reports = Vec::new();
                             let mut cleared = None;
+                            let mut clipboard_write = None;
+                            let mut clipboard_oversize = false;
+                            let mut focus_mode_changed = false;
                             let (vt_title, terminal_responses, rev_state, alt_switched, status) =
                                 if let Some(vt) = state.vts.get_mut(&pane_id) {
                                     // LENS-R-032/DEC-4: detect an alt-screen
@@ -520,12 +525,16 @@ async fn run_pane_pty_task(
                                     // one batch leaves the flag equal → no switch,
                                     // matching §4.2's "nets to no bump".
                                     let alt_before = vt.is_alternate_screen();
+                                    let focus_before = vt.modes().focus_events;
                                     let marks_before = vt.boundary_marks();
                                     let clears_before = vt.primary_grid().scrollback_clears();
                                     let responses = vt.process_with_responses(data);
                                     let clears = vt.primary_grid().scrollback_clears();
                                     cleared = Some((clears_before, clears));
                                     resume_reports = vt.take_resume_reports();
+                                    clipboard_write = vt.take_clipboard_write();
+                                    clipboard_oversize = vt.take_clipboard_oversize();
+                                    focus_mode_changed = vt.modes().focus_events != focus_before;
                                     marks_moved = vt.boundary_marks() != marks_before;
                                     if marks_moved {
                                         commands_ended = vt.take_command_ends();
@@ -568,6 +577,60 @@ async fn run_pane_pty_task(
                             }
                             if !resume_reports.is_empty() {
                                 crate::program_resume::on_reports(&mut state, pane_id, resume_reports);
+                            }
+                            if focus_mode_changed {
+                                let snap = graph.snapshot();
+                                if let Some(sid) = snap
+                                    .panes
+                                    .get(&pane_id)
+                                    .and_then(|p| snap.windows.get(&p.window_id))
+                                    .map(|w| w.session_id)
+                                {
+                                    state.reconcile_session_focus(&snap, sid);
+                                }
+                            }
+                            if (clipboard_write.is_some() || clipboard_oversize)
+                                && state.clipboard_config.osc52
+                                    == shux_core::config::Osc52Policy::Write
+                            {
+                                let snap = graph.snapshot();
+                                if let Some(session_id) = snap
+                                    .panes
+                                    .get(&pane_id)
+                                    .and_then(|p| snap.windows.get(&p.window_id))
+                                    .map(|w| w.session_id)
+                                    .filter(|sid| {
+                                        snap.sessions
+                                            .get(sid)
+                                            .and_then(|s| snap.windows.get(&s.active_window))
+                                            .is_some_and(|w| w.active_pane == pane_id)
+                                    })
+                                {
+                                    let target_client = state
+                                        .last_input_client
+                                        .get(&pane_id)
+                                        .copied()
+                                        .filter(|&cid| {
+                                            state.clients.is_writable_attached(session_id, cid)
+                                        })
+                                        .or_else(|| state.clients.driver_for(session_id));
+                                    if let Some(write) = clipboard_write {
+                                        let _ = state.clipboard_tx.send(
+                                            crate::pane_io::ClipboardEvent::Write {
+                                                session_id,
+                                                target_client,
+                                                sequence: std::sync::Arc::from(write.to_sequence()),
+                                            },
+                                        );
+                                    } else if clipboard_oversize {
+                                        let _ = state.clipboard_tx.send(
+                                            crate::pane_io::ClipboardEvent::Oversize {
+                                                session_id,
+                                                target_client,
+                                            },
+                                        );
+                                    }
+                                }
                             }
                             // On the bus before a waiter, woken below, can answer.
                             if let Some(bus) = &state.event_bus {
@@ -689,6 +752,13 @@ async fn run_pane_pty_task(
                         req.size.rows,
                     )
                     .await;
+                }
+            }
+            res = reply_rx.recv() => {
+                if let Some(reply) = res
+                    && !pending.push(&reply)
+                {
+                    tracing::warn!(%pane_id, "program is not reading its terminal replies; dropping focus report");
                 }
             }
             // Unconditional: input is bounded where it is sent.
@@ -1410,6 +1480,7 @@ async fn spawn_pane_pty_unshared(
     let pid = handle.pid();
 
     let (write_tx, write_rx) = crate::pane_input::channel();
+    let (reply_tx, reply_rx) = mpsc::channel::<Vec<u8>>(16);
     let (resize_tx, resize_rx) = mpsc::channel::<ResizeRequest>(16);
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let mut vt = shux_vt::VirtualTerminal::new(size.rows as usize, size.cols as usize);
@@ -1502,11 +1573,13 @@ async fn spawn_pane_pty_unshared(
             old.cancel();
         }
         vt.set_program_status_enabled(state.program_status_enabled);
+        vt.set_osc52_max_bytes(state.clipboard_config.effective_max_bytes());
         let status = vt.program_status_publication();
         let status_generation = status.generation;
         state.incarnations.insert(pane_id, incarnation);
         state.failed_spawns.remove(&pane_id);
         state.writers.insert(pane_id, write_tx);
+        state.replies.insert(pane_id, reply_tx);
         match &probe {
             Ok(probe) => {
                 state.sync_gates.insert(pane_id, probe.clone());
@@ -1585,6 +1658,7 @@ async fn spawn_pane_pty_unshared(
         PtyTaskControl {
             incarnation,
             write_rx,
+            reply_rx,
             resize_rx,
             shutdown: pane_shutdown,
             done_tx,

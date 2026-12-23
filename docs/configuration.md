@@ -35,7 +35,15 @@ fonts = "lazy"             # set to "eager" to load all faces at daemon startup
 idle_seconds = 60          # positive seconds since the last image request finished
 
 [keys]
-prefix = "ctrl-space"      # any "<mod>-<key>" combo crossterm understands
+prefix = "ctrl-space"      # primary leader key
+# prefix2 = "ctrl-b"       # optional second leader key
+prefix_timeout_ms = 2000   # ms before an armed leader clears (0 = no timeout)
+preset = "default"         # "default" (leader-only) | "alt" (legacy bare Alt-* keys)
+unlock = "f12"             # single key to leave lock mode (Prefix g)
+
+[clipboard]
+osc52 = "write"            # "write" (default) | "off" (reads are always refused)
+max_bytes = 1048576        # max decoded OSC 52 payload bytes (1..=4194304)
 
 [shell]
 # By default: $SHELL -l -i. Override with explicit argv (rare).
@@ -52,6 +60,49 @@ total_bytes = 512000000    # history memory across all panes (about 512 MB)
 
 # Status-bar customization — see below
 ```
+
+## Keys
+
+By default (`preset = "default"`), shux intercepts **no keys without the leader**
+so Option/Alt and Meta combinations pass straight through to terminal apps.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `prefix` | string | `"ctrl-space"` | Primary leader key (`<mod>-<key>` notation) |
+| `prefix2` | string (optional) | unset | Optional second leader key (cannot equal `prefix`) |
+| `prefix_timeout_ms` | integer | `2000` | Milliseconds before an armed leader clears (`0` disables timeout) |
+| `preset` | string | `"default"` | `"default"` (leader-only) or `"alt"` (restores all 26 legacy `Alt-*` root bindings) |
+| `unlock` | string | `"f12"` | Single key that leaves lock mode (`Prefix g`). Clicking the `LOCKED` status-bar badge also unlocks. |
+
+To restore the legacy leaderless `Alt-*` keys (`Alt+Enter`, `Alt+hjkl`,
+`Alt+arrows`, `Alt+|`, `Alt+\`, `Alt+-`, `Alt+z`, `Alt+x`, `Alt+Tab`,
+`Alt+n/p`, `Alt+1..9`):
+
+```toml
+[keys]
+preset = "alt"
+```
+
+Under `[keybindings]`, map `"<key>"` (root table) or `"prefix <key>"` /
+`"<leader> <key>"` (leader table) to an action name. Use `"none"` (or
+`"unbind"`) to unbind any key, and `"lock"` to bind lock mode:
+
+```toml
+[keybindings]
+"alt-x" = "none"           # keep preset = "alt" but free Alt+x for emacs
+"prefix g" = "lock"
+```
+
+## Clipboard (OSC 52)
+
+Programs inside the focused pane can write to the attached client's clipboard
+with OSC 52 when `[clipboard].osc52 = "write"` (the default). Set
+`osc52 = "off"` to ignore all pane OSC 52 writes. Clipboard reads
+(`OSC 52 ; ... ; ?`) are **always refused** and never answered. Malformed
+sequences or decoded payloads exceeding `max_bytes` (default 1 MiB, max 4 MiB)
+are dropped. Writes from unfocused panes are dropped, and with multiple attached
+clients a write goes only to the writable client that last typed into the pane
+(never to `--read-only`, `--plain`, or browser share viewers).
 
 ## Scrollback
 

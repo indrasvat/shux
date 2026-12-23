@@ -8,7 +8,8 @@ use futures::future::BoxFuture;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-pub type Keys = tokio::sync::mpsc::Receiver<(crossterm::event::Event, Option<u64>)>;
+pub type Keys =
+    tokio::sync::mpsc::Receiver<(crossterm::event::Event, Option<u64>, std::time::Instant)>;
 
 /// The attach the screen was opened from.
 #[derive(Debug, Clone)]
@@ -25,6 +26,7 @@ pub struct Connected {
     /// The size the hello reported.
     pub(crate) size: (u16, u16),
     pub(crate) resize_sync: bool,
+    pub(crate) key_mode: bool,
 }
 
 pub enum Outcome {

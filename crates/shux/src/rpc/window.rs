@@ -36,6 +36,7 @@ pub(crate) fn register_window_methods(
 
     let io_create = io_state.clone();
     let io_ensure = io_state.clone();
+    let io_focus = io_state.clone();
     let io_kill = io_state;
     let cancel_create = cancel.clone();
     let cancel_ensure = cancel.clone();
@@ -353,6 +354,7 @@ pub(crate) fn register_window_methods(
             Policy::fixed(Sensitivity::OwnedMutation),
             move |params: Option<serde_json::Value>| {
                 let gh = g5.clone();
+                let io = io_focus.clone();
                 async move {
                     let params = params.unwrap_or_default();
                     let window_id = resolve_window_ref(&gh, required_str(&params, "id")?, "id")?;
@@ -368,6 +370,9 @@ pub(crate) fn register_window_methods(
                     let window = snap.windows.get(&window_id).ok_or_else(|| {
                         shux_rpc::RpcError::internal("window vanished after focus")
                     })?;
+                    io.lock()
+                        .await
+                        .reconcile_session_focus(&snap, window.session_id);
                     let session = snap
                         .sessions
                         .get(&window.session_id)

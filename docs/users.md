@@ -22,8 +22,12 @@ shux session attach work --read-only   # watch it: no keys reach it
 
 ## Keybindings
 
-The prefix key is `Ctrl+Space` (configurable via `[keys].prefix` in
-`~/.config/shux/config.toml`).
+By default shux intercepts **no keys without the leader**, so `Option`/`Alt`
+and `Meta` shortcuts reach apps (`claude`, `emacs`, `vim`, readline) unchanged.
+The leader key is `Ctrl+Space` (configurable via `[keys].prefix`, with an
+optional second leader `[keys].prefix2`). While armed, the status bar displays
+`LEADER ^Sp` with live hints and clears after `prefix_timeout_ms` (default 2 s)
+or `Esc`.
 
 ### Inside the TUI
 
@@ -35,23 +39,37 @@ The prefix key is `Ctrl+Space` (configurable via `[keys].prefix` in
 | `Ctrl+Space h`/`j`/`k`/`l` | focus left / down / up / right |
 | `Ctrl+Space o` | cycle focus to next pane |
 | `Ctrl+Space z` | toggle zoom |
-| `Ctrl+Space x` | kill focused pane |
+| `Ctrl+Space x` | close focused pane (asks `[y/N]` if a program or stopped job is running; idle shells close at once) |
 | `Ctrl+Space c` | new window |
 | `Ctrl+Space n`/`p` | next / previous window |
+| `Ctrl+Space 1`–`9` | switch to window 1–9 |
 | `Ctrl+Space ←/→/↑/↓` | resize focused pane |
 | `Ctrl+Space a` | the attention screen: every pane on every daemon that needs you, failed or finished; `Enter` goes there |
+| `Ctrl+Space g` | lock mode: passes every key (including the leader) straight to the pane; `F12` (or clicking the `LOCKED` pill) leaves |
 | `Ctrl+Space r` | force redraw |
 | `Ctrl+Space d` | detach |
-| `Ctrl+Space Ctrl+Space` | send literal prefix to inner shell |
-| `Alt+Enter` | smart split (no prefix needed) |
+| `Ctrl+Space Ctrl+Space` | send literal leader key to the pane |
 | **mouse click** on a pane | focus that pane |
 | **mouse drag** on a border | resize the split |
 | **mouse drag** on pane text | select visible text and copy on release |
 | **right-click** selected text | open inline `Copy` / `Clear` menu |
 
+To bring back the legacy leaderless `Alt-*` shortcuts (`Alt+Enter`, `Alt+hjkl`,
+`Alt+arrows`, `Alt+x`, `Alt+1..9`, etc.), opt in via `~/.config/shux/config.toml`:
+
+```toml
+[keys]
+preset = "alt"
+```
+
+You can also unbind any individual key with `[keybindings]`, e.g. `"alt-x" = "none"`
+or `"prefix x" = "none"`. See [`configuration.md`](configuration.md#keys).
+
 ### Copying text
 
-For visible text, use the normal mouse path: drag over text in a pane and
+Applications running in the focused pane can copy to your system clipboard via
+OSC 52 by default (configurable under `[clipboard]`; clipboard reads are always
+refused). For visible text, use the normal mouse path: drag over text in a pane and
 release. shux keeps the selected range highlighted and copies it through
 OSC 52 so it can work locally and over SSH when the outer terminal permits
 OSC 52 clipboard writes. Right-click the visible selection for the inline
