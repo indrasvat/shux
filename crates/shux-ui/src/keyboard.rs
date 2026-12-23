@@ -394,10 +394,15 @@ pub fn for_pane(token: &[u8], asked: KeyEncoding, widened: bool) -> Vec<u8> {
 /// for a key those have none for.
 pub fn for_overlay(token: &[u8]) -> Vec<u8> {
     match Sequence::parse(token) {
-        Some(key) if key.event == 3 || key.is_modifier() => Vec::new(),
+        _ if !is_press(token) => Vec::new(),
         Some(key) => key.legacy(false).unwrap_or_default(),
         None => token.to_vec(),
     }
+}
+
+/// Whether `token` types something: not a release, nor a modifier by itself.
+pub fn is_press(token: &[u8]) -> bool {
+    Sequence::parse(token).is_none_or(|key| key.event != 3 && !key.is_modifier())
 }
 
 /// Whether a legacy terminal types `key` as it does some other key, or not at

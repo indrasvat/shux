@@ -1721,7 +1721,7 @@ async fn run_attach_loop(
                             None => (keyboard::decode(&bytes), keyboard::for_overlay(&bytes)),
                         };
                         // A release, or a modifier alone, does nothing here.
-                        let acts = paste.is_some() || !typed.is_empty();
+                        let acts = paste.is_some() || keyboard::is_press(&bytes);
                         acted = acts && paste.is_none();
                         // Help-overlay capture: while the cheat sheet
                         // is on screen, every keystroke either dismisses
@@ -18444,6 +18444,38 @@ mod tests {
             c.stop().await;
             fixture.stop();
         }
+    }
+
+    /// A press no legacy terminal types, Ctrl+Shift+H, is still "any other key".
+    #[tokio::test]
+    async fn a_key_with_no_legacy_form_cancels_a_busy_kill_confirm() {
+        let fixture = attach_fixture().await;
+        let (mut first, _, _) = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let _other = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        {
+            let mut io = fixture.io_state.lock().await;
+            let vt = io.vts.get_mut(&fixture.first_pane).unwrap();
+            vt.process(b"\x1b[?1049h\x1b[=1u");
+            io.incarnations.insert(fixture.first_pane, 1);
+        }
+        let mut c = Client::attach(&fixture, 80).await;
+        forward_keys(&mut c).await;
+        c.send(&AttachClientFrame::Action {
+            kind: ActionKind::KillPane,
+            args: shux_rpc::attach::ActionArgs::default(),
+        })
+        .await;
+        assert!(c.frames_until(|_, t| t.contains("[y/N]")).await);
+
+        c.key(b"\x1b[104;6u").await;
+        c.key(b"z").await;
+        let read = tokio::time::timeout(shux_testkit::BUDGET, first.recv_input())
+            .await
+            .expect("the key after it")
+            .expect("chunk");
+        assert_eq!(read.bytes.escape_ascii().to_string(), "z");
+        c.stop().await;
+        fixture.stop();
     }
 
     /// Cancelling a busy-pane kill confirm with a multi-chunk paste swallows
