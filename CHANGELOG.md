@@ -1,3 +1,10 @@
+# [0.75.0](https://github.com/indrasvat/shux/compare/v0.74.4...v0.75.0) (2026-12-23)
+
+
+### Features
+
+* **vt:** budget pane scrollback by bytes ([#409](https://github.com/indrasvat/shux/issues/409)) ([190774d](https://github.com/indrasvat/shux/commit/190774d7fc5d81f292325301ff992625d993d574)), closes [#397](https://github.com/indrasvat/shux/issues/397) [#390](https://github.com/indrasvat/shux/issues/390)
+
 ## [0.74.4](https://github.com/indrasvat/shux/compare/v0.74.3...v0.74.4) (2026-12-22)
 
 
