@@ -3038,12 +3038,10 @@ async fn run_render_loop(
         compositor.set_cursor_hidden(attached.help_visible || modal.is_some());
         compositor.set_cell_pixels(attached.cell_pixels);
         compositor.inner_mut().clear();
-        if let Err(error) = compositor.render_multi_pane_with(frame, |buf| {
+        let overlay = |buf: &mut shux_ui::FrameBuffer| {
             use shux_ui::copy_mode::{
-                compose_copy_menu, compose_copy_overlay, compose_copy_view,
-                compose_selection_overlay,
+                compose_copy_overlay, compose_copy_view, compose_selection_overlay,
             };
-            use shux_ui::help_overlay::{compose_help, compose_welcome_toast};
 
             if let Some((cm, over)) = &copy_view {
                 if *over && let Some(vt) = vt_refs.get(&cm.pane) {
@@ -3055,8 +3053,12 @@ async fn run_render_loop(
             {
                 compose_selection_overlay(buf, &selection.view, &selection.state, &live_theme);
             }
+        };
+        let popups = |buf: &mut shux_ui::FrameBuffer| {
+            use shux_ui::help_overlay::{compose_help, compose_welcome_toast};
+
             if let Some(menu) = copy_menu {
-                compose_copy_menu(buf, menu.col, menu.row, &live_theme);
+                shux_ui::copy_mode::compose_copy_menu(buf, menu.col, menu.row, &live_theme);
             }
             if attached.help_visible {
                 let unlock_label = prefix_display(
@@ -3078,7 +3080,8 @@ async fn run_render_loop(
             if toast_up && !toast_expired {
                 compose_welcome_toast(buf, &live_theme, &prefix_label, nerd_fonts);
             }
-        }) {
+        };
+        if let Err(error) = compositor.render_multi_pane_with(frame, overlay, popups) {
             warn!(%error, "attach: frame composition failed");
             break;
         }
@@ -3969,7 +3972,7 @@ async fn handle_copy_mode_mouse(
                     true
                 } else {
                     shux_ui::copy_mode::scroll_down(cm, vt, 3);
-                    !(cm.wheel_initiated && cm.view.top >= cm.view.entry_top)
+                    !(cm.wheel_initiated && cm.view.back_at_entry(vt))
                 }
             });
             if !keep {

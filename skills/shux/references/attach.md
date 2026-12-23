@@ -58,6 +58,12 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
   these keys off (raw mode, such as vim), and inside a paste, it is input like any other
   and waits its turn. A `send-keys` call that sends only that key does the same.
 
+## Resizing in copy mode
+
+- Growing the window at the end of copy mode shows older rows above the last line;
+  shrinking it back returns to the rows held before, unless you moved, or the oldest history was dropped,
+  in between.
+
 ## Focus events and cursor
 
 - Attach enables DEC mode 1004 on the outer terminal and turns it off on every exit

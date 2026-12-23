@@ -498,14 +498,17 @@ impl<W: Write> RenderCompositor<W> {
     /// `render_frame` for any window with more than one pane (or one pane
     /// inside a layout). Honors zoom state and the configured border style.
     pub fn render_multi_pane(&mut self, frame: MultiPaneFrame<'_>) -> io::Result<RenderStats> {
-        self.render_multi_pane_with(frame, |_| {})
+        self.render_multi_pane_with(frame, |_| {}, |_| {})
     }
 
     /// Lay chrome into the retained grid before diffing or writing anything.
+    /// `overlay` restyles pane rows, so a fill it puts at the end of one also
+    /// covers an omitted right border. `popups` go on top and stay as drawn.
     pub fn render_multi_pane_with(
         &mut self,
         frame: MultiPaneFrame<'_>,
         overlay: impl FnOnce(&mut FrameBuffer),
+        popups: impl FnOnce(&mut FrameBuffer),
     ) -> io::Result<RenderStats> {
         let frame_start = Instant::now();
         let compose_start = Instant::now();
@@ -673,6 +676,7 @@ impl<W: Write> RenderCompositor<W> {
                 }
             }
         }
+        popups(&mut self.buffer);
         let compose_time = compose_start.elapsed();
 
         // 5. Diff + render.
@@ -1208,6 +1212,7 @@ mod tests {
                             );
                         }
                     },
+                    |_| {},
                 )
                 .unwrap();
             let output = String::from_utf8_lossy(compositor.inner());

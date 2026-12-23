@@ -174,6 +174,12 @@ impl CopyView {
         vt.presented_total_lines().saturating_sub(self.readable())
     }
 
+    /// Whether the view is back down where it began, or at the bottom when a
+    /// taller view cannot reach that far.
+    pub fn back_at_entry(&self, vt: &VirtualTerminal) -> bool {
+        self.top >= self.entry_top.min(self.max_top(vt))
+    }
+
     /// Lines a page moves: the hint bar covers the last row of a slice as
     /// tall as its rect.
     fn readable(&self) -> usize {
@@ -319,7 +325,9 @@ impl CopyModeState {
     }
 
     /// Keep a scrolled viewport on the same content after a resize. When the
-    /// top was evicted, start at the oldest row still present. An active
+    /// top was evicted, start at the oldest row still present. Where that
+    /// would leave rows blank below the last line, show older lines instead,
+    /// and return to the held ones once they fill the view. An active
     /// selection belongs to the old grid.
     pub fn reshape(&mut self, entry: PaneViewport, vt: &VirtualTerminal) -> bool {
         if self.anchor.is_some() || self.search.is_some() || !self.view.on_screen_of(vt) {
@@ -344,7 +352,13 @@ impl CopyModeState {
             evicted: vt.presented_evicted(),
             screen: old.screen,
         };
+        // Anchors the held top, before the view moves off it.
         self.set_cursor((cursor_col, cursor_row));
+        let last = self.view.max_top(vt);
+        if self.view.top > last {
+            self.view.top = last;
+            self.view.anchor_col = 0;
+        }
         true
     }
 
@@ -1042,8 +1056,9 @@ pub fn compose_copy_overlay(
     } else {
         " COPY  hjkl move  PgUp/PgDn scroll  / ? search  v select  y yank  q exit ".into()
     };
+    // Only the padding goes: spaces before it are part of the query.
     let hint = if compact_hint {
-        hint.trim_end()
+        hint.strip_suffix(' ').unwrap_or(&hint)
     } else {
         hint.as_str()
     };
@@ -1569,6 +1584,29 @@ mod tests {
         assert!(copy.reshape(PaneViewport::of(Rect::new(0, 0, 10, 5), &vt, 0), &vt));
         assert_eq!(copy.cursor, (0, 1));
         assert_eq!(vt.presented_row(copy.view.top).unwrap()[0].ch, 'A');
+    }
+
+    /// A view the wheel opened ends once it is back where it began: at the
+    /// bottom of a taller window, but not there once the window shrinks back.
+    #[test]
+    fn growing_and_shrinking_keeps_where_the_view_began() {
+        let mut vt = vt_with_lines(5, 20, 40);
+        let mut copy = whole(&vt);
+        let resize = |copy: &mut CopyModeState, vt: &mut VirtualTerminal, rows: u16| {
+            vt.resize(rows.into(), 20);
+            let entry = PaneViewport::of(Rect::new(0, 0, 20, rows), vt, 0);
+            assert!(copy.reshape(entry, vt));
+        };
+        assert!(scroll_up(&mut copy, 3));
+        resize(&mut copy, &mut vt, 15);
+        assert!(copy.view.back_at_entry(&vt), "nothing below to scroll to");
+        assert!(scroll_up(&mut copy, 3));
+        assert!(!copy.view.back_at_entry(&vt));
+        resize(&mut copy, &mut vt, 5);
+        assert!(scroll_down(&mut copy, &vt, 3));
+        assert!(!copy.view.back_at_entry(&vt), "{:?}", copy.view);
+        while scroll_down(&mut copy, &vt, 3) {}
+        assert!(copy.view.back_at_entry(&vt));
     }
 
     /// A grid taller than its rect, content and cursor at the top: the frame
