@@ -432,11 +432,15 @@ pub fn terminal_available() -> bool {
 }
 
 /// A descriptor to watch for the hangup of the terminal crossterm reads: stdin
-/// when it is one. Else crossterm reads `/dev/tty`: this is that, or on macOS
-/// stdout, the terminal drawn on. `None` once it has hung up.
+/// when it is one of its own. Else crossterm reads `/dev/tty`: this is that, or
+/// on macOS stdout, the terminal drawn on. `None` once it has hung up.
 fn input_terminal() -> Option<OwnedFd> {
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
+    let device = |of: nix::Result<nix::sys::stat::FileStat>| of.map(|s| s.st_rdev).ok();
+    // `</dev/tty` is a terminal too, but one macOS polls as invalid.
+    if stdin.is_terminal()
+        && device(nix::sys::stat::fstat(&stdin)) != device(nix::sys::stat::stat("/dev/tty"))
+    {
         return stdin.as_fd().try_clone_to_owned().ok();
     }
     // Nonblocking: on macOS a plain open of a hung-up terminal never returns.

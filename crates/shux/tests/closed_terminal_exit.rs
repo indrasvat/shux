@@ -128,26 +128,31 @@ fn the_attention_screen_drawing_on_dev_tty_exits_when_its_terminal_closes() {
     attention(sh, None);
 }
 
-/// Red only on macOS, where the open waits.
-#[test]
-fn a_redirected_input_client_refuses_a_terminal_that_has_closed() {
-    const CHILD: &str = "SHUX_TEST_CLOSED_TERMINAL";
-    if std::env::var_os(CHILD).is_some() {
-        // The session leader: becomes the client once its terminal has closed.
+const CHILD: &str = "SHUX_TEST_CLOSED_TERMINAL";
+
+/// In the test binary re-run by [`refuses_a_closed_terminal`]: the session
+/// leader, which becomes the client once its terminal has closed.
+fn become_the_client_if_asked() {
+    if let Ok(input) = std::env::var(CHILD) {
+        // Opened now: once the terminal has closed the open would not return.
+        let input = Stdio::from(File::open(input).expect("open the client's stdin"));
         std::io::stderr().write_all(b"\n").expect("say ready");
         // Ends, with EOF or EIO, when the parent closes the master.
         let _ = std::io::stdin().read(&mut [0]);
         let failed = Command::new(SHUX)
             .args(["session", "create", "s", "--ensure"])
-            .stdin(Stdio::null())
+            .stdin(input)
             .exec();
         panic!("exec shux: {failed}");
     }
+}
+
+/// Runs a client with `input` as its stdin on a terminal that has closed.
+fn refuses_a_closed_terminal(test: &str, input: &str) {
     let mut command = Command::new(std::env::current_exe().expect("this test binary"));
     command
-        .args(["--exact", "--nocapture"])
-        .arg("a_redirected_input_client_refuses_a_terminal_that_has_closed")
-        .env(CHILD, "1")
+        .args(["--exact", "--nocapture", test])
+        .env(CHILD, input)
         .stderr(Stdio::piped());
     let mut shux = Leader::spawn(command, None);
     let mut stderr = shux.child.stderr.take().expect("stderr");
@@ -157,4 +162,24 @@ fn a_redirected_input_client_refuses_a_terminal_that_has_closed() {
     stderr.read_to_string(&mut said).expect("read stderr");
     assert_eq!(status.code(), Some(1), "{said}");
     assert!(said.contains("needs a terminal"), "{said}");
+}
+
+/// Red only on macOS, where the open waits.
+#[test]
+fn a_redirected_input_client_refuses_a_terminal_that_has_closed() {
+    become_the_client_if_asked();
+    refuses_a_closed_terminal(
+        "a_redirected_input_client_refuses_a_terminal_that_has_closed",
+        "/dev/null",
+    );
+}
+
+/// Its stdin is a terminal, but one macOS polls as invalid.
+#[test]
+fn a_client_reading_dev_tty_refuses_a_terminal_that_has_closed() {
+    become_the_client_if_asked();
+    refuses_a_closed_terminal(
+        "a_client_reading_dev_tty_refuses_a_terminal_that_has_closed",
+        "/dev/tty",
+    );
 }
