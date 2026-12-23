@@ -529,6 +529,7 @@ async fn run_pane_pty_task(
                             let mut clipboard_writes = Vec::new();
                             let mut clipboard_oversize = false;
                             let mut focus_mode_changed = false;
+                            let mut bell = false;
                             let (vt_title, terminal_responses, rev_state, alt_switched, status) =
                                 if let Some(vt) = state.vts.get_mut(&pane_id) {
                                     // LENS-R-032/DEC-4: detect an alt-screen
@@ -549,6 +550,7 @@ async fn run_pane_pty_task(
                                     resume_reports = vt.take_resume_reports();
                                     clipboard_writes = vt.take_clipboard_writes();
                                     clipboard_oversize = vt.take_clipboard_oversize();
+                                    bell = vt.take_bell();
                                     focus_mode_changed = vt.modes().focus_events != focus_before;
                                     marks_moved = vt.boundary_marks() != marks_before;
                                     if marks_moved {
@@ -597,7 +599,7 @@ async fn run_pane_pty_task(
                                 || clipboard_oversize)
                                 && state.clipboard_config.osc52
                                     == shux_core::config::Osc52Policy::Write;
-                            if focus_mode_changed || need_clipboard {
+                            if focus_mode_changed || need_clipboard || bell {
                                 let snap = graph.snapshot();
                                 if let Some(session_id) = snap
                                     .panes
@@ -605,6 +607,9 @@ async fn run_pane_pty_task(
                                     .and_then(|p| snap.windows.get(&p.window_id))
                                     .map(|w| w.session_id)
                                 {
+                                    if bell {
+                                        state.clients.ring(session_id);
+                                    }
                                     if focus_mode_changed {
                                         state.reconcile_session_focus(&snap, session_id);
                                     }

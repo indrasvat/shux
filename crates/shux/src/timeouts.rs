@@ -12,6 +12,9 @@ pub(crate) const INPUT_ANSWER: std::time::Duration = std::time::Duration::from_m
 /// its own input did.
 pub(crate) const EARLY_FRAME_GAP: std::time::Duration = std::time::Duration::from_millis(2);
 
+/// A terminal rings at most once in this long, whatever its panes do.
+pub(crate) const BELL_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The space between two waiting panes' rewraps.
 pub(crate) const REWRAP_GAP: std::time::Duration = std::time::Duration::from_millis(10);
 
