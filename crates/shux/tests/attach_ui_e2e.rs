@@ -413,7 +413,9 @@ fn the_copy_mode_cursor_keeps_the_character_under_it() {
 /// prompts `[y/N]`, cancels on `n`, and closes on `y`.
 #[test]
 fn leader_lock_mode_and_busy_kill_confirm_e2e() {
-    let env = Env::attached("[keys]\nprefix = \"ctrl-a\"\nprefix_timeout_ms = 0\n");
+    let env = Env::attached(
+        "[keys]\nprefix = \"ctrl-a\"\nprefix_timeout_ms = 0\n[keybindings]\n\"alt-g\" = \"lock\"\n",
+    );
 
     // 1. Leader armed shows in status bar; Esc cancels cleanly.
     env.send_keys("\x01");
@@ -456,6 +458,21 @@ fn leader_lock_mode_and_busy_kill_confirm_e2e() {
         "pane closed even though user pressed n"
     );
 
+    // Locking with the prompt open drops it: the next `y` is the pane's.
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("\x1bg");
+    env.wait_for("LOCKED");
+    env.send_keys("y");
+    env.send_keys("\x1b[24~");
+    wait_until("LOCKED badge to clear on F12", || {
+        !env.screen().contains("LOCKED")
+    });
+    env.send_keys("\x01?");
+    env.wait_for("keybindings (prefix");
+    env.send_keys("q");
+    wait_until("help to close", || !env.screen().contains("keybindings"));
+
     env.send_keys("\x01x");
     env.wait_for("[y/N]");
     env.send_keys("y");
@@ -496,6 +513,34 @@ fn default_keys_pass_alt_through_and_alt_preset_restores_them_e2e() {
     env.wait_for("2 panes");
 }
 
+/// A `sleep` argument no other test process uses, so `ps` finds only ours.
+fn unique_sleep(n: u32) -> String {
+    (1_000_000 + std::process::id() * 2 + n).to_string()
+}
+
+/// Waits until `sleep {secs}` runs in its terminal's foreground and, when it is
+/// not its group's leader, until the leader has exited. The shell's echo of the
+/// typed command proves neither.
+fn wait_for_foreground_sleep(secs: &str) {
+    wait_until("sleep to be the live foreground job", || {
+        let out = Command::new("ps")
+            .args(["-axo", "pid=,pgid=,stat=,command="])
+            .output()
+            .expect("ps");
+        let table = String::from_utf8_lossy(&out.stdout);
+        let rows: Vec<Vec<&str>> = table
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        rows.iter().any(|r| {
+            r.len() == 5
+                && r[2].contains('+')
+                && r[3..] == ["sleep", secs]
+                && (r[0] == r[1] || !rows.iter().any(|l| l[0] == r[1] && !l[2].starts_with('Z')))
+        })
+    });
+}
+
 /// An idle shell closes at once on `Prefix x`, while a pane with a Ctrl-Z
 /// stopped job, a shell running a script, or an `exec`ed program asks first.
 #[test]
@@ -522,12 +567,10 @@ fn idle_shell_closes_at_once_and_stopped_job_prompts_e2e() {
         env.screen()
     );
 
-    // Start sleep 300 and suspend it with Ctrl-Z; Prefix x MUST prompt.
-    env.send_keys("sleep 300\n");
-    wait_until("sleep to start in foreground", || {
-        env.ok(&["pane", "capture", "-s", "target"])
-            .contains("sleep 300")
-    });
+    // Start a sleep and suspend it with Ctrl-Z; Prefix x MUST prompt.
+    let stopped = unique_sleep(0);
+    env.send_keys(&format!("sleep {stopped}\n"));
+    wait_for_foreground_sleep(&stopped);
     env.send_keys("\x1a");
     env.wait_for("Stopped");
     env.send_keys("\x01x");
@@ -548,11 +591,9 @@ fn idle_shell_closes_at_once_and_stopped_job_prompts_e2e() {
     env.wait_for("1 pane");
 
     // Replacing the shell with `exec sleep 300` keeps leader in front, MUST still prompt.
-    env.send_keys("exec sleep 300\n");
-    wait_until("exec sleep to start", || {
-        env.ok(&["pane", "capture", "-s", "target"])
-            .contains("exec sleep 300")
-    });
+    let execed = unique_sleep(1);
+    env.send_keys(&format!("exec sleep {execed}\n"));
+    wait_for_foreground_sleep(&execed);
     env.send_keys("\x01x");
     env.wait_for("[y/N]");
     env.send_keys("y");
@@ -728,11 +769,9 @@ fn pipeline_close_prompt_names_live_group_member_not_title_e2e() {
     env.wait_for("TITSET");
 
     // Start a pipeline whose leader (`true`) exits at once while `sleep` stays alive.
-    env.send_keys("true | sleep 300\n");
-    wait_until("pipeline started", || {
-        env.ok(&["pane", "capture", "-s", "target"])
-            .contains("true | sleep 300")
-    });
+    let secs = unique_sleep(0);
+    env.send_keys(&format!("true | sleep {secs}\n"));
+    wait_for_foreground_sleep(&secs);
 
     env.send_keys("\x01x");
     env.wait_for("[y/N]");

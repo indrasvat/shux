@@ -133,6 +133,9 @@ pub struct PaneIoState {
     /// Last focus state (`(incarnation, gained)`) sent to each pane whose app
     /// enabled DEC mode 1004.
     pub(crate) last_focus_sent: HashMap<shux_core::model::PaneId, (u64, bool)>,
+    /// Wakes the size reconciler when a full queue that held back a focus
+    /// report has room again.
+    pub(crate) focus_retry: std::sync::Arc<tokio::sync::Notify>,
     /// Last writable attach client that sent input to each pane (recorded in
     /// `send_input` before `permit.send` so OSC 52 replies route to that client).
     pub(crate) last_input_client: HashMap<shux_core::model::PaneId, shux_core::event::ClientId>,
@@ -356,6 +359,7 @@ impl PaneIoState {
             writers: HashMap::new(),
             replies: HashMap::new(),
             last_focus_sent: HashMap::new(),
+            focus_retry: Default::default(),
             last_input_client: HashMap::new(),
             clipboard_tx: tokio::sync::broadcast::channel(16).0,
             clipboard_config: shux_core::config::ClipboardConfig::default(),
@@ -878,25 +882,29 @@ impl PaneIoState {
                     .map(|(_, gained)| gained);
 
                 let emit = match prev {
-                    None => {
-                        self.last_focus_sent.insert(pane_id, (incarnation, desired));
-                        (!desired).then_some(b"\x1b[O".as_slice())
-                    }
-                    Some(old) if old != desired => {
-                        self.last_focus_sent.insert(pane_id, (incarnation, desired));
-                        Some(if desired {
-                            b"\x1b[I".as_slice()
-                        } else {
-                            b"\x1b[O".as_slice()
-                        })
-                    }
+                    None => (!desired).then_some(b"\x1b[O".as_slice()),
+                    Some(old) if old != desired => Some(if desired {
+                        b"\x1b[I".as_slice()
+                    } else {
+                        b"\x1b[O".as_slice()
+                    }),
                     Some(_) => None,
                 };
                 if let Some(bytes) = emit
                     && let Some(tx) = self.replies.get(&pane_id)
+                    && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(bytes.to_vec())
                 {
-                    let _ = tx.try_send(bytes.to_vec());
+                    // Left unrecorded, so a later pass sends what is true then;
+                    // one is asked for as soon as the queue has room.
+                    let (tx, retry) = (tx.clone(), self.focus_retry.clone());
+                    tokio::spawn(async move {
+                        if tx.reserve().await.is_ok() {
+                            retry.notify_one();
+                        }
+                    });
+                    continue;
                 }
+                self.last_focus_sent.insert(pane_id, (incarnation, desired));
             }
         }
     }

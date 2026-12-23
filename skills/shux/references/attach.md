@@ -33,7 +33,8 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
 ## Lock mode
 
 - `Prefix g` enters lock mode: every key — including the leader and any `Alt-*` preset
-  bindings — passes straight to the focused pane.
+  bindings — passes straight to the focused pane. Locking also closes help, copy mode
+  and a pending close prompt, so none of them takes a key.
 - The status bar keeps a `LOCKED · <key> to unlock` pill at column 0 (clickable to
   unlock). Leave lock mode in one step with `[keys].unlock` (default `"f12"`,
   automatically falling back if `"f12"` is configured as a leader).

@@ -180,6 +180,18 @@ fn drop_queued(queued: &mut VecDeque<BytesMut>, paste_in_copy_mode: &mut Option<
     }
 }
 
+/// Hold the latest OSC 52 write of each selection, for at most eight selections.
+fn queue_clipboard(queue: &mut VecDeque<Arc<[u8]>>, sequence: Arc<[u8]>) {
+    // `ESC ] 52 ; <selection>` is everything before the last `;`.
+    let selection = |s: &[u8]| s.iter().rposition(|&b| b == b';').unwrap_or(s.len());
+    let new = &sequence[..selection(&sequence)];
+    queue.retain(|held| &held[..selection(held)] != new);
+    if queue.len() == 8 {
+        queue.pop_front();
+    }
+    queue.push_back(sequence);
+}
+
 /// A pane's open paste, as one piece of input sees it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Open {
@@ -1175,9 +1187,13 @@ pub(crate) async fn run_size_reconciler(
     config: ConfigHandle,
     cancel: CancellationToken,
 ) {
-    let (clients, bus) = {
+    let (clients, bus, focus_retry) = {
         let io = io_state.lock().await;
-        (io.clients.clone(), io.event_bus.clone())
+        (
+            io.clients.clone(),
+            io.event_bus.clone(),
+            io.focus_retry.clone(),
+        )
     };
     let mut changed = clients.changed();
     // A counter, not a subscription: a burst of other events (clients coming
@@ -1196,6 +1212,7 @@ pub(crate) async fn run_size_reconciler(
         let mut redraw = false;
         tokio::select! {
             () = cancel.cancelled() => return,
+            () = focus_retry.notified() => {}
             r = changed.changed() => {
                 if r.is_err() {
                     return;
@@ -1371,6 +1388,8 @@ async fn run_attach_loop(
         )
     };
     let mut last_oversize_notice: Option<std::time::Instant> = None;
+    // Clipboard writes a full outbound queue has not taken yet.
+    let mut pending_clipboard: VecDeque<Arc<[u8]>> = VecDeque::new();
     let (cols0, rows0) = client_size.lock().await.dimensions;
     if let Some(bus) = &bus {
         bus.publish(shux_core::event::EventData::ClientConnected {
@@ -1479,6 +1498,19 @@ async fn run_attach_loop(
                 break;
             }
             _ = alive_tick.tick() => {}
+            room = out_tx.reserve(), if !pending_clipboard.is_empty() => {
+                match room {
+                    Ok(room) => {
+                        if let Some(sequence) = pending_clipboard.pop_front() {
+                            room.send(AttachServerFrame::Render {
+                                data: BASE64.encode(&*sequence),
+                                frame: None,
+                            });
+                        }
+                    }
+                    Err(_) => pending_clipboard.clear(),
+                }
+            }
             clip = async {
                 match &mut clipboard_rx {
                     Some(rx) => rx.recv().await,
@@ -1493,10 +1525,7 @@ async fn run_attach_loop(
                     }) if session_id == session.session_id
                         && target_client == Some(registry_id) =>
                     {
-                        let _ = out_tx.try_send(AttachServerFrame::Render {
-                            data: BASE64.encode(&*sequence),
-                            frame: None,
-                        });
+                        queue_clipboard(&mut pending_clipboard, sequence);
                     }
                     Ok(crate::pane_io::ClipboardEvent::Oversize {
                         session_id,
@@ -2216,8 +2245,21 @@ async fn run_attach_loop(
                             refuse(&render_session).await;
                             continue;
                         }
+                        let locked = mode == KeyModeState::Locked;
+                        if locked {
+                            // Keys held behind a search were typed before the lock.
+                            pending_search = None;
+                            drop_queued(&mut queued_copy_keys, &mut paste_in_copy_mode);
+                        }
                         let toast_dismissed = {
                             let mut s = render_session.lock().await;
+                            if locked {
+                                s.help_visible = false;
+                                s.copy_mode = None;
+                                s.mouse_selection = None;
+                                s.copy_menu = None;
+                                s.confirm_kill = None;
+                            }
                             s.key_mode = mode;
                             s.key_mode_key = key;
                             s.key_mode_hints = hints;
@@ -2231,7 +2273,7 @@ async fn run_attach_loop(
                         if toast_dismissed && !read_only {
                             onboarding.mark_welcome_toast_seen().await;
                         }
-                        own_redraw.notify_one();
+                        wake(read_only, &own_redraw, &io_state).await;
                     }
                     AttachClientFrame::Focus { gained } => {
                         if !read_only && clients.set_focused(registry_id, gained).is_some() {
@@ -17694,6 +17736,142 @@ mod tests {
         ro.stop().await;
         c2.stop().await;
         c1.stop().await;
+        fixture.stop();
+    }
+
+    /// Locking closes whatever was taking keys, so the next one is the pane's.
+    #[tokio::test]
+    async fn locking_closes_help_and_copy_mode_so_keys_reach_the_pane() {
+        let fixture = attach_fixture().await;
+        let (mut rx1, _, _) = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        let mut client = Client::attach(&fixture, 80).await;
+
+        for (overlay, key) in [
+            (ActionKind::ToggleHelp, b"a"),
+            (ActionKind::EnterCopyMode, b"b"),
+        ] {
+            client
+                .send(&AttachClientFrame::Action {
+                    kind: overlay,
+                    args: shux_rpc::attach::ActionArgs::default(),
+                })
+                .await;
+            client
+                .send(&AttachClientFrame::KeyMode {
+                    mode: KeyModeState::Locked,
+                    key: Some("f12".into()),
+                    hints: None,
+                })
+                .await;
+            client.key(key).await;
+            let got = tokio::time::timeout(shux_testkit::BUDGET, rx1.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{overlay:?} kept the key while locked"))
+                .expect("pane input");
+            assert_eq!(got, key);
+        }
+
+        client.stop().await;
+        fixture.stop();
+    }
+
+    /// A terminal that falls behind still gets the latest copy of each
+    /// selection once it reads again.
+    #[tokio::test]
+    async fn a_slow_client_still_receives_the_latest_clipboard_writes() {
+        let fixture = attach_fixture().await;
+        let _ = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let onboarding =
+            crate::onboarding::OnboardingHandle::from_state_for_test(Default::default());
+        let mut client = Client::attach_as(
+            &fixture,
+            80,
+            24,
+            onboarding,
+            ClientOpts {
+                buffer: 1024,
+                ..ClientOpts::default()
+            },
+        )
+        .await;
+        client.key(b"x").await;
+
+        let clipboard = fixture.io_state.lock().await.clipboard_tx.clone();
+        let target = fixture
+            .io_state
+            .lock()
+            .await
+            .clipboard_target(fixture.session_id, fixture.first_pane);
+        let osc52 = |selection: char, n: usize| -> Arc<[u8]> {
+            Arc::from(format!("\x1b]52;{selection};{n:08}\x07").into_bytes())
+        };
+        let last = OUTBOUND_FRAMES * 3;
+        let writes = (0..last)
+            .map(|n| osc52('c', n))
+            .chain([osc52('p', last), osc52('c', last)]);
+        for sequence in writes {
+            let _ = clipboard.send(crate::pane_io::ClipboardEvent::Write {
+                session_id: fixture.session_id,
+                target_client: target,
+                sequence,
+            });
+            shux_testkit::wait_until_async("the attach to take the write", || {
+                std::future::ready(clipboard.is_empty())
+            })
+            .await;
+        }
+
+        let mut missing = vec![osc52('c', last), osc52('p', last)];
+        assert!(
+            client
+                .frames_until(|frame, _| {
+                    if let AttachServerFrame::Render { data, frame: None } = frame
+                        && let Ok(bytes) = BASE64.decode(data)
+                    {
+                        missing.retain(|want| **want != *bytes);
+                    }
+                    missing.is_empty()
+                })
+                .await,
+            "the latest writes never arrived: {missing:?}"
+        );
+
+        client.stop().await;
+        fixture.stop();
+    }
+
+    /// A focus report that finds the pane's queue full is sent once it has room.
+    #[tokio::test]
+    async fn a_focus_report_that_found_the_queue_full_is_sent_later() {
+        let fixture = attach_fixture().await;
+        let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(1);
+        reply_tx.try_send(b"queued".to_vec()).expect("fill queue");
+        let cancel = fixture.cancel.child_token();
+        let reconciler = tokio::spawn(run_size_reconciler(
+            fixture.graph.clone(),
+            fixture.io_state.clone(),
+            test_config(),
+            cancel.clone(),
+        ));
+        {
+            let mut io = fixture.io_state.lock().await;
+            let mut vt = shux_vt::VirtualTerminal::new(24, 80);
+            vt.process(b"\x1b[?1004h");
+            io.vts.insert(fixture.first_pane, vt);
+            io.replies.insert(fixture.first_pane, reply_tx);
+            io.reconcile_session_focus(&fixture.graph.snapshot(), fixture.session_id);
+        }
+
+        for want in [b"queued".as_slice(), b"\x1b[O"] {
+            let got = tokio::time::timeout(shux_testkit::BUDGET, reply_rx.recv())
+                .await
+                .expect("the dropped focus report was never sent");
+            assert_eq!(got.as_deref(), Some(want));
+        }
+
+        cancel.cancel();
+        reconciler.await.expect("reconciler");
         fixture.stop();
     }
 
