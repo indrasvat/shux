@@ -9,6 +9,7 @@ use crate::cell::{
 use crate::charset::{CharsetSlot, TerminalCharset, TerminalCharsets};
 use crate::cursor::{Cursor, CursorShape};
 use crate::grid::Grid;
+use crate::keyboard::KeyboardModes;
 use crate::screen::ScreenSwap;
 use crate::sync::Presented;
 use crate::tabstops::TabStops;
@@ -60,6 +61,8 @@ pub struct TerminalModes {
     pub insert_mode: bool,
     /// Newline mode (LNM): LF also does CR.
     pub newline_mode: bool,
+    /// How keys are to be encoded.
+    pub keyboard: KeyboardModes,
 }
 
 impl Default for TerminalModes {
@@ -82,6 +85,7 @@ impl Default for TerminalModes {
             alternate_screen: false,
             insert_mode: false,
             newline_mode: false,
+            keyboard: KeyboardModes::default(),
         }
     }
 }
@@ -1238,7 +1242,7 @@ impl<'a> VtHandler<'a> {
     /// unbounded reply queue is a write/CPU amplifier. Past the budget replies
     /// are dropped: a pane spamming thousands of DSR queries in one batch is
     /// not doing anything that needs answering.
-    fn push_response(&mut self, response: impl Into<Vec<u8>>) {
+    pub(crate) fn push_response(&mut self, response: impl Into<Vec<u8>>) {
         if self.responses.len() >= MAX_RESPONSES_PER_BATCH {
             trace!("terminal response budget exhausted for this batch; reply dropped");
             return;
@@ -1811,6 +1815,7 @@ impl<'a> vte::Perform for VtHandler<'a> {
                     self.report_mode(mode, true);
                 }
             }
+            _ if self.keyboard_csi(&params_vec, intermediates, action) => {}
             _ => {
                 trace!(
                     action = %action,

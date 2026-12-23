@@ -124,10 +124,6 @@ pub(crate) async fn run_attach(
         socket_path: attach_path.to_string_lossy().to_string(),
         session_name: session_name.clone(),
         keys: cfg_snapshot.keys.clone(),
-        prefix_key: crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char(' '),
-            crossterm::event::KeyModifiers::CONTROL,
-        ),
         keybindings: cfg_snapshot.keybindings.clone(),
         live_config: Some(live_config.clone()),
         plain,

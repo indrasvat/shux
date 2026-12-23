@@ -31,7 +31,6 @@ pub struct TerminalGuard {
     mouse_capture: bool,
     bracketed_paste: bool,
     focus_change: bool,
-    kitty_keyboard: bool,
     /// Off for a plain attach, which never styled the cursor: then `leave`
     /// restores no shape or colour the user may have set themselves.
     restore_cursor_style: bool,
@@ -49,7 +48,6 @@ impl TerminalGuard {
             mouse_capture: false,
             bracketed_paste: false,
             focus_change: false,
-            kitty_keyboard: false,
             restore_cursor_style: true,
             active: true,
         };
@@ -81,18 +79,14 @@ impl TerminalGuard {
         execute!(io::stdout(), EnableFocusChange)?;
         guard.focus_change = true;
 
-        // Try to enable Kitty keyboard protocol for improved key detection.
-        // This silently fails on terminals that do not support it.
-        let result = execute!(
+        // An entry of our own on the kitty protocol's stack, for the daemon to
+        // set to the focused pane's modes, over whatever the shell had.
+        // Terminals without the protocol ignore it.
+        KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
+        execute!(
             io::stdout(),
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-            )
-        );
-        if result.is_ok() {
-            guard.kitty_keyboard = true;
-        }
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::empty())
+        )?;
 
         Ok(guard)
     }
@@ -111,12 +105,10 @@ impl TerminalGuard {
         // An exit can land between the parts of a frame, leaving an APC
         // string or a synchronized update open; close both before restoring.
         let _ = execute!(out, CloseInterruptedFrame);
-        if self.kitty_keyboard {
-            let _ = execute!(out, PopKeyboardEnhancementFlags);
-        }
         if self.focus_change {
             let _ = execute!(out, DisableFocusChange);
         }
+        restore_keyboard(out);
         if self.bracketed_paste {
             let _ = execute!(out, DisableBracketedPaste);
         }
@@ -184,6 +176,18 @@ impl TerminalGuard {
     /// Query the current terminal size.
     pub fn size() -> io::Result<(u16, u16)> {
         size()
+    }
+}
+
+/// Whether a guard pushed its keyboard entry and nothing popped it yet: the
+/// panic hook has no guard to ask, and must not pop the shell's own.
+static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
+
+/// Back to the keyboard modes the shell had. Before leaving the alternate
+/// screen, which has a kitty stack of its own.
+fn restore_keyboard(out: &mut impl io::Write) {
+    if KEYBOARD_PUSHED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, ResetKeyModes, PopKeyboardEnhancementFlags);
     }
 }
 
@@ -274,6 +278,19 @@ impl Command for CloseInterruptedFrame {
     }
 }
 
+/// Our own entry on the kitty stack emptied, then DECCKM, DECKPAM and
+/// modifyOtherKeys off, which have no stack. A terminal that does not know the
+/// last one can read it as "underline", hence the SGR reset.
+pub(crate) const PLAIN_KEYS: &str = "\x1b[=0;1u\x1b[?1l\x1b>\x1b[>4m\x1b[m";
+
+struct ResetKeyModes;
+
+impl Command for ResetKeyModes {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str(PLAIN_KEYS)
+    }
+}
+
 impl Command for ResetCursorColor {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
         f.write_str("\x1b]112\x1b\\")
@@ -337,6 +354,7 @@ pub fn install_panic_hook() {
 fn restore_after_panic(out: &mut impl io::Write) {
     let _ = execute!(out, CloseInterruptedFrame);
     let _ = disable_raw_mode();
+    restore_keyboard(out);
     let _ = execute!(out, LeaveAlternateScreen);
     let _ = execute!(out, DisableFocusChange);
     let _ = execute!(out, DisableBracketedPaste);
@@ -442,15 +460,19 @@ impl ShutdownSignals {
 mod tests {
     use super::*;
 
+    /// Held by each test of `KEYBOARD_PUSHED`: `cargo test` runs them together.
+    static PUSHED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn the_signal_restore_worker_writes_the_screen_reset() {
+        let _held = PUSHED.lock().unwrap();
+        KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
         let guard = TerminalGuard {
             raw_mode_enabled: false,
             alternate_screen: true,
             mouse_capture: true,
             bracketed_paste: true,
             focus_change: true,
-            kitty_keyboard: true,
             restore_cursor_style: true,
             active: true,
         };
@@ -459,7 +481,13 @@ mod tests {
         let (before, after) = output
             .split_once("\x1b[?1049l")
             .expect("leave alternate screen");
-        for sequence in ["\x1b[<1u", "\x1b[?1000l", "\x1b[?1004l", "\x1b[?2004l"] {
+        for sequence in [
+            "\x1b[<1u",
+            "\x1b[?1l\x1b>\x1b[>4m",
+            "\x1b[?1000l",
+            "\x1b[?1004l",
+            "\x1b[?2004l",
+        ] {
             assert!(
                 before.contains(sequence),
                 "missing {sequence:?}: {output:?}"
@@ -500,7 +528,6 @@ mod tests {
             mouse_capture: false,
             bracketed_paste: false,
             focus_change: false,
-            kitty_keyboard: false,
             restore_cursor_style: true,
             active: false,
         };
@@ -521,6 +548,7 @@ mod tests {
 
     #[test]
     fn a_panic_closes_an_interrupted_frame_before_restoring() {
+        let _held = PUSHED.lock().unwrap();
         let mut out = Vec::new();
         restore_after_panic(&mut out);
         let out = String::from_utf8(out).unwrap();
@@ -532,6 +560,26 @@ mod tests {
             out.contains("\x1b[?1004l"),
             "panic restore left focus reporting on: {out:?}"
         );
+        assert!(
+            !out.contains("\x1b[<"),
+            "popped an entry of the shell's: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_panic_inside_the_guard_gives_the_keyboard_back_once() {
+        let _held = PUSHED.lock().unwrap();
+        KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
+        let mut out = Vec::new();
+        restore_after_panic(&mut out);
+        restore_after_panic(&mut out);
+        let out = String::from_utf8(out).unwrap();
+        let (before, after) = out.split_once("\x1b[?1049l").unwrap();
+        assert!(
+            before.contains("\x1b[?1l\x1b>\x1b[>4m\x1b[m\x1b[<1u"),
+            "{out:?}"
+        );
+        assert!(!after.contains("\x1b[<"), "popped twice: {out:?}");
     }
 
     #[tokio::test]

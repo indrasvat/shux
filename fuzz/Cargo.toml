@@ -81,6 +81,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "attach_keys"
+path = "fuzz_targets/attach_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pane_grid_cell"
 path = "fuzz_targets/pane_grid_cell.rs"
 test = false

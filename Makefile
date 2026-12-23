@@ -1133,7 +1133,7 @@ FUZZ_SECONDS ?= 60
 FUZZ_PROGRAM_STATUS := program_status_decode program_status_table scanner_vs_vte vt_program_status_stream vt_command_capture
 
 .PHONY: fuzz
-fuzz: fuzz-program-status fuzz-pane-mouse fuzz-pane-record fuzz-workspace fuzz-history ## Run every libFuzzer target (FUZZ_SECONDS each, default 60)
+fuzz: fuzz-program-status fuzz-attach-keys fuzz-pane-mouse fuzz-pane-record fuzz-workspace fuzz-history ## Run every libFuzzer target (FUZZ_SECONDS each, default 60)
 
 .PHONY: fuzz-workspace
 fuzz-workspace: ## Saved-workspace decoding: any bytes on disk are refused or restored whole (FUZZ_SECONDS)
@@ -1146,6 +1146,10 @@ fuzz-history: ## Saved-scrollback decoding: any bytes on disk are refused, or se
 .PHONY: fuzz-pane-record
 fuzz-pane-record: ## Recording lifecycle: overlapping starts, stops, faults, shutdown (FUZZ_SECONDS)
 	@bash scripts/fuzz.sh $(FUZZ_SECONDS) pane_record_lifecycle
+
+.PHONY: fuzz-attach-keys
+fuzz-attach-keys: ## Terminal input read as keys, mouse and pastes, and keys put in the form a pane asked for (FUZZ_SECONDS)
+	@bash scripts/fuzz.sh $(FUZZ_SECONDS) attach_keys
 
 .PHONY: fuzz-pane-mouse
 fuzz-pane-mouse: ## Mouse-to-grid-cell mapping against the live compositor (FUZZ_SECONDS)

@@ -445,7 +445,7 @@ These are the features that make shux a usable daily-driver multiplexer AND a ca
 |---------|---------|
 | **Capability negotiation** | At attach: detect TERM, TERM_PROGRAM, COLORTERM, DA2, XTVERSION, Kitty keyboard query. Store as `ClientCaps` per client. |
 | **Truecolor** | Full 24-bit color when available, graceful degradation to 256/8. |
-| **Modern keyboard** | Kitty keyboard protocol when available (crossterm 0.29 `PushKeyboardEnhancementFlags`), legacy fallback. |
+| **Modern keyboard** | The attached terminal is kept in the focused pane's keyboard modes (kitty protocol, modifyOtherKeys, DECCKM, DECKPAM) and its keys pass through unchanged. |
 | **OSC 8 hyperlinks** | Passthrough when terminal supports (raw escape sequence emission, as crossterm lacks built-in OSC 8). |
 | **OSC 52 clipboard** | Supported via crossterm 0.29. |
 | **Inline images** | **Native emulation, not passthrough** — superseded, see `docs/designs/inline-images.md`. shux parses kitty graphics itself and re-emits under its own ids. tmux-style passthrough is `tty_add(); tty_invalidate();`: no clipping, no redraw, no detach survival, and nothing in it can reach `pane snapshot`. Sixel and iTerm2 inline images remain deferred. |
@@ -1504,7 +1504,7 @@ At client attach time, build a `ClientCaps` struct:
 | Feature | Detection | Fallback |
 |---------|-----------|----------|
 | Truecolor (24-bit) | `$COLORTERM=truecolor` | 256-color approximation |
-| Kitty keyboard protocol | `CSI ? u` response | Legacy input decoding |
+| Kitty keyboard protocol | None: a terminal without it ignores the request | Legacy keys, passed through |
 | OSC 52 clipboard | Config + terminal detection | External clipboard tool |
 | Synchronized output | DECRQM Mode 2026 | No synchronization |
 | Image passthrough | Terminal identification | DCS passthrough for focused pane |

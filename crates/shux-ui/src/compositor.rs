@@ -17,6 +17,7 @@ use shux_core::model::PaneId;
 
 use crate::borders::{BorderColors, BorderStyle, compute_borders};
 use crate::buffer::{FrameBuffer, RenderAttrs, RenderCell};
+use crate::keyboard::KeyEncoding;
 use crate::render::RenderBackend;
 use crate::statusbar::StatusBar;
 use crate::viewport::{FrameGeometry, FrameInputs, PaneViewport, PresentedPane};
@@ -162,6 +163,10 @@ pub struct RenderCompositor<W: Write> {
     cursor_state_known: bool,
     /// Keep the terminal cursor hidden whatever the focused pane says.
     cursor_hidden: bool,
+    /// The keyboard modes to keep the terminal in; `None` leaves them alone.
+    keyboard: Option<KeyEncoding>,
+    /// The modes it is in, as far as known.
+    terminal_keyboard: Option<KeyEncoding>,
     reflows_alternate_screen: bool,
     images: crate::kitty_emit::KittyEmitter,
     /// What each pane showed in the last `render_multi_pane` frame.
@@ -180,6 +185,8 @@ impl<W: Write> RenderCompositor<W> {
             terminal_cursor_visual: None,
             cursor_state_known: false,
             cursor_hidden: false,
+            keyboard: None,
+            terminal_keyboard: None,
             reflows_alternate_screen: false,
             images: crate::kitty_emit::KittyEmitter::default(),
             pane_views: HashMap::new(),
@@ -376,6 +383,11 @@ impl<W: Write> RenderCompositor<W> {
         self.cursor_hidden = hidden;
     }
 
+    /// Keep the terminal in these keyboard modes from the next frame on.
+    pub fn set_keyboard(&mut self, keyboard: Option<KeyEncoding>) {
+        self.keyboard = keyboard;
+    }
+
     /// Force a full redraw on the next render pass. Call this after
     /// events that may have corrupted the terminal state (e.g., a
     /// child process writing directly to the terminal).
@@ -393,6 +405,7 @@ impl<W: Write> RenderCompositor<W> {
     pub fn redraw_after_resize(&mut self) {
         self.force_redraw();
         self.cursor_state_known = false;
+        self.terminal_keyboard = None;
     }
 
     /// The last composed frame added or deleted data in the host image cache.
@@ -715,6 +728,13 @@ impl<W: Write> RenderCompositor<W> {
             });
         let target_cursor = target_cursor.filter(|_| !self.cursor_hidden);
         self.backend.begin_frame();
+        if let Some(keyboard) = self.keyboard
+            && self.terminal_keyboard != self.keyboard
+        {
+            self.backend
+                .set_keyboard(keyboard, self.terminal_keyboard)?;
+            self.terminal_keyboard = self.keyboard;
+        }
         // iTerm2 can expose more rows before it sends the new PTY size.
         // Clear those rows before drawing the footer inside this update.
         let erase_below = (full_redraw
@@ -1515,6 +1535,53 @@ mod tests {
             output2.contains("\x1b[4 q"),
             "missing steady underline transition: {output2:?}"
         );
+    }
+
+    #[test]
+    fn keyboard_modes_go_out_when_they_change_and_again_when_a_frame_may_be_lost() {
+        let mut compositor = RenderCompositor::new(10, 3, Vec::new(), CompositorConfig::default());
+        let (pid, vt) = (PaneId::new(), VirtualTerminal::new(3, 10));
+        let sent = |compositor: &mut RenderCompositor<Vec<u8>>| {
+            compositor.inner_mut().clear();
+            compositor
+                .render_multi_pane(MultiPaneFrame {
+                    layout: &LayoutNode::Leaf { pane: pid },
+                    zoom: None,
+                    focused: pid,
+                    vts: &HashMap::from([(pid, &vt)]),
+                    chrome: None,
+                    status_bar: None,
+                    geometry: None,
+                })
+                .unwrap();
+            let out = String::from_utf8_lossy(compositor.inner()).into_owned();
+            let modes = [
+                "\x1b[?1l",
+                "\x1b[?1h",
+                "\x1b>",
+                "\x1b[>4;0m\x1b[m",
+                "\x1b[=0;1u",
+                "\x1b[=5;1u",
+            ];
+            let found: Vec<_> = modes.into_iter().filter(|m| out.contains(m)).collect();
+            found
+        };
+        assert_eq!(sent(&mut compositor), [""; 0], "nobody asked");
+        let legacy = KeyEncoding::default();
+        compositor.set_keyboard(Some(legacy));
+        let all = ["\x1b[?1l", "\x1b>", "\x1b[>4;0m\x1b[m", "\x1b[=0;1u"];
+        assert_eq!(sent(&mut compositor), all);
+        assert_eq!(sent(&mut compositor), [""; 0]);
+        compositor.set_keyboard(Some(KeyEncoding { kitty: 5, ..legacy }));
+        assert_eq!(sent(&mut compositor), ["\x1b[=5;1u"]);
+        compositor.set_keyboard(Some(KeyEncoding {
+            application_cursor: true,
+            ..legacy
+        }));
+        assert_eq!(sent(&mut compositor), ["\x1b[?1h", "\x1b[=0;1u"]);
+        compositor.set_keyboard(Some(legacy));
+        compositor.redraw_after_drop();
+        assert_eq!(sent(&mut compositor), all);
     }
 
     #[test]

@@ -160,8 +160,7 @@ impl BorderStyle {
 
 /// Color palette for borders. Built from the theme engine's resolved
 /// tokens (`shux_core::theme::Theme`); the `Default` impl mirrors
-/// `Theme::DEFAULT` for code paths that don't have a theme yet (tests
-/// + the `terminal_demo` example).
+/// `Theme::DEFAULT` for tests, which have no theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BorderColors {
     pub focused: Color,

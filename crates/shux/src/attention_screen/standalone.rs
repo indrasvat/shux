@@ -2,11 +2,8 @@
 //! JSON for scripts and agents.
 
 use std::io::IsTerminal as _;
-use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-use crossterm::event::Event;
 
 use super::feed::{self, Lost};
 use super::screen::{Daemon, Reach, Screen};
@@ -91,8 +88,7 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>, all: bool) -> anyh
     let mut signals = shux_ui::terminal::ShutdownSignals::install()?;
     shux_ui::terminal::install_panic_hook();
     let mut guard = shux_ui::terminal::TerminalGuard::enter()?;
-    let (tx, mut keys) = tokio::sync::mpsc::channel::<(Event, Option<u64>, std::time::Instant)>(64);
-    std::thread::spawn(move || read_keys(tx));
+    let mut keys = shux_ui::input::start(|| None, Default::default())?;
     let mut out = tokio::io::stdout();
     let after = loop {
         let exit = tokio::select! {
@@ -148,49 +144,6 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>, all: bool) -> anyh
             Err(anyhow::anyhow!("could not attach to {session}: {err}"))
         }
     }
-}
-
-fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>, std::time::Instant)>) {
-    // Stdin and stdout both, since macOS polls either as invalid when it is
-    // `/dev/tty`. Asked once: a hung-up terminal can stop answering as one.
-    let stdin = std::io::stdin();
-    let keyboard = stdin.is_terminal().then(|| stdin.as_fd());
-    loop {
-        match crossterm::event::poll(crate::timeouts::ATTENTION_KEY_POLL) {
-            Ok(true) => match crossterm::event::read() {
-                Ok(ev) => {
-                    if tx
-                        .blocking_send((ev, None, std::time::Instant::now()))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Err(_) => return,
-            },
-            Ok(false)
-                if tx.is_closed()
-                    || hung_up(std::io::stdout().as_fd())
-                    || keyboard.is_some_and(hung_up) =>
-            {
-                return;
-            }
-            Ok(false) => {}
-            Err(_) => return,
-        }
-    }
-}
-
-/// Whether `terminal` has hung up. crossterm never says, and with SIGHUP
-/// ignored nothing else ends the screen.
-fn hung_up(terminal: BorrowedFd<'_>) -> bool {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    // macOS reports POLLHUP only on an fd polled for an event.
-    let mut fds = [PollFd::new(terminal, PollFlags::POLLIN)];
-    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|n| n > 0)
-        && fds[0]
-            .revents()
-            .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
 }
 
 /// Whether `daemon` serves pane `id`: pane ids are unique across daemons,

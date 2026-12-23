@@ -41,7 +41,7 @@ COPY_SIZE = (104, 40)
 FINAL_SIZE = (132, 45)
 BUILD_ROW = re.compile(r"\bB(\d{8})\b")
 VIM_ROW = re.compile(r"\bV(\d{5})\b")
-TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1004|1006|2004)h|\x1b\[>3u)*")
+TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1004|1006|2004)h|\x1b\[>0u)*")
 BUILD_VIEW_PHASES = {
     "wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split", "vim", "vim-resize", "drain",
     "final-resize",

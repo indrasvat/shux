@@ -17,6 +17,15 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
 - **Restore legacy Alt keys.** Set `[keys] preset = "alt"` to opt back into the 26
   legacy `Alt-*` root bindings (`Alt+Enter`, `Alt+hjkl`, `Alt+arrows`, `Alt+|`, `Alt+\`,
   `Alt+-`, `Alt+z`, `Alt+x`, `Alt+Tab`, `Alt+n`/`p`, `Alt+1..9`).
+- **Everything else passes through unchanged.** A pane's program reads the bytes it would
+  read in a bare terminal: Shift+Enter adds a line in Claude Code, where the terminal
+  tells it from Enter (Ghostty, kitty, not Terminal.app). In a pane that asked for
+  nothing special, Ctrl+@ and Ctrl+2 are the leader too (one byte for all three), and
+  a lone Esc reaches the program 10 to 15 ms late.
+- **A leader or binding a plain terminal cannot tell apart** (`ctrl-;`,
+  `ctrl-shift-enter`) works over every program where the terminal has the kitty keyboard
+  protocol. The program still gets each key in the form it asked for. Not `shift-space`:
+  Ghostty and kitty type a plain space for it unless the program asks for every key.
 - **Unbind any key.** Under `[keybindings]`, map any key or `"prefix <key>"` to
   `"none"` or `"unbind"` (e.g. `"alt-x" = "none"`, `"prefix x" = "none"`).
 
@@ -53,7 +62,7 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
 
 - A program that stops reading holds the rest of a long paste in shux, in order, with
   whatever is typed after it.
-- **Ctrl-C (or Ctrl-Z) drops what is held** and reaches the program at once, so
+- **Ctrl-C, Ctrl-\ or Ctrl-Z drops what is held** and reaches the program at once, so
   the rest of the paste does not land in the shell afterwards. In a program that turned
   these keys off (raw mode, such as vim), and inside a paste, it is input like any other
   and waits its turn. A `send-keys` call that sends only that key does the same.

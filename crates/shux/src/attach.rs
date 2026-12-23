@@ -39,9 +39,11 @@ use shux_core::theme::Theme;
 use shux_pty::handle::PtySize;
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, ActionKind, AttachClientFrame, AttachHello, AttachReady,
-    AttachServerFrame, KeyModeState, MouseButton as ProtoMouseButton, MouseKind, clamp_viewport,
+    AttachServerFrame, ClientKeys, KeyModeState, MouseButton as ProtoMouseButton, MouseKind,
+    clamp_viewport,
 };
 use shux_rpc::create_codec;
+use shux_ui::keyboard::{self, KeyEncoding};
 use shux_ui::viewport::PaneViewport;
 use shux_ui::{BorderStyle, CompositorConfig, MultiPaneFrame, RenderCompositor};
 
@@ -221,7 +223,12 @@ fn frame_input(
         out.extend_from_slice(PASTE_END);
     }
     let Some(more) = paste.filter(|_| continues || wants_brackets) else {
-        out.extend(bytes);
+        // Terminals type an unmarked paste's line ends as Return.
+        let typed = |b| match b {
+            b'\n' if paste.is_some() => b'\r',
+            b => b,
+        };
+        out.extend(bytes.into_iter().map(typed));
         return (out, false);
     };
     if !continues {
@@ -232,6 +239,30 @@ fn frame_input(
         out.extend_from_slice(PASTE_END);
     }
     (out, more)
+}
+
+/// The modes for the terminal of a client that forwards keys as typed: those
+/// the program in the focused pane asked for. No pane chooses them for a client
+/// that types nothing, or that asked for a plain terminal.
+fn terminal_keyboard(s: &AttachedSession, plain: bool, state: &PaneIoState) -> Option<KeyEncoding> {
+    let keys = s.client_keys?;
+    let asked = if plain || s.read_only {
+        KeyEncoding::default()
+    } else {
+        KeyEncoding::of(state.vts.get(&s.active_pane_id)?.modes())
+    };
+    Some(asked.widened(keys.disambiguate, keys.repeats))
+}
+
+/// `key` in the form the program in `pane` asked for; empty for one it did
+/// not ask to be told of.
+fn key_for_pane(key: Vec<u8>, keys: ClientKeys, pane: PaneId, state: &PaneIoState) -> Vec<u8> {
+    let Some(vt) = state.vts.get(&pane) else {
+        return key;
+    };
+    let asked = KeyEncoding::of(vt.modes());
+    let widened = asked.widened(keys.disambiguate, keys.repeats) != asked;
+    keyboard::for_pane(&key, asked, widened)
 }
 
 mod pty_write {
@@ -823,6 +854,9 @@ struct AttachedSession {
     /// Width in columns of the painted `[LOCKED ...]` pill at col 0 on the
     /// bottom row, so clicking it unlocks the client.
     lock_badge_cols: u16,
+    /// Set once the client said it forwards keys as typed: its terminal is
+    /// then kept in the focused pane's keyboard modes.
+    client_keys: Option<ClientKeys>,
     /// True until the welcome toast has been up for its dwell (~3s) or a
     /// key or action ends it, as the toast promises. Either way
     /// `welcome_toast_seen: true` is persisted so the next attach skips it.
@@ -945,6 +979,7 @@ fn attached_to(
         key_mode_hints: None,
         confirm_kill: None,
         lock_badge_cols: 0,
+        client_keys: None,
         action_error: None,
         // Whether the toast actually renders is decided at attach
         // time by reading the onboarding state file; this stays
@@ -1485,6 +1520,8 @@ async fn run_attach_loop(
     let mut queued_copy_keys = VecDeque::new();
     // Whether the last event changed what this client itself shows.
     let mut acted = false;
+    // Keys copy mode or the help took, whose release no pane is told of.
+    let mut overlay_keys = keyboard::Taken::default();
     loop {
         if std::mem::take(&mut acted) {
             session.early.notify_one();
@@ -1633,8 +1670,12 @@ async fn run_attach_loop(
                         // Everything else overtakes: a detach ends the attach,
                         // and the rest say nothing to the pane.
                         AttachClientFrame::Input { data } => {
-                            let exit = BASE64.decode(data).is_ok_and(|key| matches!(key.as_slice(), [ESC] | [b'q']));
-                            if !(idle && exit) {
+                            let key = keyboard::for_overlay(&BASE64.decode(data).unwrap_or_default());
+                            // The end of a key copy mode already had.
+                            if idle && key.is_empty() {
+                                continue;
+                            }
+                            if !(idle && matches!(key.as_slice(), [ESC] | [b'q'])) {
                                 queued_copy_keys.push_back(buf);
                                 continue;
                             }
@@ -1670,12 +1711,18 @@ async fn run_attach_loop(
                             Ok(b) => b,
                             Err(_) => continue,
                         };
-                        acted = paste.is_none();
                         // A key, or a paste's first piece, goes to the pane
                         // focused now; a paste stays with the pane it began in.
                         if paste.is_none() || pasting.is_none() {
                             sync_focus(&graph, &io_state, &mut session, &render_session).await;
                         }
+                        let (key, typed) = match paste {
+                            Some(_) => (None, Vec::new()),
+                            None => (keyboard::decode(&bytes), keyboard::for_overlay(&bytes)),
+                        };
+                        // A release, or a modifier alone, does nothing here.
+                        let acts = paste.is_some() || keyboard::is_press(&bytes);
+                        acted = acts && paste.is_none();
                         // Help-overlay capture: while the cheat sheet
                         // is on screen, every keystroke either dismisses
                         // (Esc 0x1b, 'q' 0x71) or is swallowed. We must
@@ -1683,8 +1730,12 @@ async fn run_attach_loop(
                         // not reach the shell behind the overlay.
                         {
                             let mut s = render_session.lock().await;
-                            let toast_dismissed = std::mem::take(&mut s.show_welcome_toast);
-                            if s.action_error.take().is_some() || toast_dismissed {
+                            let overlay = s.help_visible || s.copy_mode.is_some();
+                            if key.is_some_and(|key| overlay_keys.swallows(key, overlay)) {
+                                continue;
+                            }
+                            let toast_dismissed = acts && std::mem::take(&mut s.show_welcome_toast);
+                            if (acts && s.action_error.take().is_some()) || toast_dismissed {
                                 wake(read_only, &own_redraw, &io_state).await;
                             }
                             if toast_dismissed {
@@ -1692,8 +1743,10 @@ async fn run_attach_loop(
                             }
                             if s.help_visible {
                                 // A paste is text, not keys: swallowed whole.
-                                let dismiss = paste.is_none()
-                                    && bytes.iter().any(|&b| b == ESC || b == b'q' || b == b'Q');
+                                let dismiss = typed.iter().any(|&b| matches!(b, ESC | b'q' | b'Q'));
+                                if let Some(key) = key {
+                                    overlay_keys.take(key);
+                                }
                                 if dismiss {
                                     s.help_visible = false;
                                     wake(read_only, &own_redraw, &io_state).await;
@@ -1703,10 +1756,16 @@ async fn run_attach_loop(
                         }
                         // Busy-pane kill confirmation: single key confirms ('y'/'Y');
                         // any other key or paste cancels and is swallowed.
-                        let pending_kill = render_session.lock().await.confirm_kill.take();
+                        let pending_kill = if acts {
+                            render_session.lock().await.confirm_kill.take()
+                        } else {
+                            None
+                        };
                         if let Some(pending) = pending_kill {
-                            let confirmed =
-                                paste.is_none() && matches!(bytes.as_slice(), b"y" | b"Y");
+                            if let Some(key) = key {
+                                overlay_keys.take(key);
+                            }
+                            let confirmed = matches!(typed.as_slice(), b"y" | b"Y");
                             if confirmed && pty_write.is_some() {
                                 let focused_matches =
                                     render_session.lock().await.active_pane_id == pending.pane_id;
@@ -1777,7 +1836,8 @@ async fn run_attach_loop(
                         }
                         let cleared_mouse_selection = {
                             let mut s = render_session.lock().await;
-                            if s.copy_mode.is_none()
+                            if acts
+                                && s.copy_mode.is_none()
                                 && (s.mouse_selection.is_some() || s.copy_menu.is_some())
                             {
                                 s.mouse_selection = None;
@@ -1806,10 +1866,13 @@ async fn run_attach_loop(
                             let routed = {
                                 let state = io_state.lock().await;
                                 let mut s = render_session.lock().await;
-                                copy_mode_key_input(&bytes, &mut s, rect, &state)
+                                copy_mode_key_input(&typed, &mut s, rect, &state)
                             };
                             // A key that found copy mode gone is the pane's.
                             if let Some(action) = routed {
+                                if let Some(key) = key {
+                                    overlay_keys.take(key);
+                                }
                                 match action {
                                     CopyInput::Handled => {}
                                     CopyInput::Yank(read) => {
@@ -1825,7 +1888,7 @@ async fn run_attach_loop(
                         // A key no overlay took reaches a pane only from a writer.
                         // Not one that only cleared a selection, or Escape.
                         let Some(write) = &pty_write else {
-                            if !cleared_mouse_selection && bytes != [ESC] {
+                            if acts && !cleared_mouse_selection && typed != [ESC] {
                                 refuse(&render_session).await;
                             }
                             continue;
@@ -1873,13 +1936,23 @@ async fn run_attach_loop(
                                         if removed.is_cancelled() {
                                             continue;
                                         }
+                                        let bytes = match attached_now.client_keys {
+                                            Some(keys) if paste.is_none() => {
+                                                key_for_pane(bytes, keys, target, &state)
+                                            }
+                                            _ => bytes,
+                                        };
+                                        if bytes.is_empty() {
+                                            continue;
+                                        }
                                         // Record the inputting client BEFORE sending so a fast
                                         // OSC 52 reply routes to this client, not the previous driver.
                                         if !hello.plain {
                                             state.last_input_client.insert(target, registry_id);
                                         }
                                         send_input(write, &mut state, target, permit, bytes, paste, client_id);
-                                        if paste.is_none() {
+                                        let let_go = key.is_some_and(|k| k.kind == crossterm::event::KeyEventKind::Release);
+                                        if paste.is_none() && !let_go {
                                             state.await_answer(target, &session.early, KEY_FRAMES);
                                         }
                                     }
@@ -2248,13 +2321,15 @@ async fn run_attach_loop(
                         prefix,
                         alt_preset,
                         unlock,
+                        keys,
                     } => {
                         let mut s = render_session.lock().await;
                         s.client_prefix = Some(prefix);
                         s.client_alt_preset = alt_preset;
                         s.client_unlock = unlock;
+                        s.client_keys = keys;
                         drop(s);
-                        own_redraw.notify_one();
+                        wake(read_only, &own_redraw, &io_state).await;
                     }
                     AttachClientFrame::KeyMode { mode, key, hints } => {
                         if read_only && mode == KeyModeState::Locked {
@@ -3037,6 +3112,7 @@ async fn run_render_loop(
         };
         compositor.set_cursor_hidden(attached.help_visible || modal.is_some());
         compositor.set_cell_pixels(attached.cell_pixels);
+        compositor.set_keyboard(terminal_keyboard(&attached, plain, &state));
         compositor.inner_mut().clear();
         let overlay = |buf: &mut shux_ui::FrameBuffer| {
             use shux_ui::copy_mode::{
@@ -7014,6 +7090,7 @@ mod tests {
             key_mode_hints: None,
             confirm_kill: None,
             lock_badge_cols: 0,
+            client_keys: None,
             action_error: None,
             show_welcome_toast: true,
             shown: ShownFrames::default(),
@@ -8367,9 +8444,10 @@ mod tests {
 
     #[test]
     fn a_lone_q_or_escape_cancels_a_search_at_once() {
-        for exit in [b'q', ESC] {
-            let frames = key_frames(&[exit, b'x']).collect();
-            assert_eq!(type_into_a_held_search(false, frames).held, b"x");
+        for exit in ["q", "\x1b", "\x1b[113u", "\x1b[27u"] {
+            // After the end of the Return that began the search.
+            let frames = ["\x1b[13;1:3u", exit, "x"].map(|key| key_frame(key.as_bytes()));
+            assert_eq!(type_into_a_held_search(false, frames.into()).held, b"x");
         }
     }
 
@@ -12823,10 +12901,10 @@ mod tests {
     #[test]
     fn a_paste_is_bracketed_once_only_when_asked_and_cannot_end_itself() {
         let v = |b: &[u8]| b.to_vec();
-        // Not asked for: as typed.
+        // Not asked for: typed.
         assert_eq!(
-            frame_input(v(b"ls\r"), Some(false), Open::Closed, false),
-            (v(b"ls\r"), false)
+            frame_input(v(b"cd\nls\r"), Some(false), Open::Closed, false),
+            (v(b"cd\rls\r"), false)
         );
         // One piece.
         assert_eq!(
@@ -12903,6 +12981,128 @@ mod tests {
         let pane = h.fixture.first_pane;
         if let Some(vt) = h.fixture.io_state.lock().await.vts.get_mut(&pane) {
             vt.process(bytes);
+        }
+    }
+
+    /// `client` says it forwards its terminal's keys as typed.
+    async fn forward_keys(client: &mut Client) {
+        client
+            .send(&AttachClientFrame::Prefix {
+                prefix: "ctrl-space".into(),
+                alt_preset: false,
+                unlock: None,
+                keys: Some(ClientKeys::default()),
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_follows_the_keyboard_modes_of_the_pane_its_keys_go_to() {
+        let mut h = InputHarness::new(8).await;
+        let _io = seed_io_for_pane(&h.fixture.io_state, h.fixture.second_pane).await;
+        let modes = |client: &Client| KeyEncoding::of(client.screen.modes());
+        let first = KeyEncoding {
+            application_cursor: true,
+            application_keypad: true,
+            ..KeyEncoding::default()
+        };
+        let second = KeyEncoding {
+            kitty: 5,
+            modify_other_keys: 2,
+            ..KeyEncoding::default()
+        };
+        set_modes(&h, b"\x1b[?1h\x1b=").await;
+        if let Some(vt) = h
+            .fixture
+            .io_state
+            .lock()
+            .await
+            .vts
+            .get_mut(&h.fixture.second_pane)
+        {
+            vt.process(b"\x1b[>5u\x1b[>4;2m");
+        }
+        let mut unaware = h.peer().await;
+        forward_keys(&mut h).await;
+        h.catch_up().await;
+        assert_eq!(modes(&h), first);
+        h.send(&action_frame(ActionKind::FocusNext)).await;
+        h.catch_up().await;
+        assert_eq!(modes(&h), second);
+        h.send(&action_frame(ActionKind::FocusNext)).await;
+        h.catch_up().await;
+        assert_eq!(modes(&h), first);
+        // Nothing else changes on screen.
+        set_modes(&h, b"\x1b[?1l\x1b>").await;
+        h.fixture.io_state.lock().await.render_pulse.bump();
+        h.catch_up().await;
+        assert_eq!(modes(&h), KeyEncoding::default());
+
+        // Neither for a client that encodes keys itself, nor a watcher, whose
+        // keys go nowhere.
+        set_modes(&h, b"\x1b[>5u\x1b[?1h").await;
+        let onboarding = crate::onboarding::OnboardingHandle::from_state_for_test(
+            crate::onboarding::OnboardingState::default(),
+        );
+        let mut watcher = Client::watch(&h.fixture, 90, 24, onboarding).await;
+        forward_keys(&mut watcher).await;
+        for client in [&mut unaware, &mut watcher] {
+            client.catch_up().await;
+            assert_eq!(modes(client), KeyEncoding::default());
+        }
+        unaware.stop().await;
+        watcher.stop().await;
+        h.stop().await;
+    }
+
+    /// Typed before the terminal heard of the switch, so in the form the pane
+    /// before asked for.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_in_flight_across_a_focus_switch_reaches_the_new_pane_as_it_reads_keys() {
+        for (asked, typed, want) in [
+            ("", "\x1b[13;2u", "\r"),
+            ("", "\x1b[27u", "\x1b"),
+            ("\x1b[?1h", "\x1b[A", "\x1bOA"),
+            ("\x1b[>4;2m", "\x1b[13;2u", "\x1b[27;2;13~"),
+            ("\x1b[>5u", "\x1b[27;2;13~", "\x1b[13;2u"),
+        ] {
+            let mut h = InputHarness::new(8).await;
+            let _io = seed_io_for_pane(&h.fixture.io_state, h.fixture.second_pane).await;
+            set_modes(&h, asked.as_bytes()).await;
+            forward_keys(&mut h).await;
+            h.send(&action_frame(ActionKind::FocusNext)).await;
+            h.send(&action_frame(ActionKind::FocusNext)).await;
+            h.key(typed.as_bytes()).await;
+            h.key(b"x").await;
+            let got = String::from_utf8_lossy(&pane_input(&mut h).await).into_owned();
+            assert_eq!(
+                got,
+                format!("{want}x"),
+                "{typed:?} for a pane that sent {asked:?}"
+            );
+            h.stop().await;
+        }
+    }
+
+    /// The help and copy mode read keys in the form the pane under them asked
+    /// for, and what they take is over for the pane too: its release as well.
+    #[tokio::test(start_paused = true)]
+    async fn a_screen_over_a_kitty_pane_reads_its_keys_and_keeps_their_releases() {
+        for screen in [ActionKind::ToggleHelp, ActionKind::EnterCopyMode] {
+            let mut h = InputHarness::new(8).await;
+            set_modes(&h, b"\x1b[>11u").await;
+            forward_keys(&mut h).await;
+            h.send(&action_frame(screen)).await;
+            // j, held a while, then q, which closes it.
+            for key in ["106", "106;1:2", "106;1:3", "113", "113;1:3"] {
+                h.key(format!("\x1b[{key}u").as_bytes()).await;
+            }
+            assert_eq!(pane_input(&mut h).await, b"", "{screen:?}");
+            for key in ["\x1b[120u", "\x1b[120;1:3u"] {
+                h.key(key.as_bytes()).await;
+                assert_eq!(pane_input(&mut h).await, key.as_bytes(), "{screen:?}");
+            }
+            h.stop().await;
         }
     }
 
@@ -17291,6 +17491,7 @@ mod tests {
                 prefix: "ctrl-b".into(),
                 alt_preset: false,
                 unlock: None,
+                keys: None,
             })
             .await;
         let viewport = current_viewport(&client_viewport((90, 24)), &test_config()).await;
@@ -17730,6 +17931,7 @@ mod tests {
             prefix: "ctrl-space".into(),
             alt_preset: false,
             unlock: None,
+            keys: None,
         })
         .await;
         c1.send(&AttachClientFrame::KeyMode {
@@ -18198,6 +18400,112 @@ mod tests {
         fixture.stop();
     }
 
+    /// `y` answers the prompt in whichever form the pane's modes have it
+    /// typed, and letting go of an earlier key is no answer.
+    #[tokio::test]
+    async fn a_busy_kill_confirm_reads_the_panes_kind_of_key() {
+        for (modes, y) in [
+            (&b"\x1b[?1049h\x1b[=3u"[..], &b"y"[..]),
+            (b"\x1b[?1049h\x1b[=31u", b"\x1b[121;;121u"),
+        ] {
+            let fixture = attach_fixture().await;
+            let _io = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+            let _other = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+            {
+                let mut io = fixture.io_state.lock().await;
+                let vt = io.vts.get_mut(&fixture.first_pane).unwrap();
+                vt.process(modes);
+                io.incarnations.insert(fixture.first_pane, 1);
+            }
+            let mut c = Client::attach(&fixture, 80).await;
+            forward_keys(&mut c).await;
+            c.send(&AttachClientFrame::Action {
+                kind: ActionKind::KillPane,
+                args: shux_rpc::attach::ActionArgs::default(),
+            })
+            .await;
+            assert!(c.frames_until(|_, t| t.contains("[y/N]")).await);
+
+            c.key(b"\x1b[107;1:3u").await;
+            c.key(y).await;
+            let closed = async {
+                while fixture
+                    .graph
+                    .snapshot()
+                    .panes
+                    .contains_key(&fixture.first_pane)
+                {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(shux_testkit::BUDGET, closed)
+                .await
+                .unwrap_or_else(|_| panic!("{} closed nothing", y.escape_ascii()));
+            c.stop().await;
+            fixture.stop();
+        }
+    }
+
+    /// "Any other key" is every kind of key, one no legacy terminal types too.
+    #[tokio::test]
+    async fn every_kind_of_key_cancels_a_busy_kill_confirm() {
+        let fixture = attach_fixture().await;
+        let (mut first, _, _) = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let _other = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        {
+            let mut io = fixture.io_state.lock().await;
+            let vt = io.vts.get_mut(&fixture.first_pane).unwrap();
+            vt.process(b"\x1b[?1049h\x1b[=3u");
+            io.incarnations.insert(fixture.first_pane, 1);
+        }
+        let mut c = Client::attach(&fixture, 80).await;
+        forward_keys(&mut c).await;
+        for (key, press, release) in [
+            ("n", &b"n"[..], &b"\x1b[110;1:3u"[..]),
+            ("e acute", "é".as_bytes(), b"\x1b[233;1:3u"),
+            ("Enter", b"\r", b""),
+            ("Esc", b"\x1b[27u", b"\x1b[27;1:3u"),
+            ("Shift+Enter", b"\x1b[13;2u", b"\x1b[13;2:3u"),
+            ("Ctrl+Y", b"\x1b[121;5u", b"\x1b[121;5:3u"),
+            ("Alt+Y", b"\x1b[121;3u", b"\x1b[121;3:3u"),
+            ("Super+Y", b"\x1b[121;9u", b"\x1b[121;9:3u"),
+            ("Ctrl+Shift+H", b"\x1b[104;6u", b"\x1b[104;6:3u"),
+            ("Up", b"\x1b[A", b"\x1b[1;1:3A"),
+            ("Delete", b"\x1b[3~", b"\x1b[3;1:3~"),
+            ("F5", b"\x1b[15~", b"\x1b[15;1:3~"),
+            ("F13", b"\x1b[57376u", b"\x1b[57376;1:3u"),
+            ("keypad 5", b"\x1b[57404u", b"\x1b[57404;1:3u"),
+            ("Menu", b"\x1b[57363u", b""),
+            ("volume up", b"\x1b[57439u", b""),
+        ] {
+            c.send(&AttachClientFrame::Action {
+                kind: ActionKind::KillPane,
+                args: shux_rpc::attach::ActionArgs::default(),
+            })
+            .await;
+            assert!(
+                c.frames_until(|_, t| t.contains("[y/N]")).await,
+                "{key}: no prompt"
+            );
+            c.key(press).await;
+            if !release.is_empty() {
+                c.key(release).await;
+            }
+            c.key(b"z").await;
+            let read = tokio::time::timeout(shux_testkit::BUDGET, first.recv_input())
+                .await
+                .unwrap_or_else(|_| panic!("{key}: the key after it was lost"))
+                .expect("chunk");
+            assert_eq!(read.bytes.escape_ascii().to_string(), "z", "{key}");
+            assert!(
+                c.frames_until(|_, t| !t.contains("[y/N]")).await,
+                "{key}: the prompt stayed"
+            );
+        }
+        c.stop().await;
+        fixture.stop();
+    }
+
     /// Cancelling a busy-pane kill confirm with a multi-chunk paste swallows
     /// every chunk (chunk 2 must not leak into the pane PTY).
     #[tokio::test]
@@ -18556,6 +18864,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Sends {
         Key,
+        KeyUp,
         Paste,
         Mouse(MouseKind),
     }
@@ -18608,6 +18917,7 @@ mod tests {
             assert_eq!(self.shown_after("elsewhere").await, Duration::ZERO);
             match input {
                 Sends::Key => self.client.key(b"k").await,
+                Sends::KeyUp => self.client.key(b"\x1b[107;1:3u").await,
                 Sends::Paste => self.client.paste(b"text", false).await,
                 Sends::Mouse(kind) => {
                     let col = col + u16::from(kind == MouseKind::Drag);
@@ -18660,7 +18970,7 @@ mod tests {
         let too_late = |ms| if ms < 100 { elsewhere(ms) } else { flood(ms) };
         let (key, mouse) = (Sends::Key, Sends::Mouse);
         // The early frames owed, and when "answer" is due.
-        let cases: [(&str, Sends, Script, usize, Option<u64>); 13] = [
+        let cases: [(&str, Sends, Script, usize, Option<u64>); 14] = [
             ("an answer in six reads", key, &in_pieces, 2, Some(9)),
             ("a key, then a flood", key, &flood, 3, None),
             (
@@ -18674,6 +18984,7 @@ mod tests {
             ("an answer amid a flood", key, &late_answer, 1, Some(50)),
             ("a flood elsewhere", key, &elsewhere, 0, None),
             ("a flood too late", key, &too_late, 0, None),
+            ("a key let go", Sends::KeyUp, &flood, 0, None),
             ("a press", mouse(MouseKind::Down), &flood, 1, None),
             (
                 "a press, a flood elsewhere",

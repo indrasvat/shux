@@ -14,6 +14,7 @@ mod diff;
 mod graphics;
 mod grid;
 mod history;
+mod keyboard;
 mod packed_row;
 mod parser;
 mod program_status;
@@ -53,6 +54,7 @@ pub use grid::{
 #[doc(hidden)]
 pub use history::fuzz_one as fuzz_history;
 pub use history::{HistoryError, HistoryKey, PaneHistory};
+pub use keyboard::KeyboardModes;
 pub use parser::{MouseMode, ScrollRegion, TerminalModes, VtHandler};
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]

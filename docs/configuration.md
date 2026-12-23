@@ -104,6 +104,16 @@ are dropped. Writes from unfocused panes are dropped, and with multiple attached
 clients a write goes only to the writable client that last typed into the pane
 (never to `--read-only`, `--plain`, or browser share viewers).
 
+## Keys a plain terminal cannot tell apart
+
+Unless a program asks for more, a terminal sends the same byte for `Ctrl+I` and
+`Tab`, and for `Shift+Enter` and `Enter`. A leader or
+`[keybindings]` entry on such a key still works over every program: shux then always
+has the terminal tell keys apart, and hands each program the form it asked for, the
+plain one if it asked for nothing. That needs a terminal with the kitty keyboard
+protocol (Ghostty, kitty, WezTerm, foot, recent iTerm2); elsewhere the binding never
+fires. Do not use `Shift+Space`: Ghostty and kitty type a plain space for it. See [Keys reach the program unchanged](users.md#keys-reach-the-program-unchanged).
+
 ## Scrollback
 
 History is limited by size, not by a line count. `pane_bytes` is how much
