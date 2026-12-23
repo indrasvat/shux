@@ -129,3 +129,9 @@ Two smaller observations:
 - **VT delta:** `crates/shux-vt/src/lib.rs` replaced `pending_clipboard: Option<Osc52Write>` with a bounded per-selection queue (`MAX_PENDING_CLIPBOARD_SELECTIONS = 8`, latest write per selection) drained via `take_clipboard_writes()`. No rendering, cell, cursor, or parser state outside OSC 52 buffering changed.
 - **Neutrality re-run:** `make vt-neutrality BASE=0c81a685 SCOPE=s410-defaults` on `bb6eaa1690` — `pass`, 0/0 on all 6 layers (54 metrics).
 - **Delta verification:** `test_vt_osc52_write_and_read_refusal` (unit: multi-selection `c`+`p` in one chunk, per-selection overwrite, 8-entry cap) and `osc52_real_pane_multi_selection_focus_and_off_policy_e2e` (real daemon + `pane record`: both `c` and `p` delivered to client, unfocused pane dropped, `osc52 = "off"` dropped). Prior P3 findings F1 (help unlock key), F2 (pipeline member naming), and F6 (`skills/shux/references/attach.md`) were also closed in `bb6eaa1690`. Every untouched VT layer remains valid from the full audit above.
+
+## 10. Rebase onto `9fc53f749a` (no new audit)
+
+- **SHAs:** the rebase renamed `bb6eaa1690` to `2d4c79bdc1`, now `commit_under_audit`. The SHAs in sections 1 to 9 are the pre-rebase names.
+- **VT code:** `git diff bb6eaa1690 2d4c79bdc1` over `VT_PATHS` is empty, so the verdict saw the VT code that ships. The new base brought a terminal hang-up fix (`crates/shux-ui/src/attach.rs`, attention screen) that no gate agent audited here.
+- **Neutrality re-run:** `make vt-neutrality BASE=9fc53f7 SCOPE=s410-defaults` on `c288dd0578`: `pass`, 0/0 on all 6 layers (54 metrics).
