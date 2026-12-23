@@ -79,7 +79,7 @@ takes only the key that unlocks.
 - **`Ctrl+@` and `Ctrl+2` are the leader too** in a program that asked for nothing
   special, a shell for one: terminals send the same byte for them as for `Ctrl+Space`.
   In a program that asked to tell keys apart, they are its own.
-- **`Esc` waits up to 10 ms** in such a program, because an arrow key starts with the
+- **`Esc` arrives 10 to 15 ms later** in such a program, because an arrow key starts with the
   same byte. The waits editors have of their own are longer.
 - **A paste** arrives in one piece, marked as a paste when the program asked for that.
 

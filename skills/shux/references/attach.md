@@ -21,7 +21,7 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
   read in a bare terminal: Shift+Enter adds a line in Claude Code, where the terminal
   tells it from Enter (Ghostty, kitty, not Terminal.app). In a pane that asked for
   nothing special, Ctrl+@ and Ctrl+2 are the leader too (one byte for all three), and
-  a lone Esc reaches the program up to 10 ms late.
+  a lone Esc reaches the program 10 to 15 ms late.
 - **A leader or binding a plain terminal cannot tell apart** (`ctrl-;`,
   `ctrl-shift-enter`) works over every program where the terminal has the kitty keyboard
   protocol. The program still gets each key in the form it asked for. Not `shift-space`:
