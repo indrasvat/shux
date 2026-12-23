@@ -8,21 +8,22 @@
 #                            HUNT_SECONDS are up or a PR or main run wants a runner
 #
 # hunt exits 0 when tests failed: STRESS_JUNIT_DIR holds what they said and, in
-# `stopped`, why the search ended, for report-flakes.py. It fails only when it
-# could not search.
+# `stopped`, why the search ended, for report-flakes.py. It fails when it could
+# not search: the tests do not build, no run ended in time, or GitHub does not
+# say whether to give way.
 
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# A run older than a day is stuck, not waiting for a runner.
+# A run that started over a day ago is stuck, not waiting for a runner.
 busy() {
     local state runs
     for state in queued pending requested in_progress; do
         runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '
             .workflow_runs[]
             | select(.event == "pull_request" or (.event == "push" and .head_branch == "main"))
-            | select(.created_at > (now - 86400 | todate))
+            | select(.run_started_at > (now - 86400 | todate))
             | "\(.name) on \(.head_branch): \(.html_url)"')" || return 2
         if [[ -n "$runs" ]]; then
             printf '%s\n' "$runs"
@@ -32,33 +33,53 @@ busy() {
     return 1
 }
 
+stop_search() {
+    trap - EXIT
+    kill -TERM -- "-$search" 2>/dev/null || true  # mask-failure: it may have just ended
+    wait "$search" || true  # mask-failure: it was told to stop
+}
+
 hunt() {
-    local seconds="${HUNT_SECONDS:?}" cores pid why="" status=0
+    local cores why="" status unanswered=0
+    : "${HUNT_SECONDS:?}"
     mkdir -p "${STRESS_JUNIT_DIR:?}"
     cores="$(getconf _NPROCESSORS_ONLN)"
     # Its own process group, so ending it ends the tests too.
     set -m
     STRESS_COUNT=1000 STRESS_LOAD=$((2 * cores)) make -C "$root" test-stress &
-    pid=$!
+    search=$!
     set +m
-    while kill -0 "$pid" 2>/dev/null; do
-        sleep "${HUNT_POLL:-30}"
-        if ((SECONDS >= seconds)); then
-            why="time is up"
-        elif busy; then
-            why="a PR or main run wants the runner"
+    # GitHub cancels a step with INT, then TERM.
+    trap stop_search EXIT
+    trap 'exit 143' INT TERM
+    while kill -0 "$search" 2>/dev/null; do
+        status=0
+        busy || status=$?
+        case "$status" in
+        0) why="a PR or main run wants the runner" ;;
+        1) unanswered=0 ;;
+        *) unanswered=$((unanswered + 1)) ;;
+        esac
+        if ((unanswered == 3)); then
+            echo "GitHub did not say three times in a row whether a PR is waiting: stopping" >&2
+            return 1
         fi
+        [[ -n "$why" ]] || ((SECONDS < HUNT_SECONDS)) || why="time is up"
         if [[ -n "$why" ]]; then
             echo "▶ stopping: $why"
+            stop_search
             echo "$why" >"$STRESS_JUNIT_DIR/stopped"
-            kill -TERM -- "-$pid" 2>/dev/null || true  # mask-failure: it may have just ended
-            wait "$pid" || true  # mask-failure: it was told to stop
+            if [[ "$why" == "time is up" && ! -e "$STRESS_JUNIT_DIR/run-1.xml" ]]; then
+                echo "no run of the suite ended in ${HUNT_SECONDS}s" >&2
+                return 1
+            fi
             return 0
         fi
+        # Waited for, so a signal is acted on at once.
+        sleep "${HUNT_POLL:-30}" &
+        wait $!
     done
-    wait "$pid" || status=$?
-    # make reports a failed recipe as 2, whatever it exited with.
-    echo "test-stress ended by itself, before HUNT_SECONDS: exit $status" >&2
+    echo "test-stress ended by itself: the tests did not build, or it broke" >&2
     return 1
 }
 

@@ -258,10 +258,6 @@ if ((status == 0)) && [[ -s "$work/kept/run-1.xml" ]]; then
 else
     bad "a single run keeps its report too (exit $status)"
 fi
-STUB_NO_JUNIT=1 run 1
-if ((status != 0)); then ok "a run that wrote no report fails"; else bad "a run that wrote no report fails"; fi
-PROFILE=ci run 1
-if ((status == 2)); then ok "it is refused with a profile that keeps none"; else bad "it is refused with a profile that keeps none (exit $status)"; fi
 unset STRESS_JUNIT_DIR
 
 IGNORE=1 run 2

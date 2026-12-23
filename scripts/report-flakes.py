@@ -76,11 +76,9 @@ def gh(*args: str, text: str | None = None) -> str:
 
 def report(tests: dict[str, Test], link: str) -> None:
     listed = gh("issue", "list", "--label", LABEL, "--state", "open", "--limit", "1000", "--json", "number,title")
-    # The oldest wins if a person ever opened a second one.
-    issues = {issue["title"]: str(issue["number"]) for issue in sorted(json.loads(listed), key=lambda i: -i["number"])}
+    # Listed newest first, so the oldest wins if a person ever opened a second one.
+    issues = {issue["title"]: str(issue["number"]) for issue in json.loads(listed)}
     for name, test in sorted(tests.items()):
-        if not test.failures:
-            continue
         title = f"Flaky test: {name}"
         if number := issues.get(title):
             url = gh("issue", "comment", number, "--body-file", "-", text=body(test, link))
@@ -95,11 +93,11 @@ def main() -> int:
     parser.add_argument("--link", required=True, help="the workflow run, for the issue")
     args = parser.parse_args()
     tests = read(args.reports)
-    failed = [name for name, test in sorted(tests.items()) if test.failures]
+    failed = {name: test for name, test in tests.items() if test.failures}
     print(f"{len(failed)} of {len(tests)} tests failed at least once")
     if len(failed) > MOST_ISSUES:
-        raise SystemExit("report-flakes: too many to be flakes, so no issue was opened:\n" + "\n".join(failed))
-    report(tests, args.link)
+        raise SystemExit("report-flakes: too many to be flakes, so no issue was opened:\n" + "\n".join(sorted(failed)))
+    report(failed, args.link)
     return 0
 
 

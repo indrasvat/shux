@@ -279,5 +279,6 @@ days, so a rare flake's rate can be added up over nights.
 
 To fix one, find the cause and prove it as in [Proving a
 de-flake](#proving-a-de-flake), with `Closes #N`. To start a search by hand,
-run `gh workflow run nightly-flakes.yml`. `make nightly-flakes-selftest` tests
-the search itself against a stand-in `gh`.
+run `gh workflow run nightly-flakes.yml`. A red search did not search: the
+tests did not build, no run ended in time, or GitHub did not answer. `make
+check-loaded-runs` tests the search itself against a stand-in `gh`.

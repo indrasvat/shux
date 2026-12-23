@@ -1,9 +1,7 @@
 name: Nightly flake search
 
-# Repeats the suite under the flake gate's CPU load for part of an hour each
-# night, and opens or updates one issue per test that failed
-# (docs/testing.md#the-nightly-search). Never a required check. It gives way to
-# PR and main runs: it does not start while one waits, and stops when one comes.
+# Never a required check, and gives way to PR and main runs:
+# docs/testing.md#the-nightly-search
 
 on:
   schedule:
@@ -13,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: nightly-flakes
@@ -27,9 +26,6 @@ jobs:
     name: Is anyone waiting for a runner?
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
     outputs:
       hunt: ${{ steps.ask.outputs.hunt }}
     steps:
@@ -54,9 +50,6 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install isolated rustup, stress-ng and bash
