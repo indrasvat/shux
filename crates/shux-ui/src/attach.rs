@@ -1782,7 +1782,9 @@ mod tests {
     }
 
     /// The most body a whole frame can carry, and one byte more.
+    #[cfg(target_os = "macos")]
     const FITS: &[u8] = &[b'F'; WHOLE_FRAME - SYNC_BEGIN.len() - SYNC_END.len()];
+    #[cfg(target_os = "macos")]
     const TOO_BIG: &[u8] = &[b'B'; FITS.len() + 1];
 
     /// A key or a resize drops the flush between any two bytes. The next one
