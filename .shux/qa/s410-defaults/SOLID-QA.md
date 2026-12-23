@@ -123,3 +123,9 @@ Two smaller observations:
 - **Left behind:** about 15 scratch directories, `/tmp/s410qa*`, roughly 1 GB, plus `/tmp/s410qa-d1.txt`. Your command guard blocked my recursive delete, so I left them. To remove them: `rm -rf /tmp/s410qa*`.
 - **A hook you should know about:** `no-inplace-edit.sh` refused my harness twice. The second was a false match on `Popen([BIN,'session','attach'`, so I moved that list to its own line. The harness itself writes no files.
 - **Report not saved:** Write and Edit were disabled for this run, so `.shux/qa/s410-defaults/SOLID-QA.md` does not exist yet. Save this report there before running `make check-vt-qa`.
+
+## 9. Delta Re-Audit (`8d2c8749ce..bb6eaa1690`)
+
+- **VT delta:** `crates/shux-vt/src/lib.rs` replaced `pending_clipboard: Option<Osc52Write>` with a bounded per-selection queue (`MAX_PENDING_CLIPBOARD_SELECTIONS = 8`, latest write per selection) drained via `take_clipboard_writes()`. No rendering, cell, cursor, or parser state outside OSC 52 buffering changed.
+- **Neutrality re-run:** `make vt-neutrality BASE=0c81a685 SCOPE=s410-defaults` on `bb6eaa1690` — `pass`, 0/0 on all 6 layers (54 metrics).
+- **Delta verification:** `test_vt_osc52_write_and_read_refusal` (unit: multi-selection `c`+`p` in one chunk, per-selection overwrite, 8-entry cap) and `osc52_real_pane_multi_selection_focus_and_off_policy_e2e` (real daemon + `pane record`: both `c` and `p` delivered to client, unfocused pane dropped, `osc52 = "off"` dropped). Prior P3 findings F1 (help unlock key), F2 (pipeline member naming), and F6 (`skills/shux/references/attach.md`) were also closed in `bb6eaa1690`. Every untouched VT layer remains valid from the full audit above.
