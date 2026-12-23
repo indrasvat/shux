@@ -251,16 +251,18 @@ fn terminal_keyboard(s: &AttachedSession, plain: bool, state: &PaneIoState) -> O
     } else {
         KeyEncoding::of(state.vts.get(&s.active_pane_id)?.modes())
     };
-    Some(asked.widened(keys.disambiguate))
+    Some(asked.widened(keys.disambiguate, keys.repeats))
 }
 
 /// `key` in the form the program in `pane` asked for; empty for one it did
 /// not ask to be told of.
 fn key_for_pane(key: Vec<u8>, keys: ClientKeys, pane: PaneId, state: &PaneIoState) -> Vec<u8> {
-    match state.vts.get(&pane) {
-        Some(vt) => keyboard::for_pane(&key, KeyEncoding::of(vt.modes()), keys.disambiguate),
-        None => key,
-    }
+    let Some(vt) = state.vts.get(&pane) else {
+        return key;
+    };
+    let asked = KeyEncoding::of(vt.modes());
+    let widened = asked.widened(keys.disambiguate, keys.repeats) != asked;
+    keyboard::for_pane(&key, asked, widened)
 }
 
 mod pty_write {

@@ -58,16 +58,18 @@ impl KeyEncoding {
     }
 
     /// The modes to put a terminal in for these to be served, when the user's
-    /// bindings need keys told apart that a legacy terminal runs together.
-    pub fn widened(self, disambiguate: bool) -> Self {
-        Self {
-            kitty: if disambiguate && self.ambiguous() {
-                DISAMBIGUATE
-            } else {
-                self.kitty
-            },
-            ..self
+    /// bindings need keys told apart that a legacy terminal runs together, or
+    /// a held key told from one typed again.
+    pub fn widened(self, disambiguate: bool, repeats: bool) -> Self {
+        let mut kitty = self.kitty;
+        if disambiguate && self.ambiguous() {
+            // Only the terminal knows what its layout makes of Shift.
+            kitty |= DISAMBIGUATE | ALTERNATES;
         }
+        if repeats {
+            kitty |= DISAMBIGUATE | EVENTS;
+        }
+        Self { kitty, ..self }
     }
 }
 
@@ -354,7 +356,7 @@ impl<'a> Sequence<'a> {
 
 /// `token`, one key as the terminal typed it, in the form a program that asked
 /// for `asked` reads it; empty if such a program is not told of it.
-/// `widened` says the terminal was asked to tell more keys apart than that.
+/// `widened` says the terminal was asked for more than that.
 pub fn for_pane(token: &[u8], asked: KeyEncoding, widened: bool) -> Vec<u8> {
     let Some(key) = Sequence::parse(token) else {
         return token.to_vec();
@@ -371,13 +373,13 @@ pub fn for_pane(token: &[u8], asked: KeyEncoding, widened: bool) -> Vec<u8> {
     if asked.modify_other_keys == 2
         && key.form == Form::Unicode
         && !key.is_plain_text()
-        && !key.typed_in_legacy_mode()
+        && (widened || !key.typed_in_legacy_mode())
     {
         if key.held() != 0 && keypad(key.code).is_none() {
             let code = key.typed().map_or(key.code, |c| c as u32);
             return format!("\x1b[27;{};{code}~", key.held() + 1).into_bytes();
         }
-    } else if !(widened && asked.ambiguous()) && key.typed_in_legacy_mode() {
+    } else if !widened && key.typed_in_legacy_mode() {
         return if key.event == 1 {
             token.to_vec()
         } else {
@@ -544,7 +546,7 @@ pub struct Taken {
 
 impl Taken {
     /// The physical key, whatever Shift makes of it.
-    fn code(key: KeyEvent) -> KeyCode {
+    pub(crate) fn code(key: KeyEvent) -> KeyCode {
         match key.code {
             KeyCode::Char(c) => KeyCode::Char(unshifted(c)),
             KeyCode::BackTab => KeyCode::Tab,
@@ -765,6 +767,10 @@ mod tests {
             ("\x1b[P", "\x1bOP"),
             ("\x1b[13~", "\x1bOR"),
             ("\x1b[97;6u", "\x1b[97;6u"),
+            // The leader, held.
+            ("\x1b[32;5:2u", "\0"),
+            // Alt-Shift-7 on a German layout.
+            ("\x1b[55:47;4u", "\x1b/"),
         ] {
             let got = for_pane(typed.as_bytes(), LEGACY, true);
             assert_eq!(shown(&got), shown(want.as_bytes()), "{typed:?}");
@@ -794,14 +800,17 @@ mod tests {
 
     #[test]
     fn only_a_pane_that_runs_keys_together_is_widened() {
-        assert_eq!(LEGACY.widened(true), kitty(1));
-        assert_eq!(LEGACY.widened(false), LEGACY);
-        assert_eq!(kitty(2).widened(true), kitty(2));
+        assert_eq!(LEGACY.widened(true, false), kitty(5));
+        assert_eq!(LEGACY.widened(false, false), LEGACY);
+        assert_eq!(kitty(2).widened(true, false), kitty(2));
         let modify = KeyEncoding {
             modify_other_keys: 2,
             ..LEGACY
         };
-        assert_eq!(modify.widened(true), modify);
+        assert_eq!(modify.widened(true, false), modify);
+        // Any may need a held leader told from a tapped one.
+        assert_eq!(kitty(5).widened(false, true), kitty(7));
+        assert_eq!(for_pane(b"\x1b[105;5u", modify, true), b"\x1b[27;5;105~");
     }
 
     #[test]

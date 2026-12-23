@@ -533,6 +533,50 @@ fn a_key_let_go_is_never_a_shortcut() {
     );
 }
 
+/// Unless asked to tell, a terminal repeats a held key as if it were typed
+/// again. Holding the leader is still not tapping it twice.
+#[test]
+fn holding_the_leader_is_not_tapping_it_twice() {
+    let daemon = Daemon::new("[keys]\nprefix_timeout_ms = 0\n");
+    let leader = Key {
+        code: Code::Char(' '),
+        mods: CTRL,
+    };
+    let kitty = Modes {
+        kitty: 1,
+        ..Modes::default()
+    };
+    for (at, asked) in [Modes::default(), kitty].into_iter().enumerate() {
+        let got = daemon.dir.path().join(format!("got{at}"));
+        let session = format!("s{at}");
+        daemon.create_session(&session, &pane_program(asked, &got));
+        let mut typist = attach(&daemon, &session, &[]);
+        assert_eq!(modes_of(&typist).kitty, asked.kitty);
+        // The first hold only leads. The second is the pane's, every time.
+        for _ in 0..2 {
+            for event in [Event::Press, Event::Repeat, Event::Repeat, Event::Release] {
+                let modes = Modes::after(&typist.output());
+                typist.type_bytes(&Terminal::Kitty.encode(modes, leader, event));
+                let told = || Modes::after(&typist.output()).kitty & 2 != 0;
+                assert!(
+                    shux_testkit::poll_until(BUDGET, || told() == (event != Event::Release)),
+                    "{asked:?}: after {event:?}"
+                );
+            }
+        }
+        assert_eq!(
+            read_to_the_end(&mut typist, &got)
+                .escape_ascii()
+                .to_string(),
+            Terminal::Kitty
+                .encode(asked, leader, Event::Press)
+                .repeat(3)
+                .escape_ascii()
+                .to_string()
+        );
+    }
+}
+
 /// Locked, shux keeps only the key that unlocks, so the leader is a key like
 /// any other, held and let go included.
 #[test]
@@ -608,7 +652,7 @@ fn a_leader_that_needs_the_kitty_protocol_works_read_only_and_plain() {
     ] {
         let mut typist = attach(&daemon, "s", flags);
         let modes = modes_of(&typist);
-        assert_eq!((modes.kitty, modes.app_cursor), (1, false), "{flags:?}");
+        assert_eq!((modes.kitty, modes.app_cursor), (5, false), "{flags:?}");
         let leader = Key {
             code: Code::Enter,
             mods: CTRL,

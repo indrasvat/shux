@@ -231,6 +231,7 @@ pub enum AttachClientFrame {
         /// Set by a client that sends keys as its terminal typed them. The
         /// daemon then keeps that terminal in the keyboard modes the focused
         /// pane asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         keys: Option<ClientKeys>,
     },
     /// Client's key mode changed (normal, armed leader, or locked).
@@ -260,6 +261,9 @@ pub struct ClientKeys {
     /// The user bound a key that a legacy terminal cannot tell from another.
     #[serde(default)]
     pub disambiguate: bool,
+    /// The leader is down: held, it must not read as tapped again.
+    #[serde(default)]
+    pub repeats: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -430,6 +434,22 @@ mod tests {
                 .unwrap()
                 .reflows_alternate_screen
         );
+    }
+
+    /// A client from before a field was added is still understood.
+    #[test]
+    fn a_prefix_frame_without_the_newer_fields_is_read() {
+        let old = r#"{"type":"prefix","prefix":"ctrl-a"}"#;
+        let frame = serde_json::from_str::<AttachClientFrame>(old).unwrap();
+        assert!(matches!(
+            frame,
+            AttachClientFrame::Prefix {
+                alt_preset: false,
+                unlock: None,
+                keys: None,
+                ..
+            }
+        ));
     }
 
     #[test]

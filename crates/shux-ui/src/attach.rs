@@ -467,7 +467,7 @@ async fn run_loop(
     if let Some(next) = rebind(config.live_config.as_ref(), &mut keys) {
         router.replace_bindings(next, prefix_timeout(keys.0.prefix_timeout_ms));
     }
-    send_prefix(&mut sink, &keys.0, &router.bindings).await;
+    send_prefix(&mut sink, &keys.0, &router).await;
     // A resize that landed before the signal watch saw it still converges.
     report_size(&mut sink, &mut last_size, false).await?;
     // Backstop for a size change no signal announced.
@@ -518,7 +518,7 @@ async fn run_loop(
                 let prev_unlock = router.unlock_notation().to_string();
                 if let Some(next) = rebind(config.live_config.as_ref(), &mut keys) {
                     router.replace_bindings(next, prefix_timeout(keys.0.prefix_timeout_ms));
-                    send_prefix(&mut sink, &keys.0, &router.bindings).await;
+                    send_prefix(&mut sink, &keys.0, &router).await;
                     if router.is_locked()
                         && router.unlock_notation() != prev_unlock
                         && router.key_mode_supported()
@@ -544,6 +544,7 @@ async fn run_loop(
                 };
                 match event {
                     Input::Key { raw, key } => {
+                        let leader_was_down = router.leader_down.is_some();
                         let out = router.handle_key(raw, key, read_at);
                         if out.armed_first_tap && !prefix_announced {
                             prefix_announced = true;
@@ -570,6 +571,10 @@ async fn run_loop(
                                 let payload = serde_json::to_vec(&frame)?;
                                 sink.send(Bytes::from(payload)).await.ok();
                             }
+                        }
+                        // After the key, which came in the form asked for till now.
+                        if router.leader_down.is_some() != leader_was_down {
+                            send_prefix(&mut sink, &keys.0, &router).await;
                         }
                     }
                     Input::Resize | Input::Focus(true) => {}
@@ -1094,16 +1099,17 @@ fn prefix_timeout(timeout_ms: u64) -> Option<Duration> {
 async fn send_prefix<SinkT>(
     sink: &mut SinkT,
     keys: &shux_core::config::KeysConfig,
-    bindings: &KeybindingRegistry,
+    router: &KeyRouter,
 ) where
     SinkT: futures::Sink<Bytes> + Unpin,
 {
     let frame = AttachClientFrame::Prefix {
         prefix: keys.prefix.clone(),
         alt_preset: keys.preset == shux_core::config::KeyPreset::Alt,
-        unlock: Some(bindings.unlock_notation().to_string()),
+        unlock: Some(router.unlock_notation().to_string()),
         keys: Some(ClientKeys {
-            disambiguate: bindings.needs_disambiguation(),
+            disambiguate: router.bindings.needs_disambiguation(),
+            repeats: router.leader_down.is_some(),
         }),
     };
     if let Ok(bytes) = serde_json::to_vec(&frame) {
@@ -1174,6 +1180,8 @@ struct KeyRouter {
     locked: bool,
     /// Keys shux took the press of: their repeats and release are its too.
     taken: Taken,
+    /// The leader from its press until its release or another key's press.
+    leader_down: Option<KeyCode>,
 }
 
 impl KeyRouter {
@@ -1191,6 +1199,7 @@ impl KeyRouter {
             armed_deadline: None,
             locked: false,
             taken: Taken::default(),
+            leader_down: None,
         }
     }
 
@@ -1240,6 +1249,18 @@ impl KeyRouter {
         None
     }
 
+    fn track_leader(&mut self, key: KeyEvent) {
+        let code = Taken::code(key);
+        match key.kind {
+            KeyEventKind::Press => {
+                let leads = !self.locked && self.bindings.is_prefix_key(key);
+                self.leader_down = leads.then_some(code);
+            }
+            KeyEventKind::Release if self.leader_down == Some(code) => self.leader_down = None,
+            _ => {}
+        }
+    }
+
     /// `raw` is what was typed at `at` and `key` what it is, `None` for a
     /// sequence no key is known to send.
     fn handle_key(
@@ -1251,6 +1272,7 @@ impl KeyRouter {
         let Some(key) = key else {
             return KeyOutcome::new(KeyEffect::Input(raw), None);
         };
+        self.track_leader(key);
         // Compare the arrival timestamp of the key against the deadline so a key
         // pressed before timeout but dequeued later still resolves as a leader key.
         let key_mode = self.expire(at);
@@ -2355,6 +2377,28 @@ mod tests {
         tap(&mut r, lock, t0);
         tap(&mut r, "\x1b[103;3:2u", t0);
         assert!(!r.is_locked());
+    }
+
+    #[test]
+    fn router_knows_the_leader_is_down_until_it_is_let_go() {
+        let reg = KeybindingRegistry::new("ctrl-space").unwrap();
+        let mut r = KeyRouter::new(reg, Some(ms(2000)), true, false);
+        let t0 = synthetic_origin();
+        for (raw, down) in [
+            ("k", false),
+            (LEADER, true),
+            // Of the key before it.
+            ("\x1b[107;1:3u", true),
+            (LEADER_HELD, true),
+            // Ctrl went up first.
+            ("\x1b[32;1:3u", false),
+            (LEADER, true),
+            // Not every terminal tells of a release.
+            ("z", false),
+        ] {
+            tap(&mut r, raw, t0);
+            assert_eq!(r.leader_down.is_some(), down, "{raw:?}");
+        }
     }
 
     #[test]
