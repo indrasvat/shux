@@ -42,6 +42,7 @@ COPY_SIZE = (104, 40)
 FINAL_SIZE = (132, 45)
 BUILD_ROW = re.compile(r"\bB(\d{8})\b")
 VIM_ROW = re.compile(r"\bV(\d{5})\b")
+VIM_RULER = re.compile(r"\d+,\d+ +(?:Top|Bot|\d+%)")
 TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1004|1006|2004)h|\x1b\[>0u)*")
 BUILD_VIEW_PHASES = {
     "wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split", "vim", "vim-resize", "drain",
@@ -338,13 +339,22 @@ def build_log(start: Path) -> None:
     sys.stdin.read()
 
 
-def resize_sweep(client: AttachPty) -> None:
-    for offset in (*range(2, 16, 2), *range(14, -2, -2)):
-        client.resize(110 - offset, 42 - offset // 2)
-        client.read_for(1 / 30)
-    for cols, rows in ((76, 25), (135, 47), (110, 42)):
+def resize_sweep(client: AttachPty, redrew: Callable[[tuple[str, ...]], bool] | None = None) -> None:
+    """Resize again and again, each time not before the pane's program `redrew` at the last size."""
+    sizes = [(110 - offset, 42 - offset // 2, 1 / 30) for offset in (*range(2, 16, 2), *range(14, -2, -2))]
+    for cols, rows, pause in (*sizes, (76, 25, 0.12), (135, 47, 0.12), (110, 42, 0.12)):
+        same = (cols, rows) == (client.cols, client.rows)
         client.resize(cols, rows)
-        client.read_for(0.12)
+        if redrew is None or same:
+            client.read_for(pause)
+            continue
+        # Blank until the full frame a new size brings.
+        replay = Replay(cols, rows, lambda *args: None)
+        resized = time.monotonic()
+        while (waited := time.monotonic() - resized) < pause or not redrew(replay.visible):
+            if waited > 8:
+                raise RuntimeError(f"the pane was never redrawn at {cols}x{rows}")
+            replay.feed(0, client.read(pause - waited if waited < pause else 8 - waited))
 
 
 def resize_and_settle(client: AttachPty, size: tuple[int, int]) -> None:
@@ -459,7 +469,10 @@ def vim_scenario(
         for i in range(10_000):
             output.write(f"V{i:05d}  frame integrity in vim\n")
     second = ('stty -echo; printf "split-ready\\n"; read -r msg; printf "%s\\n" "$msg"; '
-              'read -r again; vim -Nu NONE -i NONE -n -R "$1" && : > "$2"')
+              # Vim clears, then draws, in writes a frame can land between. Marked
+              # as one update, a blank Vim pane can only be the multiplexer's.
+              r"""read -r again; vim -Nu NONE --cmd 'set ruler' --cmd 'let &t_cl = "\e[?2026h" . &t_cl' """
+              r"""--cmd 'let &t_ve .= "\e[?2026l"' -i NONE -n -R "$1" && : > "$2" """)
     if not flood:
         second += ' && printf "vim-finished\\n" && read -r hold'
     split = ["pane", "split", "-s", "frames", "-d", "vertical", "--"] if product == "shux" else ["split-window", "-h", "-t", "frames"]
@@ -471,7 +484,9 @@ def vim_scenario(
     client.wait_for(b"split-typed")
     scroll_vim(client)
     client.phase("vim-resize")
-    resize_sweep(client)
+    # The ruler sits on the pane's bottom row once Vim has drawn all of it.
+    bottom = -3 if product == "shux" else -2
+    resize_sweep(client, lambda rows: VIM_RULER.search(rows[bottom]) is not None)
     client.phase("drain")
     client.send(b":qa!\r")
     if flood:
