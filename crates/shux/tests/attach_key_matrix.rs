@@ -20,7 +20,11 @@ use nix::pty::Winsize;
 use shux_testkit::BUDGET;
 use shux_vt::VirtualTerminal;
 
-use terminal_model::{ALT, CTRL, Code, Event, Key, Modes, SHIFT, Terminal};
+use shux_ui::keyboard::{KeyEncoding, for_pane};
+use terminal_model::{
+    ALT, CAPS_LOCK, CTRL, Code, Event, HYPER, Key, LOCKS, META, Modes, NUM_LOCK, SCROLL_LOCK,
+    SEPARATOR, SHIFT, SUPER, Terminal,
+};
 
 const SCREEN: Winsize = Winsize {
     ws_row: 30,
@@ -410,14 +414,278 @@ const ASKED: [(&str, Modes); 8] = {
 
 /// The terminal whose bytes are the form a program that asked for `modes`
 /// reads, where shux had `kind` tell more keys apart than that: Ghostty has
-/// forms of its own for a program that asked for nothing, and kitty has none
-/// for modifyOtherKeys.
+/// forms of its own for a program that did not ask for keys to be told apart,
+/// and kitty has none for modifyOtherKeys. [`wanted`] says it key by key.
 fn reference(kind: Terminal, modes: Modes) -> Terminal {
     match kind {
         Terminal::Legacy => kind,
-        _ if modes.kitty == 0 && !modes.modify_other => Terminal::Kitty,
-        _ if modes.kitty & 1 == 0 => Terminal::Ghostty,
+        _ if modes.kitty == 0 && modes.modify_other => Terminal::Ghostty,
+        _ if modes.kitty & (1 | 8) == 0 => Terminal::Kitty,
         _ => kind,
+    }
+}
+
+/// One key for every rule either terminal has, and every key of the US layout.
+fn every_key(kind: Terminal) -> Vec<Code> {
+    // Cyrillic, German and French keys: what they type, with Shift, and the US
+    // key in their place.
+    const OTHERS: [(char, char, char); 7] = [
+        ('с', 'С', 'c'),
+        ('ö', 'Ö', ';'),
+        ('ß', '?', '-'),
+        ('7', '/', '7'),
+        ('&', '1', '1'),
+        ('é', '2', '2'),
+        ('a', 'A', 'q'),
+    ];
+    let mut keys = vec![Code::Enter, Code::Tab, Code::Backspace, Code::Esc];
+    keys.extend(
+        " abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./"
+            .chars()
+            .map(Code::Char),
+    );
+    keys.extend(OTHERS.map(|(c, shifted, base)| Code::Other(c, shifted, base)));
+    keys.extend(b"ABCDHF".iter().map(|&x| Code::Cursor(x)));
+    keys.extend([2, 3, 5, 6].map(Code::Tilde));
+    keys.extend((1..=25).map(Code::F));
+    keys.extend((57399..=57427).map(Code::Pad));
+    keys.extend([57358, SCROLL_LOCK, 57360, 57441, 57448].map(Code::Modifier));
+    // Print Screen and Pause; Ghostty types nothing for the media keys.
+    keys.extend([57361, 57362].map(Code::Special));
+    if kind == Terminal::Kitty {
+        keys.push(Code::Special(57428));
+    }
+    keys.extend([Code::Menu, Code::Text("é")]);
+    keys
+}
+
+/// Every key held with every set of modifiers, and with each lock on.
+fn every_key_held(kind: Terminal) -> Vec<Key> {
+    let mut mods: Vec<u8> = (0..=(SHIFT | ALT | CTRL | SUPER)).collect();
+    if kind == Terminal::Legacy {
+        mods.truncate(usize::from(SUPER));
+    }
+    if kind == Terminal::Kitty {
+        mods.extend([HYPER, META, HYPER | SHIFT]);
+    }
+    let mut keys = Vec::new();
+    for code in every_key(kind) {
+        for &mods in &mods {
+            for locks in [0, CAPS_LOCK, NUM_LOCK, LOCKS] {
+                if mods == 0 || !matches!(code, Code::Text(_)) {
+                    let mods = mods | locks;
+                    keys.push(Key { code, mods });
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Every set of keyboard modes a program can ask for that bears on `key`.
+fn every_mode(key: Key) -> impl Iterator<Item = Modes> {
+    let cursor = matches!(key.code, Code::Cursor(_) | Code::Pad(_));
+    (0..32u8 * 4).filter_map(move |n| {
+        (n & 64 == 0 || cursor).then_some(Modes {
+            kitty: n & 31,
+            modify_other: n & 32 != 0,
+            app_cursor: n & 64 != 0,
+            brackets: false,
+        })
+    })
+}
+
+fn encoding(modes: Modes) -> KeyEncoding {
+    KeyEncoding {
+        kitty: modes.kitty,
+        modify_other_keys: if modes.modify_other { 2 } else { 0 },
+        application_cursor: modes.app_cursor,
+        application_keypad: false,
+    }
+}
+
+const EVENTS: [Event; 3] = [Event::Press, Event::Repeat, Event::Release];
+
+/// What a program that asked for `asked` is to read for `key`, where shux had
+/// `kind` tell more keys apart: what the terminal would type at it bare, or
+/// the form named, for the reason given.
+fn wanted(kind: Terminal, asked: Modes, key: Key, event: Event) -> (Vec<u8>, &'static str) {
+    let bare = kind.encode(asked, key, event);
+    let kitty = |key| Terminal::Kitty.encode(asked, key, event);
+    let held = key.mods & !LOCKS;
+    let xterm = matches!(key.code, Code::F(13..) | Code::Special(_));
+    if asked.kitty == 0 && asked.modify_other {
+        let text = terminal_model::text_of(key);
+        return match key.code {
+            _ if held == SHIFT && !text.is_empty() && event != Event::Release => (
+                text.into_bytes(),
+                "Shift and a character over modifyOtherKeys 2: the character",
+            ),
+            _ if xterm => (
+                kitty(key),
+                "F13 to F25, Print Screen, Pause: as kitty types them",
+            ),
+            _ if kind == Terminal::Kitty => (
+                Terminal::Ghostty.encode(asked, key, event),
+                "kitty ignores modifyOtherKeys: what the program asked for",
+            ),
+            _ => (bare, ""),
+        };
+    }
+    if kind == Terminal::Kitty || asked.kitty & (1 | 8) != 0 {
+        return (bare, "");
+    }
+    if asked.kitty != 0 {
+        const FLAGS: &str = "a program that asked for kitty flags but not 1 or 8: as kitty, \
+             which tells keys apart for those two alone";
+        let shift = held & SHIFT != 0;
+        return match key.code {
+            // Ghostty never says these were let go of.
+            Code::Enter | Code::Tab | Code::Backspace if event == Event::Release => (bare, ""),
+            // The same in both, but for a press Ghostty spells out.
+            Code::Cursor(_) | Code::F(1..=4) if asked.kitty & 2 != 0 => (bare, ""),
+            // Nor does it name the US key where Shift types the same character,
+            Code::Other(c, shifted, base) if shift && shifted == base => {
+                let code = Code::Other(c, shifted, c);
+                (kitty(Key { code, ..key }), FLAGS)
+            }
+            // and it has Shift make a character of a keypad key.
+            Code::Pad(SEPARATOR) if shift && asked.kitty & 4 != 0 => {
+                let bytes = String::from_utf8(kitty(key)).expect("text");
+                (bytes.replace("57416", "57416:44").into_bytes(), FLAGS)
+            }
+            _ => (kitty(key), FLAGS),
+        };
+    }
+    let own = match key.code {
+        Code::Enter | Code::Tab | Code::Esc => {
+            "Ghostty's own forms of Enter, Tab and Esc with a modifier: as kitty"
+        }
+        Code::Pad(_) => "Ghostty drops the modifiers of a keypad character: as kitty",
+        _ if xterm => "F13 to F25, Print Screen, Pause: as kitty types them",
+        _ if held & SUPER != 0 => "Ghostty types nothing for Super and a character: as kitty",
+        _ if held & CTRL != 0 => {
+            "Ghostty's own forms of Ctrl and a key with no control byte: as kitty"
+        }
+        Code::Other(..) => "Alt on another alphabet, in Ghostty: the US key, as kitty",
+        _ if held & ALT != 0 => "Alt and a letter with Caps Lock on, in Ghostty: as kitty",
+        _ => "",
+    };
+    (kitty(key), own)
+}
+
+/// With the terminal in more modes than the program asked for, for a binding or
+/// while the leader is held, the program still reads what it would have in a
+/// bare terminal: every key, held with every modifier and lock, pressed,
+/// repeated and let go, over every mode. [`wanted`] has the exceptions.
+fn every_key_takes_the_form_asked_for(kind: Terminal) {
+    let mut wrong = std::collections::BTreeMap::<String, (usize, Vec<String>)>::new();
+    let mut named = std::collections::BTreeMap::<&str, usize>::new();
+    for key in every_key_held(kind) {
+        for asked in every_mode(key) {
+            for (added, why) in [(5, "a binding"), (7, "the leader held")] {
+                let kitty = asked.kitty | added;
+                let widened = Modes { kitty, ..asked };
+                if widened == asked {
+                    continue;
+                }
+                for event in EVENTS {
+                    let typed = kind.encode(widened, key, event);
+                    let (want, name) = wanted(kind, asked, key, event);
+                    if want != kind.encode(asked, key, event) {
+                        *named.entry(name).or_default() += 1;
+                    }
+                    let have = match &typed[..] {
+                        [] => Vec::new(),
+                        typed => for_pane(typed, encoding(asked), true),
+                    };
+                    if have == want {
+                        continue;
+                    }
+                    let (of, other) = (asked.kitty, asked.modify_other);
+                    let of = format!("kitty {of:2}, modifyOtherKeys {other}, {why}");
+                    let (count, shown) = wrong.entry(of).or_default();
+                    *count += 1;
+                    if shown.len() < 12 {
+                        shown.push(format!(
+                            "    {key} {event:?}: typed {}, pane {}, bare {}",
+                            typed.escape_ascii(),
+                            have.escape_ascii(),
+                            want.escape_ascii()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    println!("{kind:?}, not as bare: {named:#?}");
+    let total: usize = wrong.values().map(|(count, _)| count).sum();
+    let mut report = format!("{total} wrong in {kind:?}\n");
+    for (of, (count, shown)) in &wrong {
+        report += &format!("  {of}: {count} wrong\n{}\n", shown.join("\n"));
+    }
+    assert!(total == 0, "{report}");
+    assert!(
+        !named.contains_key(""),
+        "an exception with no name: {named:#?}"
+    );
+}
+
+#[test]
+fn every_key_takes_the_form_asked_for_in_ghostty() {
+    every_key_takes_the_form_asked_for(Terminal::Ghostty);
+}
+
+#[test]
+fn every_key_takes_the_form_asked_for_in_kitty() {
+    every_key_takes_the_form_asked_for(Terminal::Kitty);
+}
+
+/// While the terminal is in the modes the program asked for, or knows none of
+/// those shux added, no byte it types is changed.
+#[test]
+fn what_a_terminal_types_in_the_modes_asked_for_is_untouched() {
+    for kind in [Terminal::Ghostty, Terminal::Kitty, Terminal::Legacy] {
+        for key in every_key_held(kind) {
+            for asked in every_mode(key) {
+                for event in EVENTS {
+                    let typed = kind.encode(asked, key, event);
+                    for widened in [false, true] {
+                        if typed.is_empty() || (widened && kind != Terminal::Legacy) {
+                            continue;
+                        }
+                        let have = for_pane(&typed, encoding(asked), widened);
+                        if have == typed {
+                            continue;
+                        }
+                        // But for two keys whose bytes are those of another key,
+                        // typed by a terminal still in the last pane's modes:
+                        // Ghostty leaves Super out of Ctrl and Super with a
+                        // character, and kitty has a keypad digit as the digit.
+                        let ctrl_super = key.mods & (CTRL | SUPER) == CTRL | SUPER;
+                        let other = match (kind, key.code) {
+                            (Terminal::Ghostty, code) if ctrl_super && !asked.modify_other => Key {
+                                code,
+                                mods: key.mods & !SUPER,
+                            },
+                            (Terminal::Kitty, Code::Pad(n)) if n != SEPARATOR => {
+                                let digit = terminal_model::pad_character(n);
+                                let code = digit.map_or(key.code, Code::Char);
+                                Key { code, ..key }
+                            }
+                            _ => key,
+                        };
+                        assert!(
+                            asked.kitty == 0
+                                && have == reference(kind, asked).encode(asked, other, event),
+                            "{kind:?}, {asked:?}, widened {widened}: {key} {event:?}: typed {}, pane {}",
+                            typed.escape_ascii(),
+                            have.escape_ascii()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
