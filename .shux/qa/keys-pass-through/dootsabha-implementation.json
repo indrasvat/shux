@@ -112,9 +112,51 @@
           "severity": "P1",
           "file": "crates/shux/src/attach.rs",
           "claim": "a binding on a key with no legacy bytes loses its early frame",
-          "outcome": "not real: bindings arrive as actions, not keys. The same condition did keep such keys from cancelling the close prompt, fixed in 4e4f295 with a test seen failing first"
+          "outcome": "not real: bindings arrive as actions, not keys. The same condition did keep such keys from cancelling the close prompt, fixed in the close prompt commit with a test seen failing first"
+        }
+      ]
+    },
+    {
+      "what": "keys told apart over every program when a binding needs it",
+      "reviewers": [
+        {
+          "provider": "antigravity",
+          "model": "Gemini Neon (High)"
+        }
+      ],
+      "findings": [
+        {
+          "severity": "P1",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "Caps Lock and Num Lock change the form a program gets",
+          "outcome": "fixed by the rewrite: a key is read once and written in the form asked for"
+        },
+        {
+          "severity": "P1",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "kitty flags without 1 or 8 are treated as if keys were told apart",
+          "outcome": "fixed by the rewrite"
+        },
+        {
+          "severity": "P1",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "a Shift+Space leader or binding does not fire",
+          "outcome": "true, and not fixable here: both terminals type a plain space for it unless the program asks for every key. Documented"
+        },
+        {
+          "severity": "P1",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "a program at modifyOtherKeys 1 gets plain forms",
+          "outcome": "not changed: kitty and Ghostty both ignore level 1 and type the plain forms themselves"
+        },
+        {
+          "severity": "P2",
+          "file": "crates/shux-ui/src/keyboard.rs",
+          "claim": "keypad keys over modifyOtherKeys 2 lose modifiers and application keypad forms",
+          "outcome": "fixed by the rewrite for modifiers, as each terminal types them; Ghostty ignores the application keypad by default"
         }
       ]
     }
-  ]
+  ],
+  "after_the_last_round": "The rewrite had no further review round. A comparison of every key, modifier, lock, event and keyboard mode with the encoders of kitty and Ghostty was committed first and seen failing (412,180 and 374,494 cases), then the rewrite brought it to zero; 16 deliberate breakages each fail it. The QA gate audited the rewrite. A last change, which leaves keypad chords and Cmd+Ctrl symbols untouched, was seen failing in the same comparison first and had the second delta audit of the gate."
 }
