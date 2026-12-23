@@ -352,9 +352,8 @@ impl KeybindingRegistry {
         target: BindingTarget,
         source: BindingSource,
     ) -> Result<(), KeybindingError> {
-        let key_press = parse_key_notation(key)
-            .map(normalize_key_press)
-            .ok_or_else(|| KeybindingError::InvalidKey(key.into()))?;
+        let key_press =
+            parse_key_notation(key).ok_or_else(|| KeybindingError::InvalidKey(key.into()))?;
         let bindings = match table {
             BindingTable::Root => &mut self.root,
             BindingTable::Prefix => &mut self.prefix,

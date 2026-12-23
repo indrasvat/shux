@@ -1210,17 +1210,18 @@ pub(crate) async fn run_size_reconciler(
                 redraw = true;
             }
         }
-        let snap = graph.snapshot();
-        let sessions: Vec<SessionId> = snap.sessions.keys().copied().collect();
-        // A session however it went (killed, its last pane exited) takes its
-        // last sizing with it.
-        {
+        let sessions: Vec<SessionId> = {
             let mut io = io_state.lock().await;
+            let snap = graph.snapshot();
+            let sessions: Vec<SessionId> = snap.sessions.keys().copied().collect();
+            // A session however it went (killed, its last pane exited) takes its
+            // last sizing with it.
             io.layout_basis.retain(|s, _| sessions.contains(s));
             for &session in &sessions {
                 io.reconcile_session_focus(&snap, session);
             }
-        }
+            sessions
+        };
         for session in sessions {
             redraw |= reconcile_session(&graph, &io_state, &config, session).await;
         }
@@ -4788,10 +4789,8 @@ async fn sync_focus(
         moved
     };
     if focus_changed {
-        io_state
-            .lock()
-            .await
-            .reconcile_session_focus(&snap, session.session_id);
+        let mut io = io_state.lock().await;
+        io.reconcile_session_focus(&graph.snapshot(), session.session_id);
     }
     true
 }
