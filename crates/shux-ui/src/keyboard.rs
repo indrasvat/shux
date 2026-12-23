@@ -152,10 +152,11 @@ impl<'a> Sequence<'a> {
                 })
             }
             b'~' if code == Some(27) && !third.is_empty() => {
-                // The character, where the other forms have the key.
+                // The character, where the other forms have the key: small with
+                // Shift held if Caps Lock is on.
                 let c = char::from_u32(number(Some(third))?)?;
                 Some(Self {
-                    shifted: (mods & SHIFT != 0).then_some(c),
+                    shifted: (mods & SHIFT != 0 && !c.is_lowercase()).then_some(c),
                     ..Self::key(Form::Modify, unshifted(c) as u32, mods)
                 })
             }
@@ -274,7 +275,9 @@ impl<'a> Sequence<'a> {
                 let shifts = shift && !(ctrl && key.is_ascii_lowercase());
                 let mut c = self.character(shifts)?;
                 let chord = held & (ALT | CTRL) == ALT | CTRL;
-                if shift && c == key && (c != ' ' || chord) {
+                // Shift makes nothing of the key, unless the character is its work.
+                let made = self.form == Form::Modify && self.shifted == Some(c);
+                if shift && c == key && if c == ' ' { chord } else { !made } {
                     return None;
                 }
                 if !c.is_ascii() {
@@ -815,6 +818,11 @@ mod tests {
             ("\x1b[3;1:2~", LEGACY, "\x1b[3~"),
             ("\x1b[A", application, "\x1bOA"),
             ("\x1bOA", LEGACY, "\x1b[A"),
+            // modifyOtherKeys names the character, not the key: Caps Lock is
+            // on in the first, and Shift made a symbol of an unknown key.
+            ("\x1b[27;4;111~", LEGACY, "\x1bO"),
+            ("\x1b[27;4;47~", LEGACY, "\x1b/"),
+            ("\x1b[27;6;111~", LEGACY, "\x1b[111;6u"),
             // No legacy form: as kitty types it.
             ("\x1b[97;6u", LEGACY, "\x1b[97;6u"),
             ("\x1b[97;9u", LEGACY, "\x1b[97;9u"),
