@@ -365,29 +365,52 @@ fn modes_of(typist: &Typist) -> Modes {
     typist.modes_once_drawn("READY")
 }
 
-/// All the program read, up to a character typed last.
+/// Typed last, to tell the end: some rows may be lost or run together.
+const END: &[u8] = "終".as_bytes();
+
+/// All the program read, up to an [`END`] typed now.
 fn read_to_the_end(typist: &mut Typist, got: &PathBuf) -> Vec<u8> {
     let mut read = Vec::new();
-    // Some rows may be lost or run together, so the end is told by its own text.
-    typist.type_bytes("終".as_bytes());
+    let before = std::fs::metadata(got).map_or(0, |file| file.len());
+    typist.type_bytes(END);
     let ended = shux_testkit::poll_until(BUDGET, || {
         read = std::fs::read(got).unwrap_or_default();
-        read.ends_with("終".as_bytes())
+        read.len() as u64 > before && read.ends_with(END)
     });
     assert!(
         ended,
         "the last key never arrived after {} bytes",
         read.len()
     );
-    read.truncate(read.len() - "終".len());
+    read.truncate(read.len() - END.len());
     read
 }
 
+/// The most macOS returns from one read of a terminal.
+const ONE_READ: usize = 1024;
+
 /// Types every row at the program and returns what it read, row by row.
+///
+/// Each write fits one read and waits for the one before to be read: a key
+/// cut in two is passed on as typed when its rest is late.
 fn read_by(typist: &mut Typist, rows: &[Row], got: &PathBuf) -> Vec<Vec<u8>> {
     let modes = modes_of(typist);
-    typist.type_bytes(&typed(typist.kind, modes, rows));
-    by_row(&read_to_the_end(typist, got))
+    let mut writes = vec![Vec::new()];
+    for row in rows {
+        let next = typed(typist.kind, modes, std::slice::from_ref(row));
+        if writes[writes.len() - 1].len() + next.len() + END.len() > ONE_READ {
+            writes.push(Vec::new());
+        }
+        writes.last_mut().unwrap().extend(next);
+    }
+    let (mut read_rows, mut from) = (Vec::new(), 0);
+    for write in writes {
+        typist.type_bytes(&write);
+        let read = read_to_the_end(typist, got);
+        read_rows.extend(by_row(&read[from..]));
+        from = read.len() + END.len();
+    }
+    read_rows
 }
 
 /// The modes programs ask for.
