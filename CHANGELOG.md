@@ -1,3 +1,10 @@
+## [0.76.3](https://github.com/indrasvat/shux/compare/v0.76.2...v0.76.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* **attach:** fill copy mode after a resize, and fix search and menu edges in iTerm2 ([#418](https://github.com/indrasvat/shux/issues/418)) ([b71884f](https://github.com/indrasvat/shux/commit/b71884f22e95e71a3449ce6648cc7c10b8fb3a32)), closes [#394](https://github.com/indrasvat/shux/issues/394)
+
 ## [0.76.2](https://github.com/indrasvat/shux/compare/v0.76.1...v0.76.2) (2026-12-23)
 
 
