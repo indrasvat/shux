@@ -48,6 +48,7 @@ use shux_ui::{BorderStyle, CompositorConfig, MultiPaneFrame, RenderCompositor};
 use crate::pane_input::{InputPermit, Lane, PaneWriter};
 use crate::pane_io::{OpenPaste, PASTE_END, PASTE_START, PaneIoState};
 use crate::statusbar_runner::{SegmentCache, populate_bar};
+use crate::timeouts::EARLY_FRAME_GAP;
 
 /// Client-screen dimensions (cols, rows) tracked per attached client.
 /// Used as the authoritative source of size when computing per-pane rects
@@ -838,6 +839,9 @@ struct AttachedSession {
     read_only: bool,
     /// Redraws this client alone, for a change only it shows.
     redraw: Arc<tokio::sync::Notify>,
+    /// Something this client did shows now: its next frame need not wait for
+    /// the display slot.
+    early: Arc<tokio::sync::Notify>,
     /// `Prefix r`: the next frame repaints every cell, changed or not.
     repaint: bool,
     /// The share gateway's guest: no status bar, its row given to the panes,
@@ -951,6 +955,7 @@ fn attached_to(
         cell_pixels: None,
         read_only: false,
         redraw: Arc::default(),
+        early: Arc::default(),
         repaint: false,
         browser: false,
         reflows_alternate_screen: false,
@@ -1478,7 +1483,12 @@ async fn run_attach_loop(
     let mut paste_in_copy_mode: Option<bool> = None;
     let mut pending_search: Option<PendingCopySearch> = None;
     let mut queued_copy_keys = VecDeque::new();
+    // Whether the last event changed what this client itself shows.
+    let mut acted = false;
     loop {
+        if std::mem::take(&mut acted) {
+            session.early.notify_one();
+        }
         let searching = pending_search.is_some();
         tokio::select! {
             _ = conn.cancelled() => {
@@ -1568,6 +1578,7 @@ async fn run_attach_loop(
                     if let Some((rows, hit)) = result {
                         shux_ui::copy_mode::apply_search_hit(cm, vt, &rows, hit);
                         s.redraw_own(&state);
+                        acted = true;
                     }
                 } else {
                     drop_queued(&mut queued_copy_keys, &mut paste_in_copy_mode);
@@ -1659,6 +1670,7 @@ async fn run_attach_loop(
                             Ok(b) => b,
                             Err(_) => continue,
                         };
+                        acted = paste.is_none();
                         // A key, or a paste's first piece, goes to the pane
                         // focused now; a paste stays with the pane it began in.
                         if paste.is_none() || pasting.is_none() {
@@ -1818,6 +1830,9 @@ async fn run_attach_loop(
                             }
                             continue;
                         };
+                        // The pane answers this one: a frame before that would
+                        // only make the answer wait.
+                        acted = false;
                         let active = render_session.lock().await.active_pane_id;
                         // Pieces of one paste share an id and go to the pane
                         // the paste began in, wherever focus has moved since.
@@ -1864,6 +1879,9 @@ async fn run_attach_loop(
                                             state.last_input_client.insert(target, registry_id);
                                         }
                                         send_input(write, &mut state, target, permit, bytes, paste, client_id);
+                                        if paste.is_none() {
+                                            state.await_answer(target, &session.early, KEY_FRAMES);
+                                        }
                                     }
                                     // Typing is what makes a client the driver.
                                     if clients.mark_input(registry_id, tokio::time::Instant::now()) {
@@ -1929,6 +1947,7 @@ async fn run_attach_loop(
                         refuse(&render_session).await;
                     }
                     AttachClientFrame::Action { kind, args } => {
+                        acted = true;
                         sync_focus(&graph, &io_state, &mut session, &render_session).await;
                         // The user pressed prefix + key — onboarding hint
                         // can dismiss. Cheap idempotent write; first call
@@ -2010,6 +2029,8 @@ async fn run_attach_loop(
                         ctrl,
                         frame,
                     } => {
+                        // The pointer and the wheel are faster than a slot.
+                        acted = matches!(kind, MouseKind::Down | MouseKind::Up);
                         // Another client may have moved focus since this
                         // one last heard: a click compares against it.
                         sync_focus(&graph, &io_state, &mut session, &render_session).await;
@@ -2083,6 +2104,7 @@ async fn run_attach_loop(
                         .await;
                         match route {
                             MouseRoute::App { redraw, input } => {
+                                acted &= redraw;
                                 // A press or drag the app received is input. The
                                 // driver's keeps its hold on the panes for the
                                 // gesture; a viewer's takes them only when the
@@ -2325,11 +2347,13 @@ async fn run_attach_loop(
         });
     }
     let _ = renderer.await;
-    io_state
-        .lock()
-        .await
-        .mouse_release_written
-        .retain(|(_, client), _| *client != registry_id);
+    {
+        let mut state = io_state.lock().await;
+        state
+            .mouse_release_written
+            .retain(|(_, client), _| *client != registry_id);
+        state.awaits_nothing(&session.early);
+    }
     // The next voter takes the panes the moment this one is gone.
     if !read_only {
         reconcile_session(&graph, &io_state, &config, session.session_id).await;
@@ -2456,7 +2480,10 @@ async fn run_render_loop(
     let mut registry = clients.presence();
     let mut presence_due: Option<tokio::time::Instant> = None;
     let mut peers: Option<Vec<(shux_core::event::ClientId, bool)>> = None;
-    let own_redraw = session.lock().await.redraw.clone();
+    let (own_redraw, early_wake) = {
+        let s = session.lock().await;
+        (s.redraw.clone(), s.early.clone())
+    };
     let mut peer_toast: Option<PeerToast> = None;
     // When a pending hidden-cursor latch will move a pane: a frame then.
     let mut latch_at: Option<u64> = None;
@@ -2535,6 +2562,7 @@ async fn run_render_loop(
         // window gone) must not leave a past deadline waking this at once.
         latch_at = None;
         presence_due = None;
+        let mut early = false;
         if let Some(next) = last_frame.map(|at| at + MIN_FRAME_INTERVAL).max(next_paint)
             && next > tokio::time::Instant::now()
         {
@@ -2557,10 +2585,20 @@ async fn run_render_loop(
             };
             #[expect(clippy::disallowed_methods, reason = "paces render work")]
             let pace = tokio::time::sleep_until(next);
+            let answer_ready = async {
+                early_wake.notified().await;
+                if let Some(at) = last_frame {
+                    #[expect(clippy::disallowed_methods, reason = "paces early frames")]
+                    tokio::time::sleep_until(at + EARLY_FRAME_GAP).await;
+                }
+            };
+            // In order: a frame whose slot has come is not an early one.
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break,
                 _ = pace => {}
                 () = resize_ready, if !browser => {}
+                () = answer_ready => early = true,
             }
         }
 
@@ -2703,7 +2741,11 @@ async fn run_render_loop(
         // Collect pane VT references while holding the io_state lock.
         // We render under the lock to avoid copying VT grids; the lock
         // is released as soon as the compositor finishes.
-        let state = io_state.lock().await;
+        let mut state = io_state.lock().await;
+        state.drawing(&early_wake, early, |pane| match &win.layout.zoom {
+            Some(zoom) => zoom.zoomed_pane == pane,
+            None => win.layout.tree.contains_pane(pane),
+        });
         let mut vt_refs: HashMap<PaneId, &shux_vt::VirtualTerminal> = HashMap::new();
         for pid in win.layout.tree.pane_ids() {
             if let Some(vt) = state.vts.get(&pid) {
@@ -3095,7 +3137,13 @@ async fn run_render_loop(
             if !bytes.is_empty() {
                 // Charge an early resize to the slot it borrowed and keep
                 // consecutive resize paints a full frame apart.
-                let slot = now.max(next_paint.unwrap_or(now));
+                // An early answer starts a new slot instead: pushing the next
+                // one out would hold back every other pane.
+                let slot = if early {
+                    now
+                } else {
+                    now.max(next_paint.unwrap_or(now))
+                };
                 next_paint = Some(slot + MIN_FRAME_INTERVAL);
                 next_resize_paint = Some(if resized || resize_sequence {
                     slot.max(now + MIN_FRAME_INTERVAL)
@@ -3170,6 +3218,9 @@ const RENDER_PART_BYTES: usize = 8 * 1024 * 1024;
 /// once, and the first resize paint can take the next ordinary output slot.
 // timeout-allow: The attach display cadence is 60 Hz.
 const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+/// A key's answer often comes in pieces: the echo, then a prompt or a hint.
+const KEY_FRAMES: u8 = 3;
 
 /// Time after a size change when a second resize can come during a normal draw.
 // timeout-allow: Keep the attach-specific resize window next to the frame cadence.
@@ -4751,6 +4802,10 @@ async fn handle_app_mouse(
         ButtonAction::Release => Lane::Urgent,
         ButtonAction::Drag => Lane::Main,
     };
+    if action != ButtonAction::Drag {
+        let mut state = io_state.lock().await;
+        state.await_answer(pane_id, &attached.early, 1);
+    }
     if !forward_bytes_to_pane(
         write,
         io_state,
@@ -6963,6 +7018,7 @@ mod tests {
             cell_pixels: None,
             read_only: false,
             redraw: Arc::default(),
+            early: Arc::default(),
             repaint: false,
             browser: false,
             reflows_alternate_screen: false,
@@ -18388,5 +18444,323 @@ mod tests {
 
         c.stop().await;
         fixture.stop();
+    }
+
+    impl InputHarness {
+        /// `pane`'s program prints `bytes`, as its PTY task takes them.
+        async fn prints(&self, pane: PaneId, bytes: &[u8]) {
+            let mut state = self.fixture.io_state.lock().await;
+            let vt = state.vts.get_mut(&pane).expect("pane VT");
+            let before = vt.content_revision();
+            vt.process(bytes);
+            if vt.content_revision() != before {
+                state.answer(pane);
+            }
+            state.render_pulse.bump();
+        }
+
+        /// The wait, from now, for a frame that shows `needle`.
+        async fn shown_after(&mut self, needle: &str) -> Duration {
+            let from = tokio::time::Instant::now();
+            let shown = self
+                .client
+                .frames_until(|f, text| {
+                    matches!(f, AttachServerFrame::Render { frame: Some(_), .. })
+                        && text.contains(needle)
+                })
+                .await;
+            assert!(shown, "{needle:?} was never drawn");
+            // why: every caller pauses the tokio clock, so this is virtual time
+            // ast-grep-ignore: test-wall-clock-unit
+            from.elapsed()
+        }
+
+        /// A key to the first pane, right after a frame that showed only the
+        /// second one's output.
+        async fn key_after_a_frame(&mut self, key: &[u8]) {
+            self.client.catch_up().await;
+            self.prints(self.fixture.second_pane, b"\r\nelsewhere")
+                .await;
+            assert_eq!(self.shown_after("elsewhere").await, Duration::ZERO);
+            self.client.key(key).await;
+            assert_eq!(self.next_input().await, key);
+        }
+    }
+
+    /// [`MIN_FRAME_INTERVAL`] on tokio's clock, which ticks in milliseconds.
+    // timeout-allow: A virtual-time expectation, never waited on.
+    const SLOT: Duration = Duration::from_millis(17);
+
+    async fn two_pane_harness() -> InputHarness {
+        let h = InputHarness::new(8).await;
+        let _ = seed_io_for_pane(&h.fixture.io_state, h.fixture.second_pane).await;
+        h
+    }
+
+    /// #405: the slot another pane's output took does not hold back a key's
+    /// echo, and the echo's own frame does not hold back that pane.
+    #[tokio::test(start_paused = true)]
+    async fn a_keys_echo_does_not_wait_for_the_slot_other_output_took() {
+        let mut h = two_pane_harness().await;
+        let (first, second) = (h.fixture.first_pane, h.fixture.second_pane);
+        h.key_after_a_frame(b"k").await;
+        h.prints(first, b"echoed").await;
+        assert_eq!(h.shown_after("echoed").await, EARLY_FRAME_GAP);
+        h.prints(second, b"\r\nnext line").await;
+        assert_eq!(h.shown_after("next line").await, SLOT);
+
+        // An echo that found its slot free leaves nothing early behind.
+        h.client.catch_up().await;
+        h.client.key(b"k").await;
+        h.next_input().await;
+        h.prints(first, b" at once").await;
+        assert_eq!(h.shown_after("at once").await, Duration::ZERO);
+        h.prints(second, b"\r\nunasked").await;
+        assert_eq!(h.shown_after("unasked").await, SLOT);
+        h.stop().await;
+    }
+
+    /// What a client does to its own screen shows as early as an echo, for a
+    /// writer and a watcher alike.
+    #[tokio::test(start_paused = true)]
+    async fn a_clients_own_action_does_not_wait_for_the_slot_other_output_took() {
+        for read_only in [false, true] {
+            let mut h = two_pane_harness().await;
+            if read_only {
+                let onboarding = crate::onboarding::OnboardingHandle::from_state_for_test(
+                    crate::onboarding::OnboardingState {
+                        prefix_discovered: true,
+                        welcome_toast_seen: true,
+                    },
+                );
+                h.client = Client::watch(&h.fixture, 90, 24, onboarding).await;
+            }
+            h.client.catch_up().await;
+            h.prints(h.fixture.second_pane, b"\r\nelsewhere").await;
+            assert_eq!(h.shown_after("elsewhere").await, Duration::ZERO);
+            h.client
+                .send(&AttachClientFrame::Action {
+                    kind: ActionKind::EnterCopyMode,
+                    args: Default::default(),
+                })
+                .await;
+            assert_eq!(h.shown_after("COPY").await, EARLY_FRAME_GAP);
+            h.stop().await;
+        }
+    }
+
+    /// What a client sends to the first pane in [`every_early_frame_is_owed`].
+    #[derive(Clone, Copy, PartialEq)]
+    enum Sends {
+        Key,
+        Paste,
+        Mouse(MouseKind),
+    }
+
+    impl InputHarness {
+        /// Plays `script`, what each pane prints at each millisecond, until
+        /// `until`. Returns when each frame came and whether it shows `needle`.
+        async fn played(
+            &mut self,
+            until: u64,
+            script: &dyn Fn(u64) -> Vec<(PaneId, String)>,
+            needle: &str,
+        ) -> Vec<(u64, bool)> {
+            // why: every caller pauses the tokio clock, so this is virtual time
+            // ast-grep-ignore: test-wall-clock-unit
+            let from = tokio::time::Instant::now();
+            let mut frames = Vec::new();
+            for ms in 0..until {
+                for (pane, bytes) in script(ms) {
+                    self.prints(pane, bytes.as_bytes()).await;
+                }
+                let end = from + Duration::from_millis(ms + 1);
+                let note = |f: &AttachServerFrame, text: &str| {
+                    if matches!(f, AttachServerFrame::Render { frame: Some(_), .. }) {
+                        // why: every caller pauses the tokio clock, so this is virtual time
+                        // ast-grep-ignore: test-wall-clock-unit
+                        frames.push((from.elapsed().as_millis() as u64, text.contains(needle)));
+                    }
+                    false
+                };
+                let _ = tokio::time::timeout_at(end, self.client.frames_until(note)).await;
+            }
+            frames
+        }
+
+        /// Sends `input` to the first pane, right after a frame that showed
+        /// only the second one's output.
+        async fn sends_after_a_frame(&mut self, input: Sends) {
+            let first = self.fixture.first_pane;
+            self.prints(first, b"\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[Happ")
+                .await;
+            let (col, row) = on_screen(self, "app").await;
+            if matches!(input, Sends::Mouse(MouseKind::Drag | MouseKind::Up)) {
+                mouse(self, MouseKind::Down, col, row).await;
+                self.next_input().await;
+            }
+            self.client.catch_up().await;
+            self.prints(self.fixture.second_pane, b"\r\nelsewhere")
+                .await;
+            assert_eq!(self.shown_after("elsewhere").await, Duration::ZERO);
+            match input {
+                Sends::Key => self.client.key(b"k").await,
+                Sends::Paste => self.client.paste(b"text", false).await,
+                Sends::Mouse(kind) => {
+                    let col = col + u16::from(kind == MouseKind::Drag);
+                    mouse(self, kind, col, row).await;
+                }
+            }
+            self.next_input().await;
+        }
+    }
+
+    /// The one checker of early frames: who may ask for one, and how many.
+    /// Every other frame keeps a whole display slot after the one before it.
+    #[tokio::test(start_paused = true)]
+    async fn every_early_frame_is_owed() {
+        type Script<'a> = &'a dyn Fn(u64) -> Vec<(PaneId, String)>;
+        let mut wrong = Vec::new();
+        let mut h = two_pane_harness().await;
+        let (first, second) = (h.fixture.first_pane, h.fixture.second_pane);
+        let other = h.fixture.second_window_pane;
+        let _ = seed_io_for_pane(&h.fixture.io_state, other).await;
+        let slot = SLOT.as_millis() as u64;
+        let action = |kind| AttachClientFrame::Action {
+            kind,
+            args: Default::default(),
+        };
+
+        let flood = |ms| match ms {
+            0..5 => vec![],
+            _ => vec![(first, format!("\r\nline {ms}"))],
+        };
+        let elsewhere = |ms| vec![(second, format!("\r\nline {ms}"))];
+        let in_pieces = |ms| match ms {
+            5 => (0..5).map(|n| (first, format!("piece {n}"))).collect(),
+            9 => vec![(first, "\r\nanswer".into())],
+            _ => vec![],
+        };
+        let shows_nothing_first = |ms| match ms {
+            0..5 => vec![(first, "\x1b[0m".into())],
+            _ => flood(ms),
+        };
+        let free_slot_first = |ms| match ms {
+            20 => vec![(first, "\r\nin its slot".into())],
+            0..25 => vec![],
+            _ => flood(ms),
+        };
+        let late_answer = |ms| match ms {
+            50 => [elsewhere(ms), vec![(first, "\r\nanswer".into())]].concat(),
+            _ => elsewhere(ms),
+        };
+        let too_late = |ms| if ms < 100 { elsewhere(ms) } else { flood(ms) };
+        let (key, mouse) = (Sends::Key, Sends::Mouse);
+        // The early frames owed, and when "answer" is due.
+        let cases: [(&str, Sends, Script, usize, Option<u64>); 13] = [
+            ("an answer in six reads", key, &in_pieces, 2, Some(9)),
+            ("a key, then a flood", key, &flood, 3, None),
+            (
+                "reads that show nothing",
+                key,
+                &shows_nothing_first,
+                3,
+                None,
+            ),
+            ("a frame in its slot", key, &free_slot_first, 3, None),
+            ("an answer amid a flood", key, &late_answer, 1, Some(50)),
+            ("a flood elsewhere", key, &elsewhere, 0, None),
+            ("a flood too late", key, &too_late, 0, None),
+            ("a press", mouse(MouseKind::Down), &flood, 1, None),
+            (
+                "a press, a flood elsewhere",
+                mouse(MouseKind::Down),
+                &elsewhere,
+                0,
+                None,
+            ),
+            ("a release", mouse(MouseKind::Up), &flood, 1, None),
+            ("a drag", mouse(MouseKind::Drag), &flood, 0, None),
+            ("the wheel", mouse(MouseKind::ScrollUp), &flood, 0, None),
+            ("a paste", Sends::Paste, &flood, 0, None),
+        ];
+        for (case, input, script, early, due) in cases {
+            h.sends_after_a_frame(input).await;
+            let frames = h.played(140, script, "answer").await;
+            let at: Vec<u64> = frames.iter().map(|(at, _)| *at).collect();
+            let gaps = std::iter::once(at[0]).chain(at.windows(2).map(|w| w[1] - w[0]));
+            let got = gaps.filter(|gap| *gap < slot).count();
+            let shown = frames.iter().find(|(_, shows)| *shows).map(|(at, _)| *at);
+            if (got, shown) != (early, due) {
+                wrong.push(format!(
+                    "{case}: owed {early} early, answer at {due:?}; got {got}, {shown:?}: {at:?}"
+                ));
+            }
+        }
+
+        // What the client does itself is early too, and costs the key nothing.
+        h.sends_after_a_frame(key).await;
+        h.client.send(&action(ActionKind::Redraw)).await;
+        let frames = h.played(20, &flood, "").await;
+        let at: Vec<u64> = frames.iter().map(|(at, _)| *at).collect();
+        if at != [2, 5, 7, 9] {
+            wrong.push(format!("an action between a key and its answer: {at:?}"));
+        }
+
+        // The renderer stalls until the slot is due as well: that frame is not
+        // early, and the key keeps all it is owed.
+        for _ in 0..20 {
+            h.sends_after_a_frame(key).await;
+            h.prints(first, b"\r\nstalled").await;
+            // timeout-allow: Virtual time for the renderer to start its wait.
+            idle_for(Duration::from_millis(1)).await;
+            tokio::time::advance(SLOT).await;
+            h.shown_after("stalled").await;
+            let frames = h.played(20, &flood, "").await;
+            let at: Vec<u64> = frames.iter().map(|(at, _)| *at).collect();
+            if at != [5, 7, 9] {
+                wrong.push(format!("a slot frame after a stall: {at:?}"));
+            }
+        }
+
+        // The pane a key went to is hidden before it answers. Drawing the
+        // client again for it would show "unsaid", which nothing announced.
+        h.sends_after_a_frame(key).await;
+        h.prints(other, b"\r\nother window").await;
+        h.client.send(&action(ActionKind::NextWindow)).await;
+        h.shown_after("other window").await;
+        {
+            let mut state = h.fixture.io_state.lock().await;
+            let vt = state.vts.get_mut(&other).expect("pane VT");
+            vt.process(b"\r\nunsaid");
+        }
+        let frames = h.played(30, &flood, "unsaid").await;
+        if frames.first().is_none_or(|(at, _)| *at < slot) {
+            wrong.push(format!("a hidden flood drew the client again: {frames:?}"));
+        }
+        h.client.send(&action(ActionKind::NextWindow)).await;
+
+        // Two clients on one session: only the one that typed is early.
+        let mut peer = h.peer().await;
+        peer.catch_up().await;
+        h.sends_after_a_frame(key).await;
+        peer.frames_until(|_, text| text.contains("elsewhere"))
+            .await;
+        let sent = tokio::time::Instant::now();
+        h.prints(first, b"\r\nfor one").await;
+        let typed = h.shown_after("for one").await;
+        peer.frames_until(|_, text| text.contains("for one")).await;
+        if (typed, sent.elapsed()) != (EARLY_FRAME_GAP, SLOT) {
+            wrong.push(format!("two clients: {typed:?} and {:?}", sent.elapsed()));
+        }
+
+        // That one leaves with early frames still owed.
+        h.client.detach().await;
+        if !h.fixture.io_state.lock().await.awaited.is_empty() {
+            wrong.push("a client that left is still waited for".into());
+        }
+        peer.stop().await;
+        h.stop().await;
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 }

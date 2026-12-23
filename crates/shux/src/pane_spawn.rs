@@ -634,7 +634,9 @@ async fn run_pane_pty_task(
                             // LENS-R-003: publish in the same critical section as
                             // the grid mutation, once per Class-A batch.
                             if let Some(rev) = rev_state {
-                                state.publish_revision(pane_id, rev);
+                                if state.publish_revision(pane_id, rev) {
+                                    state.answer(pane_id);
+                                }
                                 // LENS-R-032/DEC-4: an alt-screen switch
                                 // invalidates every checkpoint of this pane
                                 // (marker at the POST-switch revision,
@@ -2276,6 +2278,44 @@ mod tests {
             ),
             "a recording on a killed pane ended other than complete"
         );
+        h.stop().await;
+    }
+
+    /// What a program changes on its screen is told to the clients waiting
+    /// for its answer, and output that shows nothing is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn output_answers_the_client_that_typed() {
+        use tokio::io::AsyncWriteExt as _;
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let gate = shux_testkit::gate(dir.path(), "exit");
+        let (_s, pane, _resizer) = deep_pane(&h, &gate, std::time::Duration::MAX).await;
+        let client: Arc<tokio::sync::Notify> = Arc::default();
+        let answered = || futures::FutureExt::now_or_never(client.notified()).is_some();
+        let mut program = tokio::fs::File::options()
+            .write(true)
+            .open(&gate)
+            .await
+            .unwrap();
+        // A line, then a mode change alone.
+        for (output, paste_mode) in [("ready\n\x1b[?2004h", true), ("\x1b[?2004l", false)] {
+            program.write_all(output.as_bytes()).await.unwrap();
+            program.flush().await.unwrap();
+            shux_testkit::wait_until_async("the pane to read the mode change", || async {
+                h.io.lock().await.vts[&pane].modes().bracketed_paste == paste_mode
+            })
+            .await;
+            if paste_mode {
+                let mut state = h.io.lock().await;
+                state.await_answer(pane, &client, 1);
+                state.awaited[0].until += shux_testkit::BUDGET;
+            }
+        }
+        assert!(!answered(), "output that shows nothing was an answer");
+        program.write_all(b"typed\n").await.unwrap();
+        program.flush().await.unwrap();
+        shux_testkit::wait_until_async("the line to count as the answer", || async { answered() })
+            .await;
         h.stop().await;
     }
 

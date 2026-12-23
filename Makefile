@@ -701,7 +701,13 @@ bench: ## Show which benchmarks actually exist (there are no cargo #[bench] targ
 	@echo "The real ones:"
 	@echo "  make bench-test-suite   hyperfine A/B of the test suite (issue #130)"
 	@echo "  make bench-lens-gate    lens capture/compare/render throughput"
+	@echo "  make bench-latency      key-to-screen times while other panes print, beside tmux"
 	@echo "  make bench-baseline     M0 binary-size + suite baseline"
+
+.PHONY: bench-latency
+bench-latency: release python-ready ## Key-to-screen times while other panes print, beside tmux (quiet machine, ~6 min; BASE=<another shux binary>, LATENCY_ARGS='flood --keys 50')
+	$(LOADED_RUN) -- .shux/scripts/no_leak_guard.sh uv run --script scripts/bench-latency.py \
+		$(if $(BASE),--build "base=$(BASE)") --build "shux=$(CURDIR)/target/release/$(BINARY_NAME)" $(LATENCY_ARGS)
 
 .PHONY: bench-baseline
 bench-baseline: ## Record M0 performance baseline

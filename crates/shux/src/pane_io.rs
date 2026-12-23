@@ -8,8 +8,11 @@
 //! marker live here rather than beside the RPC method that writes them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use futures::FutureExt as _;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::pane_input::{InputPermit, PaneWriter};
 use crate::pane_record::Recordings;
@@ -35,6 +38,16 @@ pub struct ResizeRequest {
 pub struct PaneRevision {
     pub content_revision: u64,
     pub last_mutation_ns: u64,
+}
+
+/// A client's last input to a pane, and the early frames its answer is owed.
+pub(crate) struct AwaitedAnswer {
+    client: Arc<Notify>,
+    pane: shux_core::model::PaneId,
+    pub(crate) until: Instant,
+    frames: u8,
+    /// The pane changed since this client was last drawn.
+    answered: bool,
 }
 
 /// A stored atomic clone of a pane's visible grid at one ContentRevision
@@ -251,6 +264,8 @@ pub struct PaneIoState {
     /// to the pane's writer, under this lock, so it follows the channel's
     /// order: take room in the channel first, then this lock.
     pub(crate) open_pastes: HashMap<shux_core::model::PaneId, OpenPaste>,
+    /// The clients waiting to see a pane answer their input, one entry each.
+    pub(crate) awaited: Vec<AwaitedAnswer>,
     /// Saves the workspace across restarts (#329); a no-op where nothing is saved.
     pub(crate) persist: crate::workspace::Persist,
     /// The parent of every pane's own token while the workspace is saved: it
@@ -390,6 +405,7 @@ impl PaneIoState {
             program_status_enabled: true,
             status_sealed: Default::default(),
             open_pastes: HashMap::new(),
+            awaited: Vec::new(),
             clients: Default::default(),
             persist: crate::workspace::Persist::disabled("not a daemon"),
             pane_lifetime: tokio_util::sync::CancellationToken::new(),
@@ -909,12 +925,71 @@ impl PaneIoState {
         }
     }
 
+    /// `client` sent input to `pane_id`: draw the pane's next `frames` changes
+    /// for that client at once, if they come soon.
+    pub(crate) fn await_answer(
+        &mut self,
+        pane_id: shux_core::model::PaneId,
+        client: &Arc<Notify>,
+        frames: u8,
+    ) {
+        self.awaits_nothing(client);
+        self.awaited.push(AwaitedAnswer {
+            client: client.clone(),
+            pane: pane_id,
+            until: Instant::now() + crate::timeouts::INPUT_ANSWER,
+            frames,
+            answered: false,
+        });
+    }
+
+    /// `client` left, or no longer shows the pane it sent input to.
+    pub(crate) fn awaits_nothing(&mut self, client: &Arc<Notify>) {
+        self.awaited.retain(|a| !Arc::ptr_eq(&a.client, client));
+    }
+
+    /// What `pane_id` shows changed.
+    pub(crate) fn answer(&mut self, pane_id: shux_core::model::PaneId) {
+        let now = Instant::now();
+        for a in &mut self.awaited {
+            if a.pane == pane_id && a.until > now {
+                a.answered = true;
+                a.client.notify_one();
+            }
+        }
+    }
+
+    /// `client` is being drawn as everything is now, `early` or in its slot,
+    /// with the panes that `shows` holds for.
+    pub(crate) fn drawing(
+        &mut self,
+        client: &Arc<Notify>,
+        early: bool,
+        shows: impl Fn(shux_core::model::PaneId) -> bool,
+    ) {
+        let _ = client.notified().now_or_never();
+        self.awaited.retain_mut(|a| {
+            if !Arc::ptr_eq(&a.client, client) {
+                return true;
+            }
+            if std::mem::take(&mut a.answered) && early {
+                a.frames -= 1;
+            }
+            a.frames > 0 && shows(a.pane)
+        });
+    }
+
     /// Publish a pane's lens ContentRevision on its watch channel, but only when
     /// `content_revision` advanced (LENS-R-003: once per Class-A batch; Class-B
     /// no-op batches leave the value — and settle waiters — untouched). No-op
-    /// when the pane has no publisher (e.g. test-only VT inserts).
-    pub(crate) fn publish_revision(&self, pane_id: shux_core::model::PaneId, rev: PaneRevision) {
-        if let Some(tx) = self.revisions.get(&pane_id) {
+    /// when the pane has no publisher (e.g. test-only VT inserts). Returns
+    /// whether it advanced.
+    pub(crate) fn publish_revision(
+        &self,
+        pane_id: shux_core::model::PaneId,
+        rev: PaneRevision,
+    ) -> bool {
+        self.revisions.get(&pane_id).is_some_and(|tx| {
             tx.send_if_modified(|cur| {
                 if cur.content_revision != rev.content_revision {
                     *cur = rev;
@@ -922,8 +997,8 @@ impl PaneIoState {
                 } else {
                     false
                 }
-            });
-        }
+            })
+        })
     }
 
     /// Store (or dedup) a checkpoint clone (`pane.glance{checkpoint:true}` /
@@ -1089,7 +1164,6 @@ pub(crate) fn diff_lookup_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::FutureExt as _;
     use shux_core::model::PaneId;
 
     #[test]
