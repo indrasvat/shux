@@ -158,5 +158,5 @@
       ]
     }
   ],
-  "after_the_last_round": "The rewrite had no further review round. A comparison of every key, modifier, lock, event and keyboard mode with the encoders of kitty and Ghostty was committed first and seen failing (412,180 and 374,494 cases), then the rewrite brought it to zero; 16 deliberate breakages each fail it. The QA gate audited the rewrite. A last change, which leaves keypad chords and Cmd+Ctrl symbols untouched, was seen failing in the same comparison first and had the second delta audit of the gate."
+  "after_the_last_round": "The rewrite had no further review round. A comparison of every key, modifier, lock, event and keyboard mode with the encoders of kitty and Ghostty was committed first and seen failing (412,180 and 374,494 cases), then the rewrite brought it to zero; 16 deliberate breakages each fail it. The QA gate audited the rewrite. A last change, which leaves keypad chords and Cmd+Ctrl symbols untouched, was seen failing in the same comparison first and had the second delta audit of the gate. After that audit, a bot review of the PR found that a leader or binding on F15 to F24 did not fire. The fix was seen failing first, and the 1,233,944 keys of the comparison stay the same with it."
 }
