@@ -34,6 +34,7 @@ END = b"\x1b[?2026l"
 REFRESH = b"\x02r"
 TICK = 1 / 60
 HOLD = 3.0
+QUIET = 1.0
 FLOOD_BYTES = 40 * 1024 * 1024
 FLOOD_HELD = (20, 0.05)
 FLOOD_LIVE = (64, 0.005)
@@ -224,6 +225,14 @@ class AttachPty:
             buf.extend(self.read(remaining))
         return bytes(buf)
 
+    def wait_while_drawing(self, marker: bytes) -> None:
+        """Wait for the end of a long output, for as long as it keeps coming."""
+        tail = b""
+        while marker not in tail:
+            if not (data := self.read(8)):
+                raise RuntimeError(f"attach stopped drawing before {marker!r}: {tail[-160:]!r}")
+            tail = tail[-len(marker):] + data
+
     def close(self) -> None:
         try:
             with suppress(ProcessLookupError):
@@ -311,6 +320,22 @@ def resize_sweep(client: AttachPty) -> None:
         client.read_for(0.12)
 
 
+def resize_and_settle(client: AttachPty, size: tuple[int, int]) -> None:
+    """Resize a view nothing else is drawing in, and wait for its last frame."""
+    client.resize(*size)
+    replay = Replay(*size, lambda *args: None)
+    expires = time.monotonic() + 8
+    drawn = False
+    while time.monotonic() < expires:
+        data = client.read(QUIET)
+        if not data and drawn:
+            return
+        replay.feed(0, data)
+        # Both products name the session in the bottom row of a complete redraw.
+        drawn = drawn or bool("frames" in replay.visible[-1] and numbered_rows(replay.visible, BUILD_ROW))
+    raise RuntimeError(f"attach {'never went quiet' if drawn else 'never redrew'} at {size[0]}x{size[1]}")
+
+
 def scroll_view(
     client: AttachPty, pattern: re.Pattern[str], moves: list[tuple[bytes, int]],
     *, initial_top: int | None = None,
@@ -341,14 +366,12 @@ def scroll_view(
 
 
 def flood_scenarios(
-    client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path, max_load: float | None,
+    client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path,
 ) -> None:
     mouse_up = b"\x1b[<64;11;8M"
     mouse_down = b"\x1b[<65;11;8M"
     prefix = b"\x02"
     client.wait_for(b"frame-ready")
-    if max_load is not None:
-        wait_for_flood_slot(max_load)
     with (area / "start").open("wb") as start:
         start.write(b"1")
     client.phase("live")
@@ -372,8 +395,7 @@ def flood_scenarios(
     client.phase("resize-copy")
     resize_sweep(client)
     client.phase("resize-copy-settled")
-    client.resize(*COPY_SIZE)
-    client.read_for(0.16)
+    resize_and_settle(client, COPY_SIZE)
     client.send(b"q")
 
     client.phase("resize-live")
@@ -403,8 +425,7 @@ def flood_scenarios(
 
     vim_scenario(client, product, argv, env, area, flood=True)
     client.phase("final-resize")
-    client.resize(*FINAL_SIZE)
-    client.read_for(0.3)
+    resize_and_settle(client, FINAL_SIZE)
     client.phase("idle")
     client.read_for(HOLD)
 
@@ -435,7 +456,7 @@ def vim_scenario(
     client.phase("drain")
     client.send(b":qa!\r")
     if flood:
-        client.wait_for(b"frame-done-", deadline=210)
+        client.wait_while_drawing(b"frame-done-")
     else:
         client.wait_for(b"vim-finished")
     if not vim_finished.exists():
@@ -449,7 +470,7 @@ def scroll_vim(client: AttachPty) -> None:
     scroll_view(client, VIM_ROW, [(b"\x06", 1), (b"\x06", 1), (b"\x15", -1)], initial_top=0)
 
 
-def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: float | None, *, vim_only: bool) -> None:
+def capture(binary: str, product: str, log_path: Path, smoke: bool, *, vim_only: bool) -> None:
     cols, rows = (100, 32) if smoke else (110, 42)
     with tempfile.TemporaryDirectory(prefix="shx-fr-", dir="/tmp") as runtime:
         area = Path(runtime)
@@ -509,7 +530,7 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: fl
                         client.wait_for(b"frame-ready")
                         vim_scenario(client, product, server, env, area, flood=False)
                     else:
-                        flood_scenarios(client, product, server, env, area, max_load)
+                        flood_scenarios(client, product, server, env, area)
                     client.record("end")
                     client.detach()
                 finally:
@@ -666,20 +687,19 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
         errors.append(f"{product}: drawing bytes before the first synchronized update")
     if smoke:
         return errors
-    first, peak = 0, 0
-    for i, t in enumerate(replay.frames):
-        while replay.frames[first] <= t - 1:
-            first += 1
-        peak = max(peak, i - first + 1)
+    # A stalled reader sees late frames in a burst, so no short window can be
+    # held to the cap. The whole run can: a stall moves frames, never adds one.
+    span = replay.frames[-1] - replay.frames[0]
+    rate = (len(replay.frames) - 1) / span if span else 0.0
     print(
-        f"{product}: {flood:,} flood bytes, {peak} ESUs/s, held {window_bytes['held']} B and "
+        f"{product}: {flood:,} flood bytes, {rate:.1f} ESUs/s, held {window_bytes['held']} B and "
         f"{len(held)} views, idle {window_bytes['idle']} B",
         flush=True,
     )
     if flood < FLOOD_BYTES:
         errors.append(f"{product}: fewer than {FLOOD_BYTES:,} fixture bytes reached the pane")
-    if product == "shux" and peak > 62:
-        errors.append(f"{product}: {peak} frames in a one-second window")
+    if product == "shux" and rate > 62:
+        errors.append(f"{product}: {rate:.1f} frames a second, over the display rate")
 
     def report_defect(message: str, detail: str = "") -> None:
         if product == "tmux":
@@ -724,19 +744,6 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     return errors
 
 
-def wait_for_flood_slot(max_load: float) -> None:
-    deadline = time.monotonic() + 300
-    while True:
-        active = subprocess.run(["pgrep", "-xl", "stress-ng(-.*)?"], check=False)
-        load = os.getloadavg()[0]
-        print(f"▶ Flood preflight: one-minute load {load:.2f}, limit {max_load:g}", flush=True)
-        if active.returncode == 1 and load < max_load:
-            return
-        if active.returncode not in (0, 1) or time.monotonic() >= deadline:
-            raise RuntimeError("machine load or active stress workers prevented this run")
-        time.sleep(15)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shux")
@@ -747,8 +754,6 @@ def main() -> int:
     modes.add_argument("--vim-only", action="store_true", help="exercise the Vim split, scrolling and resize without a flood")
     parser.add_argument("--replay", action="store_true", help="check existing recordings")
     parser.add_argument("--product", choices=("shux", "tmux"), action="append")
-    parser.add_argument("--max-load", type=float, default=8 if sys.platform == "darwin" else None,
-                        help="wait for the one-minute load to fall below this limit (macOS default: 8)")
     args = parser.parse_args()
     if args.flood:
         build_log(args.flood)
@@ -763,9 +768,7 @@ def main() -> int:
         path = args.out / f"{product}.jsonl"
         if not args.replay:
             try:
-                if not (args.smoke or args.vim_only) and args.max_load is not None:
-                    wait_for_flood_slot(args.max_load)
-                capture(args.shux, product, path, args.smoke, args.max_load, vim_only=args.vim_only)
+                capture(args.shux, product, path, args.smoke, vim_only=args.vim_only)
             except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
                 errors.append(f"{product}: {exc}")
                 continue

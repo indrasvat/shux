@@ -239,8 +239,10 @@ The gate reports terminal setup and teardown separately from attach drawing.
 It checks row continuity, a held scroll view, and a fresh redraw after resize
 on both multiplexers. The report includes tmux's unsynchronized bytes and the
 copy-view top row before and after resizing. shux must also preserve that row
-through the settled resize. On macOS the gate checks the load is below 8 and
-there are no stress workers under the loaded-run lock before each flood.
+through the settled resize. It waits for frames, not for fixed times, so it runs
+on a busy machine. Its frame rate is the average of the whole run, because a
+reader that falls behind sees late frames in a burst; the cap between two frames
+is tested on a paused clock in `attach.rs`.
 
 ### Loaded and repeated runs
 

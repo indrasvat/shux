@@ -164,7 +164,7 @@ FRAME_INTEGRITY_ARGS ?=
 .PHONY: test-frame-integrity
 test-frame-integrity: python-ready ## Replay PTY output from the attach client and tmux
 	uv run --script scripts/test-frame-integrity.py
-	$(LOADED_RUN) -- uv run --script scripts/frame-integrity.py --shux "$(FRAME_INTEGRITY_BIN)" --out "$(FRAME_INTEGRITY_OUT)" $(FRAME_INTEGRITY_ARGS)
+	$(LOADED_RUN) --pre-push -- uv run --script scripts/frame-integrity.py --shux "$(FRAME_INTEGRITY_BIN)" --out "$(FRAME_INTEGRITY_OUT)" $(FRAME_INTEGRITY_ARGS)
 ifeq ($(origin FRAME_INTEGRITY_BIN),file)
 test-frame-integrity: build
 endif
