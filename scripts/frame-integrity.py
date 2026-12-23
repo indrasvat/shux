@@ -228,9 +228,11 @@ class AttachPty:
     def wait_while_drawing(self, marker: bytes) -> None:
         """Wait for the end of a long output, for as long as it keeps coming."""
         tail = b""
+        # Only an attach that never stops drawing gets this far.
+        expires = time.monotonic() + 1200
         while marker not in tail:
-            if not (data := self.read(8)):
-                raise RuntimeError(f"attach stopped drawing before {marker!r}: {tail[-160:]!r}")
+            if not (data := self.read(8)) or time.monotonic() > expires:
+                raise RuntimeError(f"attach never drew {marker!r}: {tail[-160:]!r}")
             tail = tail[-len(marker):] + data
 
     def close(self) -> None:

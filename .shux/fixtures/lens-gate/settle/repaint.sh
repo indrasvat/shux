@@ -11,7 +11,7 @@
 # Self-animating (an inline `sleep`, unlike the token-paced §12 lens fixtures) because a
 # gate SCENARIO drives steps sequentially and cannot pump input while a settle step waits.
 # No frame limit: a slow machine must not outlive the animation. The pane's hangup ends it,
-# on scratch teardown or when the daemon dies → no leak. Colours:
+# or its next write if hangups are ignored → no leak. Colours:
 # truecolor line + static 256/basic legend (house rule → monochrome regressions fail).
 
 TEXT=${1:-HEARTBEAT}
@@ -33,7 +33,7 @@ printf '\033[0m'
 # TEXT): a caller that sees it sees the whole frame.
 title='\033[1;1H\033[1;38;2;250;250;250mGATE-REPAINT\033[0m'
 while :; do
-	printf '\033[?2026h\033[11;1H\033[2K\033[38;2;80;220;120mREPAINT:%s\033[0m%b\033[24;80H\033[?2026l' "$TEXT" "$title"
+	printf '\033[?2026h\033[11;1H\033[2K\033[38;2;80;220;120mREPAINT:%s\033[0m%b\033[24;80H\033[?2026l' "$TEXT" "$title" || exit
 	title=''
 	sleep 0.025
 done

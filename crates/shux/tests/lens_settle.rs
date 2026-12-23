@@ -78,8 +78,6 @@ fn s2_settle_flake_gate_100x() {
     }
 }
 
-const S3_TIMEOUT_MS: u64 = 1_000;
-
 // S3 — a flipping pane holds the answer back, and a wait that cannot settle
 // times out. `production_wait_settled_times_out_while_the_pane_changes` pins
 // the two together, on a pane that never goes quiet.
@@ -92,27 +90,12 @@ fn s3_settle_timeout() {
 
     // The timeout itself, on a pane no load can settle: it is idle now, and
     // stable frames only count new repaints.
-    let env = h.rpc_raw(
-        "pane.wait_settled",
-        serde_json::json!({
-            "pane_id": f.pane_id, "timeout_ms": S3_TIMEOUT_MS, "stable_frames": 3
-        }),
-    );
-    let timed_out = env.expect_result("S3 wait_settled timeout");
-    assert_eq!(timed_out["settled"], false, "S3: must time out");
-    let waited = timed_out["waited_ms"].as_u64().expect("waited_ms");
-    // why: a lower bound the monotonic clock orders; load only adds to it
-    // ast-grep-ignore: test-wall-clock-assert
-    assert!(
-        waited >= S3_TIMEOUT_MS,
-        "S3: timed out after {waited}ms, before the {S3_TIMEOUT_MS}ms timeout"
-    );
     let out = h.cli(&[
         "pane",
         "wait-settled",
         &f.pane_id,
         "--timeout",
-        &format!("{S3_TIMEOUT_MS}ms"),
+        "1s",
         "--stable-frames",
         "3",
     ]);
