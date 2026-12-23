@@ -121,7 +121,7 @@ const SECTIONS: &[Section] = &[
         entries: &[
             Entry {
                 key: "Prefix g",
-                desc: "Lock mode (pass all keys to pane; unlock key leaves)",
+                desc: "Lock mode (pass all keys; F12 unlocks)",
             },
             Entry {
                 key: "Prefix d / r / Prefix",
@@ -243,10 +243,14 @@ pub fn compose_help(
         return;
     }
     if width + 2 > cols || height + 2 > rows {
-        let hint = format!(" {prefix_label} + ?  for help ");
-        let w = display_width(&hint);
-        if w + 2 <= cols {
-            buf.paint_row(((cols - w) / 2) as u16, 0, w as u16, &hint, &border);
+        let candidates = [
+            format!(" {prefix_label} |/- split · hjkl · x close · g lock · d detach · Esc closes "),
+            format!(" {prefix_label} ? help too small · Esc/q closes "),
+            format!(" {prefix_label} + ?  for help "),
+        ];
+        if let Some(hint) = candidates.iter().find(|h| display_width(h) + 2 <= cols) {
+            let w = display_width(hint);
+            buf.paint_row(((cols - w) / 2) as u16, 0, w as u16, hint, &border);
         }
         return;
     }
@@ -412,6 +416,11 @@ mod tests {
         // Tiny: should only emit the single-line hint, no section title.
         assert!(!s.contains("Pane focus"));
         assert!(s.contains("for help"));
+
+        // 80x24: compact action strip names real actions and how to close.
+        let s80 = text(&help(80, 24, "^Sp"));
+        assert!(s80.contains("|/- split"), "{s80:?}");
+        assert!(s80.contains("Esc closes"), "{s80:?}");
     }
 
     #[test]

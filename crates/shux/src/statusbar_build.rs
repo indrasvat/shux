@@ -692,6 +692,13 @@ pub fn apply_confirm_kill(
         (Some(p), true) => {
             candidates.push(format!("Close '{p}' and end session '{clean_sess}'? [y/N]"));
             candidates.push(format!("Close '{p}' (ends session)? [y/N]"));
+            // Wrapper overhead: 2 pad/brackets + "Close '' (ends session)? [y/N]" (30 cols).
+            let name_budget = room.saturating_sub(32);
+            if name_budget >= 2
+                && let Some(short) = shortened(p, name_budget)
+            {
+                candidates.push(format!("Close '{short}' (ends session)? [y/N]"));
+            }
             candidates.push(format!("Close '{p}'? [y/N]"));
         }
         (None, true) => {
@@ -710,7 +717,6 @@ pub fn apply_confirm_kill(
         }
     }
     if let Some(p) = clean_prog.as_deref() {
-        // Shorten the program name before falling back to generic "Close? [y/N]".
         // Wrapper overhead: 2 pad/brackets + "Close ''? [y/N]" (15 cols).
         let name_budget = room.saturating_sub(17);
         if name_budget >= 2
@@ -761,11 +767,22 @@ pub fn apply_leader_armed(
     };
 
     let mut segs = vec![pill];
-    let fallback_hint = "? help · esc cancel";
-    for hint in [hints, Some(fallback_hint)].into_iter().flatten() {
-        if hint.is_empty() {
-            continue;
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(raw) = hints.filter(|h| !h.is_empty()) {
+        candidates.push(raw.to_string());
+        let parts: Vec<&str> = raw.split(" · ").collect();
+        if parts.len() > 2 && parts.last() == Some(&"esc cancel") {
+            let actions = &parts[..parts.len() - 1];
+            for keep in (1..actions.len()).rev() {
+                let mut joined = actions[..keep].join(" · ");
+                joined.push_str(" · esc cancel");
+                candidates.push(joined);
+            }
         }
+    }
+    candidates.push("? help · esc cancel".to_string());
+    candidates.push("esc cancel".to_string());
+    for hint in candidates {
         let hint_seg = StatusSegment::styled(format!(" {hint} "), fg, false);
         if pill_w + StatusBar::segments_width(std::slice::from_ref(&hint_seg)) <= room {
             segs.push(hint_seg);
@@ -1383,7 +1400,24 @@ mod tests {
         let row: String = b.render_row(80).iter().map(|c| c.ch).collect();
         assert!(row.starts_with(" ◆ work "), "left shifted: {row:?}");
         assert!(row.contains("LEADER ^Sp"), "{row:?}");
+        assert!(row.contains("|/- split"), "lost real action hint: {row:?}");
         assert!(row.contains("◉"), "sharing badge lost: {row:?}");
+
+        // Without sharing at 80 cols, progressive trimming keeps real actions instead
+        // of jumping straight to `? help · esc cancel`.
+        let mut b80 = bar(" ◆ demo ", " #1/1 bash ", "up 4m");
+        apply_leader_armed(
+            &mut b80,
+            "^Sp",
+            Some("|/- split · hjkl focus · x close · g lock · ? help · esc cancel"),
+            &Theme::DEFAULT,
+            80,
+            false,
+        );
+        let row80: String = b80.render_row(80).iter().map(|c| c.ch).collect();
+        assert!(row80.contains("|/- split"), "{row80:?}");
+        assert!(row80.contains("g lock"), "{row80:?}");
+        assert!(row80.contains("esc cancel"), "{row80:?}");
     }
 
     #[test]

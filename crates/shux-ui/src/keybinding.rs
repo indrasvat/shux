@@ -203,7 +203,15 @@ impl KeybindingRegistry {
     /// Compact summary of live prefix bindings for the leader-armed status bar.
     pub fn leader_hints(&self) -> String {
         let mut parts = Vec::new();
-        let sv = self.prefix_hint_key(&action(ActionKind::SplitVertical));
+        let sv = if self
+            .prefix
+            .get(&KeyPress::new(KeyValue::Char('|')))
+            .is_some_and(|b| b.target == action(ActionKind::SplitVertical))
+        {
+            Some("|".to_string())
+        } else {
+            self.prefix_hint_key(&action(ActionKind::SplitVertical))
+        };
         let sh = self.prefix_hint_key(&action(ActionKind::SplitHorizontal));
         match (sv, sh) {
             (Some(v), Some(h)) => parts.push(format!("{v}/{h} split")),
