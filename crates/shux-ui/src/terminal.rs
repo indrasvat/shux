@@ -222,15 +222,13 @@ fn stdout_size() -> Option<terminal::WindowSize> {
 /// terminal, discarding what it holds unread meanwhile, for at most `budget`.
 /// Repointing waits for a write still blocked on the terminal, and that write
 /// moves only as its output is discarded: so the two run side by side. The
-/// terminal is `/dev/tty`, or stdout itself when there is no controlling one.
+/// terminal is reached through stdout, never by opening `/dev/tty`: on macOS
+/// that open can wait forever once the terminal has hung up.
 pub(crate) fn discard_unread_output(budget: Duration) {
     use nix::sys::termios::{FlushArg, tcflush};
-    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-    let tty = std::fs::File::open("/dev/tty")
-        .map(OwnedFd::from)
-        .or_else(|_| io::stdout().as_fd().try_clone_to_owned());
+    use std::os::fd::{AsFd, AsRawFd};
     let (Ok(tty), Ok(null)) = (
-        tty,
+        io::stdout().as_fd().try_clone_to_owned(),
         std::fs::OpenOptions::new().write(true).open("/dev/null"),
     ) else {
         return;
@@ -550,5 +548,56 @@ mod tests {
             "an install after the drop claimed to catch signals"
         );
         unsafe { signal(Signal::SIGHUP, SigHandler::SigDfl) }.unwrap();
+    }
+
+    /// Red only on macOS: see [`discard_unread_output`].
+    #[test]
+    fn discarding_output_returns_once_the_terminal_has_hung_up() {
+        use std::io::{Read, Write};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "SHUX_TEST_HUNG_UP_TERMINAL";
+        if std::env::var_os(CHILD).is_some() {
+            io::stderr().write_all(b"ready\n").unwrap();
+            // Ends, with EOF or EIO, when the parent closes the master.
+            let _ = io::stdin().read(&mut [0]);
+            discard_unread_output(Duration::ZERO);
+            std::process::exit(0);
+        }
+        let pty = nix::pty::openpty(None, None).unwrap();
+        // Inherited, the child's own copy would keep the terminal alive.
+        let cloexec = nix::fcntl::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC);
+        nix::fcntl::fcntl(&pty.master, cloexec).unwrap();
+        let mut leader = Command::new(std::env::current_exe().unwrap());
+        leader
+            .args(["--exact", "--nocapture"])
+            .arg("terminal::tests::discarding_output_returns_once_the_terminal_has_hung_up")
+            .env(CHILD, "1")
+            .stdin(pty.slave.try_clone().unwrap())
+            .stdout(pty.slave)
+            .stderr(Stdio::piped());
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            leader.pre_exec(|| {
+                nix::unistd::setsid()?;
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let mut child = leader.spawn().unwrap();
+        let mut ready = child.stderr.take().unwrap();
+        ready.read_exact(&mut [0]).unwrap();
+
+        drop(pty.master);
+        let status = shux_testkit::poll(shux_testkit::BUDGET, || child.try_wait().unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "still discarding output, or failed, after the terminal hung up: {status:?}"
+        );
     }
 }
