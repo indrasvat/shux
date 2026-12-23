@@ -5,7 +5,7 @@ unchanged. The shipped code is a subset of what was reviewed: the border rule wa
 
 | Round | Reviewer | Result |
 |---|---|---|
-| 1 | takshaka (deletions) | simplifications applied |
+| 1 | takshaka (deletions) | one pass on the first version |
 | 2 | fresh Opus 5.6 agent driving the real binary, after Antigravity failed twice | border rule missed nested splits; a copy view opened by the wheel closed early after a grow and a shrink |
 | 3 | Antigravity, Gemini Neon (High), reading the fix commits | border rule wrong for deep stacks, and overflowed with 170 panes |
 

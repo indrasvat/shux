@@ -61,7 +61,8 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
 ## Resizing in copy mode
 
 - Growing the window at the end of copy mode shows older rows above the last line;
-  shrinking it back returns to the rows held before, unless you moved in between.
+  shrinking it back returns to the rows held before, unless you moved, or the oldest history was dropped,
+  in between.
 
 ## Focus events and cursor
 
