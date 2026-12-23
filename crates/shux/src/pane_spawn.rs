@@ -106,7 +106,7 @@ struct InputScan {
 /// Everything bound for the program's input, in order: terminal replies
 /// (DA1, DSR, OSC 7501 probes) and user input. Replies go between input
 /// chunks, never inside one or inside a bracketed paste. A reply that does
-/// not fit is dropped whole; input is never dropped. Input is bounded where
+/// not fit is dropped whole; input only by an interrupt key. It is bounded where
 /// it is sent: each chunk holds its pane's budget until it is written.
 #[derive(Default)]
 struct PtyInputQueue {
@@ -135,6 +135,21 @@ impl PtyInputQueue {
     fn push_input(&mut self, data: PaneInput) {
         if !data.bytes.is_empty() {
             self.input.push_back(data);
+        }
+    }
+
+    /// Writes what the program has room for now, up to [`Self::CAP`] bytes.
+    #[cfg(target_os = "macos")]
+    fn write_ready(&mut self, input: &mut shux_pty::PtyInputWriter) {
+        let mut sent = 0;
+        while !self.is_empty() && sent < Self::CAP {
+            // An error is left for the next write to report.
+            let n = input.try_write(self.next()).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            self.consume(n);
+            sent += n;
         }
     }
 
@@ -397,7 +412,7 @@ async fn run_pane_pty_task(
         mut resize_rx,
         shutdown,
         done_tx,
-        input,
+        mut input,
         probe,
     } = control;
     let mut buf = vec![0u8; 8192];
@@ -771,6 +786,27 @@ async fn run_pane_pty_task(
                         && let Some(vt) = state.vts.get_mut(&pane_id)
                     {
                         vt.note_input(submits, edits);
+                    }
+                }
+                // Ctrl-C reaches a program that stopped reading a long paste.
+                // What is held goes, as what the terminal holds does. In a
+                // paste, while the program still takes one, it is text.
+                #[cfg(target_os = "macos")]
+                if let [key] = data.bytes[..]
+                    && input.signals(key)
+                    && !(input_scan.in_paste
+                        && io_state
+                            .lock()
+                            .await
+                            .vts
+                            .get(&pane_id)
+                            .is_some_and(|vt| vt.modes().bracketed_paste))
+                {
+                    pending.write_ready(&mut input);
+                    if input.interrupt(key) {
+                        pending = PtyInputQueue::default();
+                        input_scan = InputScan::default();
+                        continue;
                     }
                 }
                 pending.push_input(data);
@@ -2106,6 +2142,170 @@ mod tests {
             assert!(text.contains(expected), "{mode}: {}", text.trim());
             h.stop().await;
         }
+    }
+
+    /// Input held for a program that stopped reading keeps its order, except
+    /// that Ctrl-C voids what is before it where the terminal signals on it
+    /// (#413).
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_ctrl_c_typed_in_line_mode_overtakes_held_input() {
+        let lines = "a pasted line\n".repeat(400).into_bytes();
+        for (case, mode, pasted, brackets, voided) in [
+            ("typed in line mode", "sane", false, "h", true),
+            ("typed in raw mode", "raw", false, "h", false),
+            ("in a paste", "sane", true, "h", false),
+            // As after a paste whose end never came.
+            ("after paste mode went off", "sane", true, "l", true),
+        ] {
+            let h = crate::rpc::test_harness::RpcHarness::new();
+            let (_s, _w, pane) = h.seed_session("held").await;
+            let dir = tempfile::tempdir().unwrap();
+            let gate = shux_testkit::gate(dir.path(), "gate");
+            let got = dir.path().join("got");
+            let sent = if pasted {
+                [
+                    [PASTE_START, &lines].concat(),
+                    vec![0x03],
+                    [b"tail".as_slice(), PASTE_END].concat(),
+                ]
+            } else {
+                [lines.clone(), vec![0x03], b"tail".to_vec()]
+            };
+            let want = if voided {
+                sent[2].clone()
+            } else {
+                sent.concat()
+            };
+            // The signal itself is ignored, so the program can go on to read.
+            let script = format!(
+                "trap '' INT; stty {mode} -echo; printf '\\033[?2004{brackets}REA%sDY' ''; read -r _ < '{}'; \
+                 stty raw; head -c {} > '{}'; printf 'DO%sNE' ''; exec cat > /dev/null",
+                gate.display(),
+                want.len(),
+                got.display()
+            );
+            spawn_pane_pty_unshared(
+                pane,
+                "/tmp".into(),
+                vec!["bash".into(), "-c".into(), script],
+                shux_pty::handle::PtySize::default(),
+                Vec::new(),
+                false,
+                h.io.clone(),
+                h.cancel.clone(),
+                h.graph.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+            let shows = |text: &'static str| {
+                let io = h.io.clone();
+                shux_testkit::wait_until_async(text, move || {
+                    let io = io.clone();
+                    async move { io.lock().await.vts[&pane].capture_text(None).contains(text) }
+                })
+            };
+            shows("READY").await;
+            let writer = h.io.lock().await.writers[&pane].clone();
+            for chunk in sent {
+                writer.send(chunk).await.unwrap();
+            }
+            // In order: with the last one taken, the Ctrl-C has been handled,
+            // in the mode it was typed in.
+            shux_testkit::wait_until_async("the pane to take its input", || async {
+                writer.queued() == 0
+            })
+            .await;
+            shux_testkit::open_gate(&gate);
+            shows("DONE").await;
+            assert_eq!(
+                String::from_utf8_lossy(&std::fs::read(&got).unwrap()),
+                String::from_utf8_lossy(&want),
+                "Ctrl-C {case}"
+            );
+            h.stop().await;
+        }
+    }
+
+    /// What the program has room for when Ctrl-C arrives is written first, not
+    /// dropped with what is held.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn input_the_program_has_room_for_goes_before_an_interrupt_key() {
+        let config = shux_pty::PtyConfig::with_command(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "stty raw -echo; echo; exec cat".into(),
+            ],
+            "/tmp".into(),
+        );
+        let mut program = shux_pty::PtyHandle::spawn(&config).unwrap();
+        let mut input = program.input_writer().unwrap();
+        let mut buf = [0; 64];
+        assert_ne!(program.read(&mut buf).await.unwrap(), 0, "raw by now");
+
+        let mut q = PtyInputQueue::default();
+        q.push_input(b"make ".to_vec().into());
+        q.push_input(b"test\r".to_vec().into());
+        q.write_ready(&mut input);
+        assert!(q.is_empty(), "nothing had to wait");
+        let mut got = Vec::new();
+        while got.len() < 10 {
+            let n = program.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"make test\r");
+    }
+
+    /// Two interrupt keys behind a long input that is not read both arrive.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_keys_delivers_every_interrupt_key_past_held_input() {
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let (_s, _w, pane) = h.seed_session("keys").await;
+        // Blocked except while it waits: perl leaves a signal that lands just
+        // before a sleep until that sleep ends.
+        let script = r#"use POSIX; my $keys = POSIX::SigSet->new(SIGINT, SIGTSTP);
+            sigprocmask(SIG_BLOCK, $keys);
+            $SIG{INT} = sub { syswrite STDOUT, "<int>" };
+            $SIG{TSTP} = sub { syswrite STDOUT, "<stop>" };
+            syswrite STDOUT, "READY"; sigsuspend(POSIX::SigSet->new) while 1;"#;
+        spawn_pane_pty_unshared(
+            pane,
+            "/tmp".into(),
+            vec!["perl".into(), "-e".into(), script.into()],
+            shux_pty::handle::PtySize::default(),
+            Vec::new(),
+            false,
+            h.io.clone(),
+            h.cancel.clone(),
+            h.graph.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let shows = async |text: &str| {
+            shux_testkit::wait_until_async(text, || async {
+                h.io.lock().await.vts[&pane]
+                    .capture_text(None)
+                    .contains(text)
+            })
+            .await;
+        };
+        shows("READY").await;
+        let long = "a pasted line\n".repeat(400);
+        for keys in [
+            serde_json::json!({ "pane_id": pane.to_string(), "text": long }),
+            serde_json::json!({ "pane_id": pane.to_string(), "data": "Aw==" }),
+            serde_json::json!({ "pane_id": pane.to_string(), "data": "Gg==" }),
+        ] {
+            crate::rpc::test_harness::dispatch_ok(&h.router, "pane.send_keys", keys).await;
+        }
+        shows("<int>").await;
+        shows("<stop>").await;
+        h.stop().await;
     }
 
     /// A program that reads nothing holds senders back once a bounded number
