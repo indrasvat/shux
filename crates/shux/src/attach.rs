@@ -1104,9 +1104,24 @@ async fn apply_resize_to_window(
     let border = BorderStyle::parse(&config.current().appearance.border_style);
     let sizes = window_sizes(&win.layout, border, cols, rows);
     let mut state = io_state.lock().await;
+    queue_sizes(&mut state, sizes, None)
+}
+
+/// Queue the sizes that differ; true if any pane was asked to change.
+fn queue_sizes(
+    state: &mut PaneIoState,
+    sizes: Vec<(PaneId, PtySize)>,
+    mut done: Option<&mut Vec<oneshot::Receiver<()>>>,
+) -> bool {
     let mut resized = false;
     for (pid, size) in sizes {
-        if !needs_size(&state, pid, size) {
+        // A caller that waits is answered once the pane holds the size, even
+        // one another call queued.
+        let waits = done.is_some()
+            && state.vts.get(&pid).is_some_and(|vt| {
+                (vt.grid().cols(), vt.grid().rows()) != (size.cols.into(), size.rows.into())
+            });
+        if !waits && !needs_size(state, pid, size) {
             continue;
         }
         let Some(tx) = state.resizers.get(&pid).cloned() else {
@@ -1114,10 +1129,14 @@ async fn apply_resize_to_window(
         };
         // Never wait on a pane's queue: a backpressured pane would stall
         // every session's sizing. A full queue retries once it has room.
-        match tx.try_send(crate::pane_io::ResizeRequest { size, ack: None }) {
+        let (ack, applied) = done.is_some().then(oneshot::channel).unzip();
+        match tx.try_send(crate::pane_io::ResizeRequest { size, ack }) {
             Ok(()) => {
                 state.requested_sizes.insert(pid, size);
                 resized = true;
+                if let Some(done) = done.as_deref_mut() {
+                    done.extend(applied);
+                }
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 let clients = state.clients.clone();
@@ -1158,8 +1177,68 @@ fn window_sizes(
         .collect()
 }
 
+/// The window the ratios may ask for when no terminal sizes a session. It
+/// still fits a `window snapshot`'s pixel cap.
+const UNATTENDED_MAX: (u16, u16) = (500, 150);
+
+/// Each unpinned pane's size in a window no client has sized. Empty while
+/// every split halves, which leaves panes as they are, and while zoomed.
+fn unattended_sizes(
+    state: &PaneIoState,
+    layout: &shux_core::layout::WindowLayout,
+) -> Vec<(PaneId, PtySize)> {
+    if layout.is_zoomed() || !layout.tree.has_uneven_split() {
+        return Vec::new();
+    }
+    let min = PtySize::default();
+    layout
+        .tree
+        .unattended_sizes((min.cols, min.rows), UNATTENDED_MAX)
+        .into_iter()
+        .filter(|(pane, _)| !state.clients.is_pinned(*pane))
+        .map(|(pane, (cols, rows))| (pane, PtySize::new(cols, rows)))
+        .collect()
+}
+
+/// Size every window of a session no client has ever sized from its layout;
+/// true if any pane was asked to change. Once sized, the last sizing stays.
+async fn size_unattended(
+    graph: &GraphHandle,
+    io_state: &Arc<Mutex<PaneIoState>>,
+    session: SessionId,
+    mut done: Option<&mut Vec<oneshot::Receiver<()>>>,
+) -> bool {
+    let snap = graph.snapshot();
+    let mut state = io_state.lock().await;
+    if state.clients.driver(session).is_some() || state.layout_basis.contains_key(&session) {
+        return false;
+    }
+    let mut resized = false;
+    for window in snap.windows.values().filter(|w| w.session_id == session) {
+        let sizes = unattended_sizes(&state, &window.layout);
+        resized |= queue_sizes(&mut state, sizes, done.as_deref_mut());
+    }
+    resized
+}
+
+/// [`size_unattended`], returning once the panes hold their sizes, so a
+/// command that follows a split reads them.
+pub(crate) async fn settle_unattended(
+    graph: &GraphHandle,
+    io_state: &Arc<Mutex<PaneIoState>>,
+    session: SessionId,
+) {
+    let mut done = Vec::new();
+    size_unattended(graph, io_state, session, Some(&mut done)).await;
+    for ack in done {
+        // An error means the pane is gone: nothing left to wait for.
+        let _ = ack.await;
+    }
+}
+
 /// The size a pane about to spawn should start at: its rect for its session's
-/// driver, as last sized. None when nothing sizes it (no driver yet, or pinned).
+/// driver, as last sized, or what the layout's ratios give a session no client
+/// has sized. None when nothing sizes it (the driver is gone, or pinned).
 pub(crate) async fn spawn_size(
     graph: &GraphHandle,
     io_state: &Arc<Mutex<PaneIoState>>,
@@ -1172,6 +1251,13 @@ pub(crate) async fn spawn_size(
     // still attached sizes a new pane.
     if state.clients.is_pinned(pane) {
         return None;
+    }
+    if state.clients.driver(window.session_id).is_none()
+        && !state.layout_basis.contains_key(&window.session_id)
+    {
+        return unattended_sizes(&state, &window.layout)
+            .into_iter()
+            .find_map(|(pid, size)| (pid == pane).then_some(size));
     }
     // The client that drives now, which may not have sized anything yet: one
     // that just reconnected must not start a pane at its predecessor's size.
@@ -1218,8 +1304,8 @@ pub(crate) async fn reconcile_session(
     let _turn = clients.sizing_turn().await;
     let Some(driver) = clients.driver(session) else {
         // Nobody sizes it now. The last sizing stays as the snapshot default
-        // until the session goes.
-        return false;
+        // until the session goes; one never sized takes its ratios.
+        return size_unattended(graph, io_state, session, None).await;
     };
     let Some(window) = graph
         .snapshot()
@@ -1265,6 +1351,7 @@ pub(crate) async fn run_size_reconciler(
             "pane.focused".into(),
             "pane.exited".into(),
             "pane.zoomed".into(),
+            "pane.resized".into(),
             "window.".into(),
             "session.killed".into(),
         ])

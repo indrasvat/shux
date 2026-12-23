@@ -2090,3 +2090,163 @@ fn a_session_at_its_pane_limit_stays_usable() {
     ]);
     env.ok(&["daemon", "status"]);
 }
+
+// ── split ratios in a never-attached session (issue #253) ──────────────
+
+impl Env {
+    /// `stty size` as each pane of `window` reads it, keyed by pane id.
+    #[track_caller]
+    fn stty_sizes(&self, session: &str, window: &str) -> Vec<(String, String)> {
+        self.panes(session, window)
+            .into_iter()
+            .map(|(id, _)| {
+                let run = self.json(&[
+                    "pane",
+                    "run",
+                    "-s",
+                    session,
+                    "-p",
+                    &id,
+                    "--boundaries",
+                    "markers",
+                    "-c",
+                    "stty size",
+                ]);
+                let size = run["stdout"].as_str().expect("stdout").trim().to_string();
+                (id, size)
+            })
+            .collect()
+    }
+
+    /// The sizes of `window`'s two panes: the split one, then the new one.
+    #[track_caller]
+    fn pair(&self, session: &str, window: &str, first: &str) -> [String; 2] {
+        let sizes = self.stty_sizes(session, window);
+        let (old, new): (Vec<_>, Vec<_>) = sizes.into_iter().partition(|(id, _)| id == first);
+        [old[0].1.clone(), new[0].1.clone()]
+    }
+
+    /// A window split once; returns the id of the pane that was split.
+    #[track_caller]
+    fn split_window(&self, session: &str, window: &str, args: &[&str]) -> String {
+        self.ok(&["window", "create", "-s", session, "-n", window]);
+        let first = self.panes(session, window)[0].0.clone();
+        let mut split = vec!["pane", "split", "-s", session, "-p", &first];
+        split.extend_from_slice(args);
+        self.ok(&split);
+        first
+    }
+
+    fn snapshot_cells(&self, session: &str, window: &str) -> (u64, u64) {
+        let v = self.json(&["window", "snapshot", "-s", session, "-w", window]);
+        (v["cols"].as_u64().unwrap(), v["rows"].as_u64().unwrap())
+    }
+}
+
+#[test]
+fn a_split_ratio_sizes_the_panes_of_a_never_attached_session() {
+    let mut env = Env::new();
+    env.ok(&["session", "create", "ratio", "-d"]);
+    env.sessions.push("ratio".into());
+
+    // (window, split args, split pane's stty, new pane's stty, snapshot cells)
+    type Case<'a> = (&'a str, &'a [&'a str], &'a str, &'a str, (u64, u64));
+    let cases: [Case<'_>; 6] = [
+        ("plain", &["-d", "vertical"], "24 80", "24 80", (163, 27)),
+        (
+            "half",
+            &["-d", "horizontal", "-r", "0.5"],
+            "24 80",
+            "24 80",
+            (82, 52),
+        ),
+        (
+            "v3",
+            &["-d", "vertical", "-r", "0.3"],
+            "24 80",
+            "24 185",
+            (268, 27),
+        ),
+        (
+            "v8",
+            &["-d", "vertical", "-r", "0.8"],
+            "24 318",
+            "24 80",
+            (401, 27),
+        ),
+        (
+            "h3",
+            &["-d", "horizontal", "-r", "0.3"],
+            "24 80",
+            "55 80",
+            (82, 83),
+        ),
+        (
+            "h8",
+            &["-d", "horizontal", "-r", "0.8"],
+            "94 80",
+            "24 80",
+            (82, 122),
+        ),
+    ];
+    let mut split = std::collections::HashMap::new();
+    for (window, args, old, new, cells) in cases {
+        let first = env.split_window("ratio", window, args);
+        assert_eq!(env.pair("ratio", window, &first), [old, new], "{window}");
+        assert_eq!(env.snapshot_cells("ratio", window), cells, "{window}");
+        split.insert(window, first);
+    }
+
+    // A restarted daemon keeps the sizes.
+    let first = split["v8"].clone();
+    env.ok(&["daemon", "stop"]);
+    shux_testkit::wait_until("restored panes are sized", || {
+        env.pair("ratio", "v8", &first) == ["24 318", "24 80"]
+    });
+}
+
+#[test]
+fn a_template_ratio_and_a_nested_split_size_detached_panes() {
+    let mut env = Env::new();
+    let spec = env.work().join("spec.toml");
+    std::fs::write(
+        &spec,
+        "[session]\nname = \"tpl\"\n[[windows]]\ntitle = \"w\"\n\
+         [[windows.panes]]\ncommand = [\"env\", \"SIDE=a\", \"sh\"]\n\
+         [[windows.panes]]\ncommand = [\"env\", \"SIDE=b\", \"sh\"]\n\
+         direction = \"vertical\"\nratio = 0.3\n",
+    )
+    .expect("write template");
+    env.ok(&["state", "apply", spec.to_str().unwrap()]);
+    env.sessions.push("tpl".into());
+    let side = |name: &str| {
+        let panes = env.panes("tpl", "w");
+        let found = panes.into_iter().find(|(_, c)| c.iter().any(|a| a == name));
+        found.expect("template pane").0
+    };
+    let (a, b) = (side("SIDE=a"), side("SIDE=b"));
+    assert_eq!(env.pair("tpl", "w", &a), ["24 80", "24 185"]);
+
+    // A second split sizes the window again; the first pane fills its height.
+    env.ok(&[
+        "pane",
+        "split",
+        "-s",
+        "tpl",
+        "-p",
+        &b,
+        "-d",
+        "horizontal",
+        "-r",
+        "0.3",
+    ]);
+    let sizes: std::collections::HashMap<_, _> = env.stty_sizes("tpl", "w").into_iter().collect();
+    let third = sizes
+        .keys()
+        .find(|id| **id != a && **id != b)
+        .expect("third pane");
+    assert_eq!(
+        [&sizes[&a], &sizes[&b], &sizes[third]],
+        ["80 80", "24 185", "55 185"]
+    );
+}

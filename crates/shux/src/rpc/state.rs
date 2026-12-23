@@ -105,6 +105,13 @@ pub(crate) fn register_state_methods(
                         }
                     }
                 }
+                // A split grows panes that already run; they take their size
+                // before the reply.
+                let sessions: std::collections::HashSet<_> =
+                    result.outputs.iter().filter_map(|o| o.session_id).collect();
+                for session in sessions {
+                    crate::attach::settle_unattended(&gh, &io, session).await;
+                }
                 // `state.apply` deliberately keeps a pane whose PTY never
                 // started (codex P0 #1: no rollback), and the batch focuses the
                 // last pane it created regardless. So a batch with one bad op

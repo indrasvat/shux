@@ -666,6 +666,12 @@ the PTY read source before VT processing and before sampled
 ```json
 // pane.split — split a pane into two
 { "pane_id": "uuid", "direction": "horizontal|vertical", "ratio": 0.5, "command": [...] }
+// ratio: the share the pane being split keeps; the new pane gets the rest (tmux -l
+// sizes the new one). Above 0.0, below 1.0, held in 0.05..0.95. Same in state.apply.
+// In a session no client has attached to: while every split is 0.5, panes stay
+// 80x24. A window with another ratio is sized as on the smallest terminal giving
+// every pane 80x24, 500x150 at most (vertical 0.3: 80 and 185 cols).
+// After a client has attached and left, sizes stay; a new split's pane is 80x24.
 
 // pane.focus / pane.focus_direction
 { "pane_id": "uuid" }

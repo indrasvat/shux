@@ -20,6 +20,26 @@ shux session attach work      # attach to existing
 shux session attach work --read-only   # watch it: no keys reach it
 ```
 
+### Split ratio
+
+`pane split --ratio 0.3` (`-r`) gives the pane **being split** 0.3 of the space
+and the new pane the rest. tmux's `split-window -l` sizes the new pane instead.
+Values are held between 0.05 and 0.95; layout templates' `ratio` means the same.
+
+Attached, the panes share your terminal at that ratio. In a session no client
+has attached to, there is no terminal to share:
+
+- While every split is at 0.5 (the default), every pane stays 80x24.
+- Once a window has any other ratio, its panes are sized as on the smallest
+  terminal that gives each of them 80x24: `-d vertical -r 0.3` gives 80 and 185
+  columns. The other panes of that window fill their share too.
+- That terminal is at most 500x150, so an extreme ratio is only approached.
+
+`stty size` and `window snapshot` show these sizes. Closing the last uneven
+split leaves the survivors at the sizes they have. Once a client has attached,
+detaching leaves the panes at the sizes it gave them, and a pane split after
+that is 80x24 until the next attach.
+
 ## Keybindings
 
 By default shux intercepts **no keys without the leader**, so `Option`/`Alt`
