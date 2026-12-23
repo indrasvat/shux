@@ -2,8 +2,8 @@
 //! with SIGHUP ignored, and a redirected-input client, for which a plain open
 //! of `/dev/tty` waits forever on macOS. Neither needs a daemon.
 
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
@@ -14,14 +14,21 @@ const SHUX: &str = env!("CARGO_BIN_EXE_shux");
 
 struct Leader {
     child: Child,
-    master: Option<OwnedFd>,
-    _runtime: tempfile::TempDir,
+    master: Option<File>,
+    runtime: tempfile::TempDir,
 }
 
 impl Drop for Leader {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A client that did not refuse has started a daemon.
+        let pidfile = self.runtime.path().join("shux/shux.pid");
+        if let Ok(pid) = std::fs::read_to_string(pidfile)
+            && let Ok(pid) = pid.trim().parse()
+        {
+            shux_testkit::terminate(pid);
+        }
     }
 }
 
@@ -63,8 +70,8 @@ impl Leader {
         }
         Self {
             child: command.spawn().expect("spawn"),
-            master: Some(pty.master),
-            _runtime: runtime,
+            master: Some(pty.master.into()),
+            runtime,
         }
     }
 
@@ -72,7 +79,7 @@ impl Leader {
     fn wait_until_drawn(&self) {
         let master = self.master.as_ref().expect("open terminal");
         fcntl(master, F_SETFL(OFlag::O_NONBLOCK)).expect("nonblocking");
-        let mut terminal = std::fs::File::from(master.as_fd().try_clone_to_owned().expect("dup"));
+        let mut terminal = master;
         let mut drawn = Vec::new();
         wait_for("the attention screen", || {
             let mut chunk = [0; 4096];
@@ -91,22 +98,34 @@ impl Leader {
     }
 }
 
-fn attention(stdin: Option<Stdio>) {
-    let mut command = Command::new(SHUX);
-    command.arg("attention");
+fn attention(command: Command, stdin: Option<Stdio>) {
     let mut shux = Leader::spawn(command, stdin);
     shux.wait_until_drawn();
     shux.close_terminal();
 }
 
+fn shux_attention() -> Command {
+    let mut command = Command::new(SHUX);
+    command.arg("attention");
+    command
+}
+
 #[test]
 fn the_attention_screen_exits_when_its_terminal_closes() {
-    attention(None);
+    attention(shux_attention(), None);
 }
 
 #[test]
 fn the_attention_screen_with_redirected_input_exits_when_its_terminal_closes() {
-    attention(Some(Stdio::null()));
+    attention(shux_attention(), Some(Stdio::null()));
+}
+
+/// Its stdout is `/dev/tty`, which macOS polls as invalid: only stdin can say.
+#[test]
+fn the_attention_screen_drawing_on_dev_tty_exits_when_its_terminal_closes() {
+    let mut sh = Command::new("/bin/sh");
+    sh.args(["-c", r#"exec "$0" attention >/dev/tty"#, SHUX]);
+    attention(sh, None);
 }
 
 /// Red only on macOS, where the open waits.

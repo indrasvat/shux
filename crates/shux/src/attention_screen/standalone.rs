@@ -151,6 +151,10 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>, all: bool) -> anyh
 }
 
 fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>)>) {
+    // Stdin and stdout both, since macOS polls either as invalid when it is
+    // `/dev/tty`. Asked once: a hung-up terminal can stop answering as one.
+    let stdin = std::io::stdin();
+    let keyboard = stdin.is_terminal().then(|| stdin.as_fd());
     loop {
         match crossterm::event::poll(crate::timeouts::ATTENTION_KEY_POLL) {
             Ok(true) => match crossterm::event::read() {
@@ -161,15 +165,21 @@ fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>)>) {
                 }
                 Err(_) => return,
             },
-            Ok(false) if tx.is_closed() || hung_up(std::io::stdout().as_fd()) => return,
+            Ok(false)
+                if tx.is_closed()
+                    || hung_up(std::io::stdout().as_fd())
+                    || keyboard.is_some_and(hung_up) =>
+            {
+                return;
+            }
             Ok(false) => {}
             Err(_) => return,
         }
     }
 }
 
-/// Whether the terminal the screen draws on has hung up. crossterm never says,
-/// and with SIGHUP ignored nothing else ends the screen.
+/// Whether `terminal` has hung up. crossterm never says, and with SIGHUP
+/// ignored nothing else ends the screen.
 fn hung_up(terminal: BorrowedFd<'_>) -> bool {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     // macOS reports POLLHUP only on an fd polled for an event.
