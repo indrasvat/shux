@@ -100,7 +100,10 @@ pub(crate) const ACCEPTS: &[(&str, shux_rpc::Accepts)] = &[
             "timeout"
         ],
     ),
-    ("pane.send_keys", pane_target!["data", "from_pane", "text"]),
+    (
+        "pane.send_keys",
+        pane_target!["as_typed", "data", "from_pane", "text"],
+    ),
     ("pane.set_size", pane_target!["cols", "rows", "unpin"]),
     ("pane.set_title", pane_target!["auto", "title"]),
     ("pane.snapshot", pane_target![]),

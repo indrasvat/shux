@@ -209,6 +209,10 @@ Send keystrokes to a pane's PTY.
 { "pane_id": "uuid",
   "data": "Gw==" }                      // base64-encoded raw bytes (use for Esc/Enter/Tab/Ctrl-X)
 
+{ "pane_id": "uuid",
+  "text": "\u001b[A",                   // Up; also Down, Left, Right, Home (H), End (F)
+  "as_typed": true }                    // …in the form the program asked for
+
 // Response
 { "pane_id": "uuid", "bytes_written": 1 }
 ```
@@ -216,6 +220,11 @@ Send keystrokes to a pane's PTY.
 The bytes reach the program as you send them. shux answers a program that asks
 for the kitty keyboard protocol, so one can expect a key in that form:
 Shift+Enter is `ESC [ 13 ; 2 u` (`G1sxMzsydQ==`), a new line in Claude Code.
+
+With `as_typed`, arrows, Home and End written as `ESC [ A` go as `ESC O A` to a program
+that turned on application cursor keys (vim, less), as a terminal would type them; every
+other byte is untouched. Without it they go as written, which such a program may not
+take for an arrow.
 
 ### `pane.set_size`
 

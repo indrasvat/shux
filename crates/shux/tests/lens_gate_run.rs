@@ -748,6 +748,44 @@ timeout_ms = 800
     assert_no_scratch_leak(&h);
 }
 
+/// A program that set application cursor keys reads the arrows a terminal
+/// would type to it.
+#[test]
+fn a_keys_step_types_arrows_in_the_form_the_program_asked_for() {
+    let h = Harness::new();
+    let d = tmp();
+    let scn = r#"
+name = "cursorkeys"
+command = ["/bin/sh", "-c", "stty raw -echo; printf '\\033[?1hREADY '; got=$(dd bs=1 count=9 2>/dev/null | tr '\\033' '^'); printf \"$got. DONE\"; exec cat"]
+[terminal]
+rows = 24
+cols = 80
+[[steps]]
+action = "wait_for_text"
+text = "READY"
+timeout_ms = 30000
+[[steps]]
+action = "keys"
+keys = ["<Up>", "<Home>", "<End>"]
+[[steps]]
+action = "wait_for_text"
+text = "DONE"
+timeout_ms = 30000
+[[steps]]
+action = "assert_contains"
+text = "READY ^OA^OH^OF. DONE"
+"#;
+    let run = run_gate(&h, d.path(), scn, None, &[]);
+    assert_eq!(
+        run.count("assert_passed"),
+        1,
+        "signals: {:?} stderr: {}",
+        run.signals,
+        run.stderr
+    );
+    assert_no_scratch_leak(&h);
+}
+
 #[test]
 fn never_quiet_pane_is_never_stabilized() {
     let h = Harness::new();

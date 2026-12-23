@@ -103,7 +103,7 @@ could never be blessed on its own.
 | `hold_settle` | `hold_ms`, `quiet_ms`, `timeout_ms` — settles when the frame CONTENT is unchanged for `hold_ms`. **The right default for anything that repaints** |
 | `stable_frames` | `n`, `quiet_ms`, `timeout_ms` — `n` contiguous identical revisions; for a *continuous* repainter only (a static TUI never produces `n` new revisions → `settle_never_stable`) |
 | `type_text` / `paste` | `text` |
-| `keys` | `keys` — vim notation, e.g. `["j", "<CR>", "<C-c>", "<Esc>"]` |
+| `keys` | `keys` — vim notation, e.g. `["j", "<CR>", "<C-c>", "<Esc>"]`. Arrows, `<Home>` and `<End>` go in the form the program asked for: `ESC O A` once it turned on application cursor keys, as vim and less do, else `ESC [ A` |
 | `resize` | `rows`, `cols` |
 | `expect_golden` | `name`, `tier`, optional `retries`, `hold_ms`, `stable_frames`, `quiet_ms`, `timeout_ms`, `[[steps.mask]]`, `[steps.xfail]` |
 | `assert_contains` / `assert_not_contains` | `text` |
