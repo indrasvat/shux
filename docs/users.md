@@ -68,14 +68,19 @@ or `"prefix x" = "none"`. See [`configuration.md`](configuration.md#keys).
 ### Keys reach the program unchanged
 
 A program in a pane gets a key exactly as it would in your terminal without shux.
-`Shift+Enter` adds a line in Claude Code, and vim and Neovim can map `Ctrl+Shift`
-keys. shux keeps your terminal in the keyboard mode the focused pane asked for, and
-takes only the leader, the key after it, and any key you bind yourself. In lock mode it
-takes only the key that unlocks.
+`Shift+Enter` adds a line in Claude Code, and Neovim can map `Ctrl+Shift` keys. shux
+keeps your terminal in the keyboard mode the focused pane asked for, and takes only the
+leader, the key after it, and any key you bind yourself. In lock mode it takes only the
+key that unlocks.
 
 - **It depends on your terminal.** Ghostty, kitty and other terminals with the kitty
   keyboard protocol or modifyOtherKeys tell `Shift+Enter` from `Enter`. Terminal.app
   sends the same byte for both, with or without shux.
+- **vim does not ask to have keys told apart in a pane.** It goes by the terminal's name,
+  which there is `tmux-256color`, and it does not ask in tmux either. So it gets what your
+  terminal sends unasked. Ghostty tells `Shift+Enter` from `Enter` and `Ctrl+Shift+K` from
+  `Ctrl+K`, so vim can map all four. kitty sends `Enter` for `Shift+Enter` until it is
+  asked, so vim cannot tell those two apart there. Neovim asks, and can.
 - **`Ctrl+@` and `Ctrl+2` are the leader too** in a program that asked for nothing
   special, a shell for one: terminals send the same byte for them as for `Ctrl+Space`.
   In a program that asked to tell keys apart, they are its own.
@@ -105,6 +110,12 @@ Each pane keeps about 50 MB of history, about 512 MB across all panes; both
 limits are [configurable](configuration.md#scrollback). Search and copy cover
 all of it. Resizing rewraps the history, and a pane with a deep history waits
 for a drag to pause before it resizes.
+
+### The bell
+
+A bell from any pane of the session, focused or not and in any window, rings every
+terminal attached to it, at most once a second. An attach with `--plain` and a browser
+watching through `shux share` stay silent.
 
 ## What needs you: the attention screen
 
