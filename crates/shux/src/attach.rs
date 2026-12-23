@@ -18446,34 +18446,62 @@ mod tests {
         }
     }
 
-    /// A press no legacy terminal types, Ctrl+Shift+H, is still "any other key".
+    /// "Any other key" is every kind of key, one no legacy terminal types too.
     #[tokio::test]
-    async fn a_key_with_no_legacy_form_cancels_a_busy_kill_confirm() {
+    async fn every_kind_of_key_cancels_a_busy_kill_confirm() {
         let fixture = attach_fixture().await;
         let (mut first, _, _) = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
         let _other = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
         {
             let mut io = fixture.io_state.lock().await;
             let vt = io.vts.get_mut(&fixture.first_pane).unwrap();
-            vt.process(b"\x1b[?1049h\x1b[=1u");
+            vt.process(b"\x1b[?1049h\x1b[=3u");
             io.incarnations.insert(fixture.first_pane, 1);
         }
         let mut c = Client::attach(&fixture, 80).await;
         forward_keys(&mut c).await;
-        c.send(&AttachClientFrame::Action {
-            kind: ActionKind::KillPane,
-            args: shux_rpc::attach::ActionArgs::default(),
-        })
-        .await;
-        assert!(c.frames_until(|_, t| t.contains("[y/N]")).await);
-
-        c.key(b"\x1b[104;6u").await;
-        c.key(b"z").await;
-        let read = tokio::time::timeout(shux_testkit::BUDGET, first.recv_input())
-            .await
-            .expect("the key after it")
-            .expect("chunk");
-        assert_eq!(read.bytes.escape_ascii().to_string(), "z");
+        for (key, press, release) in [
+            ("n", &b"n"[..], &b"\x1b[110;1:3u"[..]),
+            ("e acute", "é".as_bytes(), b"\x1b[233;1:3u"),
+            ("Enter", b"\r", b""),
+            ("Esc", b"\x1b[27u", b"\x1b[27;1:3u"),
+            ("Shift+Enter", b"\x1b[13;2u", b"\x1b[13;2:3u"),
+            ("Ctrl+Y", b"\x1b[121;5u", b"\x1b[121;5:3u"),
+            ("Alt+Y", b"\x1b[121;3u", b"\x1b[121;3:3u"),
+            ("Super+Y", b"\x1b[121;9u", b"\x1b[121;9:3u"),
+            ("Ctrl+Shift+H", b"\x1b[104;6u", b"\x1b[104;6:3u"),
+            ("Up", b"\x1b[A", b"\x1b[1;1:3A"),
+            ("Delete", b"\x1b[3~", b"\x1b[3;1:3~"),
+            ("F5", b"\x1b[15~", b"\x1b[15;1:3~"),
+            ("F13", b"\x1b[57376u", b"\x1b[57376;1:3u"),
+            ("keypad 5", b"\x1b[57404u", b"\x1b[57404;1:3u"),
+            ("Menu", b"\x1b[57363u", b""),
+            ("volume up", b"\x1b[57439u", b""),
+        ] {
+            c.send(&AttachClientFrame::Action {
+                kind: ActionKind::KillPane,
+                args: shux_rpc::attach::ActionArgs::default(),
+            })
+            .await;
+            assert!(
+                c.frames_until(|_, t| t.contains("[y/N]")).await,
+                "{key}: no prompt"
+            );
+            c.key(press).await;
+            if !release.is_empty() {
+                c.key(release).await;
+            }
+            c.key(b"z").await;
+            let read = tokio::time::timeout(shux_testkit::BUDGET, first.recv_input())
+                .await
+                .unwrap_or_else(|_| panic!("{key}: the key after it was lost"))
+                .expect("chunk");
+            assert_eq!(read.bytes.escape_ascii().to_string(), "z", "{key}");
+            assert!(
+                c.frames_until(|_, t| !t.contains("[y/N]")).await,
+                "{key}: the prompt stayed"
+            );
+        }
         c.stop().await;
         fixture.stop();
     }
