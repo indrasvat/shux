@@ -18470,6 +18470,8 @@ mod tests {
                 })
                 .await;
             assert!(shown, "{needle:?} was never drawn");
+            // why: every caller pauses the tokio clock, so this is virtual time
+            // ast-grep-ignore: test-wall-clock-unit
             from.elapsed()
         }
 
@@ -18564,6 +18566,8 @@ mod tests {
             script: &dyn Fn(u64) -> Vec<(PaneId, String)>,
             needle: &str,
         ) -> Vec<(u64, bool)> {
+            // why: every caller pauses the tokio clock, so this is virtual time
+            // ast-grep-ignore: test-wall-clock-unit
             let from = tokio::time::Instant::now();
             let mut frames = Vec::new();
             for ms in 0..until {
@@ -18571,14 +18575,15 @@ mod tests {
                     self.prints(pane, bytes.as_bytes()).await;
                 }
                 let end = from + Duration::from_millis(ms + 1);
-                let left = end - tokio::time::Instant::now();
                 let note = |f: &AttachServerFrame, text: &str| {
                     if matches!(f, AttachServerFrame::Render { frame: Some(_), .. }) {
+                        // why: every caller pauses the tokio clock, so this is virtual time
+                        // ast-grep-ignore: test-wall-clock-unit
                         frames.push((from.elapsed().as_millis() as u64, text.contains(needle)));
                     }
                     false
                 };
-                let _ = tokio::time::timeout(left, self.client.frames_until(note)).await;
+                let _ = tokio::time::timeout_at(end, self.client.frames_until(note)).await;
             }
             frames
         }
@@ -18707,6 +18712,7 @@ mod tests {
         for _ in 0..20 {
             h.sends_after_a_frame(key).await;
             h.prints(first, b"\r\nstalled").await;
+            // timeout-allow: Virtual time for the renderer to start its wait.
             idle_for(Duration::from_millis(1)).await;
             tokio::time::advance(SLOT).await;
             h.shown_after("stalled").await;
