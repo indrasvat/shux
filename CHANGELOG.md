@@ -1,3 +1,10 @@
+## [0.76.1](https://github.com/indrasvat/shux/compare/v0.76.0...v0.76.1) (2026-12-23)
+
+
+### Performance Improvements
+
+* **attach:** show a typed key without waiting for the frame slot ([#416](https://github.com/indrasvat/shux/issues/416)) ([c1d601c](https://github.com/indrasvat/shux/commit/c1d601c9743db6ff0770047a064879c6117ba250))
+
 # [0.76.0](https://github.com/indrasvat/shux/compare/v0.75.2...v0.76.0) (2026-12-23)
 
 
