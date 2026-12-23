@@ -1561,6 +1561,31 @@ mod tests {
         }
     }
 
+    /// Fills the terminal until only a read of `master` can make room in it,
+    /// and returns how much it took.
+    fn fill(tty: &std::fs::File, master: &AsyncFd<OwnedFd>) -> usize {
+        use std::os::fd::AsRawFd;
+        // Linux moves output on to the reader's queue in the background, which
+        // makes room again until that queue is full, at N_TTY_BUF_SIZE - 1.
+        let reader_is_full = || {
+            let mut queued: nix::libc::c_int = 0;
+            // SAFETY: FIONREAD writes one int through the provided pointer.
+            let read =
+                unsafe { nix::libc::ioctl(master.as_raw_fd(), nix::libc::FIONREAD, &mut queued) };
+            assert_eq!(read, 0, "{}", io::Error::last_os_error());
+            queued == 4095
+        };
+        let mut filled = 0;
+        shux_testkit::wait_until("the terminal to be full", || {
+            let last = cfg!(not(target_os = "linux")) || reader_is_full();
+            while let Ok(count) = nix::unistd::write(tty, &[b'.'; 256]) {
+                filled += count;
+            }
+            last
+        });
+        filled
+    }
+
     #[tokio::test]
     async fn a_resize_replaces_a_paint_without_ending_sync() {
         let pair = nix::pty::openpty(None, None).expect("test PTY");
@@ -1762,10 +1787,7 @@ mod tests {
             let ScreenOutput::Tty(tty) = &output else {
                 panic!("a terminal")
             };
-            let mut filler = 0;
-            while let Ok(count) = nix::unistd::write(tty.get_ref(), &[b'.'; 256]) {
-                filler += count;
-            }
+            let filler = fill(tty.get_ref(), &master);
             let written = WrittenFrame::default();
             let mut pending = Some(framed(b"key", true));
             {

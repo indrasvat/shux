@@ -113,6 +113,23 @@ fn appears(path: &Path) -> bool {
     shux_testkit::poll_until(BUDGET, || path.exists())
 }
 
+/// Whether the pane's program wrote `done`, however long it takes to fill
+/// `got` first: only a file that stops growing for [`BUDGET`] is a stall.
+fn arrives(got: &Path, done: &Path) -> bool {
+    let mut seen = 0;
+    while !done.exists() {
+        let grown = shux_testkit::poll(BUDGET, || {
+            let size = std::fs::metadata(got).map_or(0, |m| m.len());
+            (size > seen || done.exists()).then_some(size)
+        });
+        let Some(size) = grown else {
+            return false;
+        };
+        seen = size;
+    }
+    true
+}
+
 /// Each word is split in the command, so only the program's output holds it.
 const PROBES: &str = "printf '\\033[38;2;120;220;180mTRUE%sCOLOR\\033[0m \\033[38;5;208mINDE%sXED\\033[0m \\033[34mBA%sSIC\\033[0m\\r\\n' '' '' ''";
 
@@ -419,7 +436,7 @@ fn a_large_paste_through_a_real_attach_client_arrives_whole() {
     // Nothing is typed after the paste: under an event source that stops
     // reading before the terminal is drained, the tail waits for a next key
     // that never comes.
-    let arrived = appears(&done);
+    let arrived = arrives(&got, &done);
     let received = std::fs::read(&got).unwrap_or_default();
     drop(client);
 
