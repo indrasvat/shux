@@ -25,6 +25,7 @@ bytes = "1"
 futures = "0.3"
 
 [dev-dependencies]
+shux-testkit = { path = "../shux-testkit" }
 tempfile = { workspace = true }
 
 [lints]

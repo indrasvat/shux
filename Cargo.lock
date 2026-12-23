@@ -1844,6 +1844,7 @@ dependencies = [
  "serde_json",
  "shux-core",
  "shux-rpc",
+ "shux-testkit",
  "shux-vt",
  "tempfile",
  "thiserror 2.0.18",
