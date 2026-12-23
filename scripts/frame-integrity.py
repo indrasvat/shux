@@ -164,7 +164,8 @@ class AttachPty:
         self.start = time.monotonic()
         self.log = log
         self.cols, self.rows = cols, rows
-        self.queries = b""
+        self.queries = self.drawn = b""
+        self.in_frame = False
         self.pid, self.fd = os.forkpty()
         if self.pid == 0:
             try:
@@ -182,6 +183,11 @@ class AttachPty:
         self.record("input", data=base64.b64encode(data).decode())
 
     def resize(self, cols: int, rows: int) -> None:
+        # Read what was drawn for the old size first, up to the gap after a frame:
+        # replayed at the new size, it would look torn.
+        expires = time.monotonic() + 1
+        while (self.in_frame or select.select([self.fd], [], [], 0)[0]) and time.monotonic() < expires:
+            self.read(expires - time.monotonic())
         self.cols, self.rows = cols, rows
         self.record("size", cols=cols, rows=rows)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -217,6 +223,10 @@ class AttachPty:
             if match.end() > len(self.queries):
                 self.send(parts[match[0]])
         self.queries = queries[-max(map(len, parts)) + 1:]
+        drawn = self.drawn + data
+        if (begun := drawn.rfind(BEGIN)) != (ended := drawn.rfind(END)):
+            self.in_frame = begun > ended
+        self.drawn = drawn[-len(BEGIN) + 1:]
         return data
 
     def wait_for(self, marker: bytes, deadline: float = 8) -> bytes:
