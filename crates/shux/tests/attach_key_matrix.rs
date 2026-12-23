@@ -386,14 +386,17 @@ fn read_by(typist: &mut Typist, rows: &[Row], got: &PathBuf) -> Vec<Vec<u8>> {
     by_row(&read_to_the_end(typist, got))
 }
 
-fn matrix(kind: Terminal) {
-    let mode = |kitty, modify_other, app_cursor, brackets| Modes {
-        kitty,
-        modify_other,
-        app_cursor,
-        brackets,
-    };
-    let panes = [
+/// The modes programs ask for.
+const ASKED: [(&str, Modes); 8] = {
+    const fn mode(kitty: u8, modify_other: bool, app_cursor: bool, brackets: bool) -> Modes {
+        Modes {
+            kitty,
+            modify_other,
+            app_cursor,
+            brackets,
+        }
+    }
+    [
         ("legacy", mode(0, false, false, false)),
         ("application cursor keys", mode(0, false, true, true)),
         ("modifyOtherKeys 2", mode(0, true, false, true)),
@@ -402,31 +405,53 @@ fn matrix(kind: Terminal) {
         ("kitty 5", mode(5, false, false, true)),
         ("kitty 5 + modifyOtherKeys 2", mode(5, true, false, true)),
         ("kitty 31", mode(31, false, false, false)),
-    ];
+    ]
+};
+
+/// The terminal whose bytes are the form a program that asked for `modes`
+/// reads, where shux had `kind` tell more keys apart than that: Ghostty has
+/// forms of its own for a program that asked for nothing, and kitty has none
+/// for modifyOtherKeys.
+fn reference(kind: Terminal, modes: Modes) -> Terminal {
+    match kind {
+        Terminal::Legacy => kind,
+        _ if modes.kitty == 0 && !modes.modify_other => Terminal::Kitty,
+        _ if modes.kitty & 1 == 0 => Terminal::Ghostty,
+        _ => kind,
+    }
+}
+
+fn matrix(kind: Terminal) {
     let mut report = String::new();
     for (bindings, config) in [("default", DEFAULT_KEYS), ("user", BOUND_KEYS)] {
+        let bound = bindings == "user";
         let daemon = Daemon::new(config);
-        for (at, (name, modes)) in panes.into_iter().enumerate() {
+        for (at, (name, modes)) in ASKED.into_iter().enumerate() {
             let got = |side: &str| daemon.dir.path().join(format!("{side}{at}"));
-            // For the user's binding shux asks the terminal to tell more keys
-            // apart, and hands a program that asked for nothing the form the
-            // kitty protocol specifies for it.
-            let legacy = modes.kitty == 0 && !modes.modify_other;
-            let bare = match kind {
-                Terminal::Ghostty if bindings == "user" && legacy => Terminal::Kitty,
-                kind => kind,
-            };
-            let rows = rows(bare, modes, bindings == "user");
+            let bare = if bound { reference(kind, modes) } else { kind };
+            let rows = rows(bare, modes, bound);
             let mut command = Command::new("/bin/sh");
             command.args(["-c", &pane_program(modes, &got("bare"))]);
-            let want = read_by(&mut Typist::run(bare, false, command), &rows, &got("bare"));
+            let mut want = read_by(&mut Typist::run(bare, false, command), &rows, &got("bare"));
             assert_eq!(want.len(), rows.len(), "the bare terminal lost a row");
+            if bound && modes.modify_other && modes.kitty == 0 {
+                // A terminal that tells keys apart types these as plain text.
+                for (row, want) in rows.iter().zip(&mut want) {
+                    if let Row::Key(
+                        key @ Key {
+                            code: Code::Char(_),
+                            mods: SHIFT,
+                        },
+                    ) = *row
+                    {
+                        *want = terminal_model::text_of(key).repeat(2).into_bytes();
+                    }
+                }
+            }
 
             let session = format!("s{at}");
             daemon.create_session(&session, &pane_program(modes, &got("pane")));
-            let mut command = daemon.shux();
-            command.args(["session", "attach", &session]);
-            let mut typist = Typist::run(kind, true, command);
+            let mut typist = attach_in(kind, &daemon, &session, &[]);
             let have = read_by(&mut typist, &rows, &got("pane"));
 
             let left = typist.modes_left_by(daemon.shux().args(["session", "kill", &session]));
@@ -445,7 +470,7 @@ fn matrix(kind: Terminal) {
                 wrong.len(),
                 rows.len()
             );
-            for r in wrong.into_iter().take(8) {
+            for r in wrong {
                 let have = have.get(r).map(|b| b.escape_ascii().to_string());
                 report += &format!(
                     "  {:<24} bare {:<36} pane {}\n",
@@ -483,9 +508,106 @@ const RELEASES: Modes = Modes {
 };
 
 fn attach(daemon: &Daemon, session: &str, flags: &[&str]) -> Typist {
+    attach_in(Terminal::Kitty, daemon, session, flags)
+}
+
+fn attach_in(kind: Terminal, daemon: &Daemon, session: &str, flags: &[&str]) -> Typist {
     let mut command = daemon.shux();
     command.args(["session", "attach", session]).args(flags);
-    Typist::run(Terminal::Kitty, true, command)
+    Typist::run(kind, true, command)
+}
+
+/// The leader and a user's binding work over any program, in any terminal that
+/// can tell their keys apart. What is typed around them reaches the program as
+/// it asked, on the user's own layout: Shift+7 is `/` here, not a US `&`.
+fn leader_and_binding_fire(kind: Terminal) {
+    let key = |code, mods| Key { code, mods };
+    let ctrl = |c| key(Code::Char(c), CTRL);
+    let detach = "[keybindings]\n\"ctrl-shift-enter\" = \"detach\"\n";
+    let bound = format!("[keys]\nprefix = \"ctrl-;\"\n{detach}");
+    let mut cases = vec![(false, String::new(), ctrl(' '))];
+    if kind != Terminal::Legacy {
+        cases.push((true, bound, ctrl(';')));
+    }
+    let german = |typed: Vec<u8>| {
+        let typed = String::from_utf8(typed).expect("text");
+        typed.replace("38", "47").replace('&', "/").into_bytes()
+    };
+    let seven = key(Code::Char('7'), ALT | SHIFT);
+    // Releases alone: no program is known to ask, and terminals differ on it.
+    let releases = Modes {
+        kitty: 2,
+        ..Modes::default()
+    };
+    let asked = ASKED.into_iter().chain([("kitty 2", releases)]);
+    for (bound, config, leader) in cases {
+        let daemon = Daemon::new(&format!("{config}\n"));
+        for (at, (name, asked)) in asked.clone().enumerate() {
+            let case = format!("{kind:?}, {name}, bound {bound}");
+            let got = daemon.dir.path().join(format!("got{at}"));
+            let session = format!("s{at}");
+            daemon.create_session(&session, &pane_program(asked, &got));
+            let mut typist = attach_in(kind, &daemon, &session, &[]);
+            modes_of(&typist);
+            let press = |typist: &mut Typist, key, event| {
+                let modes = Modes::after(&typist.output());
+                typist.type_bytes(&german(kind.encode(modes, key, event)));
+            };
+            let reads = |by: Terminal| german(by.encode(asked, seven, Event::Press));
+
+            press(&mut typist, seven, Event::Press);
+            let mut want = reads(if bound { reference(kind, asked) } else { kind });
+
+            // Held, not tapped twice: F9 is what the leader takes.
+            press(&mut typist, leader, Event::Press);
+            let told = || Modes::after(&typist.output()).kitty & 7 == 7;
+            assert!(
+                shux_testkit::poll_until(BUDGET, told),
+                "{case}: the leader never led"
+            );
+            if kind != Terminal::Legacy {
+                press(&mut typist, leader, Event::Repeat);
+                press(&mut typist, leader, Event::Repeat);
+            }
+            press(&mut typist, key(Code::F(9), 0), Event::Press);
+            press(&mut typist, seven, Event::Press);
+            want.extend(reads(reference(kind, asked)));
+            press(&mut typist, leader, Event::Release);
+
+            let read = read_to_the_end(&mut typist, &got);
+            assert_eq!(
+                read.escape_ascii().to_string(),
+                want.escape_ascii().to_string(),
+                "{case}"
+            );
+
+            if bound {
+                press(&mut typist, BOUND, Event::Press);
+            } else {
+                press(&mut typist, leader, Event::Press);
+                press(&mut typist, key(Code::Char('d'), 0), Event::Press);
+            }
+            let left = shux_testkit::poll_until(BUDGET, || {
+                typist.process.try_wait().expect("wait").is_some()
+            });
+            assert!(left, "{case}: never detached");
+        }
+    }
+}
+
+#[test]
+fn the_leader_and_a_binding_fire_in_ghostty() {
+    leader_and_binding_fire(Terminal::Ghostty);
+}
+
+#[test]
+fn the_leader_and_a_binding_fire_in_kitty() {
+    leader_and_binding_fire(Terminal::Kitty);
+}
+
+#[test]
+fn the_leader_fires_in_a_legacy_terminal() {
+    leader_and_binding_fire(Terminal::Legacy);
 }
 
 /// Letting go of a key is never the leader or a shortcut: the pane that asked

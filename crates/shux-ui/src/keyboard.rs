@@ -52,22 +52,17 @@ impl KeyEncoding {
         }
     }
 
-    /// Whether these modes run keys together that `disambiguate` tells apart.
-    fn ambiguous(self) -> bool {
-        self.kitty == 0 && self.modify_other_keys < 2
-    }
-
     /// The modes to put a terminal in for these to be served, when the user's
     /// bindings need keys told apart that a legacy terminal runs together, or
     /// a held key told from one typed again.
     pub fn widened(self, disambiguate: bool, repeats: bool) -> Self {
         let mut kitty = self.kitty;
         // ALTERNATES too: only the terminal knows what its layout makes of Shift.
-        if disambiguate && self.ambiguous() {
+        if disambiguate || repeats {
             kitty |= DISAMBIGUATE | ALTERNATES;
         }
         if repeats {
-            kitty |= DISAMBIGUATE | ALTERNATES | EVENTS;
+            kitty |= EVENTS;
         }
         Self { kitty, ..self }
     }
@@ -375,7 +370,8 @@ pub fn for_pane(token: &[u8], asked: KeyEncoding, widened: bool) -> Vec<u8> {
         && !key.is_plain_text()
         && (widened || !key.typed_in_legacy_mode())
     {
-        if key.held() != 0 && keypad(key.code).is_none() {
+        let ctrl_backspace = key.code == 127 && key.held() == CTRL;
+        if key.held() != 0 && !ctrl_backspace && keypad(key.code).is_none() {
             let code = key.typed().map_or(key.code, |c| c as u32);
             return format!("\x1b[27;{};{code}~", key.held() + 1).into_bytes();
         }
@@ -736,6 +732,7 @@ mod tests {
             // kitty, which has no modifyOtherKeys, types this one anyway.
             ("\x1b[97;6u", modify, "\x1b[97;6u"),
             ("\x1b[97;5:2u", modify, "\x1b[27;5;97~"),
+            ("\x1b[127;5u", modify, "\x08"),
             ("\x1b[97;2u", modify, "A"),
             ("\x1b[27u", modify, "\x1b"),
             ("\x1b[97;5:3u", modify, ""),
@@ -803,19 +800,23 @@ mod tests {
         assert!(!taken.swallows(key("\x1b[104;1:3u"), false), "over by now");
     }
 
+    /// What the program asked for stays as it is, and only what shux needs is
+    /// added, whatever that was.
     #[test]
-    fn only_a_pane_that_runs_keys_together_is_widened() {
-        assert_eq!(LEGACY.widened(true, false), kitty(5));
-        assert_eq!(LEGACY.widened(false, false), LEGACY);
-        assert_eq!(kitty(2).widened(true, false), kitty(2));
-        let modify = KeyEncoding {
+    fn a_terminal_is_widened_the_same_over_every_program() {
+        let modify = |kitty| KeyEncoding {
+            kitty,
             modify_other_keys: 2,
             ..LEGACY
         };
-        assert_eq!(modify.widened(true, false), modify);
-        // Any may need a held leader told from a tapped one.
-        assert_eq!(kitty(1).widened(false, true), kitty(7));
-        assert_eq!(for_pane(b"\x1b[105;5u", modify, true), b"\x1b[27;5;105~");
+        assert_eq!(kitty(1).widened(false, false), kitty(1));
+        for (asked, told_apart, repeats) in [(0, 5, 7), (1, 5, 7), (2, 7, 7), (31, 31, 31)] {
+            for of in [kitty, modify] {
+                assert_eq!(of(asked).widened(true, false), of(told_apart));
+                assert_eq!(of(asked).widened(false, true), of(repeats));
+            }
+        }
+        assert_eq!(for_pane(b"\x1b[105;5u", modify(0), true), b"\x1b[27;5;105~");
     }
 
     #[test]

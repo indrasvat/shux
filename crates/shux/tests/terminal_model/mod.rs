@@ -216,7 +216,7 @@ impl Terminal {
     }
 }
 
-fn text_of(key: Key) -> String {
+pub fn text_of(key: Key) -> String {
     match key.code {
         Code::Char(c) if key.mods & SHIFT != 0 => shifted(c).to_string(),
         Code::Char(c) => c.to_string(),

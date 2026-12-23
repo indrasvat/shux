@@ -107,9 +107,10 @@ clients a write goes only to the writable client that last typed into the pane
 ## Keys a plain terminal cannot tell apart
 
 Unless a program asks for more, a terminal sends the same byte for `Ctrl+I` and
-`Tab`, and for `Shift+Enter` and `Enter`. A `[keybindings]` entry on such a key still
-works: shux then has the terminal tell keys apart in every pane, and hands the
-program under it the plain form. That needs a terminal with the kitty keyboard
+`Tab`, and for `Shift+Enter` and `Enter`. A leader or
+`[keybindings]` entry on such a key still works over every program: shux then always
+has the terminal tell keys apart, and hands each program the form it asked for, the
+plain one if it asked for nothing. That needs a terminal with the kitty keyboard
 protocol (Ghostty, kitty, WezTerm, foot, recent iTerm2); elsewhere the binding never
 fires. See [Keys reach the program unchanged](users.md#keys-reach-the-program-unchanged).
 
