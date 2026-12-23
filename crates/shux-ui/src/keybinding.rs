@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 
 use crossterm::event::KeyEvent;
-use shux_core::config::{KeyPreset, KeysConfig};
+use shux_core::config::{DEFAULT_UNLOCK_KEY, KeyPreset, KeysConfig};
 use shux_rpc::attach::{ActionArgs, ActionKind};
 
-use crate::keys::{KeyPress, KeyValue, Modifiers, parse_key_notation};
+use crate::keys::{KeyPress, KeyValue, Modifiers, NamedKey, parse_key_notation};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindingTarget {
@@ -48,9 +48,6 @@ pub enum KeybindingError {
     UnknownAction(String),
     DuplicateLeader(String),
     InvalidUnlock(String),
-    ShadowedByLeader {
-        key: String,
-    },
     Conflict {
         table: BindingTable,
         key: String,
@@ -73,11 +70,7 @@ pub struct KeybindingRegistry {
 
 impl KeybindingRegistry {
     pub fn new(prefix: &str) -> Result<Self, KeybindingError> {
-        let keys = KeysConfig {
-            prefix: prefix.to_string(),
-            ..Default::default()
-        };
-        Self::from_config(&keys, &HashMap::new())
+        Self::with_overrides(prefix, &HashMap::new())
     }
 
     pub fn with_overrides(
@@ -96,10 +89,12 @@ impl KeybindingRegistry {
         overrides: &HashMap<String, String>,
     ) -> Result<Self, KeybindingError> {
         let prefix_key = parse_key_notation(&keys.prefix)
+            .map(normalize_key_press)
             .ok_or_else(|| KeybindingError::InvalidKey(keys.prefix.clone()))?;
         let prefix2_key = match &keys.prefix2 {
             Some(p2) => {
                 let parsed = parse_key_notation(p2)
+                    .map(normalize_key_press)
                     .ok_or_else(|| KeybindingError::InvalidKey(p2.clone()))?;
                 if parsed == prefix_key {
                     return Err(KeybindingError::DuplicateLeader(p2.clone()));
@@ -108,16 +103,23 @@ impl KeybindingRegistry {
             }
             None => None,
         };
-        let unlock_key = parse_key_notation(&keys.unlock)
-            .ok_or_else(|| KeybindingError::InvalidUnlock(keys.unlock.clone()))?;
-        validate_unlock_key(&keys.unlock, unlock_key, prefix_key, prefix2_key)?;
+        let (unlock_notation, unlock_key) = match keys.unlock.as_deref() {
+            Some(raw) => {
+                let parsed = parse_key_notation(raw)
+                    .map(normalize_key_press)
+                    .ok_or_else(|| KeybindingError::InvalidUnlock(raw.to_string()))?;
+                validate_unlock_key(raw, parsed, prefix_key, prefix2_key)?;
+                (raw.to_string(), parsed)
+            }
+            None => default_unlock_key(prefix_key, prefix2_key),
+        };
 
         let mut this = Self {
             prefix_notation: keys.prefix.clone(),
             prefix_key,
             prefix2_notation: keys.prefix2.clone(),
             prefix2_key,
-            unlock_notation: keys.unlock.clone(),
+            unlock_notation,
             unlock_key,
             preset: keys.preset,
             root: HashMap::new(),
@@ -137,20 +139,8 @@ impl KeybindingRegistry {
         self.prefix_key
     }
 
-    pub fn prefix2_key(&self) -> Option<KeyPress> {
-        self.prefix2_key
-    }
-
-    pub fn unlock_key(&self) -> KeyPress {
-        self.unlock_key
-    }
-
     pub fn unlock_notation(&self) -> &str {
         &self.unlock_notation
-    }
-
-    pub fn preset(&self) -> KeyPreset {
-        self.preset
     }
 
     pub fn resolve_root(&self, key: KeyEvent) -> Option<&BindingTarget> {
@@ -320,20 +310,10 @@ impl KeybindingRegistry {
             ("alt-n", action(ActionKind::NextWindow)),
             ("alt-p", action(ActionKind::PrevWindow)),
         ] {
-            if let Some(kp) = parse_key_notation(key)
-                && (kp == self.prefix_key || self.prefix2_key == Some(kp))
-            {
-                continue;
-            }
             self.insert(BindingTable::Root, key, target, BindingSource::BuiltIn)?;
         }
         for idx in 1..=9 {
             let key = format!("alt-{idx}");
-            if let Some(kp) = parse_key_notation(&key)
-                && (kp == self.prefix_key || self.prefix2_key == Some(kp))
-            {
-                continue;
-            }
             self.insert(
                 BindingTable::Root,
                 &key,
@@ -353,14 +333,14 @@ impl KeybindingRegistry {
     fn bind_user(&mut self, key: &str, action_name: &str) -> Result<(), KeybindingError> {
         let (table, key_part) = parse_sequence(key, self.prefix_key, self.prefix2_key)?;
         let target = parse_action(action_name)?;
+        // Preserve backward compatibility with configs that left a root binding
+        // on the same key as a leader: leader always wins in `KeyRouter`.
         if table == BindingTable::Root
             && target != BindingTarget::None
-            && let Some(kp) = parse_key_notation(&key_part)
+            && let Some(kp) = parse_key_notation(&key_part).map(normalize_key_press)
             && (kp == self.prefix_key || self.prefix2_key == Some(kp))
         {
-            return Err(KeybindingError::ShadowedByLeader {
-                key: key.to_string(),
-            });
+            return Ok(());
         }
         self.insert(table, &key_part, target, BindingSource::User)
     }
@@ -372,8 +352,9 @@ impl KeybindingRegistry {
         target: BindingTarget,
         source: BindingSource,
     ) -> Result<(), KeybindingError> {
-        let key_press =
-            parse_key_notation(key).ok_or_else(|| KeybindingError::InvalidKey(key.into()))?;
+        let key_press = parse_key_notation(key)
+            .map(normalize_key_press)
+            .ok_or_else(|| KeybindingError::InvalidKey(key.into()))?;
         let bindings = match table {
             BindingTable::Root => &mut self.root,
             BindingTable::Prefix => &mut self.prefix,
@@ -399,6 +380,36 @@ impl KeybindingRegistry {
     }
 }
 
+/// Normalize notations whose crossterm `KeyEvent` form differs from the raw
+/// parsed `KeyPress` (e.g. `backtab` and `shift-tab` both arrive as
+/// `KeyCode::BackTab` with `SHIFT`).
+fn normalize_key_press(kp: KeyPress) -> KeyPress {
+    match kp.key {
+        KeyValue::Named(NamedKey::BackTab) => KeyPress {
+            key: KeyValue::Named(NamedKey::BackTab),
+            modifiers: kp.modifiers.with(Modifiers::SHIFT),
+        },
+        KeyValue::Named(NamedKey::Tab) if kp.modifiers.contains(Modifiers::SHIFT) => KeyPress {
+            key: KeyValue::Named(NamedKey::BackTab),
+            modifiers: kp.modifiers,
+        },
+        _ => kp,
+    }
+}
+
+fn default_unlock_key(prefix: KeyPress, prefix2: Option<KeyPress>) -> (String, KeyPress) {
+    for candidate in [DEFAULT_UNLOCK_KEY, "f11", "ctrl-g", "ctrl-\\"] {
+        if let Some(kp) = parse_key_notation(candidate).map(normalize_key_press)
+            && kp != prefix
+            && prefix2 != Some(kp)
+        {
+            return (candidate.to_string(), kp);
+        }
+    }
+    // Every leader slot is at most 2 keys; the 4 candidates above always have a free key.
+    unreachable!("default unlock candidates exceed the two leader slots")
+}
+
 fn validate_unlock_key(
     raw: &str,
     unlock: KeyPress,
@@ -408,6 +419,21 @@ fn validate_unlock_key(
     if unlock == prefix || prefix2 == Some(unlock) {
         return Err(KeybindingError::InvalidUnlock(format!(
             "{raw:?} matches a leader key"
+        )));
+    }
+    if matches!(
+        unlock.key,
+        KeyValue::Named(
+            NamedKey::CapsLock
+                | NamedKey::ScrollLock
+                | NamedKey::NumLock
+                | NamedKey::PrintScreen
+                | NamedKey::Pause
+                | NamedKey::Menu
+        )
+    ) {
+        return Err(KeybindingError::InvalidUnlock(format!(
+            "{raw:?} cannot be matched by terminal key events"
         )));
     }
     if let KeyValue::Char(ch) = unlock.key
@@ -450,6 +476,7 @@ fn parse_sequence(
         ["prefix2", key] if prefix2_key.is_some() => Ok((BindingTable::Prefix, (*key).to_string())),
         [prefix, key] => {
             let parsed = parse_key_notation(prefix)
+                .map(normalize_key_press)
                 .ok_or_else(|| KeybindingError::InvalidKey((*prefix).into()))?;
             if parsed == prefix_key || prefix2_key == Some(parsed) {
                 Ok((BindingTable::Prefix, (*key).to_string()))
@@ -653,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_leader_bad_unlock_and_shadowed_root() {
+    fn rejects_duplicate_leader_and_invalid_unlock_while_keeping_legacy_configs_valid() {
         let dup = KeysConfig {
             prefix: "ctrl-b".into(),
             prefix2: Some("ctrl-b".into()),
@@ -665,7 +692,7 @@ mod tests {
         ));
 
         let plain_unlock = KeysConfig {
-            unlock: "x".into(),
+            unlock: Some("x".into()),
             ..Default::default()
         };
         assert!(matches!(
@@ -675,7 +702,7 @@ mod tests {
 
         let leader_unlock = KeysConfig {
             prefix: "ctrl-space".into(),
-            unlock: "ctrl-space".into(),
+            unlock: Some("ctrl-space".into()),
             ..Default::default()
         };
         assert!(matches!(
@@ -683,16 +710,66 @@ mod tests {
             Err(KeybindingError::InvalidUnlock(_))
         ));
 
+        // Existing config with `prefix = "f12"` and no explicit `unlock` must still load
+        // by picking a non-conflicting default unlock key.
+        let legacy_f12 = KeysConfig {
+            prefix: "f12".into(),
+            unlock: None,
+            ..Default::default()
+        };
+        let reg = KeybindingRegistry::from_config(&legacy_f12, &HashMap::new()).unwrap();
+        assert_eq!(reg.unlock_notation(), "f11");
+        assert!(reg.is_unlock_key(KeyEvent::new(KeyCode::F(11), KeyModifiers::NONE)));
+        assert!(!reg.is_unlock_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE)));
+
+        // Existing config with a leftover root binding on the leader still loads,
+        // and the leader still wins without shadowing.
         let shadowed_keys = KeysConfig {
-            prefix: "ctrl-space".into(),
-            prefix2: Some("ctrl-b".into()),
+            prefix: "ctrl-b".into(),
             ..Default::default()
         };
         let overrides = HashMap::from([("ctrl-b".to_string(), "next-window".to_string())]);
-        assert!(matches!(
-            KeybindingRegistry::from_config(&shadowed_keys, &overrides),
-            Err(KeybindingError::ShadowedByLeader { .. })
-        ));
+        let reg = KeybindingRegistry::from_config(&shadowed_keys, &overrides).unwrap();
+        assert!(reg.is_prefix_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
+        assert_eq!(
+            reg.resolve_root(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            None
+        );
+
+        // Unmatchable named keys are rejected as unlock keys.
+        for bad in [
+            "pause",
+            "menu",
+            "printscreen",
+            "capslock",
+            "scrolllock",
+            "numlock",
+        ] {
+            let cfg = KeysConfig {
+                unlock: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    KeybindingRegistry::from_config(&cfg, &HashMap::new()),
+                    Err(KeybindingError::InvalidUnlock(_))
+                ),
+                "{bad} must be rejected as unlock key"
+            );
+        }
+
+        // `backtab` and `shift-tab` normalize to BackTab+SHIFT so they round-trip.
+        for notation in ["backtab", "shift-tab"] {
+            let cfg = KeysConfig {
+                unlock: Some(notation.into()),
+                ..Default::default()
+            };
+            let reg = KeybindingRegistry::from_config(&cfg, &HashMap::new()).unwrap();
+            assert!(
+                reg.is_unlock_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+                "{notation} must match crossterm BackTab+SHIFT"
+            );
+        }
     }
 
     #[test]
@@ -708,8 +785,12 @@ mod tests {
 
     #[test]
     fn user_override_adds_root_binding_and_replaces_builtin() {
+        let keys = KeysConfig {
+            preset: KeyPreset::Alt,
+            ..Default::default()
+        };
         let overrides = HashMap::from([("alt-h".to_string(), "next-window".to_string())]);
-        let reg = KeybindingRegistry::with_overrides("ctrl-space", &overrides).unwrap();
+        let reg = KeybindingRegistry::from_config(&keys, &overrides).unwrap();
         let target = reg.resolve_root(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
         assert_eq!(target, Some(&action(ActionKind::NextWindow)));
     }

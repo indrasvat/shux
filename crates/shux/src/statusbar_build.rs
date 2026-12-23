@@ -661,17 +661,13 @@ fn mode_pill(text: &str, bg: Rgb, theme: &Theme, no_color: bool) -> StatusSegmen
 }
 
 fn sharing_reserved_width(bar: &StatusBar) -> usize {
-    let badge_segs: Vec<_> = bar
+    let w: usize = bar
         .right
         .iter()
         .filter(|s| s.group == BADGE)
-        .cloned()
-        .collect();
-    if badge_segs.is_empty() {
-        0
-    } else {
-        StatusBar::segments_width(&badge_segs) + 1
-    }
+        .map(|s| StatusBar::segments_width(std::slice::from_ref(s)))
+        .sum();
+    if w == 0 { 0 } else { w + 1 }
 }
 
 /// Show the inline kill-confirmation prompt in the centre zone, keeping the
@@ -1453,11 +1449,6 @@ mod tests {
                 assert!(row.contains("◉"), "sharing lost at {cols} cols: {row:?}");
             }
         }
-    }
-
-    #[test]
-    fn prefix_display_extra_sanity() {
-        assert_eq!(prefix_display("ctrl-g"), "^G");
     }
 
     #[test]

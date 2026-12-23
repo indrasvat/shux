@@ -69,7 +69,10 @@ or `"prefix x" = "none"`. See [`configuration.md`](configuration.md#keys).
 
 Applications running in the focused pane can copy to your system clipboard via
 OSC 52 by default (configurable under `[clipboard]`; clipboard reads are always
-refused). For visible text, use the normal mouse path: drag over text in a pane and
+refused). Apps that opt into terminal focus reporting (DEC mode 1004, such as
+Neovim `FocusGained`/`FocusLost`) receive focus events as you switch panes or
+terminal windows, and blinking cursor shapes (`DECSCUSR` 1, 3, 5) are preserved.
+For visible text, use the normal mouse path: drag over text in a pane and
 release. shux keeps the selected range highlighted and copies it through
 OSC 52 so it can work locally and over SSH when the outer terminal permits
 OSC 52 clipboard writes. Right-click the visible selection for the inline

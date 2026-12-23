@@ -164,6 +164,9 @@ pub enum KeyPreset {
 /// Default leader timeout in milliseconds before an armed leader clears.
 pub const DEFAULT_PREFIX_TIMEOUT_MS: u64 = 2000;
 
+/// Default single key that leaves lock mode when `[keys].unlock` is unset.
+pub const DEFAULT_UNLOCK_KEY: &str = "f12";
+
 /// Default maximum decoded OSC 52 clipboard write size (1 MiB).
 pub const DEFAULT_OSC52_MAX_BYTES: usize = 1_048_576;
 
@@ -223,9 +226,10 @@ pub struct KeysConfig {
     /// Built-in root keybinding preset: `"default"` (leader-only) or `"alt"`.
     #[serde(default)]
     pub preset: KeyPreset,
-    /// Single key that leaves lock mode (default: `"f12"`).
-    #[serde(default = "default_unlock_key")]
-    pub unlock: String,
+    /// Single key that leaves lock mode (defaults to `"f12"`, falling back if
+    /// `"f12"` is already configured as a leader).
+    #[serde(default)]
+    pub unlock: Option<String>,
 }
 
 impl Default for KeysConfig {
@@ -235,7 +239,7 @@ impl Default for KeysConfig {
             prefix2: None,
             prefix_timeout_ms: default_prefix_timeout_ms(),
             preset: KeyPreset::Default,
-            unlock: default_unlock_key(),
+            unlock: None,
         }
     }
 }
@@ -246,10 +250,6 @@ fn default_prefix() -> String {
 
 fn default_prefix_timeout_ms() -> u64 {
     DEFAULT_PREFIX_TIMEOUT_MS
-}
-
-fn default_unlock_key() -> String {
-    "f12".to_string()
 }
 
 /// OSC 7501 program status: programs in a pane report idle / working / done /
@@ -703,7 +703,7 @@ mod tests {
         assert_eq!(cfg.keys.prefix2, None);
         assert_eq!(cfg.keys.prefix_timeout_ms, DEFAULT_PREFIX_TIMEOUT_MS);
         assert_eq!(cfg.keys.preset, KeyPreset::Default);
-        assert_eq!(cfg.keys.unlock, "f12");
+        assert_eq!(cfg.keys.unlock, None);
         assert_eq!(cfg.clipboard.osc52, Osc52Policy::Write);
         assert_eq!(cfg.clipboard.max_bytes, DEFAULT_OSC52_MAX_BYTES);
         assert!(cfg.shell.command.is_empty());
@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(cfg.keys.prefix2.as_deref(), Some("ctrl-b"));
         assert_eq!(cfg.keys.prefix_timeout_ms, 1500);
         assert_eq!(cfg.keys.preset, KeyPreset::Alt);
-        assert_eq!(cfg.keys.unlock, "ctrl-g");
+        assert_eq!(cfg.keys.unlock.as_deref(), Some("ctrl-g"));
         assert_eq!(cfg.clipboard.osc52, Osc52Policy::Off);
         assert_eq!(cfg.clipboard.max_bytes, 65536);
     }

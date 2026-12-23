@@ -408,20 +408,17 @@ pub fn validate(path: &Path) -> std::io::Result<Vec<Diagnostic>> {
                     });
                 }
             }
-            let mut keys = shux_core::config::KeysConfig::default();
-            if let Some(prefix) = cfg.keys.prefix.as_ref() {
-                keys.prefix = prefix.clone();
-            }
-            keys.prefix2 = cfg.keys.prefix2.clone();
-            if let Some(timeout) = cfg.keys.prefix_timeout_ms {
-                keys.prefix_timeout_ms = timeout;
-            }
-            if let Some(preset) = cfg.keys.preset {
-                keys.preset = preset;
-            }
-            if let Some(unlock) = cfg.keys.unlock.as_ref() {
-                keys.unlock = unlock.clone();
-            }
+            let defaults = shux_core::config::KeysConfig::default();
+            let keys = shux_core::config::KeysConfig {
+                prefix: cfg.keys.prefix.clone().unwrap_or(defaults.prefix),
+                prefix2: cfg.keys.prefix2.clone(),
+                prefix_timeout_ms: cfg
+                    .keys
+                    .prefix_timeout_ms
+                    .unwrap_or(defaults.prefix_timeout_ms),
+                preset: cfg.keys.preset.unwrap_or(defaults.preset),
+                unlock: cfg.keys.unlock.clone(),
+            };
             if let Err(err) = shux_ui::KeybindingRegistry::from_config(&keys, &cfg.keybindings) {
                 diags.push(Diagnostic {
                     file: path.to_path_buf(),

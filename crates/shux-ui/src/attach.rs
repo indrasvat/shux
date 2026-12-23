@@ -564,6 +564,14 @@ async fn run_loop(
     let mut last_sent_focus = true;
 
     loop {
+        // Reconcile outer terminal focus at the top of every iteration so
+        // focus changes observed before attach, during attention-screen
+        // switching, or via Event::Focus* all go through one path.
+        let now_focused = input_focused.load(std::sync::atomic::Ordering::Acquire);
+        if now_focused != last_sent_focus {
+            last_sent_focus = now_focused;
+            send_focus(&mut sink, now_focused).await;
+        }
         if show_attention && !multipart && !holding_update && pending.is_none() {
             show_attention = false;
             if let Some(end) = open_attention(
@@ -579,13 +587,7 @@ async fn run_loop(
             {
                 return Ok(end);
             }
-            // The attention screen drained `key_rx` on close; sync any focus
-            // transition the input thread observed while it was open.
-            let now_focused = input_focused.load(std::sync::atomic::Ordering::Acquire);
-            if now_focused != last_sent_focus {
-                last_sent_focus = now_focused;
-                send_focus(&mut sink, now_focused).await;
-            }
+            continue;
         }
         let geometry = pending.as_ref().and_then(|write| write.geometry);
         let paints_frame = pending.as_ref().is_some_and(|write| write.frame.is_some());
@@ -598,7 +600,7 @@ async fn run_loop(
                 reload_listener = Box::pin(reload.notified());
                 let prev_prefix = keys.0.prefix.clone();
                 let prev_preset = keys.0.preset;
-                let prev_unlock = keys.0.unlock.clone();
+                let prev_unlock = router.unlock_notation().to_string();
                 if let Some(next) = rebind(config.live_config.as_ref(), &mut keys) {
                     router.replace_bindings(next, prefix_timeout(keys.0.prefix_timeout_ms));
                     if keys.0.prefix != prev_prefix || keys.0.preset != prev_preset {
@@ -609,11 +611,14 @@ async fn run_loop(
                         )
                         .await;
                     }
-                    if router.is_locked() && keys.0.unlock != prev_unlock && router.key_mode_supported() {
+                    if router.is_locked()
+                        && router.unlock_notation() != prev_unlock
+                        && router.key_mode_supported()
+                    {
                         send_key_mode(
                             &mut sink,
                             KeyModeState::Locked,
-                            Some(keys.0.unlock.clone()),
+                            Some(router.unlock_notation().to_string()),
                             None,
                         )
                         .await;
@@ -720,16 +725,11 @@ async fn run_loop(
                             }
                         }
                     }
-                    Event::FocusGained => {
-                        last_sent_focus = true;
-                        send_focus(&mut sink, true).await;
-                    }
+                    Event::FocusGained => {}
                     Event::FocusLost => {
                         if let Some((mode, key_label, hints)) = router.disarm() {
                             send_key_mode(&mut sink, mode, key_label, hints).await;
                         }
-                        last_sent_focus = false;
-                        send_focus(&mut sink, false).await;
                     }
                 }
             }
@@ -1216,6 +1216,16 @@ struct KeyOutcome {
     effect: KeyEffect,
 }
 
+impl KeyOutcome {
+    fn new(effect: KeyEffect, key_mode: Option<KeyModeUpdate>) -> Self {
+        Self {
+            armed_first_tap: false,
+            key_mode,
+            effect,
+        }
+    }
+}
+
 /// Pure client-side key state machine: normal, armed leader (with timeout),
 /// and lock mode. Separated from the socket loop so timeout races, repeat
 /// handling, unbound-key swallowing, and capability gating are directly tested.
@@ -1226,6 +1236,10 @@ struct KeyRouter {
     read_only: bool,
     armed_deadline: Option<Option<std::time::Instant>>,
     locked: bool,
+    /// When a double-tap leader just forwarded a literal leader key, remember it
+    /// so holding that second press may repeat if desired, while holding the
+    /// initial arming press past timeout still swallows repeats.
+    literal_leader_repeat: Option<crate::keys::KeyPress>,
 }
 
 impl KeyRouter {
@@ -1242,6 +1256,7 @@ impl KeyRouter {
             read_only,
             armed_deadline: None,
             locked: false,
+            literal_leader_repeat: None,
         }
     }
 
@@ -1260,6 +1275,10 @@ impl KeyRouter {
 
     fn key_mode_supported(&self) -> bool {
         self.key_mode_supported
+    }
+
+    fn unlock_notation(&self) -> &str {
+        self.bindings.unlock_notation()
     }
 
     fn disarm(&mut self) -> Option<KeyModeUpdate> {
@@ -1282,84 +1301,52 @@ impl KeyRouter {
         if let Some(Some(deadline)) = self.armed_deadline
             && now >= deadline
         {
-            self.armed_deadline = None;
-            if self.key_mode_supported {
-                return Some((KeyModeState::Normal, None, None));
-            }
+            return self.disarm();
         }
         None
     }
 
     fn handle_key(&mut self, key: KeyEvent, at: std::time::Instant) -> KeyOutcome {
-        let mut key_mode = None;
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-            return KeyOutcome {
-                armed_first_tap: false,
-                key_mode: None,
-                effect: KeyEffect::Swallow,
-            };
+            self.literal_leader_repeat = None;
+            return KeyOutcome::new(KeyEffect::Swallow, None);
         }
 
         if self.locked {
+            self.literal_leader_repeat = None;
             if key.kind == KeyEventKind::Press && self.bindings.is_unlock_key(key) {
-                self.locked = false;
-                if self.key_mode_supported {
-                    key_mode = Some((KeyModeState::Normal, None, None));
-                }
-                return KeyOutcome {
-                    armed_first_tap: false,
-                    key_mode,
-                    effect: KeyEffect::Swallow,
-                };
+                let key_mode = self.unlock();
+                return KeyOutcome::new(KeyEffect::Swallow, key_mode);
             }
-            return KeyOutcome {
-                armed_first_tap: false,
-                key_mode: None,
-                effect: KeyEffect::Input(encode_key_event(key)),
-            };
+            return KeyOutcome::new(KeyEffect::Input(encode_key_event(key)), None);
         }
 
         // Compare the key's arrival timestamp against the deadline so a key
         // pressed before timeout but dequeued later still resolves as a leader key.
-        if let Some(Some(deadline)) = self.armed_deadline
-            && at >= deadline
-        {
-            self.armed_deadline = None;
-            if self.key_mode_supported {
-                key_mode = Some((KeyModeState::Normal, None, None));
+        let mut key_mode = self.expire(at);
+
+        // Holding a leader key down generates Repeat events both while armed and
+        // after timeout expiry; swallow them unless they belong to a double-tap
+        // literal leader press.
+        if key.kind == KeyEventKind::Repeat && self.bindings.is_prefix_key(key) {
+            if self.literal_leader_repeat == crate::keys::KeyPress::from_crossterm(key) {
+                return KeyOutcome::new(KeyEffect::Input(encode_key_event(key)), key_mode);
             }
+            return KeyOutcome::new(KeyEffect::Swallow, key_mode);
         }
+        self.literal_leader_repeat = None;
 
         if self.armed_deadline.is_some() {
-            // Holding the leader key down repeats; ignore repeat so it doesn't
-            // alternate between arming and sending NUL to the pane.
-            if key.kind == KeyEventKind::Repeat && self.bindings.is_prefix_key(key) {
-                return KeyOutcome {
-                    armed_first_tap: false,
-                    key_mode: None,
-                    effect: KeyEffect::Swallow,
-                };
-            }
-            self.armed_deadline = None;
-            if self.key_mode_supported {
-                key_mode = Some((KeyModeState::Normal, None, None));
-            }
+            key_mode = self.disarm();
             if self.bindings.is_prefix_key(key) {
-                return KeyOutcome {
-                    armed_first_tap: false,
-                    key_mode,
-                    effect: KeyEffect::Input(encode_key_event(key)),
-                };
+                self.literal_leader_repeat = crate::keys::KeyPress::from_crossterm(key);
+                return KeyOutcome::new(KeyEffect::Input(encode_key_event(key)), key_mode);
             }
             if let Some(target) = self.bindings.resolve_prefix(key).cloned() {
                 return self.dispatch_target(target, key_mode);
             }
             // Swallow Esc and every unbound or tombstoned key after the leader.
-            return KeyOutcome {
-                armed_first_tap: false,
-                key_mode,
-                effect: KeyEffect::Swallow,
-            };
+            return KeyOutcome::new(KeyEffect::Swallow, key_mode);
         }
 
         if key.kind == KeyEventKind::Press
@@ -1383,11 +1370,7 @@ impl KeyRouter {
             return self.dispatch_target(target, key_mode);
         }
 
-        KeyOutcome {
-            armed_first_tap: false,
-            key_mode,
-            effect: KeyEffect::Input(encode_key_event(key)),
-        }
+        KeyOutcome::new(KeyEffect::Input(encode_key_event(key)), key_mode)
     }
 
     fn dispatch_target(
@@ -1396,22 +1379,14 @@ impl KeyRouter {
         mut key_mode: Option<KeyModeUpdate>,
     ) -> KeyOutcome {
         match target {
-            BindingTarget::Attention => KeyOutcome {
-                armed_first_tap: false,
-                key_mode,
-                effect: KeyEffect::Attention,
-            },
+            BindingTarget::Attention => KeyOutcome::new(KeyEffect::Attention, key_mode),
             BindingTarget::ToggleLock => {
                 if self.read_only {
                     // Send Locked so the daemon displays its standard read-only refusal.
                     if self.key_mode_supported {
                         key_mode = Some((KeyModeState::Locked, None, None));
                     }
-                    return KeyOutcome {
-                        armed_first_tap: false,
-                        key_mode,
-                        effect: KeyEffect::Swallow,
-                    };
+                    return KeyOutcome::new(KeyEffect::Swallow, key_mode);
                 }
                 if self.key_mode_supported {
                     self.locked = true;
@@ -1421,22 +1396,9 @@ impl KeyRouter {
                         None,
                     ));
                 }
-                KeyOutcome {
-                    armed_first_tap: false,
-                    key_mode,
-                    effect: KeyEffect::Swallow,
-                }
+                KeyOutcome::new(KeyEffect::Swallow, key_mode)
             }
-            BindingTarget::None => KeyOutcome {
-                armed_first_tap: false,
-                key_mode,
-                effect: KeyEffect::Swallow,
-            },
-            other => KeyOutcome {
-                armed_first_tap: false,
-                key_mode,
-                effect: KeyEffect::Binding(other),
-            },
+            other => KeyOutcome::new(KeyEffect::Binding(other), key_mode),
         }
     }
 }
@@ -2152,12 +2114,17 @@ mod tests {
         std::time::Instant::now()
     }
 
+    fn ms(n: u64) -> Duration {
+        // timeout-allow: synthetic test offset; KeyRouter reads no clock
+        Duration::from_millis(n)
+    }
+
     #[test]
     fn router_prefix_esc_and_unbound_keys_swallow_zero_bytes() {
         let keys = shux_core::config::KeysConfig::default();
         let overrides = std::collections::HashMap::from([("prefix x".into(), "none".into())]);
         let reg = KeybindingRegistry::from_config(&keys, &overrides).unwrap();
-        let mut r = KeyRouter::new(reg, Some(Duration::from_secs(2)), true, false);
+        let mut r = KeyRouter::new(reg, Some(ms(2000)), true, false);
         let t0 = synthetic_origin();
 
         // Arm with Ctrl+Space
@@ -2184,14 +2151,14 @@ mod tests {
     #[test]
     fn router_timestamp_before_deadline_still_resolves_as_leader_key() {
         let reg = KeybindingRegistry::new("ctrl-space").unwrap();
-        let mut r = KeyRouter::new(reg, Some(Duration::from_millis(500)), true, false);
+        let mut r = KeyRouter::new(reg, Some(ms(500)), true, false);
         let t0 = synthetic_origin();
 
         r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
         // Key stamped at t0 + 499ms resolves as leader even if handled later.
         let out = r.handle_key(
             key_press(KeyCode::Char('z'), KeyModifiers::NONE),
-            t0 + Duration::from_millis(499),
+            t0 + ms(499),
         );
         assert_eq!(
             out.effect,
@@ -2205,7 +2172,7 @@ mod tests {
         r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
         let out = r.handle_key(
             key_press(KeyCode::Char('z'), KeyModifiers::NONE),
-            t0 + Duration::from_millis(500),
+            t0 + ms(500),
         );
         assert_eq!(out.effect, KeyEffect::Input(b"z".to_vec()));
         assert_eq!(out.key_mode, Some((KeyModeState::Normal, None, None)));
@@ -2219,7 +2186,7 @@ mod tests {
             ..Default::default()
         };
         let reg = KeybindingRegistry::from_config(&keys, &Default::default()).unwrap();
-        let mut r = KeyRouter::new(reg, Some(Duration::from_secs(2)), true, false);
+        let mut r = KeyRouter::new(reg, Some(ms(2000)), true, false);
         let t0 = synthetic_origin();
 
         let ctrl_space = key_press(KeyCode::Char(' '), KeyModifiers::CONTROL);
@@ -2230,8 +2197,18 @@ mod tests {
         assert_eq!(out.effect, KeyEffect::Swallow);
         assert!(r.armed_deadline().is_some(), "repeat must not disarm");
 
-        // Second fresh press sends literal NUL.
-        let out = r.handle_key(ctrl_space, t0);
+        // Holding leader past the timeout still swallows Repeat (never leaks NUL).
+        let after_timeout = t0 + ms(3000);
+        let out = r.handle_key(repeat, after_timeout);
+        assert_eq!(out.effect, KeyEffect::Swallow);
+        assert_eq!(out.key_mode, Some((KeyModeState::Normal, None, None)));
+        let out = r.handle_key(repeat, after_timeout + ms(50));
+        assert_eq!(out.effect, KeyEffect::Swallow);
+        assert_eq!(out.key_mode, None);
+
+        // Fresh press arms again; second fresh press sends literal NUL.
+        r.handle_key(ctrl_space, after_timeout + ms(100));
+        let out = r.handle_key(ctrl_space, after_timeout + ms(120));
         assert_eq!(out.effect, KeyEffect::Input(vec![0]));
 
         // prefix2 double-tap sends literal Ctrl+B (0x02).
@@ -2255,14 +2232,14 @@ mod tests {
         let t0 = synthetic_origin();
 
         // Daemon without key_mode capability cannot lock (never trap invisibly).
-        let mut old = KeyRouter::new(reg.clone(), Some(Duration::from_secs(2)), false, false);
+        let mut old = KeyRouter::new(reg.clone(), Some(ms(2000)), false, false);
         old.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
         let out = old.handle_key(key_press(KeyCode::Char('g'), KeyModifiers::NONE), t0);
         assert!(!old.is_locked());
         assert_eq!(out.key_mode, None);
 
         // Capable daemon locks on Prefix g, passes Ctrl+Space & Alt+x through, unlocks on F12.
-        let mut r = KeyRouter::new(reg, Some(Duration::from_secs(2)), true, false);
+        let mut r = KeyRouter::new(reg, Some(ms(2000)), true, false);
         r.handle_key(key_press(KeyCode::Char(' '), KeyModifiers::CONTROL), t0);
         let out = r.handle_key(key_press(KeyCode::Char('g'), KeyModifiers::NONE), t0);
         assert!(r.is_locked());

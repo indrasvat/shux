@@ -149,7 +149,7 @@ pub(crate) struct StatusCut {
 }
 
 /// A validated OSC 52 clipboard write emitted by a program in a pane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Osc52Write {
     /// Sanitized selection targets (e.g. `"c"` or `"p"`). Never empty.
     pub selection: String,
@@ -346,28 +346,32 @@ impl OscStatusScanner {
         self.osc52_oversize = false;
     }
 
+    fn push_osc52(&mut self, bytes: impl Iterator<Item = u8>) {
+        if self.osc52_oversize {
+            return;
+        }
+        let cap = self.osc52_max_body_bytes();
+        for b in bytes {
+            if self.body.len() >= cap {
+                self.osc52_oversize = true;
+                self.body = Vec::new();
+                return;
+            }
+            self.body.push(b);
+        }
+    }
+
     /// Payload bytes between terminators. vte drops these C0 bytes without
     /// storing them (`advance_osc_string`); they still count on the wire.
     fn take_body(&mut self, span: &[u8]) {
         self.raw_len = self.raw_len.saturating_add(span.len());
-        let kept = span
+        let mut kept = span
             .iter()
             .copied()
             .filter(|&b| !matches!(b, 0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f));
 
         if self.in_osc52 {
-            if self.osc52_oversize {
-                return;
-            }
-            let cap = self.osc52_max_body_bytes();
-            for b in kept {
-                if self.body.len() >= cap {
-                    self.osc52_oversize = true;
-                    self.body = Vec::new();
-                    return;
-                }
-                self.body.push(b);
-            }
+            self.push_osc52(kept);
             return;
         }
 
@@ -382,9 +386,8 @@ impl OscStatusScanner {
         // Detect OSC 52 as soon as the first 3 filtered bytes arrive, before
         // MAX_SEQUENCE_BYTES can poison a large clipboard write delivered in one chunk.
         if self.body.len() < 3 {
-            let mut iter = kept;
             while self.body.len() < 3 {
-                let Some(b) = iter.next() else {
+                let Some(b) = kept.next() else {
                     if self.raw_len <= MAX_SEQUENCE_BYTES {
                         self.raw.extend_from_slice(span);
                     } else {
@@ -397,27 +400,9 @@ impl OscStatusScanner {
             if self.body.starts_with(b"52;") {
                 self.in_osc52 = true;
                 self.raw = Vec::new();
-                let cap = self.osc52_max_body_bytes();
-                for b in iter {
-                    if self.body.len() >= cap {
-                        self.osc52_oversize = true;
-                        self.body = Vec::new();
-                        return;
-                    }
-                    self.body.push(b);
-                }
+                self.push_osc52(kept);
                 return;
             }
-            if self.raw_len > MAX_SEQUENCE_BYTES {
-                self.raw = Vec::new();
-                let room = POISONED_PREFIX.saturating_sub(self.body.len());
-                self.body.extend(iter.take(room));
-                self.poisoned = true;
-                return;
-            }
-            self.body.extend(iter);
-            self.raw.extend_from_slice(span);
-            return;
         }
 
         if self.raw_len > MAX_SEQUENCE_BYTES {

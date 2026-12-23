@@ -821,6 +821,21 @@ impl PaneIoState {
         (self.render_pulse.clone(), done)
     }
 
+    /// Choose which attached client should receive an OSC 52 write emitted by
+    /// `pane_id` in `session_id`: the last writable non-plain client that sent
+    /// input to `pane_id`, falling back to the session's clipboard-capable driver.
+    pub(crate) fn clipboard_target(
+        &self,
+        session_id: shux_core::model::SessionId,
+        pane_id: shux_core::model::PaneId,
+    ) -> Option<shux_core::event::ClientId> {
+        self.last_input_client
+            .get(&pane_id)
+            .copied()
+            .filter(|&cid| self.clients.is_clipboard_capable(session_id, cid))
+            .or_else(|| self.clients.clipboard_driver_for(session_id))
+    }
+
     /// Reconcile DEC mode 1004 focus events for every pane in `session_id`.
     ///
     /// Desired state for a pane is `session_focused && active_pane == Some(pane_id)`.

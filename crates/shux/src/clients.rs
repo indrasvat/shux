@@ -76,6 +76,8 @@ struct Entry {
     /// Whether this client's host terminal currently has OS focus. Only
     /// meaningful for writable (`votes`) clients.
     focused: bool,
+    /// Writable and not `--plain`: eligible to receive OSC 52 clipboard writes.
+    clipboard_capable: bool,
 }
 
 impl State {
@@ -239,6 +241,7 @@ impl ClientRegistry {
             s.next_seq += 1;
             let entry = Entry {
                 focused: votes,
+                clipboard_capable: votes,
                 info,
                 end,
                 on_remove,
@@ -284,18 +287,48 @@ impl ClientRegistry {
             .any(|e| e.info.session_id == session && e.info.votes && e.focused)
     }
 
-    /// Whether `id` is currently attached to `session` as a writable client.
-    pub fn is_writable_attached(&self, session: SessionId, id: ClientId) -> bool {
+    /// Mark whether `id` can receive OSC 52 clipboard writes (writable and not `--plain`).
+    pub fn set_clipboard_capable(&self, id: ClientId, capable: bool) {
+        if let Some(entry) = self.state().clients.get_mut(&id) {
+            entry.clipboard_capable = entry.info.votes && capable;
+        }
+    }
+
+    /// Whether `id` is currently attached to `session` and eligible for OSC 52 writes.
+    pub fn is_clipboard_capable(&self, session: SessionId, id: ClientId) -> bool {
         self.state()
             .clients
             .get(&id)
-            .is_some_and(|e| e.info.session_id == session && e.info.votes)
+            .is_some_and(|e| e.info.session_id == session && e.clipboard_capable)
     }
 
-    /// The currently elected writable driver for `session`, if any.
-    pub fn driver_for(&self, session: SessionId) -> Option<ClientId> {
+    /// Whether `id` is eligible for OSC 52 writes in whatever session it belongs to.
+    pub fn is_clipboard_capable_id(&self, id: ClientId) -> bool {
+        self.state()
+            .clients
+            .get(&id)
+            .is_some_and(|e| e.clipboard_capable)
+    }
+
+    /// The elected writable, non-plain client for `session`, if any. Prefers the
+    /// session's current driver when it is clipboard-capable, otherwise falls
+    /// back to the most recently active clipboard-capable client.
+    pub fn clipboard_driver_for(&self, session: SessionId) -> Option<ClientId> {
         let s = self.state();
-        s.voters_and_elected(session).1
+        let (_, elected) = s.voters_and_elected(session);
+        if let Some(id) = elected
+            && s.clients.get(&id).is_some_and(|e| e.clipboard_capable)
+        {
+            return Some(id);
+        }
+        let mut eligible: Vec<&Entry> = s
+            .clients
+            .values()
+            .filter(|e| e.info.session_id == session && e.clipboard_capable)
+            .collect();
+        eligible.sort_by_key(|e| e.seq);
+        let infos: Vec<&ClientInfo> = eligible.iter().map(|e| &e.info).collect();
+        elect(None, &infos)
     }
 
     pub fn list(&self) -> Vec<ClientInfo> {

@@ -336,27 +336,28 @@ pub(crate) fn argv(_pid: u32) -> Option<Vec<OsString>> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn bsdinfo(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
+    // SAFETY: libc::proc_bsdinfo is a C POD struct where all-zero bits is valid.
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `bsd`.
+    let ret =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bsd).cast(), size) };
+    (ret == size).then_some(bsd)
+}
+
 /// Whether any child process in `leader_pid`'s session/tty is currently
 /// stopped (e.g. suspended via Ctrl-Z).
 #[cfg(target_os = "macos")]
 pub(crate) fn has_stopped_child(leader_pid: u32) -> bool {
-    // SAFETY: libc::proc_bsdinfo is a C POD struct where all-zero bits is valid.
-    let mut leader_bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let Ok(leader_i32) = i32::try_from(leader_pid) else {
         return false;
     };
-    // SAFETY: proc_pidinfo writes at most `size` bytes into `leader_bsd`.
-    let ret = unsafe {
-        libc::proc_pidinfo(
-            leader_i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut leader_bsd).cast(),
-            size,
-        )
+    let Some(leader_bsd) = bsdinfo(leader_i32) else {
+        return false;
     };
-    if ret != size || leader_bsd.e_tdev == u32::MAX {
+    if leader_bsd.e_tdev == u32::MAX {
         return false;
     }
     let tty_dev = leader_bsd.e_tdev;
@@ -377,22 +378,12 @@ pub(crate) fn has_stopped_child(leader_pid: u32) -> bool {
     if actual <= 0 {
         return false;
     }
-    for &pid in &pids[..(actual as usize).min(pids.len())] {
-        if pid <= 0 || pid == leader_i32 {
-            continue;
-        }
-        // SAFETY: libc::proc_bsdinfo is a C POD struct where all-zero bits is valid.
-        let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        // SAFETY: as above.
-        let r = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bsd).cast(), size)
-        };
-        // SSTOP = 4 on Darwin (sys/proc.h).
-        if r == size && bsd.e_tdev == tty_dev && bsd.pbi_status == 4 {
-            return true;
-        }
-    }
-    false
+    // SSTOP = 4 on Darwin (sys/proc.h).
+    pids[..(actual as usize).min(pids.len())]
+        .iter()
+        .copied()
+        .filter(|&pid| pid > 0 && pid != leader_i32)
+        .any(|pid| bsdinfo(pid).is_some_and(|bsd| bsd.e_tdev == tty_dev && bsd.pbi_status == 4))
 }
 
 /// Whether any child process on `leader_pid`'s controlling tty is stopped

@@ -1160,13 +1160,7 @@ impl VirtualTerminal {
                 false
             }
             program_status::CutAction::Clipboard(write) => {
-                self.pending_clipboard = Some(std::mem::replace(
-                    write,
-                    Osc52Write {
-                        selection: String::new(),
-                        payload_b64: String::new(),
-                    },
-                ));
+                self.pending_clipboard = Some(std::mem::take(write));
                 false
             }
             program_status::CutAction::ClipboardOversize => {

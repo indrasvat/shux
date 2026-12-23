@@ -39,6 +39,22 @@ impl Env {
     /// [`Self::attached`], with `env_vars` before the client's command line
     /// and `redirect` after it, `{root}` in it naming the test's root.
     fn attached_with(config_toml: &str, env_vars: &str, redirect: &str) -> Self {
+        Self::attached_with_target(
+            config_toml,
+            env_vars,
+            redirect,
+            &["/bin/sh", "-c", TARGET_SCRIPT],
+            Some("INDEXED"),
+        )
+    }
+
+    fn attached_with_target(
+        config_toml: &str,
+        env_vars: &str,
+        redirect: &str,
+        target_argv: &[&str],
+        wait_needle: Option<&str>,
+    ) -> Self {
         let root = tempfile::tempdir().expect("temp root");
         for sub in ["runtime", "config/shux", "state", "work"] {
             std::fs::create_dir_all(root.path().join(sub)).expect("mkdir");
@@ -56,7 +72,7 @@ impl Env {
         env.ok(&[
             "pane", "set-size", "-s", "host", "--cols", "100", "--rows", "40",
         ]);
-        env.session_with_argv("target", &["/bin/sh", "-c", TARGET_SCRIPT]);
+        env.session_with_argv("target", target_argv);
 
         let bin = env.bin.display().to_string();
         let root = env.root.path().display().to_string();
@@ -70,7 +86,9 @@ impl Env {
         // Only the attached UI draws the pane count; the shell's echo of the
         // command line cannot contain it.
         env.wait_for("1 pane");
-        env.wait_for("INDEXED");
+        if let Some(needle) = wait_needle {
+            env.wait_for(needle);
+        }
         env
     }
 
@@ -479,33 +497,16 @@ fn default_keys_pass_alt_through_and_alt_preset_restores_them_e2e() {
 }
 
 /// An idle shell closes at once on `Prefix x`, while a pane with a Ctrl-Z
-/// stopped job asks for confirmation first.
+/// stopped job, a shell running a script, or an `exec`ed program asks first.
 #[test]
 fn idle_shell_closes_at_once_and_stopped_job_prompts_e2e() {
-    let root = tempfile::tempdir().expect("temp root");
-    for sub in ["runtime", "config/shux", "state", "work"] {
-        std::fs::create_dir_all(root.path().join(sub)).expect("mkdir");
-    }
-    let mut env = Env {
-        bin: PathBuf::from(env!("CARGO_BIN_EXE_shux")),
-        root,
-        sessions: Vec::new(),
-        host_pane: String::new(),
-    };
-    env.write_config("[keys]\nprefix = \"ctrl-a\"\n");
-    env.host_pane = env.session_with_argv("host", &["/bin/sh"]);
-    env.ok(&[
-        "pane", "set-size", "-s", "host", "--cols", "100", "--rows", "40",
-    ]);
-    // Target session starts an interactive bash shell with job control on.
-    env.session_with_argv("target", &["/bin/bash", "--norc", "--noprofile", "-i"]);
-    let bin = env.bin.display().to_string();
-    let root_s = env.root.path().display().to_string();
-    env.send_keys(&format!(
-        "set +m; XDG_RUNTIME_DIR={root_s}/runtime XDG_CONFIG_HOME={root_s}/config \
-         {bin} session attach target\n"
-    ));
-    env.wait_for("1 pane");
+    let env = Env::attached_with_target(
+        "[keys]\nprefix = \"ctrl-a\"\n",
+        "",
+        "",
+        &["/bin/bash", "--norc", "--noprofile", "-i"],
+        None,
+    );
 
     // Split to create a second idle shell pane, then close it immediately with Prefix x.
     env.send_keys("\x01|");
@@ -529,6 +530,29 @@ fn idle_shell_closes_at_once_and_stopped_job_prompts_e2e() {
     });
     env.send_keys("\x1a");
     env.wait_for("Stopped");
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("n");
+    wait_until("prompt dismissed", || !env.screen().contains("[y/N]"));
+
+    // Running a shell script (non-interactive shell with script operand) MUST prompt.
+    let script = env.root.path().join("work/job.sh");
+    std::fs::write(&script, "printf 'SCR%sIPT\\n' ''; exec sleep 300\n").expect("write script");
+    let script_s = script.display().to_string();
+    env.ok(&["pane", "split", "-s", "target", "--", "/bin/sh", &script_s]);
+    env.wait_for("2 panes");
+    env.wait_for("SCRIPT");
+    env.send_keys("\x01x");
+    env.wait_for("[y/N]");
+    env.send_keys("y");
+    env.wait_for("1 pane");
+
+    // Replacing the shell with `exec sleep 300` keeps leader in front, MUST still prompt.
+    env.send_keys("exec sleep 300\n");
+    wait_until("exec sleep to start", || {
+        env.ok(&["pane", "capture", "-s", "target"])
+            .contains("exec sleep 300")
+    });
     env.send_keys("\x01x");
     env.wait_for("[y/N]");
     env.send_keys("y");

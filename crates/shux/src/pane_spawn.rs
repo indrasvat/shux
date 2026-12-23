@@ -578,57 +578,47 @@ async fn run_pane_pty_task(
                             if !resume_reports.is_empty() {
                                 crate::program_resume::on_reports(&mut state, pane_id, resume_reports);
                             }
-                            if focus_mode_changed {
-                                let snap = graph.snapshot();
-                                if let Some(sid) = snap
-                                    .panes
-                                    .get(&pane_id)
-                                    .and_then(|p| snap.windows.get(&p.window_id))
-                                    .map(|w| w.session_id)
-                                {
-                                    state.reconcile_session_focus(&snap, sid);
-                                }
-                            }
-                            if (clipboard_write.is_some() || clipboard_oversize)
+                            let need_clipboard = (clipboard_write.is_some() || clipboard_oversize)
                                 && state.clipboard_config.osc52
-                                    == shux_core::config::Osc52Policy::Write
-                            {
+                                    == shux_core::config::Osc52Policy::Write;
+                            if focus_mode_changed || need_clipboard {
                                 let snap = graph.snapshot();
                                 if let Some(session_id) = snap
                                     .panes
                                     .get(&pane_id)
                                     .and_then(|p| snap.windows.get(&p.window_id))
                                     .map(|w| w.session_id)
-                                    .filter(|sid| {
-                                        snap.sessions
-                                            .get(sid)
+                                {
+                                    if focus_mode_changed {
+                                        state.reconcile_session_focus(&snap, session_id);
+                                    }
+                                    if need_clipboard
+                                        && snap
+                                            .sessions
+                                            .get(&session_id)
                                             .and_then(|s| snap.windows.get(&s.active_window))
                                             .is_some_and(|w| w.active_pane == pane_id)
-                                    })
-                                {
-                                    let target_client = state
-                                        .last_input_client
-                                        .get(&pane_id)
-                                        .copied()
-                                        .filter(|&cid| {
-                                            state.clients.is_writable_attached(session_id, cid)
-                                        })
-                                        .or_else(|| state.clients.driver_for(session_id));
-                                    if let Some(write) = clipboard_write {
-                                        let _ = state.clipboard_tx.send(
-                                            crate::pane_io::ClipboardEvent::Write {
-                                                session_id,
-                                                target_client,
-                                                sequence: std::sync::Arc::from(write.to_sequence()),
-                                            },
-                                        );
-                                    } else if clipboard_oversize {
-                                        let _ = state.clipboard_tx.send(
-                                            crate::pane_io::ClipboardEvent::Oversize {
-                                                session_id,
-                                                target_client,
-                                            },
-                                        );
+                                    {
+                                        let target_client =
+                                            state.clipboard_target(session_id, pane_id);
+                                        if let Some(write) = clipboard_write {
+                                            let _ = state.clipboard_tx.send(
+                                                crate::pane_io::ClipboardEvent::Write {
+                                                    session_id,
+                                                    target_client,
+                                                    sequence: std::sync::Arc::from(
+                                                        write.to_sequence(),
+                                                    ),
+                                                },
+                                            );
+                                        } else if clipboard_oversize {
+                                            let _ = state.clipboard_tx.send(
+                                                crate::pane_io::ClipboardEvent::Oversize {
+                                                    session_id,
+                                                    target_client,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }

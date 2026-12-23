@@ -33,8 +33,6 @@ pub(crate) fn register_pane_methods(
     let g9 = graph.clone();
 
     let io_split = io_state.clone();
-    let io_focus = io_state.clone();
-    let io_focus_dir = io_state.clone();
     let io_resize = io_state.clone();
     let io_swap = io_state.clone();
     let io_kill = io_state;
@@ -162,7 +160,6 @@ pub(crate) fn register_pane_methods(
         })
         .register_with_policy("pane.focus", Policy::fixed(Sensitivity::OwnedMutation), move |params: Option<serde_json::Value>| {
             let gh = g3.clone();
-            let io = io_focus.clone();
             async move {
                 let params = params.unwrap_or_default();
                 let pane_id = resolve_pane_ref(&gh, required_str(&params, "pane_id")?)?;
@@ -171,16 +168,6 @@ pub(crate) fn register_pane_methods(
                     .focus_pane(pane_id)
                     .await
                     .map_err(graph_error_to_rpc)?;
-
-                let snap = gh.snapshot();
-                if let Some(sid) = snap
-                    .panes
-                    .get(&pane_id)
-                    .and_then(|p| snap.windows.get(&p.window_id))
-                    .map(|w| w.session_id)
-                {
-                    io.lock().await.reconcile_session_focus(&snap, sid);
-                }
 
                 Ok(serde_json::json!({
                     "pane_id": pane_id.to_string(),
@@ -193,7 +180,6 @@ pub(crate) fn register_pane_methods(
             Policy::fixed(Sensitivity::OwnedMutation),
             move |params: Option<serde_json::Value>| {
                 let gh = g4.clone();
-                let io = io_focus_dir.clone();
                 async move {
                     let params = params.unwrap_or_default();
 
@@ -236,16 +222,10 @@ pub(crate) fn register_pane_methods(
                         .map_err(graph_error_to_rpc)?;
 
                     match target {
-                        Some(pane_id) => {
-                            let snap = gh.snapshot();
-                            if let Some(sid) = snap.windows.get(&window_id).map(|w| w.session_id) {
-                                io.lock().await.reconcile_session_focus(&snap, sid);
-                            }
-                            Ok(serde_json::json!({
-                                "pane_id": pane_id.to_string(),
-                                "previous_pane_id": previous_pane.to_string(),
-                            }))
-                        }
+                        Some(pane_id) => Ok(serde_json::json!({
+                            "pane_id": pane_id.to_string(),
+                            "previous_pane_id": previous_pane.to_string(),
+                        })),
                         None => Err(shux_rpc::RpcError::invalid_params(&format!(
                             "no neighbor pane in direction {dir_str}"
                         ))),
