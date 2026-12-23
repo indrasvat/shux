@@ -2,6 +2,7 @@
 //! JSON for scripts and agents.
 
 use std::io::IsTerminal as _;
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -151,7 +152,7 @@ pub async fn run(format: OutputFormat, only: Option<PathBuf>, all: bool) -> anyh
 
 fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>)>) {
     loop {
-        match crossterm::event::poll(Duration::from_secs(1)) {
+        match crossterm::event::poll(crate::timeouts::ATTENTION_KEY_POLL) {
             Ok(true) => match crossterm::event::read() {
                 Ok(ev) => {
                     if tx.blocking_send((ev, None)).is_err() {
@@ -160,11 +161,23 @@ fn read_keys(tx: tokio::sync::mpsc::Sender<(Event, Option<u64>)>) {
                 }
                 Err(_) => return,
             },
-            Ok(false) if tx.is_closed() => return,
+            Ok(false) if tx.is_closed() || hung_up(std::io::stdout().as_fd()) => return,
             Ok(false) => {}
             Err(_) => return,
         }
     }
+}
+
+/// Whether the terminal the screen draws on has hung up. crossterm never says,
+/// and with SIGHUP ignored nothing else ends the screen.
+fn hung_up(terminal: BorrowedFd<'_>) -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    // macOS reports POLLHUP only on an fd polled for an event.
+    let mut fds = [PollFd::new(terminal, PollFlags::POLLIN)];
+    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|n| n > 0)
+        && fds[0]
+            .revents()
+            .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
 }
 
 /// Whether `daemon` serves pane `id`: pane ids are unique across daemons,
