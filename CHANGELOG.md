@@ -1,3 +1,10 @@
+## [0.76.2](https://github.com/indrasvat/shux/compare/v0.76.1...v0.76.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **pty:** keep a long paste whole on macOS ([#417](https://github.com/indrasvat/shux/issues/417)) ([9721f30](https://github.com/indrasvat/shux/commit/9721f3036024e9af31927aa7e44944d1e1b6eafc)), closes [#413](https://github.com/indrasvat/shux/issues/413)
+
 ## [0.76.1](https://github.com/indrasvat/shux/compare/v0.76.0...v0.76.1) (2026-12-23)
 
 
