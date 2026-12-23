@@ -260,6 +260,31 @@ def command(argv: list[str], env: dict[str, str]) -> None:
     subprocess.run(argv, env=env, check=True, timeout=15)
 
 
+def shux_menu(client: AttachPty) -> None:
+    """Open the copy menu, clear the selection with it, and see it gone."""
+    for event in (b"\x1b[<0;10;5M", b"\x1b[<32;22;5M"):
+        client.send(event)
+        client.read_for(0.04)
+    client.send(b"\x1b[<0;22;5m")
+    client.wait_for(b"\x1b]52;")
+    client.read_for(2 * TICK)
+    replay = Replay(client.cols, client.rows, lambda *args: None)
+
+    def wait_for_menu(shown: bool) -> None:
+        expires = time.monotonic() + 8
+        while any("Clear" in row for row in replay.visible) != shown:
+            if (remaining := expires - time.monotonic()) <= 0:
+                raise RuntimeError(f"the copy menu never {'opened' if shown else 'closed'}")
+            replay.feed(0, client.read(remaining))
+
+    client.send(b"\x1b[<2;12;5M")
+    wait_for_menu(True)
+    # Clear is one row below the pointer. Escape would also reach whichever
+    # pane is active by the time shux reads it.
+    client.send(b"\x1b[<0;13;6M\x1b[<0;13;6m")
+    wait_for_menu(False)
+
+
 def tmux_menu(client: AttachPty, argv: list[str], env: dict[str, str]) -> None:
     args = [*argv, "display-menu", "-T", "frame-menu", "Dismiss", "d", ""]
     print("▶", subprocess.list2cmdline(args), flush=True)
@@ -413,15 +438,7 @@ def flood_scenarios(
 
     client.phase("menu")
     if product == "shux":
-        for event in (b"\x1b[<0;10;5M", b"\x1b[<32;22;5M", b"\x1b[<0;22;5m"):
-            client.send(event)
-            client.read_for(0.04)
-        client.send(b"\x1b[<2;12;5M")
-        output = client.wait_for(b"Clear")
-        if END not in output.split(b"Clear", 1)[1]:
-            client.wait_for(END)
-        client.read_for(2 * TICK)
-        client.send(b"\x1b")
+        shux_menu(client)
     else:
         tmux_menu(client, argv, env)
 
