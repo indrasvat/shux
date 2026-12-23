@@ -222,9 +222,9 @@ for the kitty keyboard protocol, so one can expect a key in that form:
 Shift+Enter is `ESC [ 13 ; 2 u` (`G1sxMzsydQ==`), a new line in Claude Code.
 
 With `as_typed`, arrows, Home and End written as `ESC [ A` go as `ESC O A` to a program
-that turned on application cursor keys (vim, less), as a terminal would type them; every
-other byte is untouched. Without it they go as written, which such a program may not
-take for an arrow.
+that turned on application cursor keys (vim, less) and not the kitty keyboard protocol,
+as a terminal would type them; every other byte is untouched. Without it they go as
+written, which such a program may not take for an arrow.
 
 ### `pane.set_size`
 

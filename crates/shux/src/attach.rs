@@ -899,14 +899,25 @@ impl AttachedSession {
 /// Frames queued to one client before the render loop waits for it.
 const OUTBOUND_FRAMES: usize = 64;
 
-/// Whether a bell heard at `now` rings the terminal, last rung at `rung`. One
-/// that comes too soon is dropped, so a flood stops ringing when it stops.
-fn bell_rings(rung: &mut Option<tokio::time::Instant>, now: tokio::time::Instant) -> bool {
-    let rings = rung.is_none_or(|at| now.duration_since(at) >= BELL_QUIET);
-    if rings {
-        *rung = Some(now);
+/// One client's bells: at most one in [`BELL_QUIET`].
+#[derive(Default)]
+struct Bells {
+    rung: Option<tokio::time::Instant>,
+    /// One a full outbound queue has not taken yet.
+    owed: bool,
+}
+
+impl Bells {
+    /// One that comes too soon is dropped, so a flood stops when it stops.
+    fn hear(&mut self, now: tokio::time::Instant) {
+        self.owed = self
+            .rung
+            .is_none_or(|at| now.duration_since(at) >= BELL_QUIET);
     }
-    rings
+
+    fn ring(&mut self, now: tokio::time::Instant) {
+        (self.rung, self.owed) = (Some(now), false);
+    }
 }
 
 /// What one frame showed: each pane's slice, and copy mode's view when it
@@ -1442,9 +1453,7 @@ async fn run_attach_loop(
     let mut pending_clipboard: VecDeque<Arc<[u8]>> = VecDeque::new();
     let bell = registered.bell();
     let hears_bells = !hello.plain;
-    let mut bell_rung = None;
-    // A bell a full outbound queue has not taken yet.
-    let mut bell_owed = false;
+    let mut bells = Bells::default();
     let (cols0, rows0) = client_size.lock().await.dimensions;
     if let Some(bus) = &bus {
         bus.publish(shux_core::event::EventData::ClientConnected {
@@ -1560,11 +1569,11 @@ async fn run_attach_loop(
                 break;
             }
             _ = alive_tick.tick() => {}
-            _ = bell.notified(), if hears_bells && !bell_owed => {
-                bell_owed = bell_rings(&mut bell_rung, tokio::time::Instant::now());
+            _ = bell.notified(), if hears_bells && !bells.owed => {
+                bells.hear(tokio::time::Instant::now());
             }
-            room = out_tx.reserve(), if bell_owed => {
-                bell_owed = false;
+            room = out_tx.reserve(), if bells.owed => {
+                bells.ring(tokio::time::Instant::now());
                 // Closed: `conn` ends the loop.
                 if let Ok(room) = room {
                     room.send(AttachServerFrame::Bell);
@@ -18132,12 +18141,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_flood_of_bells_rings_once_a_second() {
         let start = tokio::time::Instant::now();
-        let mut rung = None;
-        let heard: Vec<u64> = (0..=2500)
-            .step_by(10)
-            .filter(|ms| bell_rings(&mut rung, start + Duration::from_millis(*ms)))
-            .collect();
-        assert_eq!(heard, [0, 1000, 2000]);
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut bells = Bells::default();
+        let mut rang = Vec::new();
+        for ms in (0..=2500).step_by(10) {
+            bells.hear(at(ms));
+            if bells.owed {
+                bells.ring(at(ms));
+                rang.push(ms);
+            }
+        }
+        assert_eq!(rang, [0, 1000, 2000]);
+
+        // A full queue held one back: the second counts from when it left.
+        bells.hear(at(4000));
+        bells.ring(at(9000));
+        bells.hear(at(9010));
+        assert!(!bells.owed, "two bells left together");
     }
 
     /// A program in a window nobody looks at rings every terminal on the
