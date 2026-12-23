@@ -605,8 +605,9 @@ fn event_of(key: &Sequence) -> Option<KeyEvent> {
             n @ 11..=15 => KeyCode::F(n - 10),
             n @ 17..=21 => KeyCode::F(n - 11),
             n @ 23..=26 => KeyCode::F(n - 12),
-            n @ 28..=29 => KeyCode::F(n - 15),
-            n @ 31..=34 => KeyCode::F(n - 17),
+            n @ 28..=29 => KeyCode::F(n - 13),
+            n @ 31..=34 => KeyCode::F(n - 14),
+            n @ 42..=46 => KeyCode::F(n - 21),
             _ => return None,
         },
         Form::Unicode | Form::Modify => match key.code {

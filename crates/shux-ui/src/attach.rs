@@ -2271,6 +2271,23 @@ mod tests {
         assert_eq!(out.key_mode, Some((KeyModeState::Normal, None, None)));
     }
 
+    /// The numbers have gaps, as on a VT220, whose keyboard had them.
+    #[test]
+    fn a_binding_on_a_high_function_key_fires() {
+        for (n, number) in (13..=24).zip([25, 26, 28, 29, 31, 32, 33, 34, 42, 43, 44, 45]) {
+            let keys = shux_core::config::KeysConfig::default();
+            let overrides = std::collections::HashMap::from([(format!("f{n}"), "detach".into())]);
+            let reg = KeybindingRegistry::from_config(&keys, &overrides).unwrap();
+            let mut r = KeyRouter::new(reg, None, true, false);
+            let out = tap(&mut r, &format!("\x1b[{number}~"), synthetic_origin());
+            assert!(
+                matches!(out.effect, KeyEffect::Binding(_)),
+                "f{n}: {:?}",
+                out.effect
+            );
+        }
+    }
+
     #[test]
     fn router_repeat_leader_ignored_and_double_tap_sends_literal() {
         let keys = shux_core::config::KeysConfig {
