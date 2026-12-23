@@ -434,6 +434,45 @@ fn a_large_paste_through_a_real_attach_client_arrives_whole() {
     }
 }
 
+/// A key the terminal signals on ends a program's wait and voids the paste it
+/// was not reading (#413). It is typed as one byte or, as a terminal still
+/// does just after the focus leaves a program that asked, in the kitty form.
+#[test]
+fn a_signal_key_reaches_a_program_that_is_not_reading() {
+    // Only macOS lets the key pass more than the terminal has room for.
+    let lines = if cfg!(target_os = "macos") { 400 } else { 1 };
+    for (key, typed) in [
+        ("INT", b"\x1b[99;5u".as_slice()),
+        ("QUIT", b"\x1c"),
+        ("QUIT", b"\x1b[92;5u"),
+    ] {
+        let h = Harness::new();
+        let (got, done) = (h.work.path().join("got"), h.work.path().join("done"));
+        // Blocked except in the wait, so the signal cannot come before it.
+        let script = format!(
+            r#"use POSIX; $SIG{{{key}}} = sub {{}};
+            sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIG{key}));
+            system "stty sane -echo"; syswrite STDOUT, "WAIT" . "ING";
+            sigsuspend(POSIX::SigSet->new);
+            exec "stty raw; head -c 4 > {got}; : > {done}; exec cat";"#,
+            got = got.display(),
+            done = done.display(),
+        );
+        pane_session(&h, &format!("exec perl -e '{script}'"));
+        let mut client = Client::attach(&h);
+        client.wait_for_text("WAITING");
+        client.paste("a pasted line\r".repeat(lines).as_bytes());
+        client.type_bytes(typed);
+        client.type_bytes(b"tail");
+        let arrived = appears(&done);
+        let received = std::fs::read(&got).unwrap_or_default();
+        drop(client);
+        let typed = typed.escape_ascii();
+        assert!(arrived, "{typed} never became a SIG{key}");
+        assert_eq!(String::from_utf8_lossy(&received), "tail", "after {typed}");
+    }
+}
+
 /// A terminal left in bracketed-paste mode by an earlier program wraps every
 /// paste in `ESC[200~ … ESC[201~`. The paste is the user's text all the same.
 #[test]
