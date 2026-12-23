@@ -1107,17 +1107,25 @@ async fn apply_resize_to_window(
     queue_sizes(&mut state, sizes, None)
 }
 
+/// What a caller that waits for its sizes still has to wait on.
+#[derive(Default)]
+struct Pending {
+    applied: Vec<oneshot::Receiver<()>>,
+    /// A queue with no room: the caller waits for some and queues again.
+    full: Option<mpsc::Sender<crate::pane_io::ResizeRequest>>,
+}
+
 /// Queue the sizes that differ; true if any pane was asked to change.
 fn queue_sizes(
     state: &mut PaneIoState,
     sizes: Vec<(PaneId, PtySize)>,
-    mut done: Option<&mut Vec<oneshot::Receiver<()>>>,
+    mut pending: Option<&mut Pending>,
 ) -> bool {
     let mut resized = false;
     for (pid, size) in sizes {
         // A caller that waits is answered once the pane holds the size, even
         // one another call queued.
-        let waits = done.is_some()
+        let waits = pending.is_some()
             && state.vts.get(&pid).is_some_and(|vt| {
                 (vt.grid().cols(), vt.grid().rows()) != (size.cols.into(), size.rows.into())
             });
@@ -1129,16 +1137,20 @@ fn queue_sizes(
         };
         // Never wait on a pane's queue: a backpressured pane would stall
         // every session's sizing. A full queue retries once it has room.
-        let (ack, applied) = done.is_some().then(oneshot::channel).unzip();
+        let (ack, applied) = pending.is_some().then(oneshot::channel).unzip();
         match tx.try_send(crate::pane_io::ResizeRequest { size, ack }) {
             Ok(()) => {
                 state.requested_sizes.insert(pid, size);
                 resized = true;
-                if let Some(done) = done.as_deref_mut() {
-                    done.extend(applied);
+                if let Some(pending) = pending.as_deref_mut() {
+                    pending.applied.extend(applied);
                 }
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
+                if let Some(pending) = pending.as_deref_mut() {
+                    pending.full = Some(tx);
+                    continue;
+                }
                 let clients = state.clients.clone();
                 tokio::spawn(async move {
                     if tx.reserve().await.is_ok() {
@@ -1208,28 +1220,37 @@ pub(crate) async fn settle_unattended(
     io_state: &Arc<Mutex<PaneIoState>>,
     session: SessionId,
 ) {
-    let mut done = Vec::new();
-    {
-        let mut state = io_state.lock().await;
-        if state.clients.driver(session).is_some() || state.layout_basis.contains_key(&session) {
-            return;
-        }
-        // Read under the lock, so a later call cannot queue an older layout.
-        let snap = graph.snapshot();
-        for window in snap.windows.values().filter(|w| w.session_id == session) {
-            let sizes = unattended_sizes(&state, &window.layout);
-            queue_sizes(&mut state, sizes, Some(&mut done));
-        }
-    }
     let applied = async {
-        for ack in done {
-            // An error means the pane is gone: nothing left to wait for.
-            let _ = ack.await;
+        loop {
+            let mut pending = Pending::default();
+            {
+                let mut state = io_state.lock().await;
+                if state.clients.driver(session).is_some()
+                    || state.layout_basis.contains_key(&session)
+                {
+                    return;
+                }
+                // Read under the lock, so a later call cannot queue an older layout.
+                let snap = graph.snapshot();
+                for window in snap.windows.values().filter(|w| w.session_id == session) {
+                    let sizes = unattended_sizes(&state, &window.layout);
+                    queue_sizes(&mut state, sizes, Some(&mut pending));
+                }
+            }
+            for ack in pending.applied {
+                // An error means the pane is gone: nothing left to wait for.
+                let _ = ack.await;
+            }
+            let Some(tx) = pending.full else {
+                return;
+            };
+            // A closed queue ends the wait too; the next pass skips it.
+            let _ = tx.reserve().await;
         }
     };
     let patience = crate::patience::peer_patience();
     if tokio::time::timeout(patience, applied).await.is_err() {
-        tracing::warn!(%session, "a pane has not applied its size in {patience:?}; it is queued");
+        tracing::warn!(%session, "a pane has not taken its size in {patience:?}");
     }
 }
 
@@ -6234,6 +6255,27 @@ mod tests {
         tokio::time::timeout(patience * 2, settle_unattended(&h.graph, &h.io, session))
             .await
             .expect("settle waited past its deadline");
+        h.stop().await;
+    }
+
+    /// Nothing else sizes such a session, so a full queue must not lose the size.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_resize_queue_still_gets_the_split_size() {
+        let (h, session, pane) = unsized_uneven_split().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let size = PtySize::new(1, 1);
+        tx.try_send(crate::pane_io::ResizeRequest { size, ack: None })
+            .unwrap();
+        h.io.lock().await.resizers.insert(pane, tx);
+        let received = async {
+            rx.recv().await.expect("the queued request");
+            let patience = crate::patience::peer_patience();
+            tokio::time::timeout(patience * 2, rx.recv())
+                .await
+                .expect("the split's size never arrived")
+                .expect("channel open");
+        };
+        tokio::join!(settle_unattended(&h.graph, &h.io, session), received);
         h.stop().await;
     }
 
