@@ -1,8 +1,11 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::cell::{Cell, Color};
+use crate::rewrap::{Mark, Pin, Placed, Rewrap};
+use crate::scrollback::{DEFAULT_HISTORY_BYTES, HistoryBudget, HistoryCompression, Scrollback};
 
 #[cfg(test)]
 thread_local! {
@@ -182,61 +185,14 @@ impl DirtyState {
     }
 }
 
-/// A logical line read for reflow: `cells[..content_len]` is content and the
-/// rest is padding. Default blanks after the last attributed cell are not
-/// stored.
-#[derive(Debug, Default)]
-struct LogicalLine {
-    cells: Vec<Cell>,
-    content_len: usize,
-    /// Display width of every cell read so far, unstored default blanks included.
-    read_width: usize,
-    /// Default blanks read but not stored yet.
-    pending_defaults: usize,
-}
-
-enum ReflowLine {
-    Reuse(Row),
-    Reflow(LogicalLine),
-}
-
-impl LogicalLine {
-    fn push_row(&mut self, cells: &[Cell]) {
-        self.read_width += display_width(cells);
-        let Some(last) = cells.iter().rposition(|cell| !is_default_blank(cell)) else {
-            self.pending_defaults += cells.len();
-            return;
-        };
-        self.cells
-            .extend(std::iter::repeat_n(Cell::default(), self.pending_defaults));
-        let start = self.cells.len();
-        self.cells.extend_from_slice(&cells[..=last]);
-        self.pending_defaults = cells.len() - last - 1;
-        if let Some(idx) = cells[..=last].iter().rposition(|cell| !is_padding(cell)) {
-            self.content_len = start + idx + 1;
-        }
-    }
-}
-
 /// A cell an erase could have produced: a plain space whose only attribute is
 /// its background.
-fn is_padding(cell: &Cell) -> bool {
+pub(crate) fn is_padding(cell: &Cell) -> bool {
     cell.ch == ' '
         && cell.width == 1
         && cell.style.fg == Color::Default
         && cell.style.flags == Default::default()
         && cell.extended.is_none()
-}
-
-fn is_default_blank(cell: &Cell) -> bool {
-    is_padding(cell) && cell.style.bg == Color::Default
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CursorAnchor {
-    point: usize,
-    logical_line: usize,
-    display_offset: usize,
 }
 
 /// Which rows a canvas row shrink drops from the bottom.
@@ -261,25 +217,6 @@ pub(crate) struct ResizePoint {
     /// The point is where printing left it, not a position a sequence
     /// addressed: past the new edge it becomes a deferred wrap.
     pub after_print: bool,
-}
-
-#[derive(Debug)]
-struct ReflowedLineMap {
-    range: std::ops::Range<usize>,
-    cells: Vec<ReflowedCellPosition>,
-    end_row: usize,
-    /// Column after the last content cell; equals the width when it fills the row.
-    end_col: usize,
-    display_width: usize,
-    cols: usize,
-}
-
-#[derive(Debug)]
-struct ReflowedCellPosition {
-    offset: usize,
-    row: usize,
-    col: usize,
-    width: usize,
 }
 
 /// A single row of terminal cells.
@@ -521,7 +458,8 @@ impl IndexMut<usize> for Row {
 /// Configuration for the grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridConfig {
-    /// Maximum number of scrollback lines. Default: 5000 (PRD 5.5).
+    /// Optional structural row limit for canvas and frozen viewport grids.
+    /// The default primary grid keeps history according to its byte budget.
     pub max_scrollback: usize,
     /// Track visible viewport dirtiness. Enabled for production grids; tests and
     /// benchmarks can disable it to measure tracking overhead directly.
@@ -531,7 +469,8 @@ pub struct GridConfig {
 impl Default for GridConfig {
     fn default() -> Self {
         GridConfig {
-            max_scrollback: 5000,
+            // The byte budget binds first. Leave room for any allocatable viewport.
+            max_scrollback: isize::MAX as usize,
             track_dirty: true,
         }
     }
@@ -727,6 +666,10 @@ pub struct Placement {
 }
 
 impl Placement {
+    fn ends_above(&self, row: u64) -> bool {
+        self.abs_row.saturating_add(self.geometry.cells().1 as u64) <= row
+    }
+
     /// Viewport row this placement starts on, NEGATIVE once its anchor has
     /// scrolled above the viewport. Signed rather than `Option`, because an
     /// image taller than the pane is ordinary and most of it is still on
@@ -737,17 +680,14 @@ impl Placement {
     }
 }
 
-/// VecDeque-based terminal grid with scrollback.
-///
-/// The grid is organized as:
-///   - scrollback lines (index 0..scrollback_len): lines that have scrolled off the top
-///   - visible lines (index scrollback_len..scrollback_len+rows): the current viewport
-///
-/// The VecDeque allows O(1) push_front (for scrollback) and O(1) push_back (for new lines).
+/// Mutable viewport rows, with scrollback addressed before the viewport.
 #[derive(Debug)]
 pub struct Grid {
-    /// All lines: scrollback + visible area.
+    /// Visible rows only, recycled on a full-screen scroll.
     raw: VecDeque<Row>,
+    history: Scrollback,
+    history_limit: usize,
+    notice_start: Option<u64>,
     /// Number of visible rows (terminal height).
     rows: usize,
     /// Number of columns (terminal width).
@@ -843,6 +783,9 @@ impl Clone for Grid {
     fn clone(&self) -> Self {
         Grid {
             raw: self.raw.clone(),
+            history: self.history.clone(),
+            history_limit: self.history_limit,
+            notice_start: None,
             rows: self.rows,
             cols: self.cols,
             config: self.config.clone(),
@@ -865,9 +808,8 @@ impl Grid {
     }
 
     /// Add a placement, or replace the one with the same image and nonzero
-    /// placement id where it stands. Refused past either cap: a pane can emit
-    /// unbounded `a=T`, and a tiny image charges almost no bytes while still
-    /// costing a pass per snapshot, so neither cap alone suffices.
+    /// placement id where it stands. Under slot pressure, reclaim the oldest
+    /// placement entirely above the viewport. Keep the separate payload cap.
     pub(crate) fn put(&mut self, p: Placement) -> bool {
         self.prune_evicted_placements();
         let same = |q: &Placement| {
@@ -888,12 +830,33 @@ impl Grid {
             self.bump_mutations();
             return true;
         }
-        if self.placements.len() >= MAX_PLACEMENTS
-            || self.placed_bytes + p.image.payload.len() > crate::graphics::image::MAX_IMAGE_BYTES
-        {
+        let reclaim = if self.placements.len() >= MAX_PLACEMENTS {
+            let top = self.evicted.saturating_add(self.history.len() as u64);
+            let Some((index, _)) = self
+                .placements
+                .iter()
+                .enumerate()
+                .filter(|(_, placed)| placed.ends_above(top))
+                .min_by_key(|(_, placed)| placed.abs_row)
+            else {
+                return false;
+            };
+            Some(index)
+        } else {
+            None
+        };
+        let refund = reclaim.map_or(0, |index| self.placements[index].image.payload.len());
+        let bytes = self
+            .placed_bytes
+            .saturating_sub(refund)
+            .saturating_add(p.image.payload.len());
+        if bytes > crate::graphics::image::MAX_IMAGE_BYTES {
             return false;
         }
-        self.placed_bytes += p.image.payload.len();
+        if let Some(index) = reclaim {
+            self.placements.remove(index);
+        }
+        self.placed_bytes = bytes;
         self.placements.push(p);
         self.bump_mutations();
         true
@@ -942,8 +905,7 @@ impl Grid {
         let evicted = self.evicted;
         let mut freed = 0usize;
         self.placements.retain(|p| {
-            let rows = p.geometry.cells().1 as u64;
-            let live = p.abs_row.saturating_add(rows) > evicted;
+            let live = !p.ends_above(evicted);
             if !live {
                 freed += p.image.payload.len();
             }
@@ -1011,11 +973,14 @@ impl Grid {
     pub(crate) fn clone_presented_viewport(&self) -> Grid {
         let sb = self.scrollback_len();
         let mut raw = VecDeque::with_capacity(self.rows);
-        for row in self.raw.iter().skip(sb) {
+        for row in &self.raw {
             raw.push_back(row.clone());
         }
         Grid {
             raw,
+            history: Scrollback::default(),
+            history_limit: self.history_limit,
+            notice_start: None,
             rows: self.rows,
             cols: self.cols,
             config: GridConfig {
@@ -1043,6 +1008,9 @@ impl Grid {
         }
         Grid {
             raw,
+            history: Scrollback::default(),
+            history_limit: DEFAULT_HISTORY_BYTES,
+            notice_start: None,
             rows,
             cols,
             dirty: DirtyState::new(rows, config.track_dirty),
@@ -1083,6 +1051,7 @@ impl Grid {
             && self.rows == rows
             && self.cols == cols
             && self.raw.len() == rows
+            && self.history.len() == 0
             && &self.config == config
     }
 
@@ -1093,6 +1062,7 @@ impl Grid {
     /// of the invariant being argued in a comment.
     pub(crate) fn is_actually_blank(&self, cols: usize) -> bool {
         self.placements.is_empty()
+            && self.history.len() == 0
             && self.raw.iter().all(|row| {
                 !row.wrapped && row.len() == cols && row.cells.iter().all(|c| *c == Cell::EMPTY)
             })
@@ -1106,6 +1076,8 @@ impl Grid {
     /// per row disappears — and that round trip is what a pane could buy in
     /// bulk with an eight-byte escape sequence (issue #106).
     pub(crate) fn reset_blank(&mut self, rows: usize, cols: usize, config: GridConfig) {
+        self.history = Scrollback::default();
+        self.notice_start = None;
         self.raw.truncate(rows);
         for row in self.raw.iter_mut() {
             row.reset_blank(cols);
@@ -1185,23 +1157,55 @@ impl Grid {
 
     /// Number of scrollback lines above the visible area.
     pub fn scrollback_len(&self) -> usize {
-        self.raw.len().saturating_sub(self.rows)
+        self.history.len()
+    }
+
+    pub fn scrollback_bytes(&self) -> usize {
+        self.history.logical_bytes()
+    }
+
+    pub(crate) fn history_compression(
+        &self,
+        limit: usize,
+    ) -> impl Iterator<Item = HistoryCompression> + '_ {
+        self.history.cold_candidates(limit).map(HistoryCompression)
+    }
+
+    pub(crate) fn set_history_budget(&mut self, budget: HistoryBudget) {
+        self.history.set_budget(budget);
+    }
+
+    pub(crate) fn set_history_limit(&mut self, limit: usize) {
+        if limit != self.history_limit {
+            self.history_limit = limit;
+            let dropped = if limit == 0 {
+                self.history.take().len()
+            } else {
+                self.history.trim(limit, self.config.max_scrollback)
+            };
+            self.evicted = self.evicted.saturating_add(dropped as u64);
+        }
+    }
+
+    pub(crate) fn release_history_page(&mut self) -> bool {
+        let dropped = self.history.release_oldest_page(false);
+        self.evicted = self.evicted.saturating_add(dropped as u64);
+        dropped != 0
     }
 
     /// Total number of lines (scrollback + visible).
     pub fn total_lines(&self) -> usize {
-        self.raw.len()
+        self.history.len().saturating_add(self.raw.len())
     }
 
     /// Access a visible row (0 = top of visible area).
     pub fn visible_row(&self, row: usize) -> &Row {
-        let idx = self.scrollback_len() + row;
-        &self.raw[idx]
+        &self.raw[row]
     }
 
     /// Clone just the visible viewport into a fresh `Grid` with no
     /// scrollback. Intended for `pane.snapshot` — `Clone` on the full
-    /// grid would copy the entire scrollback (default 5000 rows) under
+    /// grid would copy the history index under
     /// the daemon's pane-IO mutex even though the rasterizer only ever
     /// reads `visible_row(0..rows)`. Codex review: the cost was paid
     /// even on snapshots later rejected by the pixel-count cap.
@@ -1212,6 +1216,9 @@ impl Grid {
         }
         Grid {
             raw,
+            history: Scrollback::default(),
+            history_limit: 0,
+            notice_start: None,
             rows: self.rows,
             cols: self.cols,
             // Snapshot grids never need scrollback — the parser isn't
@@ -1265,9 +1272,8 @@ impl Grid {
     /// Mutably access a visible row (0 = top of visible area).
     pub fn visible_row_mut(&mut self, row: usize) -> RowMut<'_> {
         self.bump_mutations();
-        let idx = self.visible_abs_index(row);
         let mark_on_drop = self.dirty.should_mark_row(row, self.rows, self.cols);
-        let row_ref = &mut self.raw[idx];
+        let row_ref = &mut self.raw[row];
         RowMut {
             row: row_ref,
             dirty: &mut self.dirty,
@@ -1278,13 +1284,8 @@ impl Grid {
         }
     }
 
-    fn visible_abs_index(&self, row: usize) -> usize {
-        self.scrollback_len() + row
-    }
-
     fn visible_row_mut_untracked(&mut self, row: usize) -> &mut Row {
-        let idx = self.scrollback_len() + row;
-        &mut self.raw[idx]
+        &mut self.raw[row]
     }
 
     /// Mutably access a visible row after marking that row dirty.
@@ -1298,12 +1299,13 @@ impl Grid {
     }
 
     /// Access a scrollback row (0 = oldest scrollback line).
-    pub fn scrollback_row(&self, row: usize) -> Option<&Row> {
-        if row < self.scrollback_len() {
-            Some(&self.raw[row])
-        } else {
-            None
+    pub fn scrollback_row(&self, row: usize) -> Option<Row> {
+        let mut row = self.history.row(row)?;
+        // A page the last resize moved whole still has its old right padding.
+        if row.len() != self.cols {
+            row.resize(self.cols, Cell::default());
         }
+        Some(row)
     }
 
     /// Access a row by absolute line index across `scrollback + visible`.
@@ -1311,14 +1313,21 @@ impl Grid {
     /// Index 0 is the oldest retained scrollback row. The last index is
     /// the bottom visible row. Copy mode uses this to build a historical
     /// viewport without cloning the whole grid.
-    pub fn row(&self, row: usize) -> Option<&Row> {
-        self.raw.get(row)
+    pub fn row(&self, row: usize) -> Option<Cow<'_, Row>> {
+        match row.checked_sub(self.scrollback_len()) {
+            Some(visible) => self.raw.get(visible).map(Cow::Borrowed),
+            None => self.scrollback_row(row).map(Cow::Owned),
+        }
     }
 
     /// A line by its index in [`Grid::lines`], to change its cells' marks.
     /// Not a drawing path: nothing is marked dirty.
     pub(crate) fn row_mut(&mut self, row: usize) -> Option<&mut Row> {
-        self.raw.get_mut(row)
+        self.raw.get_mut(row.checked_sub(self.history.len())?)
+    }
+
+    pub(crate) fn mark_scrolled_notice(&mut self, from: Option<u64>) {
+        self.notice_start = from;
     }
 
     /// Clamp a caller-supplied scroll region to rows that actually exist.
@@ -1441,56 +1450,39 @@ impl Grid {
         if !full_screen {
             self.cut_link_into(top);
         }
-        let sb = self.scrollback_len();
-        self.raw[sb + bottom].wrapped = false;
+        self.raw[bottom].wrapped = false;
 
         if full_screen {
-            // Full-screen: the scrolled-off lines become scrollback, and the
-            // deque is trimmed back to the cap.
-            //
-            // Split into the lines that genuinely extend the deque and the
-            // lines that only displace an equally old one. Once scrollback is
-            // full — the steady state for any long-lived pane — a scroll is a
-            // pure recycle: pop the oldest row, blank it, push it back. That
-            // is allocation-free and O(1) per line. Pushing all `n` first and
-            // trimming afterwards costs the same number of deque operations
-            // but allocates `n` fresh rows before freeing `n` old ones, which
-            // measured ~1.8x slower on a 1000-row pane because the allocator
-            // never gets to reuse the row it just freed.
-            let max_total = self.rows + self.config.max_scrollback;
-            let grow = n.min(max_total.saturating_sub(self.raw.len()));
-            for _ in 0..grow {
-                self.raw.push_back(Row::new(self.cols));
-            }
-            let cols = self.cols;
-            for _ in 0..(n - grow) {
-                let mut row = match self.raw.pop_front() {
-                    Some(row) => row,
-                    None => break,
-                };
-                self.evicted = self.evicted.saturating_add(1);
-                if row.len() == cols {
-                    row.reset(Color::Default);
-                } else {
-                    row = Row::new(cols);
+            for _ in 0..n {
+                let mut row = self
+                    .raw
+                    .pop_front()
+                    .expect("scroll clamped to the viewport");
+                let absolute = self.evicted + self.history.len() as u64;
+                if self.notice_start.is_some_and(|from| absolute >= from) {
+                    for cell in row.cells_mut().iter_mut().filter(|c| **c != Cell::EMPTY) {
+                        cell.mark_notice();
+                    }
                 }
+                self.archive_row(&row);
+                row.reset(Color::Default);
                 self.raw.push_back(row);
             }
-            // Restores the cap if it was already exceeded (a scrollback config
-            // change can leave the deque over the line); a no-op otherwise.
-            while self.raw.len() > max_total {
-                self.raw.pop_front();
-                self.evicted = self.evicted.saturating_add(1);
-            }
         } else {
-            let sb = self.scrollback_len();
-            let (start, end) = (sb + top, sb + bottom + 1);
+            let (start, end) = (top, bottom + 1);
             self.rotate_range_left(start, end, n);
             for idx in (end - n)..end {
                 self.blank_row_at(idx);
             }
         }
         self.mark_scrolled(top, bottom);
+    }
+
+    fn archive_row(&mut self, row: &Row) {
+        let dropped = self
+            .history
+            .push(row, self.history_limit, self.config.max_scrollback);
+        self.evicted = self.evicted.saturating_add(dropped as u64);
     }
 
     /// Scroll a region down by `n` lines in one bulk operation.
@@ -1510,13 +1502,12 @@ impl Grid {
         }
         self.mutations = self.mutations.saturating_add(n as u64);
 
-        let sb = self.scrollback_len();
         self.cut_link_into(top);
         if n < height {
             // Its continuation is discarded; it lands on the region's bottom.
-            self.raw[sb + bottom - n].wrapped = false;
+            self.raw[bottom - n].wrapped = false;
         }
-        let (start, end) = (sb + top, sb + bottom + 1);
+        let (start, end) = (top, bottom + 1);
         // Rotate right by n == rotate left by height - n.
         self.rotate_range_left(start, end, height - n);
         for idx in start..(start + n) {
@@ -1542,9 +1533,8 @@ impl Grid {
     /// Clear all visible rows (reset to empty with given background).
     pub fn clear_visible(&mut self, bg: Color) {
         self.bump_mutations();
-        let sb = self.scrollback_len();
-        for i in sb..self.raw.len() {
-            self.raw[i].reset(bg);
+        for row in &mut self.raw {
+            row.reset(bg);
         }
         self.cut_history_link();
         self.dirty.mark_rows(0, self.rows, self.rows, self.cols);
@@ -1562,9 +1552,8 @@ impl Grid {
     /// across that boundary.
     pub fn fill_alignment_pattern(&mut self) {
         self.bump_mutations();
-        let sb = self.scrollback_len();
-        for i in sb..self.raw.len() {
-            self.raw[i].fill_alignment_pattern();
+        for row in &mut self.raw {
+            row.fill_alignment_pattern();
         }
         self.cut_history_link();
         self.dirty.mark_rows(0, self.rows, self.rows, self.cols);
@@ -1573,9 +1562,8 @@ impl Grid {
     /// Clear rows from `start_row` to the end of the visible area.
     pub fn clear_below(&mut self, start_row: usize, bg: Color) {
         self.bump_mutations();
-        let sb = self.scrollback_len();
-        for i in (sb + start_row)..self.raw.len() {
-            self.raw[i].reset(bg);
+        for row in self.raw.iter_mut().skip(start_row) {
+            row.reset(bg);
         }
         self.dirty
             .mark_rows(start_row, self.rows, self.rows, self.cols);
@@ -1584,8 +1572,7 @@ impl Grid {
     /// Clear rows from the top of the visible area to `end_row` (inclusive).
     pub fn clear_above(&mut self, end_row: usize, bg: Color) {
         self.bump_mutations();
-        let sb = self.scrollback_len();
-        for row in self.raw.range_mut(sb..=sb + end_row) {
+        for row in self.raw.range_mut(..=end_row) {
             row.reset(bg);
         }
         self.cut_history_link();
@@ -1605,7 +1592,7 @@ impl Grid {
     }
 
     /// Resize the grid, carrying `points` through it. A column change reflows
-    /// soft-wrapped lines (see [`append_reflowed_line`]). Rows with no content
+    /// every soft-wrapped line (see [`crate::rewrap`]). Rows with no content
     /// below every row-holding point give way before a row scrolls off the top.
     pub(crate) fn resize_with_points(
         &mut self,
@@ -1614,7 +1601,7 @@ impl Grid {
         points: &mut [ResizePoint],
     ) {
         if new_cols != self.cols && new_cols > 0 && new_rows > 0 {
-            self.resize_reflowing_columns(new_rows, new_cols, points);
+            self.rewrap(new_rows, new_cols, points);
             return;
         }
 
@@ -1626,12 +1613,152 @@ impl Grid {
             .filter(|p| p.holds_row)
             .map(|p| sb + p.row)
             .max();
+        let before = self.evicted;
         self.resize_canvas_trimming(new_rows, new_cols, RowTrim::BelowContent(floor));
+        let dropped = (self.evicted - before) as usize;
         for point in points.iter_mut() {
             let abs_row = sb + point.row;
-            let on_screen = (self.scrollback_len()..self.raw.len()).contains(&abs_row);
-            (point.row, point.col) = self.visible_cursor_from_abs(abs_row, point.col);
+            let abs_row = abs_row.checked_sub(dropped);
+            let visible = self.scrollback_len()..self.total_lines();
+            let on_screen = abs_row.is_some_and(|row| visible.contains(&row));
+            (point.row, point.col) = self.visible_cursor_from_abs(abs_row.unwrap_or(0), point.col);
             point.past_glyph &= on_screen;
+        }
+    }
+
+    /// Lay every retained row out at `new_cols`, once. See [`crate::rewrap`].
+    fn rewrap(&mut self, new_rows: usize, new_cols: usize, points: &mut [ResizePoint]) {
+        let before = self.evicted;
+        let source = self.history.take();
+        let screen = std::mem::take(&mut self.raw);
+        let above = source.len();
+
+        let mut pins = vec![Pin {
+            row: above,
+            col: 0,
+            mark: Mark::Top,
+        }];
+        pins.extend(points.iter().enumerate().map(|(index, p)| Pin {
+            row: above + p.row,
+            col: display_width_until(
+                screen[p.row].reflow_cells(),
+                p.col + usize::from(p.past_glyph),
+            ),
+            mark: Mark::Point {
+                index,
+                after_print: p.after_print,
+            },
+        }));
+        let readers: Vec<_> = self
+            .reflow_readers
+            .lock()
+            .expect("reflow reader registry poisoned")
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut held = Vec::with_capacity(readers.len());
+        for (reader, positions) in readers.iter().enumerate() {
+            let mut positions = positions.lock().expect("reflow reader positions poisoned");
+            for (slot, position) in positions.iter_mut().enumerate() {
+                // A position whose row is gone stays gone.
+                if let Some((row, col)) = position.take()
+                    && let Some(row) = row.checked_sub(before)
+                {
+                    pins.push(Pin {
+                        row: row as usize,
+                        col,
+                        mark: Mark::Held { reader, slot },
+                    });
+                }
+            }
+            held.push(positions);
+        }
+        for (index, placement) in self.placements.iter().enumerate() {
+            if let Some(row) = placement.abs_row.checked_sub(before) {
+                pins.push(Pin {
+                    row: row as usize,
+                    col: placement.col,
+                    mark: Mark::Image(index),
+                });
+            }
+        }
+        pins.sort_by_key(|pin| pin.row);
+
+        let limits = (self.history_limit, self.config.max_scrollback);
+        let mut pass = Rewrap::new(&mut self.history, limits, new_cols, pins);
+        pass.read_history(source);
+        pass.read_screen(screen, new_rows);
+
+        let (mut top, mut floor) = (0, None);
+        for placed in &pass.placed {
+            match placed.mark {
+                Mark::Top => top = placed.row,
+                Mark::Point { index, .. } if points[index].holds_row => {
+                    floor = floor.max(Some(placed.row));
+                }
+                _ => {}
+            }
+        }
+        while pass.rows > top + new_rows
+            && floor.is_none_or(|floor| pass.rows - 1 > floor)
+            && pass
+                .screen
+                .back()
+                .is_some_and(|(record, _)| record.content == 0)
+        {
+            pass.screen.pop_back();
+            pass.rows -= 1;
+        }
+        pass.archive_above(new_rows);
+        let (mut total, placed) = (pass.rows, std::mem::take(&mut pass.placed));
+        self.evicted = before.saturating_add(pass.dropped as u64);
+        self.raw = std::mem::take(&mut pass.screen)
+            .into_iter()
+            .map(|(record, bytes)| record.unpack(&bytes))
+            .collect();
+        while self.raw.len() < new_rows
+            && let Some(mut row) = self.history.pop()
+        {
+            row.resize(new_cols, Cell::default());
+            self.raw.push_front(row);
+        }
+        while self.raw.len() < new_rows {
+            self.raw.push_back(Row::new(new_cols));
+            total += 1;
+        }
+
+        self.rows = new_rows;
+        self.cols = new_cols;
+        self.dirty.resize_rows(new_rows);
+        self.dirty.mark_all();
+        self.reflow_generation += 1;
+
+        let screen_top = total - new_rows;
+        for Placed {
+            mark,
+            row,
+            col,
+            past_glyph,
+        } in placed
+        {
+            let absolute = before.saturating_add(row as u64);
+            match mark {
+                Mark::Top => {}
+                Mark::Point { index, .. } => {
+                    let p = &mut points[index];
+                    p.row = row.saturating_sub(screen_top).min(new_rows - 1);
+                    p.col = col;
+                    p.past_glyph = past_glyph && (screen_top..total).contains(&row);
+                }
+                Mark::Held { reader, slot } if absolute >= self.evicted && row < total => {
+                    held[reader][slot] = Some((absolute, col));
+                }
+                Mark::Held { .. } => {}
+                Mark::Image(index) => {
+                    let placement = &mut self.placements[index];
+                    (placement.abs_row, placement.col) = (absolute, col);
+                }
+            }
         }
     }
 
@@ -1644,6 +1771,14 @@ impl Grid {
     fn resize_canvas_trimming(&mut self, new_rows: usize, new_cols: usize, trim: RowTrim) {
         let resized = new_rows != self.rows || new_cols != self.cols;
         if new_cols != self.cols {
+            if self.scrollback_len() > 0 {
+                let mut old = self.history.take();
+                while let Some(mut row) = old.consume_first() {
+                    row.resize(new_cols, Cell::default());
+                    row.sanitize_wide_pairs(Color::Default);
+                    self.archive_row(&row);
+                }
+            }
             for row in self.raw.iter_mut() {
                 row.resize(new_cols, Cell::default());
                 row.sanitize_wide_pairs(Color::Default);
@@ -1662,7 +1797,7 @@ impl Grid {
                 && self.raw.back().is_some_and(|back| match trim {
                     RowTrim::Canvas => true,
                     RowTrim::BelowContent(floor) => {
-                        floor.is_none_or(|floor| self.raw.len() - 1 > floor)
+                        floor.is_none_or(|floor| self.total_lines() - 1 > floor)
                             && !row_has_content(back)
                     }
                 })
@@ -1670,9 +1805,9 @@ impl Grid {
                 self.raw.pop_back();
                 removed += 1;
             }
-            // Ensure we still have at least new_rows lines.
-            while self.raw.len() < new_rows {
-                self.raw.push_back(Row::new(self.cols));
+            for _ in removed..excess {
+                let row = self.raw.pop_front().expect("resize within the viewport");
+                self.archive_row(&row);
             }
         } else if new_rows > self.rows {
             // Growing: pull lines from scrollback or add empty lines.
@@ -1682,8 +1817,11 @@ impl Grid {
             } else {
                 lines_needed.min(self.scrollback_len())
             };
-            // Lines from scrollback are already in the VecDeque -- we just
-            // expand the "visible" window by adjusting self.rows.
+            for _ in 0..from_scrollback {
+                let mut row = self.history.pop().expect("retained history row");
+                row.resize(self.cols, Cell::default());
+                self.raw.push_front(row);
+            }
             let new_lines = lines_needed - from_scrollback;
             for _ in 0..new_lines {
                 self.raw.push_back(Row::new(self.cols));
@@ -1694,201 +1832,6 @@ impl Grid {
         self.dirty.resize_rows(new_rows);
         if resized {
             self.dirty.mark_all();
-        }
-    }
-
-    fn resize_reflowing_columns(
-        &mut self,
-        new_rows: usize,
-        new_cols: usize,
-        points: &mut [ResizePoint],
-    ) {
-        let old_scrollback_len = self.scrollback_len();
-        let mut anchors = Vec::with_capacity(points.len());
-        let mut logical_lines = Vec::new();
-        let mut current = LogicalLine::default();
-        let readers: Vec<_> = self
-            .reflow_readers
-            .lock()
-            .expect("reflow reader registry poisoned")
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        let mut held: Vec<_> = readers
-            .iter()
-            .enumerate()
-            .flat_map(|(reader, positions)| {
-                (*positions.lock().expect("reflow reader positions poisoned"))
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(move |(slot, point)| {
-                        let (row, col) = point?;
-                        Some((row, col, reader, slot))
-                    })
-            })
-            .filter(|&(row, _, _, _)| row >= self.evicted)
-            .collect();
-        held.sort_unstable_by_key(|point| point.0);
-        let mut held = held.into_iter().peekable();
-        let mut held_offsets = Vec::new();
-        // Where the old viewport began, to find where history ends after reflow.
-        let mut viewport_top = (0, 0);
-
-        let mut at_line_start = true;
-        for (abs_row, row) in std::mem::take(&mut self.raw).into_iter().enumerate() {
-            let absolute = self.evicted + abs_row as u64;
-            // A complete history row that fits and carries no anchor only
-            // changes its padding. Keep its original cell allocation.
-            if at_line_start
-                && !row.wrapped
-                && abs_row < old_scrollback_len
-                && held.peek().is_none_or(|point| point.0 != absolute)
-                && row
-                    .cells
-                    .get(new_cols..)
-                    .is_none_or(|tail| tail.iter().all(is_padding))
-            {
-                logical_lines.push(ReflowLine::Reuse(row));
-                continue;
-            }
-            let cells = row.reflow_cells();
-            while let Some((_, col, reader, slot)) = held.next_if(|point| point.0 == absolute) {
-                held_offsets.push((
-                    reader,
-                    slot,
-                    logical_lines.len(),
-                    current.read_width + col.min(cells.len()),
-                ));
-            }
-            if abs_row == old_scrollback_len {
-                viewport_top = (logical_lines.len(), current.read_width);
-            }
-            for (point, p) in points.iter().enumerate() {
-                if old_scrollback_len + p.row == abs_row {
-                    let col = p.col + usize::from(p.past_glyph);
-                    anchors.push(CursorAnchor {
-                        point,
-                        logical_line: logical_lines.len(),
-                        display_offset: current.read_width + display_width_until(cells, col),
-                    });
-                }
-            }
-            current.push_row(cells);
-            at_line_start = !row.wrapped;
-            if at_line_start {
-                logical_lines.push(ReflowLine::Reflow(std::mem::take(&mut current)));
-            }
-        }
-        // A last row still soft-wrapping opens a line that anchors may point
-        // into, even when every cell it read was a dropped gap.
-        if !at_line_start || logical_lines.is_empty() {
-            logical_lines.push(ReflowLine::Reflow(current));
-        }
-
-        let mut reflowed = VecDeque::new();
-        // Only the viewport, cursors and held readers need cell positions.
-        let mut track_line = vec![false; logical_lines.len()];
-        track_line[viewport_top.0] = true;
-        for anchor in &anchors {
-            track_line[anchor.logical_line] = true;
-        }
-        for &(_, _, line, _) in &held_offsets {
-            track_line[line] = true;
-        }
-        let mut line_ranges = Vec::with_capacity(logical_lines.len());
-        for (line, track) in logical_lines.into_iter().zip(track_line) {
-            let positions = match line {
-                ReflowLine::Reuse(mut row) => {
-                    debug_assert!(!track);
-                    row.resize(new_cols, Cell::default());
-                    reflowed.push_back(row);
-                    None
-                }
-                ReflowLine::Reflow(line) => {
-                    append_reflowed_line(&mut reflowed, line, new_cols, track)
-                }
-            };
-            line_ranges.push(positions);
-        }
-        // Every anchor's row was read into a line that was then pushed.
-        let mapped: Vec<_> = anchors
-            .iter()
-            .map(|a| {
-                let line = line_ranges[a.logical_line]
-                    .as_ref()
-                    .expect("cursor line is tracked");
-                let after_print = points[a.point].after_print;
-                (
-                    a.point,
-                    line.position_for_offset(a.display_offset, after_print),
-                )
-            })
-            .collect();
-        let floor = mapped
-            .iter()
-            .filter(|(point, _)| points[*point].holds_row)
-            .map(|(_, (row, _, _))| *row)
-            .max();
-
-        while reflowed.len() < new_rows {
-            reflowed.push_back(Row::new(new_cols));
-        }
-        let (top_line, top_offset) = viewport_top;
-        let history = line_ranges[top_line]
-            .as_ref()
-            .expect("viewport top line is tracked")
-            .position_for_offset(top_offset, false)
-            .0;
-        // Uncapped: the history cap evicts from the front below, never by
-        // pulling history into the viewport.
-        let min_total_to_keep = history + new_rows;
-        while reflowed.len() > min_total_to_keep
-            && floor.is_none_or(|floor| reflowed.len() - 1 > floor)
-            && reflowed.back().is_some_and(|row| !row_has_content(row))
-        {
-            reflowed.pop_back();
-        }
-        while reflowed.len() < new_rows {
-            reflowed.push_back(Row::new(new_cols));
-        }
-        let max_total = new_rows + self.config.max_scrollback;
-        let mut dropped_rows = 0;
-        while reflowed.len() > max_total {
-            reflowed.pop_front();
-            dropped_rows += 1;
-        }
-
-        let kept = dropped_rows..dropped_rows + reflowed.len();
-        let mut updated = vec![[None; 3]; readers.len()];
-        for (reader, slot, line, offset) in held_offsets {
-            let map = line_ranges[line].as_ref().expect("held line is tracked");
-            let (row, col, _) = map.position_for_offset(offset, false);
-            if kept.contains(&row) {
-                updated[reader][slot] = Some((self.evicted + row as u64, col));
-            }
-        }
-        for (reader, positions) in readers.iter().zip(updated) {
-            *reader.lock().expect("reflow reader positions poisoned") = positions;
-        }
-        self.reflow_generation += 1;
-
-        self.evicted = self.evicted.saturating_add(dropped_rows as u64);
-        self.raw = reflowed;
-        self.rows = new_rows;
-        self.cols = new_cols;
-        self.dirty.resize_rows(new_rows);
-        self.dirty.mark_all();
-
-        // A point whose row left the screen is clamped onto it, without its wrap.
-        let visible = self.scrollback_len()..self.raw.len();
-        for (point, (abs_row, col, past_glyph)) in mapped {
-            let on_screen = abs_row
-                .checked_sub(dropped_rows)
-                .is_some_and(|abs_row| visible.contains(&abs_row));
-            let (row, col) =
-                self.visible_cursor_from_abs(abs_row.saturating_sub(dropped_rows), col);
-            let p = &mut points[point];
-            (p.row, p.col, p.past_glyph) = (row, col, past_glyph && on_screen);
         }
     }
 
@@ -1914,9 +1857,7 @@ impl Grid {
     /// Clear the scrollback buffer entirely.
     pub fn clear_scrollback(&mut self) {
         let sb = self.scrollback_len();
-        for _ in 0..sb {
-            self.raw.pop_front();
-        }
+        self.history.take();
         self.evicted = self.evicted.saturating_add(sb as u64);
         self.clears = self.clears.saturating_add(1);
     }
@@ -1927,75 +1868,45 @@ impl Grid {
     }
 
     /// Every line, oldest scrollback first.
-    pub fn lines(&self) -> impl ExactSizeIterator<Item = &Row> {
-        self.raw.iter()
+    pub fn lines(&self) -> impl ExactSizeIterator<Item = Cow<'_, Row>> {
+        (0..self.total_lines()).map(|row| self.row(row).expect("retained grid row"))
     }
 
     /// Lay `lines` into this blank grid as content, sharing their cells,
     /// with one blank line after them and blank lines
     /// below to fill the screen. Returns the visible row of that first blank
     /// line, where the cursor goes. The last line never soft-wraps into it.
-    pub(crate) fn seed(&mut self, lines: Vec<Row>) -> usize {
-        let mut raw: VecDeque<Row> = lines
-            .into_iter()
-            .map(|mut row| {
-                if row.len() != self.cols {
-                    row.resize(self.cols, Cell::default());
-                }
-                row
-            })
-            .collect();
-        if let Some(last) = raw.back_mut() {
+    pub(crate) fn seed(&mut self, lines: impl IntoIterator<Item = Row>) -> usize {
+        self.history.take();
+        self.raw.clear();
+        for row in lines {
+            if self.raw.len() == self.rows {
+                let first = self.raw.pop_front().expect("nonempty viewport");
+                self.archive_row(&first);
+            }
+            self.raw.push_back(row);
+        }
+        if let Some(last) = self.raw.back_mut() {
             last.wrapped = false;
         }
-        raw.push_back(Row::new(self.cols));
-        let mut cursor = raw.len() - 1;
-        while raw.len() < self.rows {
-            raw.push_back(Row::new(self.cols));
+        if self.raw.len() == self.rows {
+            let first = self.raw.pop_front().expect("nonempty viewport");
+            self.archive_row(&first);
         }
-        let max_total = self.rows + self.config.max_scrollback;
-        let dropped = raw.len().saturating_sub(max_total);
-        raw.drain(..dropped);
-        cursor -= dropped;
-        self.evicted = self.evicted.saturating_add(dropped as u64);
-        self.raw = raw;
+        let cursor = self.raw.len();
+        while self.raw.len() < self.rows {
+            self.raw.push_back(Row::new(self.cols));
+        }
         self.bump_mutations();
         self.dirty.mark_all();
-        cursor - self.scrollback_len()
-    }
-}
-
-impl ReflowedLineMap {
-    /// `(abs_row, col, past_glyph)` for a display offset into the logical
-    /// line. Past the content, the offset counts on along the final row and
-    /// clamps to the last column. A position printing left there becomes a
-    /// deferred wrap when it lands on the edge, or when the clamp would put
-    /// it on content; an addressed one never does.
-    fn position_for_offset(&self, offset: usize, after_print: bool) -> (usize, usize, bool) {
-        let last_col = self.cols.saturating_sub(1);
-        if offset >= self.display_width {
-            let target = self.end_col + (offset - self.display_width);
-            if target < self.cols {
-                return (self.end_row, target, false);
-            }
-            let past = after_print && (target == self.cols || self.end_col >= self.cols);
-            return (self.end_row, last_col, past);
-        }
-
-        for cell in &self.cells {
-            if offset >= cell.offset && offset < cell.offset + cell.width {
-                return (cell.row, cell.col + (offset - cell.offset), false);
-            }
-        }
-
-        (self.range.start, 0, false)
+        cursor
     }
 }
 
 impl Row {
     /// The cells a reflow reads: all of them, less the wide-gap blanks that
     /// still end a soft-wrapped row.
-    fn reflow_cells(&self) -> &[Cell] {
+    pub(crate) fn reflow_cells(&self) -> &[Cell] {
         let gaps = if self.wrapped {
             self.cells
                 .iter()
@@ -2019,110 +1930,6 @@ fn display_width_until(cells: &[Cell], col: usize) -> usize {
         .take(col.min(cells.len()))
         .map(|cell| usize::from(cell.width))
         .sum()
-}
-
-fn display_width(cells: &[Cell]) -> usize {
-    cells.iter().map(|cell| usize::from(cell.width)).sum()
-}
-
-/// Lay one logical line out at `cols`.
-///
-/// Content wraps. Padding — the blanks after the last content cell, across
-/// soft wraps, that an erase could have produced ([`is_padding`]) — never
-/// wraps and never adds a row: the final row keeps, in order, as much of it
-/// as fits after the content, and the rest is dropped. A space carrying
-/// anything an erase does not write (a foreground, a flag, a hyperlink) is
-/// content.
-fn append_reflowed_line(
-    rows: &mut VecDeque<Row>,
-    line: LogicalLine,
-    cols: usize,
-    track_positions: bool,
-) -> Option<ReflowedLineMap> {
-    debug_assert!(cols > 0);
-
-    let LogicalLine {
-        mut cells,
-        content_len,
-        ..
-    } = line;
-    let padding = cells.split_off(content_len);
-    let display_width = track_positions.then(|| display_width(&cells));
-    let start = rows.len();
-    let mut row = Row::new(cols);
-    let mut col = 0;
-    let mut logical_offset = 0;
-    let mut positions = Vec::new();
-
-    for cell in cells
-        .into_iter()
-        .filter(|cell| !cell.is_wide_continuation())
-    {
-        let width = usize::from(cell.width).max(1);
-        if col >= cols {
-            row.wrapped = true;
-            rows.push_back(row);
-            row = Row::new(cols);
-            col = 0;
-        }
-        if width > cols {
-            let mut blank = cell;
-            blank.reset(blank.style.bg);
-            row[col] = blank;
-            if track_positions {
-                positions.push(ReflowedCellPosition {
-                    offset: logical_offset,
-                    row: rows.len(),
-                    col,
-                    width: 1,
-                });
-            }
-            logical_offset += width;
-            col += 1;
-            continue;
-        }
-        if col + width > cols && col > 0 {
-            row.wrapped = true;
-            row[col] = Cell::wide_gap(Cell::default());
-            rows.push_back(row);
-            row = Row::new(cols);
-            col = 0;
-        }
-
-        if track_positions {
-            positions.push(ReflowedCellPosition {
-                offset: logical_offset,
-                row: rows.len(),
-                col,
-                width,
-            });
-        }
-
-        row[col] = cell;
-        if width == 2 && col + 1 < cols {
-            row[col + 1] = Cell::wide_continuation();
-        }
-        logical_offset += width;
-        col += width.min(cols);
-    }
-
-    let end_row = rows.len();
-    let end_col = col;
-    // `col <= cols`: every placement above ends at or before the edge.
-    for (slot, cell) in row.cells_mut()[col..].iter_mut().zip(padding) {
-        *slot = cell;
-    }
-    rows.push_back(row);
-    let end = rows.len();
-
-    display_width.map(|display_width| ReflowedLineMap {
-        range: start..end,
-        cells: positions,
-        end_row,
-        end_col,
-        display_width,
-        cols,
-    })
 }
 
 impl Grid {
@@ -2177,8 +1984,10 @@ impl Grid {
     /// Set whether the row above visible `row` (in history for row 0)
     /// continues into it.
     pub(crate) fn set_link_into(&mut self, row: usize, wrapped: bool) {
-        if let Some(above) = (self.scrollback_len() + row).checked_sub(1) {
+        if let Some(above) = row.checked_sub(1) {
             self.raw[above].wrapped = wrapped;
+        } else {
+            self.history.set_last_wrap(wrapped);
         }
     }
 
@@ -2339,7 +2148,7 @@ mod tests {
     fn assert_grid_wide_invariants(grid: &Grid) {
         for row_idx in 0..grid.total_lines() {
             let row = grid.row(row_idx).expect("row exists");
-            assert_row_wide_invariants(row);
+            assert_row_wide_invariants(&row);
         }
     }
 
@@ -2372,6 +2181,18 @@ mod tests {
         assert_eq!(grid.scrollback_row(0).unwrap()[0].ch, 'A');
         // New bottom row should be empty.
         assert_eq!(grid.visible_row(2)[0].ch, ' ');
+    }
+
+    #[test]
+    fn history_keeps_more_than_five_thousand_short_rows() {
+        let mut grid = Grid::new(2, 20, GridConfig::default());
+        grid.visible_row_mut(0)[0].ch = 'A';
+        for _ in 0..5_001 {
+            grid.scroll_up(0, 1);
+        }
+        assert_eq!(grid.scrollback_len(), 5_001);
+        assert_eq!(grid.evicted(), 0);
+        assert_eq!(grid.scrollback_row(0).unwrap()[0].ch, 'A');
     }
 
     #[test]
@@ -3054,7 +2875,7 @@ mod tests {
             resolved.is_none(),
             "an anchor from the previous alternate-screen session resolved to \
              a live row of this one: {:?}",
-            resolved.map(row_text),
+            resolved.as_deref().map(row_text),
         );
     }
 
@@ -3189,7 +3010,10 @@ mod tests {
         assert_eq!(grid.scrollback_len(), 1);
 
         grid.fill_alignment_pattern();
-        assert_eq!(row_text(grid.scrollback_row(0).expect("history")), "keepme");
+        assert_eq!(
+            row_text(&grid.scrollback_row(0).expect("history")),
+            "keepme"
+        );
     }
 
     /// A wide pair spans two cells; the fill replaces both with single-width
@@ -3322,6 +3146,34 @@ mod placement_refusal_tests {
             z: 0,
             geometry: ImageGeometry::full(1, 1),
         }
+    }
+
+    #[test]
+    fn a_full_grid_reclaims_oldest_offscreen_placements_before_refusing() {
+        let mut g = Grid::new(10, 20, GridConfig::default());
+        let placement_at = |id, abs_row| Placement {
+            abs_row,
+            ..at(id, 3)
+        };
+        let mut partly_visible = placement_at(1, 1);
+        partly_visible.geometry.display = Some((1, 2));
+        assert!(g.put(partly_visible));
+        assert!(g.put(placement_at(2, 1)));
+        assert!(g.put(placement_at(3, 0)));
+        for id in 4..=MAX_PLACEMENTS as u32 {
+            assert!(g.put(placement_at(id, 2)));
+        }
+        g.scroll_up_n(0, 9, 2);
+
+        let fresh = MAX_PLACEMENTS as u32 + 1;
+        for (new, oldest) in [(fresh, 3), (fresh + 1, 2)] {
+            assert!(g.put(placement_at(new, 2)), "new image {new} was refused");
+            assert!(!g.shows_image(oldest), "oldest image {oldest} survived");
+            assert!(g.shows_image(1), "a partially visible image was removed");
+        }
+        assert!(!g.put(placement_at(fresh + 2, 2)));
+        assert_eq!(g.placements().len(), MAX_PLACEMENTS);
+        assert_eq!(g.placed_bytes, 3 * MAX_PLACEMENTS);
     }
 
     /// A redraw under a live image id frees the old picture on its way in --

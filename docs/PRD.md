@@ -349,13 +349,10 @@ Agents operate in **read → plan → apply → verify** loops.
 
 ### 5.5 Virtual terminal grid
 
-Each pane maintains a `VirtualTerminal`:
-- **Grid**: VecDeque-based (following Alacritty's proven pattern) with configurable scrollback (default 10,000 lines)
-- **Cell representation**: Compact 4-byte cells for simple ASCII, extended storage for styled/wide characters
-- **Parser**: `vte` crate (v0.15) with the `ansi` feature for typed handler callbacks
-- **Lazy allocation**: Scrollback is not pre-allocated for panes that haven't produced output
-
-Memory budget for idle daemon target (60 MB): 10,000 lines × 200 cols × ~4 bytes/cell × 14 panes ≈ 112 MB is too much. Solution: default scrollback of 5,000 lines (configurable), compact cell representation, and lazy allocation.
+Each pane maintains a `VirtualTerminal` with a `vte` parser and mutable
+viewport rows. History pages are allocated as output scrolls off the screen.
+They have a per-pane logical budget of 50 MB by default and share a configurable
+daemon-wide allocation budget. Cold history compresses in the background.
 
 ---
 
@@ -1393,10 +1390,13 @@ prefix = "ctrl+space"
 mouse = true
 status_bar = true
 status_bar_position = "bottom"
-scrollback_lines = 5000
 pane_border_style = "rounded"                      # "thin", "thick", "double", "rounded", "none"
 show_pane_titles = true
 auto_title = true
+
+[scrollback]
+pane_bytes = 50000000
+total_bytes = 512000000
 
 [theme]
 name = "default-dark"

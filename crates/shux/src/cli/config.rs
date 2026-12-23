@@ -108,6 +108,12 @@ workspace = true
 # `reset`) deletes the saved copy at once, and false deletes every saved copy.
 scrollback = true
 
+[scrollback]
+# Uncompressed history per pane, excluding the current screen.
+pane_bytes = 50000000
+# Shared reservation for all history pages, including room for readers.
+total_bytes = 512000000
+
 [resume]
 # Bring coding agents back in their pane, in the same conversation, when the
 # workspace is restored: Claude Code, Codex, Grok and agy, each once its

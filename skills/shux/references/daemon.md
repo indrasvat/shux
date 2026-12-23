@@ -24,7 +24,7 @@ commands don't.
   agents that reported how to resume (next section). A pane started with `-- <argv>`
   comes back as a shell, not as that program.
 - **Its scrollback comes back above that shell**, cell for cell: colours, styles, wide
-  characters, links and soft wraps, which rewrap at a new width. One dim `shux: restored
+  characters, links and soft wraps. One dim `shux: restored
   after a daemon restart` line separates it from the new prompt. It is the primary
   screen only: a pane that was in vim comes back with the shell lines from behind vim,
   in the shell's colours, not vim's. The rows are laid back as cells, never replayed, so
@@ -86,6 +86,34 @@ before turning it off if you don't want that.
 
 Restore needs a local filesystem (working locks, atomic rename, directory fsync); NFS is
 not supported.
+
+### Scrollback size
+
+```toml
+[scrollback]
+pane_bytes = 50000000
+total_bytes = 512000000
+```
+
+`pane_bytes` budgets uncompressed history per pane. `total_bytes` budgets
+page allocations across the daemon and reserves space for compression and
+readers. Both exclude the live terminal screen. Set either to zero to disable
+history at that level. Changes apply to running panes and the next restore.
+When a pane runs out of room, its oldest history is discarded first. Copy mode
+holds its row while that row survives, then clamps to the oldest retained row.
+A selection with an evicted endpoint is cleared. Search and copy include cold
+history and join soft wraps. If a selection exceeds the size of one clipboard
+write, copy mode keeps the selection and shows a message.
+
+When a pane gets a new width, all of its history rewraps, however deep: every
+row has the pane's width, and a held copy view, a selection and images stay on
+their text. A pane whose history takes more than a few milliseconds to rewrap
+waits until its size has been still for 50 ms, so a drag costs it one resize.
+Until then its program and its grid both keep the old size. `pane set-size`
+does not wait: the next capture or snapshot sees the size it set. After
+a resize the history is uncompressed again, within `total_bytes`, until the
+background compressor catches up. Older history files still restore, within
+the configured memory limits.
 
 ## Coding agents come back in their pane
 

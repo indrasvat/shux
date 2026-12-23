@@ -229,12 +229,13 @@ fn retained_buffers_do_not_grow_with_toggle_count() {
 }
 
 #[test]
-fn column_reflow_allocates_maps_only_for_tracked_lines() {
-    const HISTORY: usize = 5_000;
-    let mut vt = VirtualTerminal::new(33, 139);
+fn column_reflow_allocations_do_not_grow_with_history() {
+    const VIEW_ROWS: usize = 33;
+    const LOG_LINES: usize = 5_050;
+    let mut vt = VirtualTerminal::new(VIEW_ROWS, 139);
     let line = "\x1b[1;97mB00000001\x1b[0m \x1b[32mINFO\x1b[0m linking release target crc_0042 =============================>\r\n";
-    vt.process(line.repeat(HISTORY + 50).as_bytes());
-    assert_eq!(vt.grid().scrollback_len(), HISTORY);
+    vt.process(line.repeat(LOG_LINES).as_bytes());
+    assert_eq!(vt.grid().scrollback_len(), LOG_LINES - (VIEW_ROWS - 1));
     let origin = vt.presented_evicted() + 4_800;
     let held = vt.track_presented_reflow([(origin, 0), (origin + 2, 0), (origin + 3, 10)]);
 

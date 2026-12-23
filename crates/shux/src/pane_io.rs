@@ -117,7 +117,9 @@ pub struct PaneIoState {
     /// fire-and-forget; `ack: Some(tx)` for synchronous RPCs that must
     /// see the new dimensions on return.
     pub resizers: HashMap<shux_core::model::PaneId, mpsc::Sender<ResizeRequest>>,
-    /// The size last sent to each pane's resizer, queued or applied.
+    /// When a pane with a deep history takes the size it was sent.
+    pub resize_hold: crate::pane_spawn::ResizeHold,
+    /// The size last sent to each pane's resizer, queued, held or applied.
     pub requested_sizes: HashMap<shux_core::model::PaneId, shux_pty::handle::PtySize>,
     /// Per pane and client, the last mouse release that client sent the
     /// pane's program: written once this resolves. That client's takeover
@@ -229,6 +231,7 @@ pub struct PaneIoState {
     pub(crate) pending_histories: crate::pane_history::Pending,
     /// What the scrollback saver last wrote; shared with the final save.
     pub(crate) history_saver: std::sync::Arc<tokio::sync::Mutex<crate::pane_history::Saver>>,
+    pub(crate) history_budget: shux_vt::HistoryBudget,
     /// Restored panes whose shell the restore has yet to start: no one else
     /// starts one there (an attach would, in the wrong directory).
     pub(crate) awaiting_restore: std::collections::HashSet<shux_core::model::PaneId>,
@@ -290,10 +293,40 @@ impl Default for PaneIoState {
 }
 
 impl PaneIoState {
+    /// Give a writer room between PTY batches, or reclaim pages after a limit change.
+    pub(crate) fn reclaim_history_pages(&mut self, target: usize, max_pages: usize) {
+        let mut changed = false;
+        let mut pinned = Vec::new();
+        for _ in 0..max_pages {
+            if self.history_budget.used() <= target {
+                break;
+            }
+            let Some((pane, vt)) = self
+                .vts
+                .iter_mut()
+                .filter(|(pane, vt)| {
+                    !pinned.contains(*pane) && vt.primary_grid().scrollback_len() > 0
+                })
+                .max_by_key(|(_, vt)| vt.primary_grid().scrollback_bytes())
+            else {
+                break;
+            };
+            if vt.release_history_page() {
+                changed = true;
+            } else {
+                pinned.push(*pane);
+            }
+        }
+        if changed {
+            self.render_pulse.bump();
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             writers: HashMap::new(),
             resizers: HashMap::new(),
+            resize_hold: Default::default(),
             requested_sizes: HashMap::new(),
             layout_basis: HashMap::new(),
             mouse_release_written: HashMap::new(),
@@ -325,6 +358,9 @@ impl PaneIoState {
             pending_notices: HashMap::new(),
             pending_histories: HashMap::new(),
             history_saver: Default::default(),
+            history_budget: shux_vt::HistoryBudget::new(
+                shux_core::config::ScrollbackConfig::default().total_bytes,
+            ),
             awaiting_restore: Default::default(),
             restore_ready: tokio::sync::watch::channel(true).1,
             resume: HashMap::new(),
@@ -929,6 +965,126 @@ pub(crate) fn diff_lookup_checkpoint(
 mod tests {
     use super::*;
     use futures::FutureExt as _;
+    use shux_core::model::PaneId;
+
+    #[test]
+    fn shared_reclaim_moves_capacity_to_a_writer_even_with_a_pinned_archive() {
+        let mut state = PaneIoState::new();
+        let batch =
+            b"\x1b[32mCompiling a dependency in the example workspace\x1b[0m\r\n".repeat(96);
+        let idle = shux_core::model::PaneId::new();
+        let pinned = shux_core::model::PaneId::new();
+        let writer = shux_core::model::PaneId::new();
+        for pane in [idle, pinned, writer] {
+            let mut vt = shux_vt::VirtualTerminal::new(8, 96);
+            vt.set_history_budget(state.history_budget.clone());
+            state.vts.insert(pane, vt);
+        }
+        for _ in 0..9 {
+            state.vts.get_mut(&idle).unwrap().process(&batch);
+        }
+        for _ in 0..12 {
+            state.vts.get_mut(&pinned).unwrap().process(&batch);
+        }
+        let before = state.vts[&idle].primary_grid().scrollback_len();
+        let pinned_rows = state.vts[&pinned].primary_grid().scrollback_len();
+        let reader = state.vts[&pinned].presented_rows_snapshot();
+        let limit = state.history_budget.used() + 8192;
+        state.history_budget.set_limit(limit);
+        for _ in 0..18 {
+            if let Some(target) = state.history_budget.take_pressure_target() {
+                state.reclaim_history_pages(target, 8);
+            }
+            state.vts.get_mut(&writer).unwrap().process(&batch);
+            assert!(state.history_budget.used() <= limit);
+        }
+        assert!(state.vts[&writer].primary_grid().scrollback_len() > 128);
+        assert!(state.vts[&idle].primary_grid().scrollback_len() < before);
+        assert_eq!(
+            state.vts[&pinned].primary_grid().scrollback_len(),
+            pinned_rows
+        );
+        state.vts.clear();
+        assert!(state.history_budget.used() > 0);
+        drop(reader);
+        assert_eq!(state.history_budget.used(), 0);
+    }
+
+    fn numbered(state: &mut PaneIoState, pane: PaneId, lines: std::ops::Range<usize>) {
+        let text: String = lines
+            .map(|n| format!("{n:05} {}\r\n", "\x1b[32mx\x1b[0my".repeat(32)))
+            .collect();
+        state.vts.get_mut(&pane).unwrap().process(text.as_bytes());
+    }
+
+    /// The number of the oldest line a pane still keeps.
+    fn oldest_line(state: &PaneIoState, pane: PaneId) -> usize {
+        // Eviction can cut a wrapped line, so look past its tail.
+        (0..)
+            .map_while(|abs| state.vts[&pane].presented_row(abs))
+            .find_map(|row| {
+                let text: String = (0..5).map(|col| row[col].ch).collect();
+                text.parse().ok()
+            })
+            .expect("a retained line")
+    }
+
+    /// Two panes of history that nearly fill the total, the first of them
+    /// being read by a save.
+    fn nearly_full(state: &mut PaneIoState) -> [PaneId; 2] {
+        let panes = [PaneId::new(), PaneId::new()];
+        for pane in panes {
+            let mut vt = shux_vt::VirtualTerminal::new(8, 40);
+            vt.set_history_budget(state.history_budget.clone());
+            state.vts.insert(pane, vt);
+            numbered(state, pane, 0..3000);
+        }
+        panes
+    }
+
+    #[test]
+    fn a_width_change_during_a_save_loses_no_history() {
+        let mut state = PaneIoState::new();
+        let [read, other] = nearly_full(&mut state);
+        let limit = state.history_budget.used() + 64 * 1024;
+        state.history_budget.set_limit(limit);
+        let reader = state.vts[&read].presented_rows_snapshot();
+        let other_rows = state.vts[&other].primary_grid().scrollback_len();
+        let kept = |state: &PaneIoState, when: &str| {
+            assert_eq!(oldest_line(state, read), 0, "{when}");
+            assert_eq!(oldest_line(state, other), 0, "{when}");
+            let rows = state.vts[&other].primary_grid().scrollback_len();
+            assert_eq!(rows, other_rows, "{when}");
+        };
+
+        state.vts.get_mut(&read).unwrap().resize(8, 100);
+        kept(&state, "after the width change");
+        state.reclaim_history_pages(limit, usize::MAX);
+        kept(&state, "after maintenance during the save");
+        drop(reader);
+        state.reclaim_history_pages(limit, usize::MAX);
+        kept(&state, "after the save ended");
+        assert!(state.history_budget.used() <= limit);
+        state.vts.clear();
+        assert_eq!(state.history_budget.used(), 0);
+    }
+
+    #[test]
+    fn output_during_a_save_evicts_only_the_oldest_history() {
+        let mut state = PaneIoState::new();
+        let [read, other] = nearly_full(&mut state);
+        let limit = state.history_budget.used();
+        state.history_budget.set_limit(limit);
+        let reader = state.vts[&read].presented_rows_snapshot();
+
+        numbered(&mut state, read, 3000..3100);
+        let lost = oldest_line(&state, read);
+        assert!(lost < 400, "100 new lines cost {lost} old ones");
+        assert_eq!(oldest_line(&state, other), 0);
+        drop(reader);
+        state.vts.clear();
+        assert_eq!(state.history_budget.used(), 0);
+    }
 
     /// The PTY task stops reading after a command reserved room but before it
     /// queued its line: the command must not be left running, its line lost.

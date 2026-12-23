@@ -358,7 +358,13 @@ fn a_bad_history_file_affects_only_its_pane() {
         let bad = match *name {
             "cut" => text[..text.len() - 3].to_owned(),
             "junk" => text.replacen("[[", "[[\"\u{1b}[2J\",", 1),
-            "future" => text.replacen("\"schema\":1", "\"schema\":99", 1),
+            "future" => {
+                let (header, body) = text.split_once('\n').expect("history header and rows");
+                let mut header: Value = serde_json::from_str(header).expect("JSON history header");
+                header["schema"] = 99.into();
+                assert_eq!(header["schema"], 99, "future fixture must change schema");
+                format!("{header}\n{body}")
+            }
             "huge" => text.replacen("\"cols\":60", "\"cols\":5000", 1),
             _ => continue,
         };

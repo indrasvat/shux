@@ -142,7 +142,8 @@ child, and any locks held by other threads are now unlockable.
 ### shux-vt
 
 - `VirtualTerminal`: per-pane terminal emulator (vte parser).
-- `Grid`: VecDeque-backed cell grid with scrollback (max 5000 lines).
+- `Grid`: mutable viewport rows above a byte-budgeted ring of history pages.
+  Cold pages compress in a background task.
 - Used both inside the daemon (for capture/render) and inside the
   status-bar runner (for parsing ANSI from `starship prompt` etc.).
 

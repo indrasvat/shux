@@ -14,9 +14,12 @@ mod diff;
 mod graphics;
 mod grid;
 mod history;
+mod packed_row;
 mod parser;
 mod program_status;
+mod rewrap;
 mod screen;
+mod scrollback;
 mod settle;
 mod sync;
 mod tabstops;
@@ -55,6 +58,7 @@ pub use parser::{MouseMode, ScrollRegion, TerminalModes, VtHandler};
 #[doc(hidden)]
 pub use program_status::fuzzing;
 pub use program_status::{StatusPublication, StatusRecords, as_of as program_status_as_of};
+pub use scrollback::{DEFAULT_HISTORY_BYTES, HistoryBudget, HistoryCompression};
 pub use settle::{FrameStability, frame_stability_hash};
 
 /// Pixel size of one cell as DECLARED to pane children through
@@ -1345,7 +1349,7 @@ impl VirtualTerminal {
 
     /// One line of the presented frame by absolute index, counting history
     /// from 0. The companion to [`VirtualTerminal::presented_total_lines`].
-    pub fn presented_row(&self, abs: usize) -> Option<&Row> {
+    pub fn presented_row(&self, abs: usize) -> Option<std::borrow::Cow<'_, Row>> {
         let Some(ref frozen) = self.frozen_grid else {
             return self.grid.row(abs);
         };
@@ -1360,6 +1364,19 @@ impl VirtualTerminal {
             self.presented_history_grid().row(abs)
         } else {
             frozen.grid.row(abs - history)
+        }
+    }
+
+    /// Share page storage and freeze the visible cells for a background read.
+    pub fn presented_rows_snapshot(&self) -> PresentedRows {
+        PresentedRows {
+            grid: self.presented_history_grid().clone(),
+            frozen: self.frozen_grid.as_ref().map(|frozen| frozen.grid.clone()),
+            history: self.presented_history_len(),
+            total: self.presented_total_lines(),
+            evicted: self.presented_evicted(),
+            reflow: self.presented_reflow_generation(),
+            screen: self.presented_screen(),
         }
     }
 
@@ -1585,6 +1602,37 @@ impl VirtualTerminal {
         }
     }
 
+    pub fn history_compression(
+        &self,
+        limit: usize,
+    ) -> impl Iterator<Item = HistoryCompression> + '_ {
+        self.primary_grid().history_compression(limit)
+    }
+
+    fn primary_grid_mut(&mut self) -> &mut Grid {
+        if self.modes.alternate_screen
+            && let Some(primary) = &mut self.alt_grid
+        {
+            primary
+        } else {
+            &mut self.grid
+        }
+    }
+
+    /// Install the daemon-wide budget before any output or restored history.
+    pub fn set_history_budget(&mut self, budget: HistoryBudget) {
+        self.primary_grid_mut().set_history_budget(budget);
+    }
+
+    /// Set the maximum logical history for this pane and evict excess rows.
+    pub fn set_history_limit(&mut self, bytes: usize) {
+        self.primary_grid_mut().set_history_limit(bytes);
+    }
+
+    pub fn release_history_page(&mut self) -> bool {
+        self.primary_grid_mut().release_history_page()
+    }
+
     /// Changes whenever what [`PaneHistory::from_vt`] would save changes.
     pub fn history_key(&self) -> history::HistoryKey {
         let grid = self.primary_grid();
@@ -1605,7 +1653,7 @@ impl VirtualTerminal {
         let (rows, cols) = (self.rows, self.cols);
         let (saved_rows, saved_cols) = history.size();
         self.resize(saved_rows, saved_cols);
-        let row = self.grid.seed(history.lines().to_vec());
+        let row = self.grid.seed(history.rows());
         self.cursor.row = row;
         self.cursor.col = 0;
         self.cursor.auto_wrap_pending = false;
@@ -1625,7 +1673,9 @@ impl VirtualTerminal {
     /// saved in a history and never matched by a wait.
     pub fn print_notice(&mut self, text: &str) {
         let start = self.cursor_row_abs();
+        self.grid.mark_scrolled_notice(Some(start));
         self.process(text.as_bytes());
+        self.grid.mark_scrolled_notice(None);
         // The notice is not the program's stream: REP repeats nothing of it.
         self.last_graphic = None;
         self.active_grapheme_cell = None;
@@ -1707,6 +1757,44 @@ impl VirtualTerminal {
             output.push('\n');
         }
         output
+    }
+}
+
+/// Presented rows held by a search or copy request while output continues.
+pub struct PresentedRows {
+    grid: Grid,
+    frozen: Option<Grid>,
+    history: usize,
+    total: usize,
+    evicted: u64,
+    reflow: u64,
+    screen: u64,
+}
+
+impl PresentedRows {
+    pub fn len(&self) -> usize {
+        self.total
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    pub fn row(&self, index: usize) -> Option<std::borrow::Cow<'_, Row>> {
+        match (&self.frozen, index.checked_sub(self.history)) {
+            (Some(grid), Some(index)) => grid.row(index),
+            _ => self.grid.row(index),
+        }
+    }
+
+    /// Translate a captured index while the same history is still presented.
+    pub fn rebase_row(&self, index: usize, vt: &VirtualTerminal) -> Option<usize> {
+        if self.reflow != vt.presented_reflow_generation() || self.screen != vt.presented_screen() {
+            return None;
+        }
+        let absolute = self.evicted.checked_add(index as u64)?;
+        let row = usize::try_from(absolute.checked_sub(vt.presented_evicted())?).ok()?;
+        (row < vt.presented_total_lines()).then_some(row)
     }
 }
 

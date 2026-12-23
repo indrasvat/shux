@@ -290,24 +290,25 @@ pub(crate) async fn save_changed(
     for pane in grown {
         saver.saved.remove(&pane);
     }
-    let changed: Vec<Taken> = {
-        let state = io_state.lock().await;
-        eligible
-            .iter()
-            .filter_map(|pane| {
-                let vt = state.vts.get(pane)?;
-                let incarnation = *state.incarnations.get(pane)?;
-                let key = vt.history_key();
-                (saver.saved.get(pane) != Some(&(incarnation, key))).then(|| Taken {
-                    pane: *pane,
-                    incarnation,
-                    history: PaneHistory::from_vt(vt),
-                    key,
-                })
-            })
-            .collect()
-    };
-    for t in changed {
+    for &pane in &eligible {
+        let t = {
+            let state = io_state.lock().await;
+            let (Some(vt), Some(&incarnation)) =
+                (state.vts.get(&pane), state.incarnations.get(&pane))
+            else {
+                continue;
+            };
+            let key = vt.history_key();
+            if saver.saved.get(&pane) == Some(&(incarnation, key)) {
+                continue;
+            }
+            Taken {
+                pane,
+                incarnation,
+                history: PaneHistory::from_vt(vt),
+                key,
+            }
+        };
         let budget = files.budget(t.pane, eligible.len());
         let f = Arc::clone(&files);
         let (pane, mark) = (t.pane, (t.incarnation, t.key));
@@ -347,6 +348,56 @@ pub(crate) async fn run_saver(
     }
 }
 
+/// Keep compression off the pane output and rendering tasks.
+pub(crate) async fn compress_pages(
+    io_state: Arc<tokio::sync::Mutex<crate::pane_io::PaneIoState>>,
+    config: shux_core::config::ConfigHandle,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let mut tick = tokio::time::interval(crate::timeouts::SCROLLBACK_MAINTENANCE_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        let pages = {
+            let limits = config.current().scrollback;
+            let mut state = io_state.lock().await;
+            let budget = state.history_budget.clone();
+            budget.set_limit(limits.total_bytes);
+            let mut changed = false;
+            for vt in state.vts.values_mut() {
+                let before = vt.primary_grid().scrollback_len();
+                vt.set_history_limit(limits.pane_bytes);
+                changed |= before != vt.primary_grid().scrollback_len();
+            }
+            let target = budget.take_pressure_target().unwrap_or(limits.total_bytes);
+            state.reclaim_history_pages(target, usize::MAX);
+            if changed {
+                state.render_pulse.bump();
+            }
+            state
+                .vts
+                .values()
+                .flat_map(|vt| vt.history_compression(8))
+                .take(64)
+                .collect::<Vec<_>>()
+        };
+        if !pages.is_empty() {
+            let result = tokio::task::spawn_blocking(move || {
+                for page in pages {
+                    page.run();
+                }
+            })
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "scrollback compression task failed");
+            }
+        }
+    }
+}
+
 /// Decode a restored pane's saved scrollback. `Err` is the reason it was set
 /// aside, fit to show in the pane.
 pub(crate) async fn decode(
@@ -355,10 +406,12 @@ pub(crate) async fn decode(
     saved: Result<Vec<u8>, String>,
 ) -> Result<Arc<PaneHistory>, String> {
     let bytes = saved?;
-    let decoded =
-        tokio::task::spawn_blocking(move || PaneHistory::decode(&bytes, &pane.to_string()))
-            .await
-            .map_err(|e| e.to_string())?;
+    let limit = crate::pane_spawn::daemon_scrollback_config().pane_bytes;
+    let decoded = tokio::task::spawn_blocking(move || {
+        PaneHistory::decode_with_limit(&bytes, &pane.to_string(), limit)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     decoded.map(Arc::new).map_err(|e| {
         files.quarantine(pane, &e);
         e.reason().to_owned()

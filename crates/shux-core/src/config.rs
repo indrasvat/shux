@@ -50,6 +50,8 @@ pub struct Config {
     #[serde(default)]
     pub restore: RestoreConfig,
     #[serde(default)]
+    pub scrollback: ScrollbackConfig,
+    #[serde(default)]
     pub resume: ResumeConfig,
     #[serde(default)]
     pub shell: ShellConfig,
@@ -199,6 +201,23 @@ impl Default for RestoreConfig {
         Self {
             workspace: true,
             scrollback: true,
+        }
+    }
+}
+
+/// `[scrollback]` limits for history above live viewports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrollbackConfig {
+    pub pane_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl Default for ScrollbackConfig {
+    fn default() -> Self {
+        Self {
+            pane_bytes: 50_000_000,
+            total_bytes: 512_000_000,
         }
     }
 }

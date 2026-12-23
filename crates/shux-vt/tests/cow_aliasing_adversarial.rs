@@ -24,7 +24,7 @@ struct Fingerprint {
 fn fingerprint(g: &Grid) -> Fingerprint {
     let lines = (0..g.total_lines())
         .map(|i| {
-            let row: &Row = g.row(i).expect("row in range");
+            let row: &Row = &g.row(i).expect("row in range");
             let cells = (0..row.len()).map(|c| row[c].clone()).collect::<Vec<_>>();
             (row.wrapped, cells)
         })

@@ -604,35 +604,98 @@ async fn a_client_whose_session_ends_is_hung_up_on() {
     .await;
 }
 
+/// Client output the terminal has not read.
 #[cfg(target_os = "macos")]
-fn output_backed_up(slave: &OwnedFd) -> bool {
-    // The writer waits for queued bytes to drain even while the PTY can accept more.
-    unread_output(slave) > 0
+fn unread_by_terminal(client: &AttachedClient) -> usize {
+    unread_output(&client._slave)
 }
 
+/// Client output the terminal has not read, counted where it waits: at the master.
+// Not POLLOUT on the slave: Linux can report it writable while the writer stays blocked.
 #[cfg(not(target_os = "macos"))]
-fn output_backed_up(slave: &OwnedFd) -> bool {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    let mut fds = [PollFd::new(slave.as_fd(), PollFlags::POLLOUT)];
-    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|ready| ready == 0)
+fn unread_by_terminal(client: &AttachedClient) -> usize {
+    let mut queued: nix::libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int through a pointer to a live local.
+    let ok =
+        unsafe { nix::libc::ioctl(client.master.as_raw_fd(), nix::libc::FIONREAD, &mut queued) };
+    assert_eq!(ok, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+    usize::try_from(queued).unwrap_or(0)
 }
 
 /// A terminal that stops reading (a stalled ssh, a hung emulator) leaves the
 /// client blocked mid-write. A signal must still end it and restore the modes:
 /// that is exactly when someone reaches for `kill`. On macOS the exit itself
 /// then waits for the unread output to drain, which never comes.
-#[test]
-fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
+#[tokio::test]
+async fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
     let h = Harness::new();
-    h.create_session_running("sig-stalled", &flood_workload());
+    let listener = h.stand_in_attach("sig-stalled").await;
     let mut client = AttachedClient::spawn(&h, "sig-stalled");
     let before = client.initial.clone();
+    let deadline = shux_testkit::Deadline::start();
+    let (stream, _) = deadline
+        .run(listener.accept())
+        .await
+        .expect("the client never connected")
+        .expect("accept");
+    let mut framed = Framed::new(stream, shux_rpc::create_codec());
+    deadline
+        .run(framed.next())
+        .await
+        .expect("no hello")
+        .expect("closed before the hello")
+        .expect("read hello");
+    let ready = AttachReady::Ok {
+        session_id: "stand-in".into(),
+        session_name: "sig-stalled".into(),
+        active_window_id: "stand-in".into(),
+        active_pane_id: "stand-in".into(),
+        protocol: ATTACH_PROTOCOL_VERSION,
+        plain: false,
+        read_only: false,
+        resize_sync: false,
+    };
+    deadline
+        .run(framed.send(Bytes::from(serde_json::to_vec(&ready).unwrap())))
+        .await
+        .expect("ready deadline")
+        .expect("send ready");
+    let encode = |frame: &AttachServerFrame| Bytes::from(serde_json::to_vec(frame).unwrap());
+    let marker = b"\x1b[38;2;120;220;180mT\x1b[38;5;208mI\x1b[38;5;4m";
+    deadline
+        .run(framed.send(encode(&AttachServerFrame::Render {
+            data: BASE64.encode(marker),
+            frame: Some(1),
+        })))
+        .await
+        .expect("marker deadline")
+        .expect("send marker");
     client.wait_until_drawing();
-
-    // Stop reading and let the client's output back up behind the PTY.
-    client.stop_reading();
     assert!(
-        poll_until(BUDGET, || output_backed_up(&client._slave)),
+        !client
+            .termios()
+            .local_flags
+            .intersects(LocalFlags::ECHO | LocalFlags::ICANON)
+    );
+
+    // Stop reading, then send one render larger than the PTY can buffer.
+    client.stop_reading();
+    drain(&client.master, &client.seen);
+    assert_eq!(unread_by_terminal(&client), 0, "the marker did not drain");
+    // Far more than a pty holds, so part of it unread means the client is mid-write.
+    const STALLED_BYTES: usize = 1024 * 1024;
+    deadline
+        .run(framed.send(encode(&AttachServerFrame::Render {
+            data: BASE64.encode(vec![b'x'; STALLED_BYTES]),
+            frame: Some(2),
+        })))
+        .await
+        .expect("stalled render deadline")
+        .expect("send stalled render");
+    // The marker drained, so the queued bytes must be a prefix of this render.
+    let stalled = || (1..STALLED_BYTES).contains(&unread_by_terminal(&client));
+    assert!(
+        poll_until(BUDGET, stalled),
         "the client never blocked on its terminal; this test proves nothing"
     );
     kill(Pid::from_raw(client.child.id() as i32), Signal::SIGTERM).expect("signal attach");

@@ -162,6 +162,9 @@ arrow keys. For keyboard-driven selection and search, use `Ctrl+Space [` to
 enter copy mode. Normal visible text copy is mouse-first: drag text, release,
 paste.
 
+Scrollback is limited by size, not by lines: about 50 MB per pane and 512 MB
+across all panes, both [configurable](docs/configuration.md#scrollback).
+
 ## Extend shux with a process plugin
 
 A plugin is any executable that speaks shux's line-delimited
