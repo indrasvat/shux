@@ -570,7 +570,7 @@ fn a_paste_larger_than_a_frame_is_still_one_paste() {
     client.wait_for_text("ARMED");
     let text: Vec<u8> = paste_bytes().iter().copied().cycle().take(LEN).collect();
     client.paste(&text);
-    let arrived = appears(&done);
+    let arrived = arrives(&got, &done);
     let received = std::fs::read(&got).unwrap_or_default();
     drop(client);
     assert!(arrived, "{} of {} bytes arrived", received.len(), LEN + 12);
