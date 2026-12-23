@@ -1,3 +1,10 @@
+## [0.75.2](https://github.com/indrasvat/shux/compare/v0.75.1...v0.75.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **attach:** exit when the terminal closes under attention or redirected input ([#414](https://github.com/indrasvat/shux/issues/414)) ([9fc53f7](https://github.com/indrasvat/shux/commit/9fc53f749a5ce89d41e8fbc37f85ed9f20f6331a)), closes [#412](https://github.com/indrasvat/shux/issues/412) [#412](https://github.com/indrasvat/shux/issues/412)
+
 ## [0.75.1](https://github.com/indrasvat/shux/compare/v0.75.0...v0.75.1) (2026-12-23)
 
 
