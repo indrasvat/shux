@@ -1,3 +1,10 @@
+# [0.77.0](https://github.com/indrasvat/shux/compare/v0.76.3...v0.77.0) (2026-12-23)
+
+
+### Features
+
+* **attach:** keys reach a pane's program as the terminal typed them ([#419](https://github.com/indrasvat/shux/issues/419)) ([8afd372](https://github.com/indrasvat/shux/commit/8afd3722599ae9c02c03bb5071556478e518ea34)), closes [#413](https://github.com/indrasvat/shux/issues/413) [#410](https://github.com/indrasvat/shux/issues/410) [#413](https://github.com/indrasvat/shux/issues/413)
+
 ## [0.76.3](https://github.com/indrasvat/shux/compare/v0.76.2...v0.76.3) (2026-12-23)
 
 
