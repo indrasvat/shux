@@ -439,12 +439,20 @@ impl<'a> Sequence<'a> {
             Form::Letter(_) | Form::Tilde => true,
             Form::Unicode if self.code == KEYPAD_SEPARATOR => self.held() != 0,
             Form::Unicode => {
-                // Ghostty, for a key Ctrl makes no byte of, or that of another.
-                let own = |c| matches!(c, 'i' | 'm' | '[' | '@') || control(c).is_none();
-                let ctrl = self.held() & CTRL != 0 && self.character(false).is_some_and(own);
+                // Ghostty, for a key Ctrl makes no byte of, or that of another,
+                // and with Super held too; kitty, for the keypad. Letters and
+                // Space are left out: Ctrl-C from the last pane has to arrive.
+                let held = |bits| self.held() & bits != 0;
+                let own = |c: char| {
+                    let other = matches!(c, 'i' | 'm' | '[' | '@') || control(c).is_none();
+                    let symbol = !c.is_alphabetic() && c != ' ';
+                    let pad = c.is_ascii_digit() || "./*-+=".contains(c);
+                    held(CTRL) && (other || symbol && !held(SHIFT))
+                        || held(SHIFT) && held(ALT | CTRL) && pad
+                };
                 keypad(self.code).is_none()
                     && self.plain().is_none()
-                    && (ctrl || self.legacy(false).is_none())
+                    && (self.character(false).is_some_and(own) || self.legacy(false).is_none())
             }
         }
     }
@@ -806,7 +814,6 @@ mod tests {
             ("\x1b[92;4u", LEGACY, "\x1b|"),
             ("\x1b[97;65u", LEGACY, "A"),
             ("\x1b[97;133u", LEGACY, "\x01"),
-            ("\x1b[50;6u", LEGACY, "\0"),
             ("\x1b[0;;233u", LEGACY, "é"),
             ("\x1b[57414u", LEGACY, "\r"),
             ("\x1b[57400u", LEGACY, "1"),
@@ -829,9 +836,12 @@ mod tests {
             // What Ghostty types in legacy mode is not another pane's.
             ("\x1b[27;2;13~", LEGACY, "\x1b[27;2;13~"),
             ("\x1b[105;5u", LEGACY, "\x1b[105;5u"),
+            // Nor is what it types for Ctrl, Super and 4, or kitty for Ctrl,
+            // Shift and 0 on the keypad.
+            ("\x1b[52;5u", LEGACY, "\x1b[52;5u"),
+            ("\x1b[48;6u", LEGACY, "\x1b[48;6u"),
             // Into a pane at modifyOtherKeys 2.
             ("\x1b[13;2u", modify, "\x1b[27;2;13~"),
-            ("\x1b[49;6u", modify, "\x1b[27;6;33~"),
             // kitty, which has no modifyOtherKeys, types this one anyway.
             ("\x1b[97;6u", modify, "\x1b[97;6u"),
             ("\x1b[97;5:2u", modify, "\x1b[27;5;97~"),

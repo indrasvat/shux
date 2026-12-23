@@ -658,25 +658,19 @@ fn what_a_terminal_types_in_the_modes_asked_for_is_untouched() {
                         if have == typed {
                             continue;
                         }
-                        // But for two keys whose bytes are those of another key,
-                        // typed by a terminal still in the last pane's modes:
-                        // Ghostty leaves Super out of Ctrl and Super with a
-                        // character, and kitty has a keypad digit as the digit.
-                        let ctrl_super = key.mods & (CTRL | SUPER) == CTRL | SUPER;
-                        let other = match (kind, key.code) {
-                            (Terminal::Ghostty, code) if ctrl_super && !asked.modify_other => Key {
-                                code,
-                                mods: key.mods & !SUPER,
-                            },
-                            (Terminal::Kitty, Code::Pad(n)) if n != SEPARATOR => {
-                                let digit = terminal_model::pad_character(n);
-                                let code = digit.map_or(key.code, Code::Char);
-                                Key { code, ..key }
-                            }
-                            _ => key,
+                        // But for Ctrl and Super with a letter or Space: Ghostty leaves
+                        // Super out, so the bytes are those of Ctrl and that key from
+                        // a terminal still in the last pane's modes.
+                        let letter = matches!(key.code, Code::Char(c) | Code::Other(c, ..) if c.is_alphabetic() || c == ' ');
+                        let other = Key {
+                            mods: key.mods & !SUPER,
+                            ..key
                         };
                         assert!(
-                            asked.kitty == 0
+                            kind == Terminal::Ghostty
+                                && letter
+                                && key.mods & (CTRL | SUPER) == CTRL | SUPER
+                                && asked.kitty == 0
                                 && have == reference(kind, asked).encode(asked, other, event),
                             "{kind:?}, {asked:?}, widened {widened}: {key} {event:?}: typed {}, pane {}",
                             typed.escape_ascii(),

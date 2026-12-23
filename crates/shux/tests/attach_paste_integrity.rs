@@ -441,11 +441,7 @@ fn a_large_paste_through_a_real_attach_client_arrives_whole() {
 fn a_signal_key_reaches_a_program_that_is_not_reading() {
     // Only macOS lets the key pass more than the terminal has room for.
     let lines = if cfg!(target_os = "macos") { 400 } else { 1 };
-    for (key, typed) in [
-        ("INT", b"\x1b[99;5u".as_slice()),
-        ("QUIT", b"\x1c"),
-        ("QUIT", b"\x1b[92;5u"),
-    ] {
+    for (key, typed) in [("INT", b"\x1b[99;5u".as_slice()), ("QUIT", b"\x1c")] {
         let h = Harness::new();
         let (got, done) = (h.work.path().join("got"), h.work.path().join("done"));
         // Blocked except in the wait, so the signal cannot come before it.
