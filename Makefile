@@ -959,7 +959,7 @@ fmt: rust-ready ## Format all code
 	@echo "$(COLOR_GREEN)✓ Formatting complete$(COLOR_RESET)"
 
 .PHONY: check-after-hygiene
-check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock check-loaded-runs test-frame-integrity
+check-after-hygiene: check-ci-job $(MACOS_CLIPPY) test check-build-rerun check-test-groups check-test-opt-out check-test-inventory test-shux-leak-guard test-agent-review-guard check-tui-qa check-gate-docs check-skill-docs check-lens-frozen check-no-bin-mods check-vt-corpus-scratch check-fuzz-lock check-loaded-runs nightly-flakes-selftest test-frame-integrity
 
 .PHONY: pre-push
 pre-push: python-ready ## Hold the machine test lock across the full pre-push suite
@@ -1049,6 +1049,10 @@ check-test-shortcuts: python-ready ## Reject test shortcuts added since the merg
 .PHONY: flake-gate-selftest
 flake-gate-selftest: $(CHECK_BIN)/ast-grep ## Prove the flake gate selects, tiers and counts what it says (stub cargo; no build)
 	@bash scripts/flake-gate-selftest.sh && bash scripts/test-stress-selftest.sh
+
+.PHONY: nightly-flakes-selftest
+nightly-flakes-selftest: python-ready ## Prove the nightly flake search gives way to PRs and files one issue per test (stand-in gh)
+	@"$(abspath $(CHECK_BIN)/python3)" scripts/test-nightly-flakes.py
 
 .PHONY: check-loaded-runs
 check-loaded-runs: python-ready ## Reject unguarded stress and suite repetitions and test the machine lock

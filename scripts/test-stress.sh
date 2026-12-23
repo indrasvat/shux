@@ -9,6 +9,7 @@
 #   NEXTEST_PROFILE  the nextest profile                  (default "default")
 #   STRESS_IGNORE_DEFAULT_FILTER  1: also run tests the profile's default-filter
 #                  keeps out of routine runs (the flake gate's edited tests)
+#   STRESS_JUNIT_DIR keep each run's JUnit report here, as run-<n>.xml
 #
 # Every run after the first starts the tests that were slowest in the first:
 # a run lasts until its slowest test ends, and one that starts last stretches
@@ -30,6 +31,12 @@ case "${STRESS_IGNORE_DEFAULT_FILTER:-}" in
 1) scope=(--ignore-default-filter) ;;
 *) echo "test-stress: STRESS_IGNORE_DEFAULT_FILTER must be 1 or unset, not '$STRESS_IGNORE_DEFAULT_FILTER'" >&2; exit 2 ;;
 esac
+junit_dir="${STRESS_JUNIT_DIR:-}"
+if [[ -n "$junit_dir" ]]; then
+    [[ "$base_profile" == default ]] || { echo "test-stress: STRESS_JUNIT_DIR needs the default NEXTEST_PROFILE" >&2; exit 2; }
+    mkdir -p "$junit_dir"
+    junit_dir="$(CDPATH='' cd -- "$junit_dir" && pwd)"
+fi
 root="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/loaded-run.sh
 source "$root/scripts/loaded-run.sh"
@@ -52,7 +59,7 @@ config="$tmp/nextest.toml"
 cp "$root/.config/nextest.toml" "$config"
 profile="$base_profile"
 ordered=0
-if [[ "$base_profile" == default ]] && ((count > 1)); then
+if [[ "$base_profile" == default ]] && { ((count > 1)) || [[ -n "$junit_dir" ]]; }; then
     ordered=1
     printf '\n[profile.stress-first]\ninherits = "default"\n[profile.stress-first.junit]\npath = %s\n' \
         "$(toml_str "$tmp/first.xml")" >>"$config"
@@ -66,6 +73,7 @@ slowest_first() {
     [[ -s "$tmp/first.xml" ]] || { echo "test-stress: the first run wrote no JUnit report" >&2; exit 1; }
     cp "$root/.config/nextest.toml" "$config"
     printf '\n[profile.stress-rest]\ninherits = "default"\n' >>"$config"
+    [[ -z "$junit_dir" ]] || printf '[profile.stress-rest.junit]\npath = %s\n' "$(toml_str "$tmp/rest.xml")" >>"$config"
     awk '/<testcase / {
             n = $0; sub(/.* name="/, "", n); sub(/".*/, "", n)
             b = $0; sub(/.* classname="/, "", b); sub(/".*/, "", b)
@@ -105,6 +113,12 @@ for ((i = 1; i <= count; i++)); do
     esac
     hogs_alive || { echo "test-stress: stress-ng exited during the run, so it was not loaded throughout" >&2; exit 1; }
     if ((i == 1 && ordered)); then slowest_first; fi
+    if [[ -n "$junit_dir" ]]; then
+        report="$tmp/rest.xml"
+        ((i > 1)) || report="$tmp/first.xml"
+        # Moved, so a run that writes none cannot pass off the last one's as its own.
+        mv "$report" "$junit_dir/run-$i.xml"
+    fi
 done
 if ((failed > 0)); then
     printf '\033[1;31m✗ %d of %d run(s) failed\033[0m\n' "$failed" "$count"
