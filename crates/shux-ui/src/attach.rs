@@ -431,14 +431,31 @@ pub fn terminal_available() -> bool {
     std::io::stdout().is_terminal() && input_terminal().is_some()
 }
 
-/// The terminal crossterm reads: stdin when it is one, else `/dev/tty`.
+/// A descriptor to watch for the hangup of the terminal crossterm reads: stdin
+/// when it is one of its own. Else crossterm reads `/dev/tty`: this is that, or
+/// on macOS stdout, the terminal drawn on. `None` once it has hung up.
 fn input_terminal() -> Option<OwnedFd> {
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        stdin.as_fd().try_clone_to_owned().ok()
-    } else {
-        std::fs::File::open("/dev/tty").ok().map(OwnedFd::from)
+    let device = |of: nix::Result<nix::sys::stat::FileStat>| of.map(|s| s.st_rdev).ok();
+    // `</dev/tty` is a terminal too, but one macOS polls as invalid.
+    if stdin.is_terminal()
+        && device(nix::sys::stat::fstat(&stdin)) != device(nix::sys::stat::stat("/dev/tty"))
+    {
+        return stdin.as_fd().try_clone_to_owned().ok();
     }
+    // Nonblocking: on macOS a plain open of a hung-up terminal never returns.
+    let tty = std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open("/dev/tty")
+        .ok()?;
+    // macOS polls `/dev/tty` as invalid, hung up or not.
+    let watched = if cfg!(target_os = "macos") {
+        std::io::stdout().as_fd().try_clone_to_owned().ok()
+    } else {
+        Some(tty.into())
+    };
+    watched.filter(|terminal| !terminal_hung_up(terminal))
 }
 
 /// Whether `terminal` has hung up. crossterm never reports it: it polls a

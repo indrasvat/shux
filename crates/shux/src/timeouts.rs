@@ -1,3 +1,7 @@
+/// How often `shux attention`'s key reader looks for a closed terminal; short,
+/// so the screen ends within a second of it.
+pub(crate) const ATTENTION_KEY_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// How often background scrollback maintenance checks budgets and cold pages.
 pub(crate) const SCROLLBACK_MAINTENANCE_TICK: std::time::Duration =
     std::time::Duration::from_millis(200);
