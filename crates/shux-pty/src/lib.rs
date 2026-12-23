@@ -6,6 +6,8 @@
 pub mod capture;
 pub mod command;
 pub mod handle;
+#[cfg(target_os = "macos")]
+mod input_ring;
 pub mod manager;
 pub mod process_group;
 pub mod spawn;

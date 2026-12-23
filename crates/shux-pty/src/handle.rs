@@ -26,6 +26,11 @@ const SLAVE_RELEASE_POLL_EAGER: std::time::Duration = std::time::Duration::from_
 const SLAVE_RELEASE_POLL_IDLE: std::time::Duration = std::time::Duration::from_millis(200);
 const SLAVE_RELEASE_EAGER_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often input held for the child checks again whether it may go.
+#[cfg(target_os = "macos")]
+// timeout-allow: this crate cannot see the CLI's timeouts.rs.
+const INPUT_RECHECK: std::time::Duration = std::time::Duration::from_millis(200);
+
 const PANE_TERM_CANDIDATES: &[&str] = &["tmux-256color", "screen-256color", "xterm-256color"];
 const DEFAULT_TERMINFO_DIRS: &[&str] = &[
     "/etc/terminfo",
@@ -274,12 +279,82 @@ fn default_shell_argv(shell_env: Option<&str>) -> Vec<String> {
 /// Writes to a PTY child's input; see [`PtyHandle::input_writer`].
 pub struct PtyInputWriter {
     fd: AsyncFd<OwnedFd>,
+    #[cfg(target_os = "macos")]
+    ring: crate::input_ring::InputRing,
 }
 
 impl PtyInputWriter {
     /// Waits until the child's input has room, then writes what fits.
     /// Cancel-safe: nothing is written unless the future completes.
-    pub async fn write_some(&self, data: &[u8]) -> Result<usize, PtyError> {
+    ///
+    /// Long input goes out in pieces, each once the child has read the one
+    /// before: see [`crate::input_ring`].
+    #[cfg(target_os = "macos")]
+    pub async fn write_some(&mut self, data: &[u8]) -> Result<usize, PtyError> {
+        loop {
+            // First, for a wait cut short: held input can come free without an
+            // event, when the child goes to line mode to wait for the rest.
+            let n = self.try_write(data)?;
+            if n > 0 || data.is_empty() {
+                return Ok(n);
+            }
+            // The child reading or flushing its input makes the master
+            // writable anew.
+            let event = tokio::time::timeout(INPUT_RECHECK, self.fd.writable()).await;
+            if let Ok(guard) = event {
+                guard.map_err(PtyError::Write)?.clear_ready();
+            }
+        }
+    }
+
+    /// [`Self::write_some`] without waiting: 0 if the child must read first.
+    #[cfg(target_os = "macos")]
+    pub fn try_write(&mut self, data: &[u8]) -> Result<usize, PtyError> {
+        let fd = self.fd.get_ref();
+        let room = self.ring.room(fd.as_fd(), data).map_err(PtyError::Write)?;
+        if room == 0 {
+            return Ok(0);
+        }
+        match write_once(fd.as_raw_fd(), &data[..room]) {
+            Ok(n) => {
+                self.ring.wrote(&data[..n]);
+                Ok(n)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+            Err(e) => Err(PtyError::Write(e)),
+        }
+    }
+
+    /// Whether the terminal answers `key` now by signalling the child and
+    /// discarding the input it has not read, as it does Ctrl-C.
+    #[cfg(target_os = "macos")]
+    pub fn signals(&self, key: u8) -> bool {
+        crate::input_ring::signals(self.fd.get_ref().as_fd(), key)
+    }
+
+    /// Writes a key the terminal [`Self::signals`] on, even while other input
+    /// is held. False: not written.
+    #[cfg(target_os = "macos")]
+    pub fn interrupt(&mut self, key: u8) -> bool {
+        use nix::sys::termios::{FlushArg, tcflush};
+        if !self.signals(key) {
+            return false;
+        }
+        let fd = self.fd.get_ref();
+        let write = || matches!(write_once(fd.as_raw_fd(), &[key]), Ok(1));
+        // A line of 1,022 bytes fills the terminal, which then refuses the
+        // key. The key is to discard that line, so discard it first.
+        let written = write() || (tcflush(fd, FlushArg::TCIFLUSH).is_ok() && write());
+        if written {
+            self.ring.wrote(&[key]);
+        }
+        written
+    }
+
+    /// Waits until the child's input has room, then writes what fits.
+    /// Cancel-safe: nothing is written unless the future completes.
+    #[cfg(not(target_os = "macos"))]
+    pub async fn write_some(&mut self, data: &[u8]) -> Result<usize, PtyError> {
         loop {
             let mut guard = self.fd.writable().await.map_err(PtyError::Write)?;
             match guard.try_io(|inner| write_once(inner.get_ref().as_raw_fd(), data)) {
@@ -892,7 +967,8 @@ impl PtyHandle {
         }
     }
 
-    /// Write bytes to the PTY (child's stdin).
+    /// Write bytes to the PTY (child's stdin). On macOS long input can arrive
+    /// damaged this way; [`Self::input_writer`] prevents that.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), PtyError> {
         let mut written = 0usize;
         while written < data.len() {
@@ -920,7 +996,11 @@ impl PtyHandle {
         // until it drops, so the fd stays valid, open and unchanged meanwhile.
         let fd = unsafe { AsyncFd::register(fd) }
             .map_err(|e| PtyError::Write(std::io::Error::from(e)))?;
-        Ok(PtyInputWriter { fd })
+        Ok(PtyInputWriter {
+            fd,
+            #[cfg(target_os = "macos")]
+            ring: Default::default(),
+        })
     }
 
     pub async fn write_str(&mut self, text: &str) -> Result<(), PtyError> {
@@ -1456,5 +1536,157 @@ mod tests {
         let err = drain_with(&mut buf, scripted(vec![Err(nix::errno::Errno::EAGAIN)]))
             .expect_err("an empty nonblocking read must not look like EOF");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod unread_input_tests {
+    //! Input a program has not read yet, on the ring macOS holds it in.
+
+    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+    use shux_testkit::BUDGET;
+
+    use super::*;
+
+    const LINE: LocalFlags = LocalFlags::ICANON.union(LocalFlags::ISIG);
+    const RAW: LocalFlags = LocalFlags::empty();
+
+    /// A program that has read nothing yet: the tests read its terminal for it.
+    async fn unread_program() -> (PtyHandle, PtyInputWriter, File) {
+        let script = "trap '' INT QUIT TSTP; echo ready; exec sleep 1000";
+        let command = ["sh", "-c", script].map(String::from).to_vec();
+        let config = PtyConfig::with_command(command, PathBuf::from("/tmp"));
+        let mut handle = PtyHandle::spawn(&config).unwrap();
+        // Printed once a signal cannot end the program.
+        assert!(handle.read(&mut [0; 64]).await.unwrap() > 0);
+        let input = handle.input_writer().unwrap();
+        let slave = handle.slave.as_ref().unwrap();
+        set_nonblocking(slave).unwrap();
+        let terminal = File::from(slave.try_clone().unwrap());
+        (handle, input, terminal)
+    }
+
+    fn set_mode(terminal: &File, mode: LocalFlags) {
+        let mut modes = tcgetattr(terminal).unwrap();
+        modes
+            .local_flags
+            .remove(LINE | LocalFlags::NOFLSH | LocalFlags::ECHO);
+        modes.local_flags.insert(mode);
+        tcsetattr(terminal, SetArg::TCSANOW, &modes).unwrap();
+    }
+
+    /// How much of `data` goes while the program reads nothing.
+    async fn write(input: &mut PtyInputWriter, data: &[u8]) -> usize {
+        let mut sent = 0;
+        while sent < data.len() {
+            let more = input.write_some(&data[sent..]);
+            match tokio::time::timeout(std::time::Duration::ZERO, more).await {
+                Ok(n) => sent += n.unwrap(),
+                Err(_held) => break,
+            }
+        }
+        sent
+    }
+
+    /// What the program gets by reading until nothing is left.
+    fn read(mut terminal: &File) -> Vec<u8> {
+        let mut got = Vec::new();
+        let end = std::io::Read::read_to_end(&mut terminal, &mut got).unwrap_err();
+        assert_eq!(end.kind(), std::io::ErrorKind::WouldBlock);
+        got
+    }
+
+    fn numbered_lines(n: usize) -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| format!("line {i}\n").into_bytes())
+            .collect()
+    }
+
+    /// Issue #413: input past the ring's end is damaged when a shell goes back to
+    /// line mode to run a command.
+    #[tokio::test]
+    async fn unread_input_survives_a_switch_to_line_mode() {
+        let (_program, mut input, terminal) = unread_program().await;
+        let lines = numbered_lines(200);
+        set_mode(&terminal, RAW);
+        // What is left of a partly read input starts further into the ring.
+        assert_eq!(write(&mut input, &lines[..100]).await, 100);
+        let mut got = vec![0; 50];
+        std::io::Read::read_exact(&mut &terminal, &mut got).unwrap();
+        let sent = 100 + write(&mut input, &lines[100..]).await;
+        set_mode(&terminal, LINE);
+        got.extend(read(&terminal));
+        // The unfinished last line.
+        set_mode(&terminal, RAW);
+        got.extend(read(&terminal));
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            String::from_utf8_lossy(&lines[..sent])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_input_goes_once_the_program_reads_or_waits_for_its_line() {
+        let (_program, mut input, terminal) = unread_program().await;
+        let line = [b'x'; 1500];
+        set_mode(&terminal, RAW);
+        assert_eq!(write(&mut input, &line).await, 1000);
+        let start = tokio::time::Instant::now();
+        let (sent, got) = tokio::join!(input.write_some(&line[..1000]), async { read(&terminal) });
+        assert_eq!((sent.unwrap(), got.len()), (1000, 1000));
+        assert!(start.elapsed().is_zero(), "the read itself lets input go");
+
+        // Line mode does not show the program an unfinished line, so no read can
+        // make room for the line's end.
+        let (sent, ()) = tokio::join!(
+            tokio::time::timeout(BUDGET, input.write_some(b"end\n")),
+            async { set_mode(&terminal, LINE) }
+        );
+        assert_eq!(sent.expect("the line's end is still held").unwrap(), 4);
+        assert_eq!(read(&terminal), [&line[..1000], b"end\n"].concat());
+    }
+
+    /// Line mode cuts a line at 1,024 bytes and swallows the rest, and Ctrl-D
+    /// hands an unfinished line over.
+    #[tokio::test]
+    async fn an_unfinished_line_is_never_held() {
+        let (_program, mut input, terminal) = unread_program().await;
+        set_mode(&terminal, LINE);
+        assert_eq!(write(&mut input, &[b'x'; 1000]).await, 1000);
+        assert_eq!(write(&mut input, b"\x04").await, 1);
+        assert_eq!(read(&terminal), [b'x'; 1000]);
+
+        let long = [&[b'y'; 3000][..], b"\n"].concat();
+        assert_eq!(write(&mut input, &long).await, long.len());
+        set_mode(&terminal, RAW);
+        assert_eq!(read(&terminal), long[..1024]);
+    }
+
+    /// True raw mode has no signal keys. A program such as less keeps them while
+    /// reading a byte at a time.
+    #[tokio::test]
+    async fn a_key_the_terminal_signals_on_passes_what_is_held() {
+        let (_program, mut input, terminal) = unread_program().await;
+        let lines = numbered_lines(200);
+        for mode in [RAW, LINE | LocalFlags::NOFLSH] {
+            set_mode(&terminal, mode);
+            assert!(!input.signals(0x03), "{mode:?} keeps unread input");
+        }
+        for mode in [LINE, LocalFlags::ISIG] {
+            set_mode(&terminal, mode);
+            assert!(!input.signals(b'q'), "an ordinary key");
+            for key in [0x03, 0x1c, 0x1a] {
+                assert!(write(&mut input, &lines).await < lines.len());
+                assert!(input.interrupt(key), "{key:#x} in {mode:?}");
+                assert_eq!(read(&terminal), b"", "{key:#x} in {mode:?}");
+            }
+        }
+
+        // The one line that leaves the terminal no room for a key.
+        set_mode(&terminal, LINE);
+        let line = [&[b'x'; 1022][..], b"\n"].concat();
+        assert_eq!(write(&mut input, &line).await, line.len());
+        assert!(input.interrupt(0x03));
+        assert_eq!(read(&terminal), b"");
     }
 }
