@@ -23,7 +23,7 @@ use feed::{Ask, Feed, Update};
 use screen::{Daemon, Effect, Screen};
 use words::Row;
 
-pub type Keys = mpsc::Receiver<(Event, Option<u64>, std::time::Instant)>;
+pub use shux_ui::attention::Keys;
 
 /// How a screen ended.
 #[derive(Debug)]
@@ -150,8 +150,8 @@ impl Ui {
             self.draw(out).await;
             tokio::select! {
                 ev = keys.recv() => {
-                    let Some((event, _, _)) = ev else { return Exit::Closed };
-                    if let Some(exit) = self.event(event) {
+                    let Some((input, ..)) = ev else { return Exit::Closed };
+                    if let Some(exit) = input.event().and_then(|event| self.event(event)) {
                         return exit;
                     }
                 }
@@ -396,8 +396,8 @@ pub async fn unless_given_up<F: std::future::Future>(
     keys: &mut Keys,
 ) -> Option<F::Output> {
     let gave_up = async {
-        while let Some((event, _, _)) = keys.recv().await {
-            if let Event::Key(k) = event
+        while let Some((input, ..)) = keys.recv().await {
+            if let Some(Event::Key(k)) = input.event()
                 && k.kind == KeyEventKind::Press
                 && matches!(
                     k.code,
@@ -450,13 +450,14 @@ mod tests {
     #[tokio::test]
     async fn esc_gives_up_on_a_jump_that_does_not_end() {
         let (tx, mut keys) = mpsc::channel(4);
-        let key = |c| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
-        tx.send((key(KeyCode::Char('j')), None, std::time::Instant::now()))
-            .await
-            .expect("send");
-        tx.send((key(KeyCode::Esc), None, std::time::Instant::now()))
-            .await
-            .expect("send");
+        let key = |c: KeyCode| shux_ui::input::Input::Key {
+            raw: Vec::new(),
+            key: Some(c.into()),
+        };
+        for c in [KeyCode::Char('j'), KeyCode::Esc] {
+            let typed = (key(c), None, Instant::now());
+            tx.send(typed).await.expect("send");
+        }
         let went = shux_testkit::Deadline::start()
             .run(unless_given_up(std::future::pending::<()>(), &mut keys))
             .await;

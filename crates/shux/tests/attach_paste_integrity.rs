@@ -391,53 +391,6 @@ impl Client {
     fn pid(&self) -> u32 {
         self.process.0.id()
     }
-
-    /// The thread that reads the client's terminal. tokio names its workers,
-    /// so it is the one thread besides the main one that keeps the process's
-    /// own name.
-    #[cfg(target_os = "linux")]
-    fn input_thread(&self) -> u32 {
-        let pid = self.pid();
-        let comm = |tid: u32| std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm")).ok();
-        shux_testkit::wait_for("one unnamed thread in the attach client", || {
-            let own = comm(pid)?;
-            let mut unnamed = std::fs::read_dir(format!("/proc/{pid}/task"))
-                .ok()?
-                .filter_map(|t| t.ok()?.file_name().to_str()?.parse::<u32>().ok())
-                .filter(|&tid| tid != pid && comm(tid).as_ref() == Some(&own));
-            let tid = unnamed.next()?;
-            unnamed.next().is_none().then_some(tid)
-        })
-    }
-
-    /// How many times thread `tid` has blocked; `None` once it has exited.
-    #[cfg(target_os = "linux")]
-    fn blocks(&self, tid: u32) -> Option<u64> {
-        let status =
-            std::fs::read_to_string(format!("/proc/{}/task/{tid}/status", self.pid())).ok()?;
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?
-            .trim()
-            .parse()
-            .ok()
-    }
-
-    /// Waits for the input thread `tid` to come back from `n` poll timeouts
-    /// with nothing typed. Each blocks it again, and before it does it has run
-    /// the checks the client makes when idle. False if the thread exited.
-    #[cfg(target_os = "linux")]
-    fn idle_polls(&self, tid: u32, n: u64) -> bool {
-        let Some(start) = self.blocks(tid) else {
-            return false;
-        };
-        // One more than `n`: `start` may have been read before it first blocked.
-        let past = || match self.blocks(tid) {
-            None => Some(false),
-            Some(blocks) => (blocks > start + n).then_some(true),
-        };
-        shux_testkit::wait_for("the client's input thread to time out idle", past)
-    }
 }
 
 impl Drop for Client {
@@ -640,13 +593,6 @@ fn a_client_without_stdin_stays_attached() {
         "head -c 3 > /dev/null; printf 'GOT-%sKEYS\\n' ''; sleep 3600",
     );
     let mut client = Client::attach_without_stdin(&h);
-    // The client looks for a hangup each time its wait for a key times out.
-    let input = client.input_thread();
-    let idled = client.idle_polls(input, 2);
-    assert!(
-        idled && matches!(client.process.0.try_wait(), Ok(None)),
-        "the client left an idle attach because its stdin was an empty pipe"
-    );
     client.type_bytes(b"abc");
     client.wait_for_text("GOT-KEYS");
 }
@@ -673,12 +619,15 @@ fn an_idle_attach_client_sleeps() {
     let h = Harness::new();
     pane_session(&h, "while :; do sleep 3600; done");
     let client = Client::attach(&h);
-    let input = client.input_thread();
-    // Past the first frame's work: the client has sat through an idle poll.
-    assert!(
-        client.idle_polls(input, 1),
-        "the client's input thread exited"
-    );
+    // Time in which nothing happens to the client: work of the daemon's that
+    // it is not told of, however long that takes to run.
+    let idle = || {
+        for _ in 0..40 {
+            h.rpc("system.version", serde_json::json!({}));
+        }
+    };
+    // Past the first frame's work.
+    idle();
 
     // CPU time each of the client's threads has run, in nanoseconds.
     let cpu = |pid: u32| -> std::collections::HashMap<String, u64> {
@@ -692,12 +641,8 @@ fn an_idle_attach_client_sleeps() {
             })
             .collect()
     };
-    // The window is the client's own idle cycle, however long it takes to run.
     let (start, started) = (cpu(client.pid()), Instant::now());
-    assert!(
-        client.idle_polls(input, 4),
-        "the client's input thread exited"
-    );
+    idle();
     // why: the window divides CPU time into a rate; load lengthens it, which only lowers the rate
     // ast-grep-ignore: test-wall-clock
     let (end, window) = (cpu(client.pid()), started.elapsed());

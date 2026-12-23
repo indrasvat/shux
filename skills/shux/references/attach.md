@@ -17,6 +17,11 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
 - **Restore legacy Alt keys.** Set `[keys] preset = "alt"` to opt back into the 26
   legacy `Alt-*` root bindings (`Alt+Enter`, `Alt+hjkl`, `Alt+arrows`, `Alt+|`, `Alt+\`,
   `Alt+-`, `Alt+z`, `Alt+x`, `Alt+Tab`, `Alt+n`/`p`, `Alt+1..9`).
+- **Everything else passes through unchanged.** A pane's program reads the bytes it would
+  read in a bare terminal: Shift+Enter adds a line in Claude Code, where the terminal
+  tells it from Enter (Ghostty, kitty, not Terminal.app). In a pane that asked for
+  nothing special, Ctrl+@ and Ctrl+2 are the leader too (one byte for all three), and
+  a lone Esc reaches the program up to 10 ms late.
 - **Unbind any key.** Under `[keybindings]`, map any key or `"prefix <key>"` to
   `"none"` or `"unbind"` (e.g. `"alt-x" = "none"`, `"prefix x" = "none"`).
 

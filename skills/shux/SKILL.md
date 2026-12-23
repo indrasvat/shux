@@ -385,8 +385,8 @@ The `text` field sends raw text. For control characters, use `data` (base64).
 | Backspace | `0x7f` | `fw==`       |
 | Ctrl+C    | `0x03` | `Aw==`       |
 | Ctrl+L    | `0x0c` | `DA==`       |
-| Up arrow  | `\e[A` | `G1tB`       |
-| Down arrow| `\e[B` | `G1tC`       |
+| Up / Down | `\e[A` / `\e[B` | `G1tB` / `G1tC` |
+| Shift+Enter | `\e[13;2u` | `G1sxMzsydQ==` (a new line in Claude Code) |
 
 ## Decide which method to use
 

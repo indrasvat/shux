@@ -1,8 +1,7 @@
 //! Key types and modifier representation for shux.
 //!
 //! These types normalize the various ways terminals represent keys
-//! into a consistent, matchable format. Used by the keybinding system
-//! (task 018+) and the input decoder.
+//! into a consistent, matchable format, used by the keybinding system.
 
 use std::fmt;
 
@@ -208,10 +207,27 @@ impl KeyPress {
         self.key == KeyValue::Named(key) && self.modifiers == Modifiers::from_bits(modifier)
     }
 
+    /// One spelling for a key a terminal may name by what Shift makes of it:
+    /// `|` and Shift-`\` are the same press, as are `H` and Shift-`h`.
+    pub fn canonical(self) -> Self {
+        let (key, shifted) = match self.key {
+            KeyValue::Named(NamedKey::BackTab) => (KeyValue::Named(NamedKey::Tab), true),
+            KeyValue::Named(_) => (self.key, false),
+            KeyValue::Char(c) => {
+                let plain = crate::keyboard::unshifted(c);
+                (KeyValue::Char(plain), plain != c)
+            }
+        };
+        let modifiers = if shifted {
+            self.modifiers.with(Modifiers::SHIFT)
+        } else {
+            self.modifiers
+        };
+        Self { key, modifiers }
+    }
+
     /// Convert a crossterm key event into SHUX's canonical key press
-    /// representation. This mirrors the input decoder but is public so
-    /// the attach keybinding registry can resolve shortcuts before the
-    /// key is encoded and forwarded to the PTY.
+    /// representation, which keybindings are resolved in.
     pub fn from_crossterm(event: crossterm::event::KeyEvent) -> Option<Self> {
         use crossterm::event::KeyCode;
 

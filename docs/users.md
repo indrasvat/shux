@@ -65,6 +65,24 @@ preset = "alt"
 You can also unbind any individual key with `[keybindings]`, e.g. `"alt-x" = "none"`
 or `"prefix x" = "none"`. See [`configuration.md`](configuration.md#keys).
 
+### Keys reach the program unchanged
+
+A program in a pane gets a key exactly as it would in your terminal without shux.
+`Shift+Enter` adds a line in Claude Code, and vim and Neovim can map `Ctrl+Shift`
+keys. shux keeps your terminal in the keyboard mode the focused pane asked for, and
+takes only the leader, the key after it, and any key you bind yourself. In lock mode it
+takes only the key that unlocks.
+
+- **It depends on your terminal.** Ghostty, kitty and other terminals with the kitty
+  keyboard protocol or modifyOtherKeys tell `Shift+Enter` from `Enter`. Terminal.app
+  sends the same byte for both, with or without shux.
+- **`Ctrl+@` and `Ctrl+2` are the leader too** in a program that asked for nothing
+  special, a shell for one: terminals send the same byte for them as for `Ctrl+Space`.
+  In a program that asked to tell keys apart, they are its own.
+- **`Esc` waits up to 10 ms** in such a program, because an arrow key starts with the
+  same byte. The waits editors have of their own are longer.
+- **A paste** arrives in one piece, marked as a paste when the program asked for that.
+
 ### Copying text
 
 Applications running in the focused pane can copy to your system clipboard via

@@ -228,6 +228,10 @@ pub enum AttachClientFrame {
         /// Active lock-mode unlock key notation on this client (e.g. `"f12"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unlock: Option<String>,
+        /// Set by a client that sends keys as its terminal typed them. The
+        /// daemon then keeps that terminal in the keyboard modes the focused
+        /// pane asked for.
+        keys: Option<ClientKeys>,
     },
     /// Client's key mode changed (normal, armed leader, or locked).
     KeyMode {
@@ -248,6 +252,14 @@ pub enum AttachClientFrame {
     CellPixels { width: u16, height: u16 },
     /// Heartbeat reply.
     Pong,
+}
+
+/// What a client that forwards its terminal's keys needs of that terminal.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientKeys {
+    /// The user bound a key that a legacy terminal cannot tell from another.
+    #[serde(default)]
+    pub disambiguate: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

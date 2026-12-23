@@ -78,8 +78,12 @@ thin pipe:
 - **Daemon → client**: a per-attach `RenderCompositor` walks all VTs in
   the active window, composes a frame, ships ANSI bytes wrapped in a
   Render frame at ~30fps.
-- **Client → daemon**: keystrokes encoded by crossterm, mouse events,
-  resize notifications.
+- **Client → daemon**: keys exactly as the terminal typed them, mouse events,
+  resize notifications. The daemon keeps that terminal in the keyboard modes
+  (kitty protocol, modifyOtherKeys, DECCKM, DECKPAM) of the focused pane, so
+  its keys are already in the form the program reads. The client decodes a key
+  only to match the prefix and bindings; `shux_ui::keyboard` re-encodes the few
+  typed just before a focus change, or told apart only for a binding.
 
 Multiple clients can attach independently; they all see the same session
 state, each laid out at its own terminal size. A pane's PTY has one size, so
@@ -159,7 +163,7 @@ child, and any locks held by other threads are now unlockable.
 
 - `RenderCompositor`: composes multi-pane frames, diff-based output.
 - `borders` + `statusbar`: data-driven UI primitives.
-- `attach`: client-side streaming loop (raw mode, key encoding, etc.).
+- `attach`: client-side streaming loop (raw mode, input, bindings).
 
 ### shux-plugin
 

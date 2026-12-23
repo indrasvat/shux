@@ -1,707 +1,650 @@
-//! Input event types and crossterm event translation.
-//!
-//! Reads raw crossterm events and normalizes them into shux's InputEvent
-//! enum. Handles legacy input mode and Kitty keyboard protocol differences.
+//! The terminal's input, split into keys, mouse events and pastes with every
+//! key's bytes kept as they were typed.
 
-use crossterm::event::{
-    Event as CtEvent, KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventKind,
-    MouseButton as CtMouseButton, MouseEvent as CtMouseEvent, MouseEventKind as CtMouseEventKind,
-};
-use tracing::trace;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use crate::keys::{KeyPress, KeyValue, Modifiers, NamedKey};
+use crossterm::event::{Event, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use tokio::sync::mpsc;
 
-/// Mouse button identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MouseButton {
-    Left,
-    Right,
-    Middle,
-}
+use crate::keyboard;
 
-/// Mouse event kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MouseAction {
-    /// Button pressed at position.
-    Press(MouseButton),
-    /// Button released at position.
-    Release(MouseButton),
-    /// Mouse dragged with button held.
-    Drag(MouseButton),
-    /// Scroll up.
-    ScrollUp,
-    /// Scroll down.
-    ScrollDown,
-    /// Scroll left.
-    ScrollLeft,
-    /// Scroll right.
-    ScrollRight,
-    /// Mouse moved (no button pressed).
-    Move,
-}
+/// How long bytes that are a key by themselves and the start of a longer one
+/// (`ESC`, `ESC [`, `ESC O`) wait for the rest.
+// timeout-allow: Only this parser waits for it.
+const ESC_WAIT: Duration = Duration::from_millis(10);
 
-/// A mouse event with position and modifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MouseEvent {
-    pub action: MouseAction,
-    /// Column (0-indexed).
-    pub col: u16,
-    /// Row (0-indexed).
-    pub row: u16,
-    /// Modifier keys held during the mouse event.
-    pub modifiers: Modifiers,
-}
+/// How long any other unfinished sequence waits before it is passed on.
+// timeout-allow: Only this parser waits for it.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(500);
 
-/// Normalized input event for shux.
-///
-/// This is the canonical event type consumed by the keybinding system
-/// and the input handler. All crossterm-specific details are erased.
+/// A sequence still unfinished at this length is passed on as it is.
+const MAX_SEQUENCE: usize = 1024;
+
+/// Bytes of a paste per piece. A pane's input channel counts pieces as well as
+/// bytes, so a paste is gathered up to this before it is passed on.
+pub const PASTE_CHUNK: usize = 64 * 1024;
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+const ESC: u8 = 0x1b;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InputEvent {
-    /// A key press event.
-    Key(KeyPress),
-    /// A mouse event.
+pub enum Input {
+    /// One key, as typed. `key` is `None` for a sequence no key is known to
+    /// send, which is still the pane's to read.
+    Key {
+        raw: Vec<u8>,
+        key: Option<KeyEvent>,
+    },
     Mouse(MouseEvent),
-    /// Terminal was resized to new dimensions.
-    Resize { cols: u16, rows: u16 },
-    /// Bracketed paste content.
-    Paste(String),
-    /// Focus gained (terminal gained focus).
-    FocusGained,
-    /// Focus lost (terminal lost focus).
-    FocusLost,
+    /// The next piece of a paste; `more` on every piece but the last.
+    Paste {
+        text: Vec<u8>,
+        more: bool,
+    },
+    Focus(bool),
+    /// The terminal changed size.
+    Resize,
 }
 
-/// Whether the Kitty keyboard protocol is active.
-///
-/// When Kitty protocol is active, crossterm provides unambiguous key
-/// identification (e.g., distinguishing Ctrl+I from Tab). When not active,
-/// we use legacy decoding with disambiguation heuristics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KeyboardProtocol {
-    /// Legacy ANSI input decoding.
-    #[default]
-    Legacy,
-    /// Kitty keyboard protocol (progressive enhancement flags active).
-    Kitty,
-}
+impl Input {
+    fn key(raw: &[u8]) -> Self {
+        Self::Key {
+            raw: raw.to_vec(),
+            key: keyboard::decode(raw),
+        }
+    }
 
-/// Translate a crossterm Event into a shux InputEvent.
-///
-/// Returns `None` for events we don't care about (e.g., key release
-/// in legacy mode, unknown event types).
-///
-/// The `protocol` parameter affects how key events are decoded:
-/// - In `Legacy` mode, certain ambiguous keys are disambiguated by convention.
-/// - In `Kitty` mode, crossterm provides full key information directly.
-pub fn translate_event(event: CtEvent, protocol: KeyboardProtocol) -> Option<InputEvent> {
-    match event {
-        CtEvent::Key(key_event) => translate_key_event(key_event, protocol),
-        CtEvent::Mouse(mouse_event) => Some(translate_mouse_event(mouse_event)),
-        CtEvent::Resize(cols, rows) => Some(InputEvent::Resize { cols, rows }),
-        CtEvent::Paste(text) => Some(InputEvent::Paste(text)),
-        CtEvent::FocusGained => Some(InputEvent::FocusGained),
-        CtEvent::FocusLost => Some(InputEvent::FocusLost),
+    /// This as crossterm reports it, for a screen of shux's own; `None` for a
+    /// paste, which such a screen does not take.
+    pub fn event(self) -> Option<Event> {
+        match self {
+            Self::Key { key, .. } => key.map(Event::Key),
+            Self::Mouse(mouse) => Some(Event::Mouse(mouse)),
+            Self::Paste { .. } => None,
+            Self::Focus(true) => Some(Event::FocusGained),
+            Self::Focus(false) => Some(Event::FocusLost),
+            Self::Resize => {
+                let (cols, rows) = crate::terminal::size().unwrap_or_default();
+                Some(Event::Resize(cols, rows))
+            }
+        }
     }
 }
 
-/// Translate a crossterm key event into a shux InputEvent.
-fn translate_key_event(event: CtKeyEvent, _protocol: KeyboardProtocol) -> Option<InputEvent> {
-    // In Kitty mode, crossterm reports key press, repeat, and release separately.
-    // We only care about press and repeat events.
-    // In legacy mode, crossterm only reports press events.
-    match event.kind {
-        KeyEventKind::Press | KeyEventKind::Repeat => {}
-        KeyEventKind::Release => return None,
+/// What starts the unread bytes.
+enum Step {
+    /// These many bytes are this, or nothing anyone should see.
+    Take(usize, Option<Input>),
+    PasteStart,
+    /// More bytes are needed to tell.
+    Wait,
+}
+
+/// Splits a terminal's bytes, however they were divided into reads.
+#[derive(Debug, Default)]
+pub struct Tokenizer {
+    unread: Vec<u8>,
+    pasting: bool,
+}
+
+impl Tokenizer {
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Input> {
+        // Where an end marker split between reads could begin.
+        let searched = self.unread.len().saturating_sub(PASTE_END.len() - 1);
+        self.unread.extend_from_slice(bytes);
+        let (mut out, mut at) = (Vec::new(), 0);
+        while at < self.unread.len() {
+            let rest = &self.unread[at..];
+            if self.pasting {
+                let from = searched.saturating_sub(at);
+                let end = rest[from..]
+                    .windows(PASTE_END.len())
+                    .position(|w| w == PASTE_END)
+                    .map(|end| from + end);
+                let ready = end.unwrap_or(rest.len() - partial_end(rest));
+                if end.is_none() && ready < PASTE_CHUNK {
+                    break;
+                }
+                let take = ready.min(PASTE_CHUNK);
+                let last = end == Some(take);
+                out.push(Input::Paste {
+                    text: rest[..take].to_vec(),
+                    more: !last,
+                });
+                at += take;
+                if last {
+                    at += PASTE_END.len();
+                    self.pasting = false;
+                }
+                continue;
+            }
+            match step(rest) {
+                Step::Take(len, input) => {
+                    out.extend(input);
+                    at += len;
+                }
+                Step::PasteStart => {
+                    self.pasting = true;
+                    at += PASTE_START.len();
+                }
+                Step::Wait => break,
+            }
+        }
+        self.unread.drain(..at);
+        out
     }
 
-    let modifiers = Modifiers::from_crossterm(event.modifiers);
+    /// How long the unread bytes may wait for more before [`Self::flush`];
+    /// `None` when there are none, or when only more bytes can end them.
+    pub fn wait(&self) -> Option<Duration> {
+        match self.unread[..] {
+            [] => None,
+            _ if self.pasting => None,
+            // A mouse report is never typed by hand.
+            [ESC, b'[', b'<' | b'M', ..] => None,
+            [ESC] | [ESC, ESC | b'[' | b'O'] | [ESC, ESC, b'[' | b'O'] => Some(ESC_WAIT),
+            _ => Some(SEQUENCE_WAIT),
+        }
+    }
 
-    let key_value = match event.code {
-        CtKeyCode::Char(c) => KeyValue::Char(c),
-        CtKeyCode::Backspace => KeyValue::Named(NamedKey::Backspace),
-        CtKeyCode::Enter => KeyValue::Named(NamedKey::Enter),
-        CtKeyCode::Tab => KeyValue::Named(NamedKey::Tab),
-        CtKeyCode::BackTab => {
-            // BackTab is Shift+Tab. We normalize it by ensuring SHIFT is set.
-            return Some(InputEvent::Key(KeyPress {
-                key: KeyValue::Named(NamedKey::BackTab),
-                modifiers: modifiers.with(Modifiers::SHIFT),
-            }));
-        }
-        CtKeyCode::Esc => KeyValue::Named(NamedKey::Escape),
-        CtKeyCode::Insert => KeyValue::Named(NamedKey::Insert),
-        CtKeyCode::Delete => KeyValue::Named(NamedKey::Delete),
-        CtKeyCode::Home => KeyValue::Named(NamedKey::Home),
-        CtKeyCode::End => KeyValue::Named(NamedKey::End),
-        CtKeyCode::PageUp => KeyValue::Named(NamedKey::PageUp),
-        CtKeyCode::PageDown => KeyValue::Named(NamedKey::PageDown),
-        CtKeyCode::Up => KeyValue::Named(NamedKey::Up),
-        CtKeyCode::Down => KeyValue::Named(NamedKey::Down),
-        CtKeyCode::Left => KeyValue::Named(NamedKey::Left),
-        CtKeyCode::Right => KeyValue::Named(NamedKey::Right),
-        CtKeyCode::F(n) => KeyValue::Named(NamedKey::F(n)),
-        CtKeyCode::CapsLock => KeyValue::Named(NamedKey::CapsLock),
-        CtKeyCode::ScrollLock => KeyValue::Named(NamedKey::ScrollLock),
-        CtKeyCode::NumLock => KeyValue::Named(NamedKey::NumLock),
-        CtKeyCode::PrintScreen => KeyValue::Named(NamedKey::PrintScreen),
-        CtKeyCode::Pause => KeyValue::Named(NamedKey::Pause),
-        CtKeyCode::Menu => KeyValue::Named(NamedKey::Menu),
-        CtKeyCode::Null => {
-            // Ctrl+Space in legacy mode. Normalize to Char(' ') with Ctrl.
-            return Some(InputEvent::Key(KeyPress {
-                key: KeyValue::Char(' '),
-                modifiers: modifiers.with(Modifiers::CTRL),
-            }));
-        }
-        _ => {
-            trace!(code = ?event.code, "unhandled crossterm key code");
+    /// No more is coming for the unread bytes: they are what was typed.
+    pub fn flush(&mut self) -> Option<Input> {
+        if self.pasting || self.unread.is_empty() {
             return None;
         }
-    };
-
-    Some(InputEvent::Key(KeyPress {
-        key: key_value,
-        modifiers,
-    }))
+        Some(Input::key(&std::mem::take(&mut self.unread)))
+    }
 }
 
-/// Translate a crossterm mouse event into a shux InputEvent.
-fn translate_mouse_event(event: CtMouseEvent) -> InputEvent {
-    let modifiers = Modifiers::from_crossterm(event.modifiers);
+/// How many of the last bytes could begin an end marker.
+fn partial_end(bytes: &[u8]) -> usize {
+    (1..PASTE_END.len())
+        .rev()
+        .find(|&n| bytes.ends_with(&PASTE_END[..n]))
+        .unwrap_or(0)
+}
 
-    let action = match event.kind {
-        CtMouseEventKind::Down(button) => MouseAction::Press(translate_mouse_button(button)),
-        CtMouseEventKind::Up(button) => MouseAction::Release(translate_mouse_button(button)),
-        CtMouseEventKind::Drag(button) => MouseAction::Drag(translate_mouse_button(button)),
-        CtMouseEventKind::ScrollUp => MouseAction::ScrollUp,
-        CtMouseEventKind::ScrollDown => MouseAction::ScrollDown,
-        CtMouseEventKind::ScrollLeft => MouseAction::ScrollLeft,
-        CtMouseEventKind::ScrollRight => MouseAction::ScrollRight,
-        CtMouseEventKind::Moved => MouseAction::Move,
+fn step(bytes: &[u8]) -> Step {
+    let key = |len: usize| Step::Take(len, Some(Input::key(&bytes[..len])));
+    match bytes {
+        [ESC] | [ESC, ESC | b'O'] | [ESC, ESC, b'[' | b'O'] => Step::Wait,
+        [ESC, b'[', ..] => csi(bytes),
+        [ESC, b'O', 0x20..=0x7e, ..] => key(3),
+        [ESC, b'O', ..] => key(2),
+        // Alt held on a key with a sequence of its own. Anything else after
+        // two escapes is not part of them.
+        [ESC, ESC, b'[' | b'O', ..] => match step(&bytes[1..]) {
+            Step::Take(len, Some(Input::Key { key: Some(_), .. })) => key(len + 1),
+            Step::Wait if bytes.len() < MAX_SEQUENCE && !mouse(&bytes[1..]) => Step::Wait,
+            _ => key(1),
+        },
+        [ESC, ESC, ..] => key(2),
+        [ESC, rest @ ..] => match character(rest) {
+            Some(len) => key(1 + len),
+            None => Step::Wait,
+        },
+        _ => match character(bytes) {
+            Some(len) => key(len),
+            None => Step::Wait,
+        },
+    }
+}
+
+fn mouse(bytes: &[u8]) -> bool {
+    matches!(bytes, [ESC, b'[', b'<' | b'M', ..])
+}
+
+/// The length of the character `bytes` starts with, one byte if it is none;
+/// `None` if the rest of it has not come.
+fn character(bytes: &[u8]) -> Option<usize> {
+    let len = match bytes[0] {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return Some(1),
     };
+    let have = &bytes[..len.min(bytes.len())];
+    match std::str::from_utf8(have) {
+        Ok(_) => Some(len),
+        Err(e) if e.error_len().is_none() => None,
+        Err(_) => Some(1),
+    }
+}
 
-    InputEvent::Mouse(MouseEvent {
-        action,
-        col: event.column,
-        row: event.row,
+fn csi(bytes: &[u8]) -> Step {
+    let body = &bytes[2..];
+    match body {
+        // `ESC [ [` begins the Linux console's F1 to F5.
+        [] | [b'['] => return Step::Wait,
+        [b'[', b'A'..=b'E', ..] => return Step::Take(4, Some(Input::key(&bytes[..4]))),
+        // X10 mouse reports: three bytes after the M.
+        [b'M', ..] => {
+            return match body {
+                [_, button, col, row, ..] => {
+                    let cell = |b: &u8| u16::from(b.saturating_sub(33));
+                    let button = u16::from(button.saturating_sub(32));
+                    let mouse = mouse_event(button, cell(col), cell(row), false);
+                    Step::Take(6, mouse.map(Input::Mouse))
+                }
+                _ => Step::Wait,
+            };
+        }
+        _ => {}
+    }
+    let shown = &body[..body.len().min(MAX_SEQUENCE - 2)];
+    let Some(end) = shown.iter().position(|b| !(0x20..=0x3f).contains(b)) else {
+        return if bytes.len() < MAX_SEQUENCE {
+            Step::Wait
+        } else {
+            Step::Take(MAX_SEQUENCE, Some(Input::key(&bytes[..MAX_SEQUENCE])))
+        };
+    };
+    if !(0x40..=0x7e).contains(&body[end]) {
+        // Cut short: what came is passed on, and the rest starts afresh.
+        return Step::Take(2 + end, Some(Input::key(&bytes[..2 + end])));
+    }
+    let len = 2 + end + 1;
+    let input = match (&body[..end], body[end]) {
+        (b"200", b'~') => return Step::PasteStart,
+        // An end with no start.
+        (b"201", b'~') => None,
+        (b"", b'I') => Some(Input::Focus(true)),
+        (b"", b'O') => Some(Input::Focus(false)),
+        ([b'<', params @ ..], last @ (b'M' | b'm')) => {
+            sgr_mouse(params, last == b'm').map(Input::Mouse)
+        }
+        // The terminal's answers and reports, which no key sends.
+        ([b'?' | b'>' | b'<' | b'=', ..], _) => None,
+        _ => Some(Input::key(&bytes[..len])),
+    };
+    Step::Take(len, input)
+}
+
+fn sgr_mouse(params: &[u8], release: bool) -> Option<MouseEvent> {
+    let mut numbers = std::str::from_utf8(params).ok()?.split(';');
+    let mut next = || numbers.next()?.parse::<u16>().ok();
+    let (button, col, row) = (next()?, next()?, next()?);
+    mouse_event(
+        button,
+        col.saturating_sub(1),
+        row.saturating_sub(1),
+        release,
+    )
+}
+
+/// xterm's button code: the button in bits 0, 1, 6 and 7, Shift, Alt and Ctrl
+/// in 2 to 4, and motion in 5.
+fn mouse_event(code: u16, column: u16, row: u16, release: bool) -> Option<MouseEvent> {
+    let button = match code & 0b11 {
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Middle),
+        2 => Some(MouseButton::Right),
+        _ => None,
+    };
+    let kind = match (code & 0b1100_0000, code & 0b10_0000 != 0, button) {
+        (0, false, Some(button)) if release => MouseEventKind::Up(button),
+        (0, false, Some(button)) => MouseEventKind::Down(button),
+        // X10 reports no button on release.
+        (0, false, None) => MouseEventKind::Up(MouseButton::Left),
+        (0, true, Some(button)) => MouseEventKind::Drag(button),
+        (0, true, None) => MouseEventKind::Moved,
+        (64, _, _) => match code & 0b11 {
+            0 => MouseEventKind::ScrollUp,
+            1 => MouseEventKind::ScrollDown,
+            2 => MouseEventKind::ScrollLeft,
+            _ => MouseEventKind::ScrollRight,
+        },
+        _ => return None,
+    };
+    let mut modifiers = KeyModifiers::empty();
+    modifiers.set(KeyModifiers::SHIFT, code & 4 != 0);
+    modifiers.set(KeyModifiers::ALT, code & 8 != 0);
+    modifiers.set(KeyModifiers::CONTROL, code & 16 != 0);
+    Some(MouseEvent {
+        kind,
+        column,
+        row,
         modifiers,
     })
 }
 
-/// Translate a crossterm mouse button.
-fn translate_mouse_button(button: CtMouseButton) -> MouseButton {
-    match button {
-        CtMouseButton::Left => MouseButton::Left,
-        CtMouseButton::Right => MouseButton::Right,
-        CtMouseButton::Middle => MouseButton::Middle,
+/// What was typed, the last frame drawn by then, and when it was read.
+pub type Typed = (Input, Option<u64>, Instant);
+
+/// The terminal keys are read from: stdin when it is one, else `/dev/tty`.
+/// `None` once it has hung up.
+pub fn terminal() -> Option<OwnedFd> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use std::io::IsTerminal;
+    use std::os::unix::fs::OpenOptionsExt;
+    let stdin = io::stdin();
+    let keys: OwnedFd = if stdin.is_terminal() {
+        stdin.as_fd().try_clone_to_owned().ok()?
+    } else {
+        // On macOS a plain open of a hung-up terminal never returns.
+        let tty = std::fs::File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open("/dev/tty")
+            .ok()?;
+        fcntl(&tty, FcntlArg::F_SETFL(OFlag::empty())).ok()?;
+        tty.into()
+    };
+    // Stdout as well: macOS polls `/dev/tty` as invalid, hung up or not.
+    let gone = hung_up(keys.as_fd()) || hung_up(io::stdout().as_fd());
+    (!gone).then_some(keys)
+}
+
+fn hung_up(terminal: BorrowedFd<'_>) -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    // macOS reports POLLHUP only on an fd polled for an event.
+    let mut fds = [PollFd::new(terminal, PollFlags::POLLIN)];
+    poll(&mut fds, PollTimeout::ZERO).is_ok_and(|n| n > 0)
+        && fds[0]
+            .revents()
+            .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
+}
+
+/// Reads the terminal from now until the receiver is dropped or the terminal
+/// hangs up, which closes the channel. `stamp` is taken as bytes are read and
+/// goes with everything in them. `focused` follows the terminal even while
+/// nothing receives.
+pub fn start(
+    stamp: impl Fn() -> Option<u64> + Send + 'static,
+    focused: Arc<AtomicBool>,
+) -> io::Result<mpsc::Receiver<Typed>> {
+    let terminal =
+        terminal().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no terminal to read"))?;
+    let resized = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+    let (chunk_tx, chunks) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(64);
+    std::thread::spawn(move || {
+        read_chunks(&terminal, |bytes| {
+            chunk_tx
+                .blocking_send((bytes, stamp(), Instant::now()))
+                .is_ok()
+        });
+    });
+    tokio::spawn(split_chunks(chunks, resized, focused, tx));
+    Ok(rx)
+}
+
+/// Hands on what `terminal` sends until it ends or `take` says stop.
+fn read_chunks(terminal: &OwnedFd, mut take: impl FnMut(Vec<u8>) -> bool) {
+    use nix::errno::Errno;
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let mut buf = vec![0u8; PASTE_CHUNK];
+    loop {
+        match nix::unistd::read(terminal, &mut buf) {
+            Ok(n) if n > 0 => {
+                if !take(buf[..n].to_vec()) {
+                    return;
+                }
+            }
+            Err(Errno::EINTR) => {}
+            // Whoever shares the terminal left it non-blocking.
+            Err(Errno::EAGAIN) => {
+                let mut fds = [PollFd::new(terminal.as_fd(), PollFlags::POLLIN)];
+                let ready = poll(&mut fds, PollTimeout::NONE);
+                let broken = fds[0]
+                    .revents()
+                    .is_some_and(|r| r.contains(PollFlags::POLLNVAL));
+                if broken || !matches!(ready, Ok(_) | Err(Errno::EINTR)) {
+                    return;
+                }
+            }
+            // A hung-up terminal reads as its end on macOS, EIO on Linux.
+            Ok(_) | Err(_) => return,
+        }
     }
 }
 
-/// Enable the Kitty keyboard protocol on the terminal.
-///
-/// Sends the appropriate escape sequence to request enhanced keyboard
-/// reporting. Returns `Ok(())` if successful.
-///
-/// The flags we request (from crossterm's PushKeyboardEnhancementFlags):
-/// - DISAMBIGUATE_ESCAPE_CODES: distinguish e.g. Ctrl+I from Tab
-/// - REPORT_EVENT_TYPES: get key press, repeat, and release events
-/// - REPORT_ALL_KEYS_AS_ESCAPE_CODES: all keys use CSI u format
-///
-/// Call this after detecting that the terminal supports the Kitty protocol
-/// (via capability detection in task 028).
-pub fn enable_kitty_protocol() -> std::io::Result<()> {
-    use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
-    use crossterm::execute;
-
-    execute!(
-        std::io::stdout(),
-        PushKeyboardEnhancementFlags(
-            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-        )
-    )
-}
-
-/// Disable the Kitty keyboard protocol (restore legacy mode).
-///
-/// Call this on client detach or exit to restore the terminal to normal.
-pub fn disable_kitty_protocol() -> std::io::Result<()> {
-    use crossterm::event::PopKeyboardEnhancementFlags;
-    use crossterm::execute;
-
-    execute!(std::io::stdout(), PopKeyboardEnhancementFlags)
-}
-
-/// Read the next input event from the terminal.
-///
-/// This is a blocking call. For async usage, use `crossterm::event::EventStream`
-/// (with the `event-stream` feature) in the TUI client's event loop.
-///
-/// The `protocol` parameter controls key decoding.
-pub fn read_event(protocol: KeyboardProtocol) -> std::io::Result<Option<InputEvent>> {
-    let event = crossterm::event::read()?;
-    Ok(translate_event(event, protocol))
-}
-
-/// Check if an input event is available without blocking.
-///
-/// Uses `crossterm::event::poll` with the given timeout.
-pub fn poll_event(timeout: std::time::Duration) -> std::io::Result<bool> {
-    crossterm::event::poll(timeout)
+async fn split_chunks(
+    mut chunks: mpsc::Receiver<(Vec<u8>, Option<u64>, Instant)>,
+    mut resized: tokio::signal::unix::Signal,
+    focused: Arc<AtomicBool>,
+    out: mpsc::Sender<Typed>,
+) {
+    let mut tokenizer = Tokenizer::default();
+    let mut stamp = (None, Instant::now());
+    loop {
+        // Never waited for with nothing unread.
+        let wait = tokenizer.wait();
+        let inputs = tokio::select! {
+            biased;
+            chunk = tokio::time::timeout(wait.unwrap_or(Duration::MAX), chunks.recv()) => match chunk {
+                Ok(Some((bytes, frame, at))) => {
+                    stamp = (frame, at);
+                    tokenizer.push(&bytes)
+                }
+                Ok(None) => break,
+                Err(_) => tokenizer.flush().into_iter().collect(),
+            },
+            _ = resized.recv() => vec![Input::Resize],
+        };
+        for input in &inputs {
+            if let Input::Focus(gained) = input {
+                focused.store(*gained, Ordering::Release);
+            }
+        }
+        for input in inputs {
+            if out.send((input, stamp.0, stamp.1)).await.is_err() {
+                return;
+            }
+        }
+    }
+    if let Some(last) = tokenizer.flush() {
+        let _ = out.send((last, stamp.0, stamp.1)).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use crossterm::event::KeyCode;
 
-    fn make_key_event(code: KeyCode, modifiers: KeyModifiers) -> CtKeyEvent {
-        KeyEvent {
-            code,
+    fn keys(raws: &[&str]) -> Vec<Input> {
+        raws.iter().map(|raw| Input::key(raw.as_bytes())).collect()
+    }
+
+    fn paste(text: &str, more: bool) -> Input {
+        Input::Paste {
+            text: text.into(),
+            more,
+        }
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) -> Input {
+        Input::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
             modifiers,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::empty(),
-        }
+        })
     }
 
-    #[test]
-    fn test_translate_char_key() {
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::Char('a'), KeyModifiers::NONE));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
+    /// `bytes` split everywhere they could be between two reads, and into
+    /// single bytes: what they are does not depend on it.
+    fn splits_into(bytes: &str, want: &[Input]) {
+        let bytes = bytes.as_bytes();
+        for at in 0..bytes.len() {
+            let mut tokenizer = Tokenizer::default();
+            let mut got = tokenizer.push(&bytes[..at]);
+            got.extend(tokenizer.push(&bytes[at..]));
+            assert_eq!(
+                got,
+                want,
+                "{:?} split at {at}",
+                bytes.escape_ascii().to_string()
+            );
+        }
+        let mut tokenizer = Tokenizer::default();
+        let got: Vec<_> = bytes.iter().flat_map(|&b| tokenizer.push(&[b])).collect();
         assert_eq!(
-            result,
-            Some(InputEvent::Key(KeyPress::new(KeyValue::Char('a'))))
+            got,
+            want,
+            "{:?} byte by byte",
+            bytes.escape_ascii().to_string()
         );
+        assert_eq!(tokenizer.wait(), None, "nothing is left waiting");
     }
 
     #[test]
-    fn test_translate_ctrl_char() {
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        assert_eq!(
-            result,
-            Some(InputEvent::Key(KeyPress::char_with_mods(
-                'c',
-                Modifiers::NONE.with(Modifiers::CTRL)
-            )))
-        );
-    }
-
-    #[test]
-    fn test_translate_alt_h() {
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::Char('h'), KeyModifiers::ALT));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        assert_eq!(
-            result,
-            Some(InputEvent::Key(KeyPress::char_with_mods(
-                'h',
-                Modifiers::NONE.with(Modifiers::ALT)
-            )))
-        );
-    }
-
-    #[test]
-    fn test_translate_f_key() {
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::F(5), KeyModifiers::NONE));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        assert_eq!(
-            result,
-            Some(InputEvent::Key(KeyPress::new(KeyValue::Named(
-                NamedKey::F(5)
-            ))))
-        );
-    }
-
-    #[test]
-    fn test_translate_backtab() {
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::BackTab, KeyModifiers::SHIFT));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        let expected = InputEvent::Key(KeyPress {
-            key: KeyValue::Named(NamedKey::BackTab),
-            modifiers: Modifiers::NONE.with(Modifiers::SHIFT),
-        });
-        assert_eq!(result, Some(expected));
-    }
-
-    #[test]
-    fn test_translate_backtab_without_shift() {
-        // Even if crossterm doesn't send SHIFT with BackTab, we ensure it's set.
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::BackTab, KeyModifiers::NONE));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        let expected = InputEvent::Key(KeyPress {
-            key: KeyValue::Named(NamedKey::BackTab),
-            modifiers: Modifiers::NONE.with(Modifiers::SHIFT),
-        });
-        assert_eq!(result, Some(expected));
-    }
-
-    #[test]
-    fn test_translate_ctrl_space() {
-        // Ctrl+Space comes as KeyCode::Null in legacy mode.
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::Null, KeyModifiers::CONTROL));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        let expected = InputEvent::Key(KeyPress {
-            key: KeyValue::Char(' '),
-            modifiers: Modifiers::NONE.with(Modifiers::CTRL),
-        });
-        assert_eq!(result, Some(expected));
-    }
-
-    #[test]
-    fn test_translate_ctrl_space_null_without_ctrl() {
-        // KeyCode::Null without CONTROL modifier should still get CTRL added.
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::Null, KeyModifiers::NONE));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        let expected = InputEvent::Key(KeyPress {
-            key: KeyValue::Char(' '),
-            modifiers: Modifiers::NONE.with(Modifiers::CTRL),
-        });
-        assert_eq!(result, Some(expected));
-    }
-
-    #[test]
-    fn test_translate_resize() {
-        let ct_event = CtEvent::Resize(120, 40);
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        assert_eq!(
-            result,
-            Some(InputEvent::Resize {
-                cols: 120,
-                rows: 40
-            })
-        );
-    }
-
-    #[test]
-    fn test_translate_paste() {
-        let ct_event = CtEvent::Paste("hello world".to_string());
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        assert_eq!(result, Some(InputEvent::Paste("hello world".to_string())));
-    }
-
-    #[test]
-    fn test_translate_paste_empty() {
-        let ct_event = CtEvent::Paste(String::new());
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        assert_eq!(result, Some(InputEvent::Paste(String::new())));
-    }
-
-    #[test]
-    fn test_translate_mouse_click() {
-        let ct_event = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::Down(CtMouseButton::Left),
-            column: 10,
-            row: 5,
-            modifiers: KeyModifiers::NONE,
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        match result {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::Press(MouseButton::Left));
-                assert_eq!(me.col, 10);
-                assert_eq!(me.row, 5);
-                assert!(me.modifiers.is_empty());
-            }
-            _ => panic!("expected mouse event"),
-        }
-    }
-
-    #[test]
-    fn test_translate_mouse_release() {
-        let ct_event = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::Up(CtMouseButton::Right),
-            column: 3,
-            row: 7,
-            modifiers: KeyModifiers::NONE,
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        match result {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::Release(MouseButton::Right));
-                assert_eq!(me.col, 3);
-                assert_eq!(me.row, 7);
-            }
-            _ => panic!("expected mouse event"),
-        }
-    }
-
-    #[test]
-    fn test_translate_mouse_drag() {
-        let ct_event = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::Drag(CtMouseButton::Middle),
-            column: 15,
-            row: 20,
-            modifiers: KeyModifiers::NONE,
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        match result {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::Drag(MouseButton::Middle));
-                assert_eq!(me.col, 15);
-                assert_eq!(me.row, 20);
-            }
-            _ => panic!("expected mouse event"),
-        }
-    }
-
-    #[test]
-    fn test_translate_scroll() {
-        let ct_event = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::ScrollUp,
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        match result {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::ScrollUp);
-            }
-            _ => panic!("expected mouse event"),
-        }
-    }
-
-    #[test]
-    fn test_translate_scroll_down() {
-        let ct_event = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::ScrollDown,
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        match result {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::ScrollDown);
-            }
-            _ => panic!("expected mouse event"),
-        }
-    }
-
-    #[test]
-    fn test_translate_scroll_left_right() {
-        let ct_left = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::ScrollLeft,
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        });
-        let result_left = translate_event(ct_left, KeyboardProtocol::Legacy);
-        match result_left {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::ScrollLeft);
-            }
-            _ => panic!("expected mouse event"),
-        }
-
-        let ct_right = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::ScrollRight,
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        });
-        let result_right = translate_event(ct_right, KeyboardProtocol::Legacy);
-        match result_right {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::ScrollRight);
-            }
-            _ => panic!("expected mouse event"),
-        }
-    }
-
-    #[test]
-    fn test_translate_mouse_move() {
-        let ct_event = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::Moved,
-            column: 50,
-            row: 25,
-            modifiers: KeyModifiers::NONE,
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        match result {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::Move);
-                assert_eq!(me.col, 50);
-                assert_eq!(me.row, 25);
-            }
-            _ => panic!("expected mouse event"),
-        }
-    }
-
-    #[test]
-    fn test_translate_mouse_with_modifiers() {
-        let ct_event = CtEvent::Mouse(CtMouseEvent {
-            kind: CtMouseEventKind::Down(CtMouseButton::Left),
-            column: 5,
-            row: 3,
-            modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        match result {
-            Some(InputEvent::Mouse(me)) => {
-                assert_eq!(me.action, MouseAction::Press(MouseButton::Left));
-                assert!(me.modifiers.contains(Modifiers::CTRL));
-                assert!(me.modifiers.contains(Modifiers::SHIFT));
-                assert!(!me.modifiers.contains(Modifiers::ALT));
-            }
-            _ => panic!("expected mouse event"),
-        }
-    }
-
-    #[test]
-    fn test_key_release_ignored() {
-        let ct_event = CtEvent::Key(KeyEvent {
-            code: KeyCode::Char('a'),
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Release,
-            state: KeyEventState::empty(),
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Kitty);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_key_repeat_accepted() {
-        let ct_event = CtEvent::Key(KeyEvent {
-            code: KeyCode::Char('a'),
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Repeat,
-            state: KeyEventState::empty(),
-        });
-        let result = translate_event(ct_event, KeyboardProtocol::Kitty);
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_focus_events() {
-        assert_eq!(
-            translate_event(CtEvent::FocusGained, KeyboardProtocol::Legacy),
-            Some(InputEvent::FocusGained)
-        );
-        assert_eq!(
-            translate_event(CtEvent::FocusLost, KeyboardProtocol::Legacy),
-            Some(InputEvent::FocusLost)
-        );
-    }
-
-    #[test]
-    fn test_modifier_combinations() {
-        let ct_event = CtEvent::Key(make_key_event(
-            KeyCode::Char('d'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        let expected = InputEvent::Key(KeyPress {
-            key: KeyValue::Char('d'),
-            modifiers: Modifiers::NONE.with(Modifiers::CTRL).with(Modifiers::ALT),
-        });
-        assert_eq!(result, Some(expected));
-    }
-
-    #[test]
-    fn test_translate_named_keys() {
-        let test_cases = vec![
-            (KeyCode::Backspace, NamedKey::Backspace),
-            (KeyCode::Enter, NamedKey::Enter),
-            (KeyCode::Tab, NamedKey::Tab),
-            (KeyCode::Esc, NamedKey::Escape),
-            (KeyCode::Insert, NamedKey::Insert),
-            (KeyCode::Delete, NamedKey::Delete),
-            (KeyCode::Home, NamedKey::Home),
-            (KeyCode::End, NamedKey::End),
-            (KeyCode::PageUp, NamedKey::PageUp),
-            (KeyCode::PageDown, NamedKey::PageDown),
-            (KeyCode::Up, NamedKey::Up),
-            (KeyCode::Down, NamedKey::Down),
-            (KeyCode::Left, NamedKey::Left),
-            (KeyCode::Right, NamedKey::Right),
-            (KeyCode::CapsLock, NamedKey::CapsLock),
-            (KeyCode::ScrollLock, NamedKey::ScrollLock),
-            (KeyCode::NumLock, NamedKey::NumLock),
-            (KeyCode::PrintScreen, NamedKey::PrintScreen),
-            (KeyCode::Pause, NamedKey::Pause),
-            (KeyCode::Menu, NamedKey::Menu),
+    fn each_key_keeps_its_own_bytes() {
+        let typed = [
+            "a",
+            "é",
+            "日",
+            "\r",
+            "\0",
+            "\x1ba",
+            "\x1bé",
+            "\x1b\r",
+            "\x1b\x1b",
+            "x",
+            "\x1b[A",
+            "\x1bOA",
+            "\x1b[1;5C",
+            "\x1b[13;2u",
+            "\x1b[27;2;13~",
+            "\x1b[97:65;2:3;65u",
+            "\x1b\x1b[Z",
+            "\x1b\x1bOA",
+            "\x1b[[A",
+            "\x1b]",
+            "\x1bP",
+            "\x1b_",
+            "\x1b[99z",
+            "b",
         ];
-
-        for (ct_code, expected_named) in test_cases {
-            let ct_event = CtEvent::Key(make_key_event(ct_code, KeyModifiers::NONE));
-            let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-            assert_eq!(
-                result,
-                Some(InputEvent::Key(KeyPress::new(KeyValue::Named(
-                    expected_named
-                )))),
-                "failed for key code {:?}",
-                ct_code
-            );
-        }
+        splits_into(&typed.concat(), &keys(&typed));
     }
 
     #[test]
-    fn test_translate_f_keys_range() {
-        for n in 1..=12 {
-            let ct_event = CtEvent::Key(make_key_event(KeyCode::F(n), KeyModifiers::NONE));
-            let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-            assert_eq!(
-                result,
-                Some(InputEvent::Key(KeyPress::new(KeyValue::Named(
-                    NamedKey::F(n)
-                )))),
-                "failed for F{n}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_keyboard_protocol_default() {
-        assert_eq!(KeyboardProtocol::default(), KeyboardProtocol::Legacy);
-    }
-
-    #[test]
-    fn test_translate_special_characters() {
-        // Test various special characters.
-        for ch in ['/', '\\', '.', ',', ';', ':', '!', '@', '#', '$'] {
-            let ct_event = CtEvent::Key(make_key_event(KeyCode::Char(ch), KeyModifiers::NONE));
-            let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-            assert_eq!(
-                result,
-                Some(InputEvent::Key(KeyPress::new(KeyValue::Char(ch)))),
-                "failed for char '{ch}'"
-            );
-        }
-    }
-
-    #[test]
-    fn test_translate_shift_char() {
-        // Shift+a should come as 'A' with SHIFT modifier in some terminals.
-        let ct_event = CtEvent::Key(make_key_event(KeyCode::Char('A'), KeyModifiers::SHIFT));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        assert_eq!(
-            result,
-            Some(InputEvent::Key(KeyPress::char_with_mods(
-                'A',
-                Modifiers::NONE.with(Modifiers::SHIFT)
-            )))
+    fn what_no_key_sends_reaches_nobody_as_a_key() {
+        splits_into(
+            "\x1b[?1;2c\x1b[>0;95;0c\x1b[?5u\x1b[I\x1b[O\x1b[201~q",
+            &[Input::Focus(true), Input::Focus(false), Input::key(b"q")],
+        );
+        // An Escape just before a report is still an Escape.
+        splits_into(
+            "\x1b\x1b[?5u\x1b\x1b[200~x\x1b[201~",
+            &[Input::key(b"\x1b"), Input::key(b"\x1b"), paste("x", false)],
         );
     }
 
     #[test]
-    fn test_translate_all_modifier_combinations() {
-        let ct_event = CtEvent::Key(make_key_event(
-            KeyCode::Char('z'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER,
-        ));
-        let result = translate_event(ct_event, KeyboardProtocol::Legacy);
-        let expected = InputEvent::Key(KeyPress {
-            key: KeyValue::Char('z'),
-            modifiers: Modifiers::NONE
-                .with(Modifiers::CTRL)
-                .with(Modifiers::ALT)
-                .with(Modifiers::SHIFT)
-                .with(Modifiers::SUPER),
-        });
-        assert_eq!(result, Some(expected));
+    fn mouse_reports_decode() {
+        use MouseEventKind::{Down, Drag, Moved, ScrollDown, ScrollUp, Up};
+        let none = KeyModifiers::NONE;
+        splits_into(
+            "\x1b[<0;5;7M\x1b[<34;1;1M\x1b[<2;300;9m\x1b[<64;2;2M\x1b[<81;2;2M\x1b[<35;4;4M\x1b[M &!\x1b[M#&!k",
+            &[
+                mouse(Down(MouseButton::Left), 4, 6, none),
+                mouse(Drag(MouseButton::Right), 0, 0, none),
+                mouse(Up(MouseButton::Right), 299, 8, none),
+                mouse(ScrollUp, 1, 1, none),
+                mouse(ScrollDown, 1, 1, KeyModifiers::CONTROL),
+                mouse(Moved, 3, 3, none),
+                mouse(Down(MouseButton::Left), 5, 0, none),
+                mouse(Up(MouseButton::Left), 5, 0, none),
+                Input::key(b"k"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_paste_is_text_whatever_is_in_it() {
+        splits_into(
+            "a\x1b[200~\x1b[A\x03\r\x1b[20é\x1b[201\x1b[201~b",
+            &[
+                Input::key(b"a"),
+                paste("\x1b[A\x03\r\x1b[20é\x1b[201", false),
+                Input::key(b"b"),
+            ],
+        );
+        splits_into("\x1b[200~\x1b[201~", &[paste("", false)]);
+    }
+
+    #[test]
+    fn a_long_paste_goes_out_in_pieces_before_it_ends() {
+        let mut tokenizer = Tokenizer::default();
+        assert!(tokenizer.push(b"\x1b[200~").is_empty());
+        let most = vec![b'x'; PASTE_CHUNK - 1];
+        assert!(tokenizer.push(&most).is_empty(), "gathered");
+        // The end marker's first bytes may be text yet.
+        let pieces = tokenizer.push(b"y\x1b[201");
+        let [Input::Paste { text, more: true }] = &pieces[..] else {
+            panic!("one piece, more to come: {}", pieces.len());
+        };
+        assert_eq!((text.len(), text.last()), (PASTE_CHUNK, Some(&b'y')));
+        assert_eq!(tokenizer.push(b"~"), [paste("", false)]);
+    }
+
+    #[test]
+    fn an_unfinished_sequence_is_passed_on_once_its_wait_is_over() {
+        for (typed, wait) in [
+            ("\x1b", ESC_WAIT),
+            ("\x1b[", ESC_WAIT),
+            ("\x1bO", ESC_WAIT),
+            ("\x1b\x1b", ESC_WAIT),
+            ("\x1b[1;", SEQUENCE_WAIT),
+        ] {
+            let mut tokenizer = Tokenizer::default();
+            assert_eq!(tokenizer.push(typed.as_bytes()), []);
+            assert_eq!(tokenizer.wait(), Some(wait), "{typed:?}");
+            assert_eq!(tokenizer.flush(), Some(Input::key(typed.as_bytes())));
+            assert_eq!(tokenizer.wait(), None, "nothing is left");
+        }
+        let mut tokenizer = Tokenizer::default();
+        tokenizer.push(&"é".as_bytes()[..1]);
+        assert_eq!(tokenizer.wait(), Some(SEQUENCE_WAIT), "half a character");
+        // Only its own end ends a mouse report or a paste.
+        for typed in ["\x1b[<0;5", "\x1b[200~ab"] {
+            let mut tokenizer = Tokenizer::default();
+            tokenizer.push(typed.as_bytes());
+            assert_eq!(tokenizer.wait(), None, "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_sequence_that_never_ends_is_bounded() {
+        let mut tokenizer = Tokenizer::default();
+        let endless = [b"\x1b[".as_slice(), &[b'1'; 4 * MAX_SEQUENCE]].concat();
+        let held: usize = endless
+            .chunks(100)
+            .map(|chunk| {
+                tokenizer.push(chunk);
+                tokenizer.unread.len()
+            })
+            .max()
+            .expect("chunks");
+        assert!(held < MAX_SEQUENCE, "held {held} bytes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn escape_waits_for_the_rest_of_a_sequence_and_no_longer() {
+        let (chunks, rx) = mpsc::channel(4);
+        let (tx, mut inputs) = mpsc::channel(4);
+        let resized = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+            .expect("signal");
+        tokio::spawn(split_chunks(rx, resized, Default::default(), tx));
+        let begun = tokio::time::Instant::now();
+        let read = Instant::now();
+        chunks.send((vec![ESC], Some(1), read)).await.expect("send");
+        let typed = inputs.recv().await.expect("an input");
+        assert_eq!(typed, (Input::key(b"\x1b"), Some(1), read));
+        assert_eq!(begun.elapsed().as_millis(), ESC_WAIT.as_millis());
+
+        for part in [b"\x1b".to_vec(), b"[A".to_vec()] {
+            chunks.send((part, None, read)).await.expect("send");
+        }
+        let (input, ..) = inputs.recv().await.expect("an input");
+        assert_eq!(input.event(), Some(Event::Key(KeyCode::Up.into())));
     }
 }

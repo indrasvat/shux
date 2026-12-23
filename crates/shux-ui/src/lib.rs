@@ -1,7 +1,7 @@
 //! shux-ui -- TUI client: render compositor, terminal management, input handling.
 //!
 //! This crate provides the terminal user interface for shux clients:
-//! input decoding (crossterm events -> shux InputEvents), key types,
+//! input decoding (bytes typed -> keys, mouse events and pastes), key types,
 //! the render compositor (double-buffered diff-based rendering),
 //! VT-to-render cell conversion, terminal state management, and the
 //! TUI client event loop.
@@ -18,6 +18,7 @@ pub mod copy_mode;
 pub mod help_overlay;
 pub mod input;
 pub mod keybinding;
+pub mod keyboard;
 pub mod keys;
 pub(crate) mod kitty_emit;
 pub mod render;
@@ -38,7 +39,6 @@ pub use compositor::{
 pub use copy_mode::{
     CopyKey, CopyModeState, CopyView, Drawn, Selection, handle_key as copy_mode_key, osc52_copy,
 };
-pub use input::{InputEvent, KeyboardProtocol, MouseAction, MouseButton, MouseEvent};
 pub use keybinding::{BindingTarget, KeybindingError, KeybindingRegistry};
 pub use keys::{KeyPress, KeyValue, Modifiers, NamedKey};
 pub use render::RenderBackend;

@@ -26,6 +26,7 @@ futures = "0.3"
 
 [dev-dependencies]
 shux-testkit = { path = "../shux-testkit" }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 
 [lints]

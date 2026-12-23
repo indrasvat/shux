@@ -8,8 +8,7 @@ use futures::future::BoxFuture;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-pub type Keys =
-    tokio::sync::mpsc::Receiver<(crossterm::event::Event, Option<u64>, std::time::Instant)>;
+pub type Keys = tokio::sync::mpsc::Receiver<crate::input::Typed>;
 
 /// The attach the screen was opened from.
 #[derive(Debug, Clone)]

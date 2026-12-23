@@ -16,6 +16,7 @@ use crossterm::{
 };
 
 use crate::buffer::{DirtyCell, RenderAttrs, RenderCell};
+use crate::keyboard::KeyEncoding;
 use crate::vt_convert;
 
 /// Abstraction over crossterm terminal output. Queues commands and
@@ -546,6 +547,29 @@ impl<W: Write> RenderBackend<W> {
     /// Show the cursor (call after rendering to restore cursor visibility).
     pub fn show_cursor(&mut self) -> io::Result<()> {
         self.out.queue(crossterm::cursor::Show)?;
+        self.out.flush()
+    }
+
+    /// Put the terminal in keyboard modes `to`, writing what differs from
+    /// `from`, or all of it when that is unknown.
+    pub fn set_keyboard(&mut self, to: KeyEncoding, from: Option<KeyEncoding>) -> io::Result<()> {
+        let changed = |field: fn(&KeyEncoding) -> u8| from.as_ref().map(field) != Some(field(&to));
+        if changed(|k| k.application_cursor.into()) {
+            let end = if to.application_cursor { 'h' } else { 'l' };
+            write!(self.out, "\x1b[?1{end}")?;
+        }
+        if changed(|k| k.application_keypad.into()) {
+            let end = if to.application_keypad { '=' } else { '>' };
+            write!(self.out, "\x1b{end}")?;
+        }
+        if changed(|k| k.modify_other_keys) {
+            // A terminal that does not know this can read it as "underline".
+            write!(self.out, "\x1b[>4;{}m\x1b[m", to.modify_other_keys)?;
+        }
+        if changed(|k| k.kitty) {
+            // Our own entry on the stack: `TerminalGuard` pushed it.
+            write!(self.out, "\x1b[={};1u", to.kitty)?;
+        }
         self.out.flush()
     }
 

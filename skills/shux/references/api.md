@@ -213,6 +213,10 @@ Send keystrokes to a pane's PTY.
 { "pane_id": "uuid", "bytes_written": 1 }
 ```
 
+The bytes reach the program as you send them. shux answers a program that asks
+for the kitty keyboard protocol, so one can expect a key in that form:
+Shift+Enter is `ESC [ 13 ; 2 u` (`G1sxMzsydQ==`), a new line in Claude Code.
+
 ### `pane.set_size`
 
 Synchronous PTY + VT resize, and a **pin**: the pane keeps that size until

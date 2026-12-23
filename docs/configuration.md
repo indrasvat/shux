@@ -104,6 +104,15 @@ are dropped. Writes from unfocused panes are dropped, and with multiple attached
 clients a write goes only to the writable client that last typed into the pane
 (never to `--read-only`, `--plain`, or browser share viewers).
 
+## Keys a plain terminal cannot tell apart
+
+Unless a program asks for more, a terminal sends the same byte for `Ctrl+I` and
+`Tab`, and for `Shift+Enter` and `Enter`. A `[keybindings]` entry on such a key still
+works: shux then has the terminal tell keys apart in every pane, and hands the
+program under it the plain form. That needs a terminal with the kitty keyboard
+protocol (Ghostty, kitty, WezTerm, foot, recent iTerm2); elsewhere the binding never
+fires. See [Keys reach the program unchanged](users.md#keys-reach-the-program-unchanged).
+
 ## Scrollback
 
 History is limited by size, not by a line count. `pane_bytes` is how much
