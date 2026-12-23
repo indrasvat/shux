@@ -460,8 +460,12 @@ impl ShutdownSignals {
 mod tests {
     use super::*;
 
+    /// Held by each test of `KEYBOARD_PUSHED`: `cargo test` runs them together.
+    static PUSHED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn the_signal_restore_worker_writes_the_screen_reset() {
+        let _held = PUSHED.lock().unwrap();
         KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
         let guard = TerminalGuard {
             raw_mode_enabled: false,
@@ -544,6 +548,7 @@ mod tests {
 
     #[test]
     fn a_panic_closes_an_interrupted_frame_before_restoring() {
+        let _held = PUSHED.lock().unwrap();
         let mut out = Vec::new();
         restore_after_panic(&mut out);
         let out = String::from_utf8(out).unwrap();
@@ -563,6 +568,7 @@ mod tests {
 
     #[test]
     fn a_panic_inside_the_guard_gives_the_keyboard_back_once() {
+        let _held = PUSHED.lock().unwrap();
         KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
         let mut out = Vec::new();
         restore_after_panic(&mut out);

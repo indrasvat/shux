@@ -810,7 +810,7 @@ fn leader_and_binding_fire(kind: Terminal) {
             let session = format!("s{at}");
             daemon.create_session(&session, &pane_program(asked, &got));
             let mut typist = attach_in(kind, &daemon, &session, &[]);
-            modes_of(&typist);
+            let settled = modes_of(&typist);
             let press = |typist: &mut Typist, key, event| {
                 let modes = Modes::after(&typist.output());
                 typist.type_bytes(&german(kind.encode(modes, key, event)));
@@ -831,9 +831,18 @@ fn leader_and_binding_fire(kind: Terminal) {
                 press(&mut typist, leader, Event::Repeat);
                 press(&mut typist, leader, Event::Repeat);
             }
-            press(&mut typist, key(Code::F(9), 0), Event::Press);
+            // Typed on before the terminal is told that F9 ended it, then after.
+            let led = Modes::after(&typist.output());
+            for key in [key(Code::F(9), 0), seven] {
+                typist.type_bytes(&german(kind.encode(led, key, Event::Press)));
+            }
+            shux_testkit::wait_until("the terminal back in the modes asked for", || {
+                Modes::after(&typist.output()) == settled
+            });
             press(&mut typist, seven, Event::Press);
+            let after = want.clone();
             want.extend(reads(reference(kind, asked)));
+            want.extend(after);
             press(&mut typist, leader, Event::Release);
 
             let read = read_to_the_end(&mut typist, &got);
