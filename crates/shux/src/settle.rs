@@ -278,7 +278,10 @@ pub(crate) async fn wait_settled_frame_stability(
     loop {
         let now_ns = shux_vt::monotonic_now_ns();
         let now_inst = tokio::time::Instant::now();
-        if stability.is_settled(stable_frames, hold_ms, now_ns) {
+        // A revision already published is not in `stability` yet: fold it in before calling the
+        // frame held (a closed watch goes to the select below, which reports the pane gone).
+        let pending = rx.has_changed().unwrap_or(true);
+        if !pending && stability.is_settled(stable_frames, hold_ms, now_ns) {
             return Ok(serde_json::json!({
                 "settled": true,
                 "revision": stability.last_rev(),
@@ -554,6 +557,69 @@ mod tests {
             timeout,
             "the hold wake never exceeds the timeout"
         );
+    }
+
+    /// A frame that changed inside the hold window restarts it, even when a
+    /// late wake finds the window's end and the change ready together.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_queued_at_the_hold_deadline_restarts_the_hold() {
+        const HOLD_MS: u64 = 10;
+        let masks = shux_vt::MaskSet::default();
+        let pane = shux_core::model::PaneId::new();
+        let io = Arc::new(Mutex::new(PaneIoState::new()));
+        let (tx, mut rx) = watch::channel(PaneRevision {
+            content_revision: 0,
+            last_mutation_ns: 1,
+        });
+        {
+            let mut state = io.lock().await;
+            state.vts.insert(pane, shux_vt::VirtualTerminal::new(6, 40));
+            state.revisions.insert(pane, tx);
+        }
+        // `select!` polls its ready branches in random order, so one round
+        // can miss a wait that lets the deadline win.
+        for round in 0..32 {
+            let accept = tokio::time::Instant::now();
+            let mut wait = std::pin::pin!(wait_settled_frame_stability(
+                &io,
+                pane,
+                &mut rx,
+                &masks,
+                HOLD_MS,
+                1,
+                accept,
+                accept + Duration::from_secs(600),
+            ));
+            assert!(futures::poll!(wait.as_mut()).is_pending());
+
+            // The daemon is late: the hold window has run out before it looks.
+            let parked_ns = shux_vt::monotonic_now_ns();
+            shux_testkit::wait_until("the hold window to run out", || {
+                shux_vt::monotonic_now_ns() > parked_ns + HOLD_MS * 1_000_000
+            });
+            let changed = {
+                let mut state = io.lock().await;
+                let vt = state.vts.get_mut(&pane).expect("vt");
+                vt.process(format!("\rframe {round}").as_bytes());
+                let rev = PaneRevision {
+                    content_revision: vt.content_revision(),
+                    last_mutation_ns: vt.last_mutation_ns(),
+                };
+                assert!(state.publish_revision(pane, rev));
+                rev.content_revision
+            };
+            tokio::time::advance(Duration::from_millis(2 * HOLD_MS)).await;
+
+            // Let the restarted window run out on the real clock it reads.
+            tokio::time::resume();
+            let answer = wait.await.expect("settles");
+            tokio::time::pause();
+            assert_eq!(answer["settled"], true, "round {round}: {answer}");
+            assert_eq!(
+                answer["revision"], changed,
+                "round {round}: held a frame that had already changed: {answer}"
+            );
+        }
     }
 
     #[test]
