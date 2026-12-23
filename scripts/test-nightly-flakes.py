@@ -21,7 +21,11 @@ args = sys.argv[1:]
 issues = json.loads((root / "issues.json").read_text())
 if args[0] == "api":
     answer = root / "runs.json"
-    if not answer.exists():
+    asked = root / "asked"
+    count = int(asked.read_text()) if asked.exists() else 0
+    asked.write_text(str(count + 1))
+    # A failing answer, then a whole good one (four states), over and over.
+    if not answer.exists() or "FAKE_GH_STUMBLES" in os.environ and count % 5 == 0:
         sys.exit(1)
     state = args[1].split("status=")[1].split("&")[0]
     runs = [run for run in json.loads(answer.read_text()) if run["status"] == state]
@@ -145,11 +149,12 @@ class Nightly(unittest.TestCase):
         return search.returncode, said
 
     # `exec` in a subshell, so a search that ends only make leaves the tests holding the pipe.
-    TESTS = "echo running; (exec sleep 1000)"
+    TESTS = "echo running beside $$STRESS_LOAD hogs; (exec sleep 100)"
 
     def test_the_search_ends_at_its_limit(self) -> None:
         code, said = self.end(self.start("touch $$STRESS_JUNIT_DIR/run-1.xml; " + self.TESTS, seconds=1))
         self.assertEqual((code, "time is up" in said), (0, True), said)
+        self.assertIn(f"beside {2 * os.cpu_count()} hogs", said)
         code, said = self.end(self.start(self.TESTS, seconds=1))
         self.assertEqual((code, "no run of the suite ended" in said), (1, True), said)
 
@@ -165,6 +170,12 @@ class Nightly(unittest.TestCase):
         (self.dir / "runs.json").unlink()
         code, said = self.end(search)
         self.assertEqual((code, "three times" in said), (1, True), said)
+
+    def test_a_stumble_now_and_then_does_not_end_the_search(self) -> None:
+        self.env["FAKE_GH_STUMBLES"] = "1"
+        (self.dir / "asked").unlink(missing_ok=True)
+        code, said = self.end(self.start("while [ $$(cat $$FAKE_GH/asked || echo 0) -lt 25 ]; do sleep 0.1; done"))
+        self.assertEqual((code, "ended by itself" in said), (1, True), said)
 
     def test_a_cancelled_search_leaves_no_test_running(self) -> None:
         for how in (signal.SIGINT, signal.SIGTERM):
