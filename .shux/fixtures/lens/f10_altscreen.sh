@@ -16,7 +16,7 @@ printf '\033[2J\033[3J\033[H'
 stty -echo 2>/dev/null || :
 
 # --- Normal screen (wait_for sentinel: LENS-F10-ALT) ----------------------
-printf '\033[1;1H\033[1;38;2;250;250;250mLENS-F10-ALT\033[0m'
+# The sentinel comes last: a caller that sees it sees the whole frame.
 printf '\033[3;3H\033[38;2;120;220;160mNORMAL-SCREEN\033[0m'
 printf '\033[5;3H'
 n=16
@@ -26,16 +26,16 @@ printf '\033[6;3H'
 b=0
 while [ "$b" -le 7 ]; do printf '\033[4%dm  \033[10%dm  ' "$b" "$b"; b=$((b + 1)); done
 printf '\033[0m'
-printf '\033[24;80H'
+printf '\033[?2026h\033[1;1H\033[1;38;2;250;250;250mLENS-F10-ALT\033[0m\033[24;80H\033[?2026l'
 
 draw_alt() {
 	printf '\033[2J\033[H'
-	printf '\033[2;2H\033[1;38;2;220;60;220mALT-SCREEN\033[0m'
 	# Magenta frame corners (truecolor / 256 / basic magenta).
 	printf '\033[4;2H\033[48;2;120;20;120m   \033[0m'
 	printf '\033[4;6H\033[48;5;90m   \033[0m'
 	printf '\033[4;10H\033[45m   \033[0m'
-	printf '\033[24;80H'
+	# The text callers wait for, last, with the cursor parked.
+	printf '\033[?2026h\033[2;2H\033[1;38;2;220;60;220mALT-SCREEN\033[0m\033[24;80H\033[?2026l'
 }
 
 active='normal'

@@ -163,6 +163,7 @@ fn d2_diff_exact_delta() {
 
     let r1 = glance_checkpoint_revision(&h, &f.pane_id, "D2 glance checkpoint");
     h.send_raw(&f.pane_id, "a");
+    h.wait_for_change(&f.pane_id, r1, "D2 a");
     settle(&h, &f.pane_id, "D2 settle after a");
 
     let env = h.rpc_raw(
@@ -259,11 +260,14 @@ fn d4_style_only_delta() {
     // The 10 cells must EXIST before recolouring: `a` first (`s` before `a` is
     // a no-op).
     h.send_raw(&f.pane_id, "a");
+    h.wait_for(&f.pane_id, "A-PRESSED", BUDGET_MS)
+        .expect("D4: a drawn");
     settle(&h, &f.pane_id, "D4 settle after a");
     let rev = checkpoint_revision(&h, &f.pane_id, "D4 checkpoint");
 
     // `s` recolours exactly those 10 cells (identical glyphs, new fg/bg).
     h.send_raw(&f.pane_id, "s");
+    h.wait_for_change(&f.pane_id, rev, "D4 s");
     settle(&h, &f.pane_id, "D4 settle after s");
 
     let env = h.rpc_raw(

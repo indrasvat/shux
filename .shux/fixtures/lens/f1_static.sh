@@ -67,17 +67,16 @@ while [ "$b" -le 7 ]; do
 done
 printf '\033[0m'
 
-# --- row 6 (ANSI 7): Devanagari (truecolor) -------------------------------
-printf '\033[7;3H\033[38;2;255;210;120mविचय · विवेचक · निधि — दृश्यते सत्यम्\033[0m'
-
 # --- row 7 (ANSI 8): CJK fullwidth (256-color) ----------------------------
 printf '\033[8;3H\033[38;5;213m終端 真実 テスト\033[0m'
 
 # --- row 8 (ANSI 9): emoji (basic color) ----------------------------------
 printf '\033[9;3H\033[32m✓ \033[31m✗ \033[33m⚠\033[0m'
 
-# Park a HIDDEN cursor at grid (23,79) == ANSI (24,80).
-printf '\033[24;80H\033[?25l'
+# --- row 6 (ANSI 7): Devanagari (truecolor), the wait_for sentinel --------
+# Drawn LAST, in one synchronized write with the HIDDEN cursor parked at grid
+# (23,79) == ANSI (24,80): a caller that sees it sees the finished frame.
+printf '\033[?2026h\033[7;3H\033[38;2;255;210;120mविचय · विवेचक · निधि — दृश्यते सत्यम्\033[0m\033[24;80H\033[?25l\033[?2026l'
 
 # Block while stdin is open; exit cleanly on EOF. `cat >/dev/null` never
 # outputs and cannot busy-spin (a `while :; do read || :; done` loop spins at

@@ -412,6 +412,100 @@ impl Harness {
         })
     }
 
+    /// Assert that every repaint restarts the settle window `window`
+    /// (`quiet_ms` or `hold_ms`): repaint a pane while `pane.wait_settled`
+    /// watches it, and require the answer at least one window after the
+    /// repaint whose revision it names was sent. A slow machine only widens
+    /// that gap, so the verdict never depends on the tokens keeping pace.
+    ///
+    /// The fixture must present each line token as exactly one revision.
+    pub fn assert_repaints_restart_the_window(&self, pane_id: &str, window: &str, ctx: &str) {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        const WINDOW_MS: u64 = 1_000;
+        // Repaints for well over one window: a wait that ignores them answers
+        // while they are still coming.
+        const TOKENS: usize = 40;
+        const INTERVAL: Duration = Duration::from_millis(50);
+
+        let mut params = serde_json::json!({
+            "pane_id": pane_id, "quiet_ms": WINDOW_MS, "timeout_ms": BUDGET_MS
+        });
+        params[window] = WINDOW_MS.into();
+        let wait = || self.rpc_raw("pane.wait_settled", params.clone());
+
+        // Start from a pane that has been still for a whole window, so only
+        // the repaints below can hold the answer back.
+        let base = wait().expect_result(ctx)["revision"]
+            .as_u64()
+            .expect("revision");
+        let sent = Mutex::new(Vec::new());
+        let repaint = || {
+            sent.lock().expect("sent").push(Instant::now());
+            self.send_line_token(pane_id, "");
+        };
+        repaint();
+        assert!(
+            wait_until(BUDGET, || self.pane_revision(pane_id) > base),
+            "{ctx}: the first repaint never landed"
+        );
+        let (answer, answered) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 1..TOKENS {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "§16.1: paces INPUT tokens, never synchronises on output"
+                    )]
+                    std::thread::sleep(INTERVAL);
+                    repaint();
+                }
+            });
+            (wait().expect_result(ctx), Instant::now())
+        });
+
+        assert_eq!(answer["settled"], true, "{ctx}: never settled: {answer}");
+        let repaints = answer["revision"].as_u64().expect("revision") - base;
+        let sent = sent.into_inner().expect("sent");
+        let last = usize::try_from(repaints)
+            .ok()
+            .and_then(|n| sent.get(n.checked_sub(1)?))
+            .unwrap_or_else(|| panic!("{ctx}: {repaints} revisions from {} repaints", sent.len()));
+        // why: a lower bound from before the send; load only adds to it
+        // ast-grep-ignore: test-wall-clock
+        let gap = answered.duration_since(*last);
+        assert!(
+            gap >= Duration::from_millis(WINDOW_MS),
+            "{ctx}: settled {gap:?} after repaint {repaints}, inside its {WINDOW_MS}ms window"
+        );
+    }
+
+    /// The pane's current `content_revision`.
+    fn pane_revision(&self, pane_id: &str) -> u64 {
+        self.rpc_ok(
+            "pane.glance",
+            serde_json::json!({ "pane_id": pane_id, "include_png": false }),
+        )["revision"]
+            .as_u64()
+            .expect("glance revision")
+    }
+
+    /// Block until the pane's frame differs from checkpoint `since`: the
+    /// input just sent has been drawn. A pane that has not answered yet is
+    /// quiet too, so a settle alone can return the frame from before it.
+    pub fn wait_for_change(&self, pane_id: &str, since: u64, ctx: &str) {
+        assert!(
+            wait_until(BUDGET, || {
+                self.rpc_ok(
+                    "pane.diff_since",
+                    serde_json::json!({ "pane_id": pane_id, "since_revision": since }),
+                )["cells_changed"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+            }),
+            "{ctx}: the input never changed the frame"
+        );
+    }
+
     /// Send raw bytes (F4 raw-mode single-byte tokens; e.g. "a", "s", "\t").
     pub fn send_raw(&self, pane_id: &str, bytes: &str) {
         self.rpc_ok(
