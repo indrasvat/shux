@@ -98,6 +98,9 @@ class Replay:
         self.frame_revision = 0
         self.visible = tuple(self.screen.display)
 
+    def shown(self) -> tuple[str, ...]:
+        return self.visible if self.sync else tuple(self.screen.display)
+
     def advance(self, t: float) -> None:
         while self.next_tick < t:
             if not self.sync:
@@ -226,14 +229,27 @@ class AttachPty:
             buf.extend(self.read(remaining))
         return bytes(buf)
 
-    def wait_while_drawing(self, marker: bytes) -> None:
+    def wait_for_text(self, text: str, replay: Replay | None = None, *, shown: bool = True) -> None:
+        """Wait for a frame with `text`, or without it. Frames may each paint a piece of a word."""
+        replay = replay or Replay(self.cols, self.rows, lambda *args: None)
+        expires = time.monotonic() + 8
+        while any(text in row for row in replay.shown()) != shown:
+            if (remaining := expires - time.monotonic()) <= 0:
+                screen = "\n".join(row.rstrip() for row in replay.shown() if row.strip())
+                raise RuntimeError(f"attach never {'showed' if shown else 'removed'} {text!r}:\n{screen}")
+            replay.feed(0, self.read(remaining))
+
+    def wait_while_drawing(self, text: str) -> None:
         """Wait for the end of a long output, for as long as it keeps coming."""
-        tail = b""
+        marker, tail = text.encode(), b""
         # Only an attach that never stops drawing gets this far.
         expires = time.monotonic() + 1200
         while marker not in tail:
-            if not (data := self.read(8)) or time.monotonic() > expires:
-                raise RuntimeError(f"attach never drew {marker!r}: {tail[-160:]!r}")
+            if time.monotonic() > expires:
+                raise RuntimeError(f"attach was still drawing, without {text!r}: {tail[-160:]!r}")
+            if not (data := self.read(8)):
+                self.send(REFRESH)
+                return self.wait_for_text(text)
             tail = tail[-len(marker):] + data
 
     def close(self) -> None:
@@ -270,20 +286,12 @@ def shux_menu(client: AttachPty) -> None:
     client.wait_for(b"\x1b]52;")
     client.read_for(2 * TICK)
     replay = Replay(client.cols, client.rows, lambda *args: None)
-
-    def wait_for_menu(shown: bool) -> None:
-        expires = time.monotonic() + 8
-        while any("Clear" in row for row in replay.visible) != shown:
-            if (remaining := expires - time.monotonic()) <= 0:
-                raise RuntimeError(f"the copy menu never {'opened' if shown else 'closed'}")
-            replay.feed(0, client.read(remaining))
-
     client.send(b"\x1b[<2;12;5M")
-    wait_for_menu(True)
+    client.wait_for_text("Clear", replay)
     # Clear is one row below the pointer. Escape would also reach whichever
     # pane is active by the time shux reads it.
     client.send(b"\x1b[<0;13;6M\x1b[<0;13;6m")
-    wait_for_menu(False)
+    client.wait_for_text("Clear", replay, shown=False)
 
 
 def tmux_menu(client: AttachPty, argv: list[str], env: dict[str, str]) -> None:
@@ -292,7 +300,7 @@ def tmux_menu(client: AttachPty, argv: list[str], env: dict[str, str]) -> None:
     # The tmux command client can wait for the attached client to dismiss the menu.
     with subprocess.Popen(args, env=env) as menu:
         try:
-            client.wait_for(b"frame-menu")
+            client.wait_for_text("frame-menu")
             client.read_for(2 * TICK)
             client.send(b"q")
             if status := menu.wait(timeout=15):
@@ -351,7 +359,7 @@ def resize_sweep(client: AttachPty, redrew: Callable[[tuple[str, ...]], bool] | 
         # Blank until the full frame a new size brings.
         replay = Replay(cols, rows, lambda *args: None)
         resized = time.monotonic()
-        while (waited := time.monotonic() - resized) < pause or not redrew(replay.visible):
+        while (waited := time.monotonic() - resized) < pause or not redrew(replay.shown()):
             if waited > 8:
                 raise RuntimeError(f"the pane was never redrawn at {cols}x{rows}")
             replay.feed(0, client.read(pause - waited if waited < pause else 8 - waited))
@@ -385,7 +393,7 @@ def scroll_view(
         expires = time.monotonic() + 8
         while (remaining := expires - time.monotonic()) > 0:
             replay.feed(0, client.read(remaining))
-            rows = replay.visible if replay.sync else tuple(replay.screen.display)
+            rows = replay.shown()
             if numbers := numbered_rows(rows, pattern):
                 top = numbers[0][1]
                 if accept(top):
@@ -408,14 +416,14 @@ def flood_scenarios(
     mouse_up = b"\x1b[<64;11;8M"
     mouse_down = b"\x1b[<65;11;8M"
     prefix = b"\x02"
-    client.wait_for(b"frame-ready")
+    client.wait_for_text("frame-ready")
     with (area / "start").open("wb") as start:
         start.write(b"1")
     client.phase("live")
-    client.wait_for(b"Compiling")
+    client.wait_for_text("Compiling")
     if product == "tmux":
         command([*argv, "display-message", "-d", "500", "frame-toast"], env)
-        client.wait_for(b"frame-toast")
+        client.wait_for_text("frame-toast")
 
     client.phase("wheel")
     for direction in (mouse_up, mouse_down, mouse_up):
@@ -439,10 +447,7 @@ def flood_scenarios(
     resize_sweep(client)
     client.phase("help")
     client.send(prefix + b"?")
-    help_text = b"Pane focus" if product == "shux" else b"bind-key"
-    output = client.wait_for(help_text)
-    if product == "shux" and END not in output.split(help_text, 1)[1]:
-        client.wait_for(END)
+    client.wait_for_text("Pane focus" if product == "shux" else "bind-key")
     client.read_for(2 * TICK)
     client.send(b"q")
 
@@ -477,11 +482,11 @@ def vim_scenario(
         second += ' && printf "vim-finished\\n" && read -r hold'
     split = ["pane", "split", "-s", "frames", "-d", "vertical", "--"] if product == "shux" else ["split-window", "-h", "-t", "frames"]
     command([*argv, *split, "/bin/sh", "-c", second, "frame", str(text), str(vim_finished)], env)
-    client.wait_for(b"split-ready")
+    client.wait_for_text("split-ready")
     if flood:
         (area / "live-rate").touch()
     client.send(b"split-typed\r")
-    client.wait_for(b"split-typed")
+    client.wait_for_text("split-typed")
     scroll_vim(client)
     client.phase("vim-resize")
     # The ruler sits on the pane's bottom row once Vim has drawn all of it.
@@ -490,9 +495,9 @@ def vim_scenario(
     client.phase("drain")
     client.send(b":qa!\r")
     if flood:
-        client.wait_while_drawing(b"frame-done-")
+        client.wait_while_drawing("frame-done-")
     else:
-        client.wait_for(b"vim-finished")
+        client.wait_for_text("vim-finished")
     if not vim_finished.exists():
         raise RuntimeError("Vim did not exit after the resize sweep")
 
@@ -553,15 +558,13 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, *, vim_only:
                 try:
                     client.record("size", cols=cols, rows=rows)
                     if smoke:
-                        client.wait_for(b"frame-ready")
+                        client.wait_for_text("frame-ready")
                         client.send(b"frame-live\r")
-                        output = client.wait_for(b"frame-live")
-                        if product == "shux" and END not in output.split(b"frame-live", 1)[1]:
-                            client.wait_for(END)
+                        client.wait_for_text("frame-live")
                         client.send(REFRESH)
                         client.wait_for(END)
                     elif vim_only:
-                        client.wait_for(b"frame-ready")
+                        client.wait_for_text("frame-ready")
                         vim_scenario(client, product, server, env, area, flood=False)
                     else:
                         flood_scenarios(client, product, server, env, area)
