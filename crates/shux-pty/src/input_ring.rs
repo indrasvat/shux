@@ -24,15 +24,17 @@ impl InputRing {
 
     /// How much of `data` may be written now. 0: the program must read first.
     pub(crate) fn room(&mut self, pty: BorrowedFd<'_>, data: &[u8]) -> std::io::Result<usize> {
-        let mut unread: nix::libc::c_int = 0;
-        // SAFETY: FIONREAD writes one int through a pointer live for the call.
-        if unsafe { nix::libc::ioctl(pty.as_raw_fd(), nix::libc::FIONREAD, &mut unread) } == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if unread != 0 {
+        if unread(pty)? != 0 {
             return Ok(data.len().min(Self::LIMIT.saturating_sub(self.used)));
         }
-        // Line mode does not count an unfinished line as unread.
+        // Only line mode leaves an unfinished line out of the count. Asked
+        // again after the mode, for a program that just left line mode.
+        if self.line > 0
+            && !tcgetattr(pty)?.local_flags.contains(LocalFlags::ICANON)
+            && unread(pty)? == 0
+        {
+            self.line = 0;
+        }
         self.used = self.line;
         // No read can clear that line, so its next piece may always go. It
         // cannot wrap: the line starts the ring, and macOS cuts it at 1,024.
@@ -49,6 +51,16 @@ impl InputRing {
             None => self.line + data.len(),
         };
     }
+}
+
+/// How much input the program can read now.
+fn unread(pty: BorrowedFd<'_>) -> std::io::Result<nix::libc::c_int> {
+    let mut unread = 0;
+    // SAFETY: FIONREAD writes one int through a pointer live for the call.
+    if unsafe { nix::libc::ioctl(pty.as_raw_fd(), nix::libc::FIONREAD, &mut unread) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unread)
 }
 
 /// Whether `key` makes the terminal signal the program and discard the

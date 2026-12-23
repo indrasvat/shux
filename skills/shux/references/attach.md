@@ -53,7 +53,7 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
 
 - A program that stops reading holds the rest of a long paste in shux, in order, with
   whatever is typed after it.
-- **Ctrl-C (or Ctrl-\, Ctrl-Z) drops what is held** and reaches the program at once, so
+- **Ctrl-C (or Ctrl-Z) drops what is held** and reaches the program at once, so
   the rest of the paste does not land in the shell afterwards. In a program that turned
   these keys off (raw mode, such as vim), and inside a paste, it is input like any other
   and waits its turn. A `send-keys` call that sends only that key does the same.

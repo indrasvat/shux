@@ -1646,6 +1646,19 @@ mod unread_input_tests {
         assert_eq!(read(&terminal), [&line[..1000], b"end\n"].concat());
     }
 
+    /// Keys typed in a full-screen program never end a line.
+    #[tokio::test]
+    async fn keys_typed_ahead_in_raw_mode_are_not_held_for_want_of_a_newline() {
+        let (_program, mut input, terminal) = unread_program().await;
+        set_mode(&terminal, RAW);
+        for _ in 0..3 {
+            assert_eq!(write(&mut input, &[b'k'; 500]).await, 500);
+            assert_eq!(read(&terminal).len(), 500);
+        }
+        assert_eq!(write(&mut input, b"j").await, 1);
+        assert_eq!(write(&mut input, b"j").await, 1, "the key before is unread");
+    }
+
     /// Line mode cuts a line at 1,024 bytes and swallows the rest, and Ctrl-D
     /// hands an unfinished line over.
     #[tokio::test]
