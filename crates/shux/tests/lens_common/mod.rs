@@ -418,14 +418,15 @@ impl Harness {
     /// repaint whose revision it names was sent. A slow machine only widens
     /// that gap, so the verdict never depends on the tokens keeping pace.
     ///
-    /// The fixture must present each line token as exactly one revision.
+    /// The fixture must present each line token as exactly one revision. Each is
+    /// sent once the last has landed, so a revision names one repaint.
     pub fn assert_repaints_restart_the_window(&self, pane_id: &str, window: &str, ctx: &str) {
         use std::sync::Mutex;
         use std::time::Instant;
         const WINDOW_MS: u64 = 1_000;
         // Repaints for well over one window: a wait that ignores them answers
         // while they are still coming.
-        const TOKENS: usize = 40;
+        const TOKENS: u64 = 40;
         const INTERVAL: Duration = Duration::from_millis(50);
 
         let mut params = serde_json::json!({
@@ -440,24 +441,24 @@ impl Harness {
             .as_u64()
             .expect("revision");
         let sent = Mutex::new(Vec::new());
-        let repaint = || {
+        let repaint = |n: u64| {
             sent.lock().expect("sent").push(Instant::now());
             self.send_line_token(pane_id, "");
+            assert!(
+                wait_until(BUDGET, || self.pane_revision(pane_id) == base + n),
+                "{ctx}: repaint {n} never landed as one revision"
+            );
         };
-        repaint();
-        assert!(
-            wait_until(BUDGET, || self.pane_revision(pane_id) > base),
-            "{ctx}: the first repaint never landed"
-        );
+        repaint(1);
         let (answer, answered) = std::thread::scope(|scope| {
             scope.spawn(|| {
-                for _ in 1..TOKENS {
+                for n in 2..=TOKENS {
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "§16.1: paces INPUT tokens, never synchronises on output"
                     )]
                     std::thread::sleep(INTERVAL);
-                    repaint();
+                    repaint(n);
                 }
             });
             (wait().expect_result(ctx), Instant::now())
