@@ -607,6 +607,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_change_queued_at_the_hold_deadline_restarts_the_hold() {
         hold_through_a_late_repaint(
+            // timeout-allow: Out of reach, so only the hold can end the wait.
             Duration::from_secs(600),
             |round| format!("\rframe {round}"),
             |answer, repainted| {
