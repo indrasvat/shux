@@ -1,0 +1,306 @@
+{
+  "meta": {
+    "schema_version": 2,
+    "command": "review",
+    "mode": "diff",
+    "review_schema": 1,
+    "round": 2,
+    "max_rounds": 5,
+    "base": "origin/main..HEAD",
+    "from": "482431829831695b8bd62cfbc6b00176f8aa60ea",
+    "snapshot": "26ca221b7b3b28ab307ed68f86d1c63298d7c85d",
+    "prior_snapshot": "c7b2e19d5e058bac9a040dee1b043d4339b750f5",
+    "baseline": "26ca221b7b3b28ab307ed68f86d1c63298d7c85d",
+    "baseline_reviewers": [
+      "claude"
+    ],
+    "scope": "delta",
+    "scope_reason": "only what changed since the last round every reviewer completed",
+    "last_id": 12,
+    "diff_bytes": 94106,
+    "fail_on": "P1",
+    "tree_changed": false,
+    "checkout_changed": [],
+    "stopped": null,
+    "duration_ms": 86990,
+    "reviewers": [
+      "claude"
+    ],
+    "providers": {
+      "claude": "ok"
+    }
+  },
+  "data": {
+    "verdict": "SHIP",
+    "findings": [
+      {
+        "id": "f1",
+        "severity": "P1",
+        "file": "crates/shux/src/attach.rs",
+        "line": 5564,
+        "claim": "`classify_kill_target` treats a pane that runs a shell script as an idle shell, so `Prefix x` kills it without asking. `runs_a_shell(&pane.command)` only excludes `-c`, not a script operand. `front()` sets `foreground_is_shell` for any foreground group whose leader is the pane's own process (`p.leader ||`). Neither check looks at what the leader is actually running.",
+        "failing_scenario": "Run `shux new -s deploy -- bash deploy.sh`, or type `exec python train.py` in a default shell pane. `pane_is_shell` is true, because the argv starts with bash or is empty. `foreground_is_shell` is true because the leader is in front. There is no alt-screen, OSC 133 or stopped job. `idle_shell` is therefore true and `Prefix x` kills the running script at once, with no `[y/N]`.",
+        "fix": "Decide idleness from the live leader. Require the foreground group's current argv to pass `interactive_shell` (`group_is_a_shell(program.group)`) instead of accepting `p.leader`. For `pane.command`, use `interactive_shell` rather than `runs_a_shell`. Add tests for `bash script.sh` and `exec <program>`.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "closed",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:5564-5594: the pane command is checked with `interactive_shell`, which rejects a script operand. The live foreground group's argv is checked with `group_is_a_shell`, without the `p.leader` shortcut. `bash deploy.sh` and `exec python train.py` both make `idle_shell` false, so they prompt. The e2e test in attach_ui_e2e.rs covers a script and an exec."
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "severity": "P1",
+        "file": "crates/shux-ui/src/keybinding.rs",
+        "line": 419,
+        "claim": "The new default `unlock = \"f12\"` is validated against the leader even when the user never set `unlock`. An existing config with `prefix = \"f12\"` is now rejected, and the client cannot attach.",
+        "failing_scenario": "A config that worked before the upgrade contains only `[keys]\\nprefix = \"f12\"`, which `parse_key_notation` accepts. After the upgrade `from_config` returns `InvalidUnlock(\"f12\" matches a leader key)`. `run_loop` turns that into `invalid keybinding config`, so every `shux session attach` fails. This breaks the promise that existing configs load with the same meaning.",
+        "fix": "Tell a defaulted unlock key apart from an explicit one, for example with `Option<String>`. When it is defaulted and collides with a leader, pick a non-conflicting fallback such as `ctrl-g` or `f11`. Reject only explicit collisions.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "closed",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux-core/src/config.rs:232 makes `unlock` an Option. crates/shux-ui/src/keybinding.rs:114 and 400-411 pick a default that is not a leader (f11 when the prefix is f12). The client sends that notation to the daemon at crates/shux-ui/src/attach.rs:1378, so the badge names the right key."
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "severity": "P2",
+        "file": "crates/shux-ui/src/keybinding.rs",
+        "line": 343,
+        "claim": "A root binding on the same key as the leader is now a hard `ShadowedByLeader` error. It used to load, with the binding simply never reached. Existing configs with such a leftover entry can no longer attach.",
+        "failing_scenario": "A user has `[keys] prefix = \"ctrl-b\"` and an old `[keybindings] \"ctrl-b\" = \"next-window\"`. Before this change attach worked and ctrl-b was the leader. Now `KeybindingRegistry::from_config` fails and attach exits with `invalid keybinding config`.",
+        "fix": "Keep loading these configs, since the leader already wins in `handle_key`. Report the shadowed binding as a warning from `config validate` instead of failing registry construction, at least when it collides with the primary prefix.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "closed",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux-ui/src/keybinding.rs:338-344: a root binding on a leader key now returns Ok and is ignored. The `ShadowedByLeader` error is removed."
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "severity": "P2",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1699,
+        "claim": "Cancelling the kill prompt with a paste swallows only the first paste chunk. The branch does `continue` without recording that the paste is being swallowed, so later chunks of the same paste go to the pane as a new paste.",
+        "failing_scenario": "`Prefix x` on a busy pane shows `[y/N]`, and the user pastes 100 KiB. The client splits it into 64 KiB chunks. Chunk 1 takes `confirm_kill` and is dropped. On chunk 2 `confirm_kill` is None and both `paste_in_copy_mode` and `pasting` are None, so the trailing 36 KiB is written to the running program. A shell without bracketed paste would execute that fragment.",
+        "fix": "When a paste chunk with `more: true` cancels the prompt, mark the whole paste as swallowed before `continue`, for example `paste_in_copy_mode = Some(true)`. Clear it on the last chunk. Add a multi-chunk paste test.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "closed",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:1693-1697 sets `paste_in_copy_mode = more.then_some(true)` when a paste cancels the prompt. Later chunks then take the swallow branch at 1706-1716, and the final chunk clears it."
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "severity": "P2",
+        "file": "crates/shux-ui/src/attach.rs",
+        "line": 1370,
+        "claim": "On a read-only attach, `Prefix g` leaves the status bar stuck on `LEADER`. `dispatch_target` overwrites the pending `Normal` update with `Locked`. The daemon refuses `Locked` with `continue` and never updates `key_mode`, so it stays `Armed`.",
+        "failing_scenario": "Run `shux session attach work --read-only`, then press Ctrl+Space and g. The client is disarmed, but the daemon last recorded `Armed`. The bar shows `LEADER ^Sp` indefinitely, past the 2 s timeout, because the client has no deadline left to send. The Armed branch also outranks `last_action`, so the read-only notice is never shown.",
+        "fix": "In the daemon's read-only `Locked` refusal, set `key_mode = Normal` and clear the key and hints before calling `refuse`. Add a test that the badge clears and the read-only notice appears.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "closed",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:2183-2191: a read-only `Locked` request resets `key_mode` to Normal and clears the key and hints before calling `refuse`. LEADER clears and the notice can show."
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "severity": "P2",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1817,
+        "claim": "`last_input_client` is recorded for every writable client, including `--plain` ones. OSC 52 routing then checks only `is_writable_attached`, and the `driver_for` fallback can also pick a plain client. Plain clients never subscribe to clipboard events, so the write goes to nobody.",
+        "failing_scenario": "A normal client A and a `--plain` writable client P are attached to one session. P typed last in the pane, then the app emits OSC 52. `target_client` is P, which has no `clipboard_rx`, and A ignores the event because it is not the target. The copy is silently lost, although the spec routes to the last writable non-plain client.",
+        "fix": "Store clipboard capability (writable and not plain) in the client registry. Record only capable clients in `last_input_client`, and filter both the lookup and the driver fallback by that capability.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "closed",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:1817 skips recording plain clients, and line 704 marks clipboard capability. crates/shux/src/pane_io.rs:827-837 filters by `is_clipboard_capable` and falls back to `clipboard_driver_for`, which picks only capable clients."
+          }
+        ]
+      },
+      {
+        "id": "f7",
+        "severity": "P2",
+        "file": "crates/shux/src/attach.rs",
+        "line": 2039,
+        "claim": "Mouse input forwarded to an app never updates `last_input_client`; only the key and paste path does. A clipboard write triggered by a mouse action is sent to whichever client last typed in the pane.",
+        "failing_scenario": "Clients A and B share a session running nvim with `mouse=a` and an OSC 52 clipboard. A typed in the pane earlier. B drag-selects text with the mouse and nvim emits OSC 52. The daemon targets A, so B's selection overwrites A's system clipboard and B gets nothing.",
+        "fix": "Record the client in `last_input_client` when a mouse press, drag or release is forwarded to an app. Do it under the same lock and before the bytes are sent, as the key path does. Pass `registry_id` into the app-mouse send path.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "still_open",
+        "round_raised": 1,
+        "reached": false,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:4944-4948 records the client for forwarded mouse input before sending. The press, drag and release path at 4671 passes `attached.client`. Wheel ticks still pass None (5059, 5068), but the reported drag-select case is fixed."
+          }
+        ]
+      },
+      {
+        "id": "f8",
+        "severity": "P2",
+        "file": "crates/shux/src/rpc/pane.rs",
+        "line": 344,
+        "claim": "Focus events are reconciled only for the attach client's own actions and the `focus` RPCs. Other RPCs that move the active pane, such as `pane.kill` and `pane.split`, never call `reconcile_session_focus`. `run_size_reconciler`, which handles these layout changes, does not call it either.",
+        "failing_scenario": "A user is attached with nvim (mode 1004) in pane A and focus on pane B. A script runs `shux pane kill` on B. The graph makes A active, but A never receives `\\x1b[I` and stays in its unfocused state while the user types in it. In the other direction, `shux pane split` from a script moves focus off nvim without sending `\\x1b[O`.",
+        "fix": "Reconcile focus centrally on graph focus and layout changes. For example, call `reconcile_session_focus` for each session in `run_size_reconciler` after layout events. Otherwise add the call to every RPC that can change the active pane or window: `pane.split`, `pane.kill`, `window.create`, `window.ensure` and `window.kill`.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "still_open",
+        "round_raised": 1,
+        "reached": false,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:1183-1222: `run_size_reconciler` now also watches `pane.focused` and calls `reconcile_session_focus` for every session on each pass. Split fires `pane.created` (graph.rs:2084) and kill fires `pane.exited` (graph.rs:1625, 1726), and both are in its filter."
+          }
+        ]
+      },
+      {
+        "id": "f9",
+        "severity": "P2",
+        "file": "crates/shux-ui/src/keybinding.rs",
+        "line": 439,
+        "claim": "Unlock-key validation accepts keys that can never match a real key event, so lock mode has no working keyboard exit. `parse_key_notation` accepts `pause`, `menu`, `printscreen`, `capslock`, `scrolllock` and `numlock`, but `KeyPress::from_crossterm` returns None for all of them. `backtab` and `shift-tab` parse to values that differ from the BackTab+SHIFT that `from_crossterm` produces.",
+        "failing_scenario": "With `[keys] unlock = \"pause\"` or `unlock = \"shift-tab\"`, `shux config validate` reports nothing. The user presses `Prefix g` and the badge says that key unlocks. Pressing it never matches `is_unlock_key`, and the leader is passed through too. Clicking the badge is the only way out.",
+        "fix": "In `validate_unlock_key`, reject named keys that `from_crossterm` cannot produce. Normalise `backtab` and `shift-tab` to BackTab+SHIFT in `parse_key_notation`. Add a test that every accepted unlock key round-trips through `from_crossterm`.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "closed",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux-ui/src/keybinding.rs:424-438 rejects capslock, scrolllock, numlock, printscreen, pause and menu as unlock keys. Lines 386-398 normalize `backtab` and `shift-tab` to BackTab+SHIFT, which is what `KeyPress::from_crossterm` produces."
+          }
+        ]
+      },
+      {
+        "id": "f10",
+        "severity": "P2",
+        "file": "crates/shux-ui/src/attach.rs",
+        "line": 1356,
+        "claim": "Holding the leader past the timeout types literal leader bytes into the pane. Leader repeats are swallowed only while armed. After expiry a Repeat cannot re-arm, because arming requires Press, so it falls through to `KeyEffect::Input`. The client enables `REPORT_EVENT_TYPES`, so kitty-protocol terminals do send Repeat events.",
+        "failing_scenario": "In kitty or Ghostty with the default 2000 ms timeout, or a shorter one such as 300 ms, hold Ctrl+Space. The press arms, repeats are swallowed, and the timer disarms. Every later repeat then sends a NUL byte to the pane until the key is released. In emacs, for example, that repeatedly sets the mark.",
+        "fix": "Outside lock mode, swallow `KeyEventKind::Repeat` for any leader key even when not armed. If repeating a literal leader after a double tap is wanted, track that case explicitly. Add a router test that sends a Repeat after the deadline.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "closed",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux-ui/src/attach.rs:1314-1319: a Repeat of a leader key is swallowed whether or not the leader is still armed, unless it continues a double-tap literal press. The router test covers repeats after the timeout."
+          }
+        ]
+      },
+      {
+        "id": "f11",
+        "severity": "P2",
+        "file": "crates/shux-ui/src/keybinding.rs",
+        "line": 356,
+        "claim": "`insert` now normalizes `backtab`, `shift-tab` and `shift-backtab` to one KeyPress. A second user entry for that key hits the existing-User-binding check and returns a hard `Conflict`. Before this fix these spellings were distinct keys and loaded together, so this is a new backward-compatibility break of the same kind as f2 and f3.",
+        "failing_scenario": "An existing config has `[keybindings] \"shift-tab\" = \"prev-window\"` (which never matched a real key event) and `\"shift-backtab\" = \"prev-window\"` (the spelling that worked). It loaded before. Now the two entries normalize to BackTab+SHIFT, `from_config` returns `Conflict`, and `run_loop` fails every attach with `invalid keybinding config`. `\"backtab\"` plus `\"shift-tab\"` fails the same way.",
+        "fix": "Do not fail when two user notations collide only because of normalization. For example, if the raw parsed KeyPress differs from the normalized one and a user binding already exists, keep the entry whose raw form already matched crossterm (BackTab+SHIFT). Alternatively, apply the normalization only to the new `unlock` and `prefix2` settings. Add a test that loads both spellings together.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "open",
+        "round_raised": 2,
+        "reached": false,
+        "votes": []
+      },
+      {
+        "id": "f12",
+        "severity": "P3",
+        "file": "crates/shux/src/attach.rs",
+        "line": 4794,
+        "claim": "`sync_focus` reconciles focus events with a graph snapshot taken before it awaited the `render_session` and `io_state` locks. A newer reconcile can run in between and then be overwritten by this stale one. The other new call sites in attach.rs that pass `graph.snapshot()` after taking the lock do not have this problem.",
+        "failing_scenario": "Panes A and B both use mode 1004. A script focuses A and then B back to back while an attached client is processing a frame. `sync_focus` snapshots the graph with A active and waits for a lock. The size reconciler sees B active and sends `\\x1b[I` to B. `sync_focus` then applies the A snapshot, sending `\\x1b[O` to B and `\\x1b[I` to A. B is the focused pane but believes it is unfocused until the next client frame or layout event triggers another reconcile.",
+        "fix": "Take the snapshot under the lock: `let mut io = io_state.lock().await; io.reconcile_session_focus(&graph.snapshot(), session.session_id);`. Do the same in `run_size_reconciler`.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "open",
+        "round_raised": 2,
+        "reached": false,
+        "votes": []
+      }
+    ],
+    "out_of_scope": [],
+    "reviewers": [
+      {
+        "provider": "claude",
+        "model": "claude-opus-5-6",
+        "parse": "ok",
+        "notes": "I read the code only; no tests or builds were run.\n\nNot blocking, and not on lines this fix changed:\n- On terminals that send Repeat events, holding the key after the leader slightly too long sends repeats through the normal input path. Holding `x` in `Prefix x` can dismiss the `[y/N]` prompt at once, holding `g` in `Prefix g` types `g` into the pane, and holding the unlock key sends it to the pane after unlocking.\n- Wheel events forwarded to an app do not update `last_input_client`. This rarely matters, because wheel input seldom triggers a copy.\n- `docs/configuration.md` still gives the `unlock` default as `f12`. It could mention the fallback to `f11` when `f12` is a leader.\n- In `classify_kill_target`, `.await.ok()?` on the blocking task returns None if that task fails, which the caller treats as \"close without asking\". Prompting would be the safer result.",
+        "raw_text": null,
+        "duration_ms": 85016,
+        "cost_usd": 1.4096796,
+        "tokens_in": 8,
+        "tokens_out": 9589
+      }
+    ],
+    "brief": "# Adversarial Review Brief — shux #410 PR 1\n\nThis branch (`feat/410-safe-defaults`) implements **PR 1** of issue #410:\n1. **Leader-only defaults**: zero root/Alt bindings in default config (`KeyPreset::Default`); opt-in `[keys] preset = \"alt\"` restores the exact 26 legacy Alt bindings; `\"none\"` / `\"unbind\"` action tombstones any binding; existing user configs load with the same meaning.\n2. **Busy-pane kill confirmation**: `Prefix x` asks for one confirmation key (`[y/N]`) when the pane has a non-shell foreground program, direct non-shell command, alt-screen, OSC 133 `Running`, or stopped (Ctrl-Z) job; idle shells and exited panes close immediately; RPC/CLI `pane.kill` unchanged.\n3. **Visible leader + lock mode**: status bar shows armed leader within one frame; clears after `prefix_timeout_ms` (default 2000, 0 = off); pressing leader twice sends literal bytes; optional `prefix2`; lock mode (`Prefix g`, unlock `[keys].unlock` default `f12`, plus clicking the `LOCKED` badge) passes every key through to the pane and is refused if daemon lacks `AttachReady::Ok.key_mode`.\n4. **OSC 52 clipboard write passthrough**: `[clipboard] osc52 = \"write\"` (default) | `\"off\"`, `max_bytes` (default 1 MiB, max 4 MiB). Reads (`?`) ALWAYS refused and never answered. Malformed, empty, bad base64, invalid selection, and over-cap writes dropped. Unfocused panes dropped; multi-client routes to the last writable non-plain client that typed into the pane (fallback to driver); `--read-only`, `--plain`, and share guests never receive OSC 52.\n5. **Focus events (DEC mode 1004)**: outer terminal asked for `EnableFocusChange` / `DisableFocusChange` on every exit path (`terminal.rs` kept minimal for #406 rebase). `\\x1b[I` / `\\x1b[O` sent only to focused panes whose app enabled mode 1004, including on pane switches and multi-client focus transitions.\n6. **Cursor blinking**: DECSCUSR 1, 3, 5 stay blinking; 2, 4, 6 steady; 0 steady block; unknown ignored; DECRQSS `b\" q\"` reports 1..=6 accurately.\n7. **Docs & skill**: README, website (`pages/index.html`), `docs/users.md`, `docs/configuration.md`, `shux config init`, `help_overlay.rs`, and `skills/shux/` (<= 500 lines).\n\n## Out of scope (PR 2 by another worker)\n- Raw key byte decoding / `encode_key_event` / client event reader / kitty keyboard protocol flags.\n\n## Where a bug would hurt most\n- **OSC 52 security/parser**: split reads across chunks, C0 controls, unpadded/malformed base64, over-cap memory blowup or sticky scanner wedge after oversize/abort, reads (`?`) leaking or answering, unfocused pane or read-only/plain/share client receiving clipboard writes, client A receiving clipboard triggered by client B within the 1s driver settle window.\n- **Lock mode trap**: locking without visible unlock hint, locking against an older daemon, mouse click unlock out of sync with status bar badge width, narrow widths dropping the unlock key.\n- **Kill confirm race**: focus changing or pane respawning between `Prefix x` and `y`; shell with a stopped (Ctrl-Z) job killed without asking; idle shell or exited pane prompting unnecessarily; confirmation key leaking into the pane PTY.\n- **Focus events**: leaking `EnableFocusChange` on detach/panic/signal/attention-screen exit; sending `\\x1b[I`/`\\x1b[O` to a pane that never requested mode 1004, or to an unfocused pane, or splitting an active bracketed paste; multi-client focus where client 1 loses focus while client 2 is still focused.\n- **Leader state machine**: key repeat disarming leader, stale timer firing after re-arm, Esc or unbound/tombstoned key leaking raw bytes to pane, Paste/MouseDown/FocusLost leaving leader stuck armed.\n- **Config validation & backwards compat**: `shux config init` / `config_validate.rs` out of sync with `shux-core::config`, invalid `prefix2`/`unlock`/`max_bytes` accepted silently, existing user configs broken.\n- **Layering / boundaries**: edits to `encode_key_event` or non-focus edits in `terminal.rs`.\n"
+  },
+  "errors": []
+}

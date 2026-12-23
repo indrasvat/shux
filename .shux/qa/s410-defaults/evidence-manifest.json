@@ -1,0 +1,16 @@
+{
+  "tier": "full",
+  "commit_under_audit": "8d2c8749ce2ea03fc742e3a0b76f64579dc4bc2b",
+  "neutrality": "neutrality.json",
+  "solid_qa_report": "SOLID-QA.md",
+  "dootsabha_design": "dootsabha-design.json",
+  "dootsabha_implementation": "dootsabha-implementation.json",
+  "screenshots": [],
+  "pixel_metrics": [
+    "neutrality/live-ab-btop-pane.json",
+    "neutrality/live-ab-lazygit-pane.json",
+    "neutrality/live-ab-nvim-pane.json",
+    "neutrality/live-ab-vicaya-pane.json",
+    "neutrality/live-ab-vivecaka-pane.json"
+  ]
+}
