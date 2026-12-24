@@ -1201,7 +1201,8 @@ fn unattended_sizes(
 ) -> Vec<(PaneId, PtySize)> {
     let layout = &window.layout;
     let sized = state.clients.driver(window.session_id).is_some()
-        || state.layout_basis.contains_key(&window.session_id);
+        || state.layout_basis.contains_key(&window.session_id)
+        || state.kept_sizes.contains(&window.session_id);
     if sized || layout.is_zoomed() || !layout.tree.has_uneven_split() {
         return Vec::new();
     }

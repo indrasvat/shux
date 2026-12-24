@@ -27,7 +27,7 @@ and the new pane the rest. tmux's `split-window -l` sizes the new pane instead.
 Values are held between 0.05 and 0.95; layout templates' `ratio` means the same.
 
 Attached, the panes share your terminal at that ratio. In a session no client
-has attached to, there is no terminal to share:
+that can type has attached to, there is no terminal to share:
 
 - A window split only at 0.5 (the default) keeps every pane 80x24.
 - Once a window has any other ratio, its panes are sized as on the smallest
@@ -38,10 +38,12 @@ has attached to, there is no terminal to share:
   80x24, programs already running included.
 
 `stty size` and `window snapshot` show these sizes. They are set when a pane of
-that window is split (or a template applied); closing a pane or `pane resize`
-leaves the sizes as they are until a split there with an uneven ratio. Once a client has attached, detaching leaves
-the panes at the sizes it gave them, and a pane split after that is 80x24 until
-the next attach. A daemon restart forgets that a client attached.
+that window is split (or a template applied) while any split in it is not 0.5,
+whether this split or `pane resize` made it so; closing a pane or `pane resize`
+alone leaves them as they are. Once a client has attached, detaching leaves the
+panes at the sizes it gave them, and a pane split after that is 80x24 until the
+next attach. A daemon restart keeps this: a session restored with any pane
+larger than 80x24 keeps its sizes, ratios or not.
 
 ## Keybindings
 

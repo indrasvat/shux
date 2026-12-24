@@ -176,6 +176,9 @@ pub struct PaneIoState {
     /// Each session's last sizing: its driver's cols, rows and border style.
     /// A pane spawned into the session starts at its rect from this.
     pub layout_basis: HashMap<shux_core::model::SessionId, (u16, u16, String)>,
+    /// Sessions restored with a pane larger than 80x24: a terminal may have
+    /// sized them, so the split ratios leave them alone.
+    pub kept_sizes: std::collections::HashSet<shux_core::model::SessionId>,
     /// Per-pane cancellation tokens. These are child tokens of the daemon
     /// shutdown token, so daemon shutdown still cancels every pane, while
     /// explicit pane/window/session kills can target only the affected panes.
@@ -382,6 +385,7 @@ impl PaneIoState {
             resize_hold: Default::default(),
             requested_sizes: HashMap::new(),
             layout_basis: HashMap::new(),
+            kept_sizes: Default::default(),
             mouse_release_written: HashMap::new(),
             shutdowns: HashMap::new(),
             pty_done: HashMap::new(),

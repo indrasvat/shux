@@ -2297,3 +2297,47 @@ fn a_template_ratio_and_a_nested_split_size_detached_panes() {
         ["80 80", "24 185", "55 185"]
     );
 }
+
+/// A terminal sized these panes: a restart must not forget it and shrink them.
+#[test]
+fn a_split_after_a_restart_keeps_the_sizes_a_terminal_gave() {
+    let mut env = Env::new();
+    for session in ["kept", "fresh", "viewer"] {
+        env.ok(&["session", "create", session, "-d"]);
+        env.sessions.push(session.into());
+    }
+    let left = env.split_window("kept", "w", &["-d", "vertical", "-r", "0.7"]);
+    let unattached = env.pair("kept", "w", &left);
+
+    env.ok(&[
+        "pane", "set-size", "-s", "viewer", "--cols", "200", "--rows", "50",
+    ]);
+    let attach = format!(
+        "XDG_RUNTIME_DIR={} XDG_CONFIG_HOME={} {} session attach kept",
+        env.root.path().join("runtime").display(),
+        env.root.path().join("config").display(),
+        env.bin.display()
+    );
+    env.ok(&["pane", "send-keys", "-s", "viewer", "--text", &attach]);
+    env.ok(&["pane", "send-keys", "-s", "viewer", "--data", "DQ=="]);
+    shux_testkit::wait_until("the client sized the panes", || {
+        env.pair("kept", "w", &left) != unattached
+    });
+    let attached = env.pair("kept", "w", &left);
+    env.ok(&["session", "kill", "viewer"]);
+
+    env.ok(&["daemon", "stop"]);
+    shux_testkit::wait_until("restored panes are sized", || {
+        env.pair("kept", "w", &left) == attached
+    });
+    let before = env.stty_sizes("kept", "w");
+    env.ok(&["pane", "split", "-s", "kept", "-p", &left, "-d", "vertical"]);
+    let after = env.stty_sizes("kept", "w");
+    for pane in &before {
+        assert!(after.contains(pane), "shrunk from {before:?} to {after:?}");
+    }
+
+    // A session restored at the default size still takes a ratio.
+    let first = env.split_window("fresh", "w", &["-d", "vertical", "-r", "0.3"]);
+    assert_eq!(env.pair("fresh", "w", &first), ["24 80", "24 185"]);
+}
