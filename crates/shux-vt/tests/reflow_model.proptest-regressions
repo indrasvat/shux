@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bdca1fc5f657a128f1a7ff6d3f2498cc2c80799eb20159b384e9681733cd02fb # shrinks to (mut rows, mut cols, lines, ops) = (7, 4, [Line { fill: Clipped(72), len: 10, image: false }, Line { fill: Clipped(65), len: 12, image: false }, Line { fill: Coloured, len: 16, image: false }], [Resize(5, 9), Resize(27, 55), Resize(26, 24), Compress, Resize(16, 47), Resize(12, 20), Hold(Index(5637893095010882326)), Resize(15, 38), Hold(Index(4215416644524066559)), Print([Line { fill: Text, len: 2391, image: false }, Line { fill: Text, len: 16, image: false }, Line { fill: Sparse(88), len: 0, image: false }, Line { fill: Text, len: 13, image: false }, Line { fill: Text, len: 1771, image: true }])])

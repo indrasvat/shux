@@ -199,6 +199,25 @@ fn place(rows: &[Row], row: usize, col: usize) -> (usize, usize) {
     (r.line, r.before + glyphs.saturating_sub(1))
 }
 
+/// What a frame draws of a terminal: cells, cursor and the images in view.
+type Screen = (Vec<Vec<Cell>>, (usize, usize), Vec<(u32, i64, usize)>);
+
+fn screen(vt: &VirtualTerminal) -> Screen {
+    let grid = vt.grid();
+    let cells = (0..grid.rows())
+        .map(|r| {
+            let row = grid.visible_row(r);
+            (0..row.len()).map(|c| row[c].clone()).collect()
+        })
+        .collect();
+    let images = grid.placements().iter();
+    let images = images
+        .map(|image| (image.image_id, image.viewport_row(grid), image.col))
+        .filter(|(_, row, _)| *row >= 0)
+        .collect();
+    (cells, (vt.cursor().row, vt.cursor().col), images)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
 
@@ -216,8 +235,13 @@ proptest! {
                     tape.push_str(&out);
                 }
                 Op::Resize(r, c) => {
+                    let preview = vt.preview(r, c);
+                    prop_assert_eq!(preview.is_none(), (r, c) == (rows, cols), "a preview");
                     (rows, cols) = (r, c);
                     vt.resize(rows, cols);
+                    if let Some(preview) = preview {
+                        prop_assert_eq!(screen(&preview), screen(&vt), "the preview of a resize");
+                    }
                 }
                 Op::Compress => vt.history_compression(usize::MAX).for_each(|page| page.run()),
                 Op::Hold(at) => {

@@ -1604,6 +1604,63 @@ impl VirtualTerminal {
     /// Borrow everything the alternate-screen swap needs. Shares one
     /// definition with the parser's `DECSET 1047/1049` and `RIS` paths, so a
     /// buffer retired through one route is reused by the other.
+    /// What this terminal will show at `rows`x`cols`: a throwaway terminal
+    /// holding the presented screen and the history about to come into view,
+    /// put through [`Self::resize_shown`]. `None` when the presented grid
+    /// already has that size.
+    pub fn preview(&self, rows: usize, cols: usize) -> Option<VirtualTerminal> {
+        /// Past this many cells of history the result is taken as it is: a
+        /// line that began earlier may move when the resize lands.
+        const MOST_CELLS: usize = 1 << 16;
+        let (rows, cols) = clamp_dims(rows, cols);
+        let shown = self.grid();
+        if (shown.rows(), shown.cols()) == (rows, cols) {
+            return None;
+        }
+        let most = MOST_CELLS / shown.cols();
+        let mut need = rows * cols.div_ceil(shown.cols());
+        loop {
+            let mut behind = std::collections::VecDeque::new();
+            let mut whole = true;
+            if !self.is_alternate_screen() {
+                for line in (0..self.presented_history_len()).rev() {
+                    let row = self.presented_row(line)?;
+                    if behind.len() >= need && (!row.wrapped || behind.len() >= most) {
+                        whole = false;
+                        break;
+                    }
+                    behind.push_front(row.into_owned());
+                }
+            }
+            let vt = self.preview_over(behind, rows, cols);
+            // Blanks at a line's end give way, so rows that filled the old
+            // screen may not fill the new one.
+            if whole || vt.grid.scrollback_len() > 0 || need >= most {
+                return Some(vt);
+            }
+            need *= 4;
+        }
+    }
+
+    fn preview_over(
+        &self,
+        behind: std::collections::VecDeque<Row>,
+        rows: usize,
+        cols: usize,
+    ) -> VirtualTerminal {
+        let mut grid = self.grid().clone_presented_viewport();
+        grid.set_recent_history(behind, self.presented_history_grid());
+        let mut vt = VirtualTerminal::new(1, 1);
+        (vt.rows, vt.cols) = (grid.rows(), grid.cols());
+        vt.grid = grid;
+        vt.cursor = self.cursor().clone();
+        vt.default_colors = self.default_colors();
+        vt.modes = self.modes.clone();
+        vt.modes.alternate_screen = self.is_alternate_screen();
+        vt.resize_shown(rows, cols);
+        vt
+    }
+
     fn screen_swap(&mut self) -> screen::ScreenSwap<'_> {
         screen::ScreenSwap {
             grid: &mut self.grid,

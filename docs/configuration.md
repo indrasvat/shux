@@ -124,7 +124,7 @@ lines first. Changes apply to running panes.
 
 A pane given a new width rewraps all of its history. When that takes more than a
 few milliseconds, the pane and its program keep the old size until the drag has
-paused for 50 ms, then resize once. A full-screen program takes every size at
+paused for 50 ms, then resize once. The picture follows at once. A full-screen program takes every size at
 once, and only the history hidden behind it waits. The extra memory a resize
 needs is not given back at once.
 
