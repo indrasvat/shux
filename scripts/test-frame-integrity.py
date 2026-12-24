@@ -91,8 +91,7 @@ class CheckTest(unittest.TestCase):
     REPAINT = update(build(20, 4) | {1: "top", 6: "end", 7: "status"})
 
     def test_a_frame_drawn_before_a_resize_is_read_at_its_own_size(self) -> None:
-        late = update({row: text for row, text in build(4, 6).items()})
-        self.assertEqual(self.defects("resize-live", self.SMALLER, late, self.REPAINT), "")
+        self.assertEqual(self.defects("resize-live", self.SMALLER, update(build(4, 6)), self.REPAINT), "")
 
     def test_torn_rows_around_a_resize_are_found(self) -> None:
         torn = update(dict(list(build(4, 6).items())[:3]))
@@ -117,6 +116,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(split(label, shifted), "")
         self.assertEqual(split(label, build(997, 6, cut=6)), "")
         self.assertIn("went blank", split(label, shifted | {5: "│777  Compiling crate"}))
+        self.assertIn("went blank", split(label, build(1, 3, cut=8) | {5: "│24  Compiling crate", 6: "│25  Compiling crate", 7: "│26  Compiling crate"}))
         self.assertIn("went blank", split("╭─ python ─", shifted))
         self.assertIn("went blank", split("╭─ python ⤡ 18×6 ─", shifted))
         self.assertIn("went blank", split(label, shifted | {4: "│"}))

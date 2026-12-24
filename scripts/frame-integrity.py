@@ -170,20 +170,16 @@ class Replay:
         if self.new_size:
             cols, rows = self.new_size
             if {int(row) for row in CURSOR_ROW.findall(self.unplaced)} == set(range(1, rows + 1)):
-                self.set_size(cols, rows)
+                self.screen.resize(lines=rows, columns=cols)
                 self.new_size = None
-                self.frame_revision = self.resize_revision
         self.stream.feed(bytes(self.unplaced))
         self.unplaced.clear()
-
-    def set_size(self, cols: int, rows: int) -> None:
-        self.screen.resize(lines=rows, columns=cols)
-        self.resize_revision += 1
 
     def resize(self, t: float, cols: int, rows: int) -> None:
         self.advance(t)
         if not self.repaints:
-            self.set_size(cols, rows)
+            self.screen.resize(lines=rows, columns=cols)
+            self.resize_revision += 1
         elif (cols, rows) != (self.screen.columns, self.screen.lines) or self.new_size:
             self.new_size = (cols, rows)
 
@@ -656,7 +652,10 @@ def shows_unsplit_grid(rows: tuple[str, ...]) -> bool:
     return (
         size in rows[0]
         and len(numbers) == len(rows) - 3
-        and all((int(upper) + 1 - int(lower)) % 10 ** len(upper) == 0 for upper, lower in pairwise(numbers))
+        and all(
+            len(upper) == len(lower) and (int(upper) + 1 - int(lower)) % 10 ** len(upper) == 0
+            for upper, lower in pairwise(numbers)
+        )
     )
 
 
