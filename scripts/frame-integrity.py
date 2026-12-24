@@ -523,11 +523,13 @@ def vim_scenario(
         second += ' && printf "vim-finished\\n" && read -r hold'
     split = ["pane", "split", "-s", "frames", "-d", "vertical", "--"] if product == "shux" else ["split-window", "-h", "-t", "frames"]
     command([*argv, *split, "/bin/sh", "-c", second, "frame", str(text), str(vim_finished)], env)
-    client.wait_for_text("split-ready")
+    # One screen for both waits: tmux writes the typed word at the cursor it left.
+    replay = Replay(client.cols, client.rows, lambda *args: None)
+    client.wait_for_text("split-ready", replay)
     if flood:
         (area / "live-rate").touch()
     client.send(b"split-typed\r")
-    client.wait_for_text("split-typed")
+    client.wait_for_text("split-typed", replay)
     scroll_vim(client)
     client.phase("vim-resize")
     # The ruler sits on the pane's bottom row once Vim has drawn all of it.
