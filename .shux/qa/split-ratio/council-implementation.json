@@ -1,0 +1,231 @@
+{
+  "meta": {
+    "schema_version": 2,
+    "command": "review",
+    "mode": "diff",
+    "review_schema": 1,
+    "round": 2,
+    "max_rounds": 5,
+    "base": "origin/main..HEAD",
+    "from": "58bbb2dfba796e918bbe671e49a6ab27339f343f",
+    "snapshot": "a03ad06cfe9792a6722795ee6e62fac7787edd0b",
+    "prior_snapshot": "cfff4ffbafef925650e7fab8a0b78350b36e7eb2",
+    "baseline": "cfff4ffbafef925650e7fab8a0b78350b36e7eb2",
+    "baseline_reviewers": [
+      "claude"
+    ],
+    "scope": "delta",
+    "scope_reason": "only what changed since the last round every reviewer completed",
+    "last_id": 8,
+    "diff_bytes": 7151,
+    "fail_on": "P1",
+    "tree_changed": true,
+    "checkout_changed": [],
+    "stopped": null,
+    "duration_ms": 69608,
+    "reviewers": [
+      "claude"
+    ],
+    "providers": {
+      "claude": "ok"
+    }
+  },
+  "data": {
+    "verdict": "INCOMPLETE",
+    "findings": [
+      {
+        "id": "f1",
+        "severity": "P1",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1191,
+        "claim": "settle_unattended waits for each pane's resize ack with no timeout, so one pane whose PTY task is blocked makes pane.split and state.apply never reply. pane.set_size bounds the same wait with resize_acked/peer_patience.",
+        "failing_scenario": "In a never-attached session, pane A is recorded to a FIFO whose reader has stopped reading, and A keeps printing. The recorder channel fills and A's PTY task parks in Admission::send_bytes, which waits only for channel room or pane shutdown. `pane split -p A -r 0.3` queues A's resize, A's task never reads resize_rx, and the RPC hangs until the reader drains or the pane is killed. Every later split or state.apply in that session also hangs: `waits` is true while A's grid differs from its target, so another ack is queued and awaited, even when the split is in another window. Before this change the split returned at once.",
+        "fix": "Put one overall deadline (peer_patience) around all the acks. On expiry, log it and return the successful split, since the size stays queued. Do not fail the RPC, because the pane already exists.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "unverified",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:1203-1212: all ack waits share one tokio::time::timeout(peer_patience()), and the io lock is released before waiting. On expiry it logs a warning and the split replies. The test at attach.rs:6195 covers a pane that never acks."
+          }
+        ]
+      },
+      {
+        "id": "f2",
+        "severity": "P2",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1182,
+        "claim": "\"No client has ever attached\" is decided from layout_basis, which lives only in memory. After a daemon restart, a session that a client did size counts as never attached, and its uneven windows are resized to the unattended sizes. This breaks the documented rule that detaching leaves panes at the sizes the client gave them.",
+        "failing_scenario": "Attach at 200x50, split with ratio 0.3, detach, then restart the daemon (for example for an upgrade). restore_one starts each pane at its saved history size so that rows are not squeezed. Each spawn then calls clients.touch(), the reconciler finds no driver and no layout_basis, and size_unattended resizes the panes to 80x24 and 185x24. Panes about 48 rows high drop to 24, programs get SIGWINCH, and history is rewrapped. Before this change the panes kept their saved sizes until the next attach.",
+        "fix": "Persist whether a session has been sized (or its basis) and restore it before panes spawn. If that is out of scope, have the reconciler leave restored sessions alone until a layout change, and document the restart behaviour.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "unverified",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:1281-1285: with no driver, reconcile_session returns false and resizes nothing, so the touch() after each restored spawn no longer shrinks panes. workspace.rs:1103-1109 passes the saved size, and pane_spawn.rs:1406-1412 keeps it unless it is exactly 80x24. A later split after a restart does resize by ratio, which docs/users.md:42 now covers."
+          }
+        ]
+      },
+      {
+        "id": "f3",
+        "severity": "P2",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1283,
+        "claim": "A split that fails to spawn can permanently resize the pane it tried to split. The graph split commits before the PTY spawns, and its pane.created event wakes the reconciler, which now sizes unattended sessions. After undo_split no uneven split is left, so unattended_sizes returns nothing and the old size is never restored.",
+        "failing_scenario": "In a never-attached session with one 80x24 pane, run `pane split -r 0.8` with a cwd or command that cannot start. The reconciler can run while the spawn is failing and resize the existing pane to 318x24. The RPC then returns an error and undoes the split, but the pane stays 318x24. In an attached session the next reconcile puts the size back.",
+        "fix": "Do not size a window from the reconciler while one of its panes has a spawn in flight (spawn_in_flight), and let settle_unattended do it after success. Alternatively, record the prior sizes in SplitUndo and restore them in undo_split.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "unverified",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/rpc/pane.rs:141-144 returns the spawn error before settle_unattended is reached at line 155, and the reconciler no longer sizes such sessions (attach.rs:1281-1285). The existing pane is therefore not resized by its own failed split."
+          }
+        ]
+      },
+      {
+        "id": "f4",
+        "severity": "P2",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1112,
+        "claim": "Unattended resizes from settle_unattended always carry an ack, and run_pane_pty_task never holds a request with an ack. This bypasses ResizeHold (settle time, and REWRAP_GAP between deep panes), so every deep pane whose width changes rewraps back to back under the global io lock.",
+        "failing_scenario": "A never-attached window has dozens of panes with scrollback near the 50 MB default. One `pane split -r 0.3`, or a state.apply that adds an uneven split, changes many widths. Each pane task rewraps at once while holding io_state, roughly 20 ms per 50 MB at the code's own 0.4 ns/byte estimate, with no gap between panes. Output, input and rendering for every session stall for the sum of those rewraps, and the split's reply waits for all of them.",
+        "fix": "Ack only the panes the caller needs at once (the split pane and the new one) and send the rest with ack: None so ResizeHold paces them. Or let an acked request be paced by the hold and answered when it is applied.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "still_open",
+        "round_raised": 1,
+        "reached": false,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "still_open",
+            "evidence": "crates/shux/src/attach.rs:1200 still passes Some(\u0026mut done), so every request carries an ack (line 1111). pane_spawn.rs:734 holds a slow rewrap only when req.ack.is_none(), so each deep pane still rewraps at once under io_state (lines 732-748), with no REWRAP_GAP. The new timeout bounds the split's reply, not the stall other sessions see."
+          }
+        ]
+      },
+      {
+        "id": "f5",
+        "severity": "P2",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1182,
+        "claim": "size_unattended takes the graph snapshot before it gets the io lock, and settle_unattended calls it without the sizing turn that reconcile_session holds. A settle working from an older layout can therefore queue its sizes after a newer pass.",
+        "failing_scenario": "Split A's handler takes its snapshot and is descheduled before it queues for the io lock. A concurrent `pane resize` commits a new ratio and the reconciler queues the new sizes. A then gets the lock, sees that requested_sizes differs from its stale sizes, and queues the old ones last. Nothing wakes the reconciler afterwards, so the panes stay at sizes that do not match the layout until some later event.",
+        "fix": "In size_unattended, call graph.snapshot() after io_state.lock().await. The sizes are computed and queued under that lock, so the last pass then always uses the newest layout. No sizing turn is needed.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "unverified",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:1192-1201: the graph snapshot is now read after taking the io lock, and sizes are queued in the same hold. A later settle therefore cannot queue an older layout. The reconciler no longer queues competing sizes for these sessions."
+          }
+        ]
+      },
+      {
+        "id": "f6",
+        "severity": "P3",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1169,
+        "claim": "Returning to all-0.5 ratios with `pane resize` leaves the uneven sizes in place. This contradicts docs/users.md: \"While every split is at 0.5 (the default), every pane stays 80x24.\" The accepted exception covers only closing the last uneven split.",
+        "failing_scenario": "In a never-attached session with two even panes, run `pane resize -p A -d vertical` with delta 0.2, then again with delta -0.2. The first call grows one pane well past 80 columns. The second restores ratio 0.5, has_uneven_split is false, and nothing is queued. The panes keep unequal widths under a 50/50 layout, and `window snapshot` draws them uneven.",
+        "fix": "Either extend the documented exception to resizing back to 0.5, or remember that a window was sized unattended and size it once more when its splits become even.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "still_open",
+        "round_raised": 1,
+        "reached": false,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:1281-1285: `pane resize` in a never-attached session only wakes the reconciler, which now does nothing. Resizing by 0.2 and then -0.2 from even panes leaves both unchanged. docs/users.md:38-40 says `pane resize` leaves sizes as they are until the next split."
+          }
+        ]
+      },
+      {
+        "id": "f7",
+        "severity": "P3",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1329,
+        "claim": "The new \"pane.resized\" filter is dead code: nothing publishes EventData::PaneResized. It appears only in shux-core/src/event.rs, and SessionGraph::resize_pane commits without firing it. The RPC handler already wakes the reconciler through clients.touch().",
+        "failing_scenario": "Run `pane resize` in a never-attached session: graph.rs resize_pane fires at most an unzoom event, so this filter never matches and the resize happens only because rpc/pane.rs calls clients.touch(). A future caller that relies on the subscription and skips touch() would leave the panes unsized.",
+        "fix": "Delete the line, or publish PaneResized from SessionGraph::resize_pane and drop the touch() in the RPC handler.",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "unverified",
+        "round_raised": 1,
+        "reached": true,
+        "votes": [
+          {
+            "provider": "claude",
+            "status": "closed",
+            "evidence": "crates/shux/src/attach.rs:1325-1332: the \"pane.resized\" filter is gone from the watch_filtered list."
+          }
+        ]
+      },
+      {
+        "id": "f8",
+        "severity": "P2",
+        "file": "crates/shux/src/attach.rs",
+        "line": 1284,
+        "claim": "The full-queue retry no longer works for never-attached sessions. When a pane's resize channel (capacity 16) is full, queue_sizes drops the request and relies on clients.touch() waking the reconciler once there is room. The reconciler now returns false for these sessions, so the size is lost. settle_unattended gets no ack for that pane, so it also returns without waiting or logging.",
+        "failing_scenario": "In a never-attached session, pane A's PTY task is parked on a stalled recorder. Each `pane split -r ...` queues another request to A, because `waits` is true while A's grid differs from its target. After 16 queued requests, the next split changes A's target size, try_send returns Full, and the split replies at once. When A drains, it applies the 16th, older size. The spawned task calls touch(), but reconcile_session returns false at line 1284. A keeps a size that does not match the layout until another split. A burst of about 18 or more concurrent splits can fill the queue the same way, since every settle can take the io lock ahead of A's task. Before this fix the reconciler re-queued the size.",
+        "fix": "Make the settle path own its retry. On Full, after the lock is released, wait for tx.reserve() within the same patience deadline, then recompute the sizes from the current layout and queue again. Alternatively, have the retry task call settle_unattended for the session instead of only touch().",
+        "raised_by": [
+          "claude"
+        ],
+        "status": "open",
+        "round_raised": 2,
+        "reached": false,
+        "votes": []
+      }
+    ],
+    "out_of_scope": [],
+    "reviewers": [
+      {
+        "provider": "claude",
+        "model": "claude-opus-5-6",
+        "parse": "ok",
+        "notes": "This was a read-only review: no tests were run.\n\nNon-blocking observations:\n- On f4: tokio's mutex is fair, so other tasks interleave with the rewraps. But if many pane tasks queue for the lock together, a waiter behind them still waits for all of their rewraps.\n- state.apply settles its sessions one after another (rpc/state.rs:112-114), and each has its own patience of 30 s by default. A batch touching N sessions that each hold a stuck pane can take N times that to reply.\n- If two splits run concurrently in one window and one fails to spawn after the other has settled, the survivors keep sizes computed with the failed pane in the layout until the next split. This is narrow, and the sizes stay usable.\n- A restored pane whose saved size is exactly 80x24 is treated as having no size (pane_spawn.rs:1406), so it starts at its ratio size while its siblings keep their saved sizes. It never starts smaller than 80x24, so no rows are squeezed.\n- docs/users.md:32 says every pane stays 80x24 while all splits are 0.5. After an uneven split, returning to 0.5 with `pane resize` and splitting evenly leaves the old uneven sizes, because unattended_sizes returns nothing. The text at lines 38-40 suggests the next split would refresh them.\n\nDeletable product code: the bool returned by queue_sizes is now used only by the attached path, but it is still needed there. I found nothing else worth removing in this fix.",
+        "raw_text": null,
+        "duration_ms": 68173,
+        "cost_usd": 0.8508096,
+        "tokens_in": 10,
+        "tokens_out": 7706
+      }
+    ],
+    "brief": "Do not modify any file.\n\nshux is a terminal multiplexer. Fix for: `pane split --ratio` had no effect in a session no client had ever attached to (every PTY stayed 80x24; `window snapshot` derived 50/50 from the equal grids). Attached sizing already worked.\n\nIntended behaviour: in a never-attached session, a window whose splits are all 0.5 is untouched; a window with any other ratio is sized as on the smallest viewport (at most 500x150) giving every pane 80x24. Once a client has attached, the old rules apply. Pinned panes (pane set-size, lens scratch) are never resized. Closing the last uneven split leaves survivors at their sizes (accepted).\n\nPlease look for: wrong sizes, a race between the split/state.apply reply and the resize (crates/shux/src/attach.rs settle_unattended and queue_sizes), hangs, a regression to attached sizing, bad cost with many panes (up to 1024), daemon restart behaviour. Also say what product code could be deleted. Deep nesting and extreme ratios may sit behind the plain cap; report only real faults there.\n"
+  },
+  "errors": [
+    {
+      "provider": "",
+      "stage": "tree_check",
+      "kind": "provider",
+      "message": "your checkout's HEAD file, or git's config, hooks or info files, changed while reviewers ran; inspect .git before trusting it"
+    }
+  ]
+}

@@ -42,8 +42,8 @@ that window is split (or a template applied) while any split in it is not 0.5,
 whether this split or `pane resize` made it so; closing a pane or `pane resize`
 alone leaves them as they are. Once a client has attached, detaching leaves the
 panes at the sizes it gave them, and a pane split after that is 80x24 until the
-next attach. A daemon restart keeps this: a session restored with any pane
-larger than 80x24 keeps its sizes, ratios or not.
+next attach. After a daemon restart, a session restored with any pane larger
+than 80x24 keeps its sizes, ratios or not.
 
 ## Keybindings
 

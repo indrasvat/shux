@@ -1,0 +1,16 @@
+{
+  "tier": "full",
+  "scope": "split-ratio",
+  "issue": "#253",
+  "commit_under_audit": "20dd84134c9c9cd50bac05e5a8e2fa805aa6ba13",
+  "solid_qa_report": "SOLID-QA.md",
+  "neutrality": "neutrality.json",
+  "dootsabha_design": "council-design.json",
+  "dootsabha_implementation": "council-implementation.json",
+  "screenshots": [],
+  "pixel_metrics": [
+    "neutrality/colour-probe-probe-80x24-window.json",
+    "neutrality/colour-probe-probe-120x40-window.json",
+    "neutrality/colour-probe-probe-200x60-window.json"
+  ]
+}
