@@ -760,6 +760,10 @@ command = ["yes"]
 rows = 24
 cols = 80
 [[steps]]
+action = "wait_for_text"
+text = "y"
+timeout_ms = 30000
+[[steps]]
 action = "settle"
 quiet_ms = 1500
 timeout_ms = 1500

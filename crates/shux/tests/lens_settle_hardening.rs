@@ -14,11 +14,6 @@
 mod lens_common;
 use lens_common::*;
 
-/// Window for the must-NOT-settle checks that a pump gap could satisfy: the
-/// quiet / hold window equals the timeout, so only a gap as long as the whole
-/// wait settles the pane, and a loaded machine never stretches one that far.
-const NEG_WAIT_MS: u64 = 5_000;
-
 fn settled(env: &RpcEnvelope, ctx: &str) -> bool {
     env.expect_result(ctx)["settled"]
         .as_bool()
@@ -46,19 +41,9 @@ fn stable_frames_settles_identical_repainter() {
     });
     assert!(ok, "identical repainter must settle under stable_frames=3");
 
-    // Quiet-mode (no stability criterion) under the SAME pump must NOT settle — proves
-    // stable_frames enables what quiet cannot.
-    let quiet_ok = h.with_token_pump(&f.pane_id, 60, || {
-        let env = h.rpc_raw(
-            "pane.wait_settled",
-            serde_json::json!({ "pane_id": f.pane_id, "quiet_ms": NEG_WAIT_MS, "timeout_ms": NEG_WAIT_MS }),
-        );
-        settled(&env, "F11 quiet-mode")
-    });
-    assert!(
-        !quiet_ok,
-        "quiet-mode must TIME OUT on a never-quiet repainter"
-    );
+    // Quiet mode counts the SAME identical repaints as noise — proves stable_frames enables
+    // what quiet cannot.
+    h.assert_repaints_restart_the_window(&f.pane_id, "quiet_ms", "F11 quiet-mode");
 
     h.kill_session(&f.session_id);
 }
@@ -112,23 +97,10 @@ fn hold_ms_settles_identical_but_not_changing() {
     );
     h.kill_session(&f11.session_id);
 
-    // Changing pane: f8 rewrites row 10 with a new glyph each token → hold clock resets → the
-    // hold window (tokens every 80ms) never elapses without a content change → no settle.
+    // Changing pane: f8 rewrites row 10 with a new glyph each token → every token restarts the
+    // hold window.
     let f8 = h.launch_fixture("f8_repaint.sh", 80, 24, "LENS-F8-REPAINT");
-    let changing = h.with_token_pump(&f8.pane_id, 80, || {
-        let env = h.rpc_raw(
-            "pane.wait_settled",
-            serde_json::json!({
-                "pane_id": f8.pane_id, "quiet_ms": NEG_WAIT_MS, "timeout_ms": NEG_WAIT_MS,
-                "hold_ms": NEG_WAIT_MS
-            }),
-        );
-        settled(&env, "F8 hold_ms")
-    });
-    assert!(
-        !changing,
-        "hold_ms must NOT settle a pane whose frame changes faster than the hold window"
-    );
+    h.assert_repaints_restart_the_window(&f8.pane_id, "hold_ms", "F8 hold_ms");
     h.kill_session(&f8.session_id);
 }
 

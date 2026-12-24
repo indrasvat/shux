@@ -22,10 +22,11 @@ printf '\033[2J\033[H'
 printf '\033[38;2;120;220;160mtc\033[0m \033[38;5;208m256\033[0m \033[36mbasic\033[0m\n'
 
 report() { printf '\033[36mSIZE=%s\033[0m\n' "$(stty size)"; }
-report
 
-# Reprint on resize. Newline first so each report is its own capture line.
+# Reprint on resize. Newline first so each report is its own capture line. Set
+# before the first report: a caller resizes as soon as it sees that line.
 trap 'printf "\n"; report' WINCH
+report
 
 # An asynchronous list's stdin is /dev/null before its own redirections, so the
 # terminal is handed over on a saved descriptor. SIGWINCH is ignored by `cat`.

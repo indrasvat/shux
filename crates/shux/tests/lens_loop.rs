@@ -54,6 +54,7 @@ fn k1_drive_regression() {
 
     for i in 1..=3 {
         h.send_raw(&f.pane_id, "\t");
+        h.wait_for_change(&f.pane_id, prev, &format!("K1 Tab #{i}"));
         settle(&h, &f.pane_id, &format!("K1 settle #{i}"));
         let (rev, png) = glance_checkpoint(&h, &f.pane_id, &format!("K1 cp{i}"));
 
@@ -96,6 +97,7 @@ fn e1_whole_loop() {
     assert_png_golden(&h, &png, "e1_glance.png");
 
     h.send_raw(&pane, "a");
+    h.wait_for_change(&pane, rev, "E1 a");
     settle(&h, &pane, "E1 settle after a");
 
     let d = h

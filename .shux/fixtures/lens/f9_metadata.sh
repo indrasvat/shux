@@ -15,7 +15,6 @@ printf '\033[2J\033[3J\033[H'
 # it would turn every Class-B token into a Class-A mutation and invalidate S5.
 stty -echo 2>/dev/null || :
 
-printf '\033[1;1H\033[1;38;2;250;250;250mLENS-F9-META\033[0m'
 printf '\033[21;3H'
 c=0
 while [ "$c" -lt 72 ]; do printf '\033[48;2;%d;90;%dm ' "$((40 + c * 2))" "$((220 - c))"; c=$((c + 1)); done
@@ -28,14 +27,14 @@ printf '\033[23;3H'
 b=0
 while [ "$b" -le 7 ]; do printf '\033[4%dm  \033[10%dm  ' "$b" "$b"; b=$((b + 1)); done
 printf '\033[0m'
-printf '\033[24;80H'
+# Title / wait_for sentinel, last: a caller that sees it sees the whole frame.
+printf '\033[?2026h\033[1;1H\033[1;38;2;250;250;250mLENS-F9-META\033[0m\033[24;80H\033[?2026l'
 
 count=1
 while read -r tok; do
 	case "$tok" in
 	V)
-		printf '\033[5;5H\033[38;2;60;220;90m▮\033[0m'
-		printf '\033[24;80H'
+		printf '\033[?2026h\033[5;5H\033[38;2;60;220;90m▮\033[0m\033[24;80H\033[?2026l'
 		;;
 	*)
 		# Class-B only: OSC title, BEL, DECSCUSR shape cycle. No cell change.

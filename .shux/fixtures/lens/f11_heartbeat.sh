@@ -18,8 +18,6 @@ printf '\033[2J\033[3J\033[H'
 # would otherwise echo each token newline at the cursor, scrolling the frame.
 stty -echo 2>/dev/null || :
 
-# Title / wait_for sentinel (drawn once).
-printf '\033[1;1H\033[1;38;2;250;250;250mLENS-F11-HEARTBEAT\033[0m'
 # Static colour legend (256 + basic).
 printf '\033[21;3H'
 n=16
@@ -39,6 +37,8 @@ beat() {
 
 # Initial frame so the pane is non-blank before the first token.
 beat
+# Title / wait_for sentinel, last: a caller that sees it sees the whole frame.
+printf '\033[?2026h\033[1;1H\033[1;38;2;250;250;250mLENS-F11-HEARTBEAT\033[0m\033[24;80H\033[?2026l'
 
 while read -r _; do
 	beat

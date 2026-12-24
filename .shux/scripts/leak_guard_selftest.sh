@@ -228,13 +228,14 @@ orphan_fixture pty "${shux_bin}"
 # tty matched neither branch of `orphan_candidate_pids`, so the guard reported
 # success while the server ran on, holding its display number for good.
 #
-# The fixture is `cat` blocked on a FIFO, exec'd through a symlink named `Xvfb`.
+# The fixture is `bash` blocked on a FIFO, exec'd through a symlink named `Xvfb`
+# (not `cat`: in uutils coreutils it is one program that looks itself up by name).
 # `ps -o comm=` reports the exec'd path's basename, which is the whole of what the
 # guard matches on, so the link exercises the real matching path — and this case
 # then runs on a machine with no X server installed, which is most of them. Not a
 # copy: macOS SIGKILLs a copied Apple platform binary at exec, so a copied
 # binary died at once, left nothing behind, and this case failed on every Mac.
-ln -s "$(command -v cat)" "${selftest_runtime}/Xvfb"
+ln -s "$(command -v bash)" "${selftest_runtime}/Xvfb"
 orphan_fixture xvfb "${selftest_runtime}/Xvfb"
 
 # An orphan from an interrupted run belongs to the manual reaper. A second daemon

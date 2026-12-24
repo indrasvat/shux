@@ -3112,4 +3112,87 @@ mod tests {
 
         harness.stop().await;
     }
+
+    /// `pane.wait_settled` with a 10ms quiet window, on a pane last changed
+    /// at `last_mutation_ns`.
+    async fn settle_after(name: &str, last_mutation_ns: u64) -> serde_json::Value {
+        let harness = RpcHarness::new();
+        let (_sid, _wid, pane_id) = harness.seed_session(name).await;
+        let _write_rx = harness.seed_io(pane_id, b"boot").await;
+        let (tx, _rx) = watch::channel(PaneRevision {
+            content_revision: 1,
+            last_mutation_ns,
+        });
+        harness.io.lock().await.revisions.insert(pane_id, tx);
+        let answer = dispatch_ok(
+            &harness.router,
+            "pane.wait_settled",
+            serde_json::json!({ "pane_id": pane_id.to_string(), "quiet_ms": 10, "timeout_ms": 10 }),
+        )
+        .await;
+        harness.stop().await;
+        answer
+    }
+
+    /// A pane whose last change is always inside the quiet window times out.
+    #[tokio::test(start_paused = true)]
+    async fn production_wait_settled_times_out_while_the_pane_changes() {
+        // Stamped far ahead of the clock: never quiet, however slow the run.
+        let answer = settle_after("settle-timeout", u64::MAX).await;
+        assert_eq!(answer["settled"], false, "{answer}");
+        assert_eq!(answer["waited_ms"], 10, "{answer}");
+    }
+
+    /// The quiet window counts from the last change, not from the call.
+    #[tokio::test(start_paused = true)]
+    async fn production_wait_settled_answers_a_still_pane_at_once() {
+        shux_testkit::wait_until("the pane's last change to be 10ms old", || {
+            shux_vt::monotonic_now_ns() > 10_000_001
+        });
+        let answer = settle_after("settle-still", 1).await;
+        assert_eq!(answer["settled"], true, "{answer}");
+        assert_eq!(answer["waited_ms"], 0, "{answer}");
+    }
+
+    /// The window counts from a change made during the call, not only from
+    /// one before it.
+    #[tokio::test]
+    async fn production_wait_settled_follows_a_change_made_while_it_waits() {
+        let harness = RpcHarness::new();
+        let (_sid, _wid, pane_id) = harness.seed_session("settle-follow").await;
+        let _write_rx = harness.seed_io(pane_id, b"boot").await;
+        let (tx, rx) = watch::channel(PaneRevision {
+            content_revision: 1,
+            last_mutation_ns: u64::MAX,
+        });
+        drop(rx);
+        harness.io.lock().await.revisions.insert(pane_id, tx);
+        let router = harness.router.clone();
+        let waiter = tokio::spawn(async move {
+            dispatch_ok(
+                &router,
+                "pane.wait_settled",
+                serde_json::json!({
+                    "pane_id": pane_id.to_string(), "quiet_ms": 10, "timeout_ms": 600_000
+                }),
+            )
+            .await
+        });
+        wait_for_settle_waiters(&harness.io, pane_id, 1).await;
+        // Only this revision can ever be quiet.
+        let followed = PaneRevision {
+            content_revision: 2,
+            last_mutation_ns: 1,
+        };
+        let tx = harness.io.lock().await.revisions[&pane_id].clone();
+        tx.send(followed).expect("the wait is subscribed");
+        let answer = shux_testkit::Deadline::start()
+            .run(waiter)
+            .await
+            .expect("the wait never saw the change")
+            .expect("join");
+        assert_eq!(answer["settled"], true, "{answer}");
+        assert_eq!(answer["revision"], 2, "{answer}");
+        harness.stop().await;
+    }
 }

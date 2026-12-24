@@ -17,9 +17,6 @@
 
 printf '\033[2J\033[3J\033[H'
 
-# Title / wait_for sentinel.
-printf '\033[1;2H\033[1;38;2;250;250;250mLENS-F5-WIDE\033[0m'
-
 # Box-drawing joins (heavy) — a small grid of tee/cross glyphs.
 printf '\033[3;2H\033[38;2;120;200;255m┏━━━┳━━━┓\033[0m'
 printf '\033[4;2H\033[38;2;120;200;255m┣━━━╋━━━┫\033[0m'
@@ -54,8 +51,10 @@ b=0
 while [ "$b" -le 7 ]; do printf '\033[4%dm  \033[10%dm  ' "$b" "$b"; b=$((b + 1)); done
 printf '\033[0m'
 
-# Hidden cursor parked bottom-right (grid (29,99)).
-printf '\033[30;100H\033[?25l'
+# Title / wait_for sentinel, LAST, in one synchronized write with the hidden
+# cursor parked bottom-right (grid (29,99)): a caller that sees it sees the
+# finished frame.
+printf '\033[?2026h\033[1;2H\033[1;38;2;250;250;250mLENS-F5-WIDE\033[0m\033[30;100H\033[?25l\033[?2026l'
 
 # Block while stdin is open; exit cleanly on EOF (no EOF busy-spin —
 # p0-council-r2 major 1).

@@ -16,8 +16,7 @@ printf '\033[2J\033[3J\033[H'
 # and corrupting the frame (breaks S1/S2 golden determinism).
 stty -echo 2>/dev/null || :
 
-# Static wait_for sentinel + colour legend (drawn once).
-printf '\033[1;1H\033[1;38;2;250;250;250mLENS-F2-SPIN\033[0m'
+# Static colour legend (drawn once).
 printf '\033[21;3H'
 n=16
 while [ "$n" -lt 88 ]; do printf '\033[48;5;%dm ' "$n"; n=$((n + 1)); done
@@ -45,13 +44,15 @@ spin_frame() {
 
 # Initial spinner frame so the pane is non-blank before the first token.
 spin_frame 0
+# Title / wait_for sentinel, last: a caller that sees it sees the whole frame.
+printf '\033[1;1H\033[1;38;2;250;250;250mLENS-F2-SPIN\033[0m'
 
 i=1
 while read -r tok; do
 	case "$tok" in
 	R)
-		printf '\033[13;36H\033[1;38;2;60;220;90mREADY\033[0m'
-		printf '\033[24;1H\033[?25l'
+		# One synchronized write: READY never shows before the cursor is hidden.
+		printf '\033[?2026h\033[13;36H\033[1;38;2;60;220;90mREADY\033[0m\033[24;1H\033[?25l\033[?2026l'
 		break
 		;;
 	*)

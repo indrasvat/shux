@@ -34,6 +34,7 @@ END = b"\x1b[?2026l"
 REFRESH = b"\x02r"
 TICK = 1 / 60
 HOLD = 3.0
+QUIET = 1.0
 FLOOD_BYTES = 40 * 1024 * 1024
 FLOOD_HELD = (20, 0.05)
 FLOOD_LIVE = (64, 0.005)
@@ -41,6 +42,7 @@ COPY_SIZE = (104, 40)
 FINAL_SIZE = (132, 45)
 BUILD_ROW = re.compile(r"\bB(\d{8})\b")
 VIM_ROW = re.compile(r"\bV(\d{5})\b")
+VIM_RULER = re.compile(r"\d+,\d+ +(?:Top|Bot|\d+%)")
 TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1004|1006|2004)h|\x1b\[>0u)*")
 BUILD_VIEW_PHASES = {
     "wheel", "copy", "held", "resize-copy", "resize-copy-settled", "resize-live", "split", "vim", "vim-resize", "drain",
@@ -95,6 +97,9 @@ class Replay:
         self.resize_revision = 0
         self.frame_revision = 0
         self.visible = tuple(self.screen.display)
+
+    def shown(self) -> tuple[str, ...]:
+        return self.visible if self.sync else tuple(self.screen.display)
 
     def advance(self, t: float) -> None:
         while self.next_tick < t:
@@ -159,7 +164,8 @@ class AttachPty:
         self.start = time.monotonic()
         self.log = log
         self.cols, self.rows = cols, rows
-        self.queries = b""
+        self.queries = self.drawn = b""
+        self.in_frame = False
         self.pid, self.fd = os.forkpty()
         if self.pid == 0:
             try:
@@ -177,6 +183,13 @@ class AttachPty:
         self.record("input", data=base64.b64encode(data).decode())
 
     def resize(self, cols: int, rows: int) -> None:
+        # Read what was drawn for the old size first, up to the gap after a frame:
+        # replayed at the new size, it would look torn.
+        expires = time.monotonic() + 1
+        while (remaining := expires - time.monotonic()) > 0 and (
+            self.in_frame or select.select([self.fd], [], [], 0)[0]
+        ):
+            self.read(remaining)
         self.cols, self.rows = cols, rows
         self.record("size", cols=cols, rows=rows)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -212,6 +225,10 @@ class AttachPty:
             if match.end() > len(self.queries):
                 self.send(parts[match[0]])
         self.queries = queries[-max(map(len, parts)) + 1:]
+        drawn = self.drawn + data
+        if (begun := drawn.rfind(BEGIN)) != (ended := drawn.rfind(END)):
+            self.in_frame = begun > ended
+        self.drawn = drawn[-len(BEGIN) + 1:]
         return data
 
     def wait_for(self, marker: bytes, deadline: float = 8) -> bytes:
@@ -223,6 +240,29 @@ class AttachPty:
                 raise RuntimeError(f"attach never displayed {marker!r}: {bytes(buf[-160:])!r}")
             buf.extend(self.read(remaining))
         return bytes(buf)
+
+    def wait_for_text(self, text: str, replay: Replay | None = None, *, shown: bool = True) -> None:
+        """Wait for a frame with `text`, or without it. Frames may each paint a piece of a word."""
+        replay = replay or Replay(self.cols, self.rows, lambda *args: None)
+        expires = time.monotonic() + 8
+        while any(text in row for row in replay.shown()) != shown:
+            if (remaining := expires - time.monotonic()) <= 0:
+                screen = "\n".join(row.rstrip() for row in replay.shown() if row.strip())
+                raise RuntimeError(f"attach never {'showed' if shown else 'removed'} {text!r}:\n{screen}")
+            replay.feed(0, self.read(remaining))
+
+    def wait_while_drawing(self, text: str) -> None:
+        """Wait for the end of a long output, for as long as it keeps coming."""
+        marker, tail = text.encode(), b""
+        # Only an attach that never stops drawing gets this far.
+        expires = time.monotonic() + 1200
+        while marker not in tail:
+            if time.monotonic() > expires:
+                raise RuntimeError(f"attach was still drawing, without {text!r}: {tail[-160:]!r}")
+            if not (data := self.read(8)):
+                self.send(REFRESH)
+                return self.wait_for_text(text)
+            tail = tail[-len(marker):] + data
 
     def close(self) -> None:
         try:
@@ -249,13 +289,30 @@ def command(argv: list[str], env: dict[str, str]) -> None:
     subprocess.run(argv, env=env, check=True, timeout=15)
 
 
+def shux_menu(client: AttachPty) -> None:
+    """Open the copy menu, clear the selection with it, and see it gone."""
+    for event in (b"\x1b[<0;10;5M", b"\x1b[<32;22;5M"):
+        client.send(event)
+        client.read_for(0.04)
+    client.send(b"\x1b[<0;22;5m")
+    client.wait_for(b"\x1b]52;")
+    client.read_for(2 * TICK)
+    replay = Replay(client.cols, client.rows, lambda *args: None)
+    client.send(b"\x1b[<2;12;5M")
+    client.wait_for_text("Clear", replay)
+    # Clear is one row below the pointer. Escape would also reach whichever
+    # pane is active by the time shux reads it.
+    client.send(b"\x1b[<0;13;6M\x1b[<0;13;6m")
+    client.wait_for_text("Clear", replay, shown=False)
+
+
 def tmux_menu(client: AttachPty, argv: list[str], env: dict[str, str]) -> None:
     args = [*argv, "display-menu", "-T", "frame-menu", "Dismiss", "d", ""]
     print("▶", subprocess.list2cmdline(args), flush=True)
     # The tmux command client can wait for the attached client to dismiss the menu.
     with subprocess.Popen(args, env=env) as menu:
         try:
-            client.wait_for(b"frame-menu")
+            client.wait_for_text("frame-menu")
             client.read_for(2 * TICK)
             client.send(b"q")
             if status := menu.wait(timeout=15):
@@ -302,13 +359,38 @@ def build_log(start: Path) -> None:
     sys.stdin.read()
 
 
-def resize_sweep(client: AttachPty) -> None:
-    for offset in (*range(2, 16, 2), *range(14, -2, -2)):
-        client.resize(110 - offset, 42 - offset // 2)
-        client.read_for(1 / 30)
-    for cols, rows in ((76, 25), (135, 47), (110, 42)):
+def resize_sweep(client: AttachPty, redrew: Callable[[tuple[str, ...]], bool] | None = None) -> None:
+    """Resize again and again, each time not before the pane's program `redrew` at the last size."""
+    sizes = [(110 - offset, 42 - offset // 2, 1 / 30) for offset in (*range(2, 16, 2), *range(14, -2, -2))]
+    for cols, rows, pause in (*sizes, (76, 25, 0.12), (135, 47, 0.12), (110, 42, 0.12)):
+        same = (cols, rows) == (client.cols, client.rows)
         client.resize(cols, rows)
-        client.read_for(0.12)
+        if redrew is None or same:
+            client.read_for(pause)
+            continue
+        # Blank until the full frame a new size brings.
+        replay = Replay(cols, rows, lambda *args: None)
+        resized = time.monotonic()
+        while (waited := time.monotonic() - resized) < pause or not redrew(replay.shown()):
+            if waited > 8:
+                raise RuntimeError(f"the pane was never redrawn at {cols}x{rows}")
+            replay.feed(0, client.read(pause - waited if waited < pause else 8 - waited))
+
+
+def resize_and_settle(client: AttachPty, size: tuple[int, int]) -> None:
+    """Resize a view nothing else is drawing in, and wait for its last frame."""
+    client.resize(*size)
+    replay = Replay(*size, lambda *args: None)
+    expires = time.monotonic() + 8
+    drawn = False
+    while time.monotonic() < expires:
+        data = client.read(QUIET)
+        if not data and drawn:
+            return
+        replay.feed(0, data)
+        # Both products name the session in the bottom row of a complete redraw.
+        drawn = drawn or bool("frames" in replay.visible[-1] and numbered_rows(replay.visible, BUILD_ROW))
+    raise RuntimeError(f"attach {'never went quiet' if drawn else 'never redrew'} at {size[0]}x{size[1]}")
 
 
 def scroll_view(
@@ -323,7 +405,7 @@ def scroll_view(
         expires = time.monotonic() + 8
         while (remaining := expires - time.monotonic()) > 0:
             replay.feed(0, client.read(remaining))
-            rows = replay.visible if replay.sync else tuple(replay.screen.display)
+            rows = replay.shown()
             if numbers := numbered_rows(rows, pattern):
                 top = numbers[0][1]
                 if accept(top):
@@ -341,21 +423,19 @@ def scroll_view(
 
 
 def flood_scenarios(
-    client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path, max_load: float | None,
+    client: AttachPty, product: str, argv: list[str], env: dict[str, str], area: Path,
 ) -> None:
     mouse_up = b"\x1b[<64;11;8M"
     mouse_down = b"\x1b[<65;11;8M"
     prefix = b"\x02"
-    client.wait_for(b"frame-ready")
-    if max_load is not None:
-        wait_for_flood_slot(max_load)
+    client.wait_for_text("frame-ready")
     with (area / "start").open("wb") as start:
         start.write(b"1")
     client.phase("live")
-    client.wait_for(b"Compiling")
+    client.wait_for_text("Compiling")
     if product == "tmux":
         command([*argv, "display-message", "-d", "500", "frame-toast"], env)
-        client.wait_for(b"frame-toast")
+        client.wait_for_text("frame-toast")
 
     client.phase("wheel")
     for direction in (mouse_up, mouse_down, mouse_up):
@@ -372,39 +452,26 @@ def flood_scenarios(
     client.phase("resize-copy")
     resize_sweep(client)
     client.phase("resize-copy-settled")
-    client.resize(*COPY_SIZE)
-    client.read_for(0.16)
+    resize_and_settle(client, COPY_SIZE)
     client.send(b"q")
 
     client.phase("resize-live")
     resize_sweep(client)
     client.phase("help")
     client.send(prefix + b"?")
-    help_text = b"Pane focus" if product == "shux" else b"bind-key"
-    output = client.wait_for(help_text)
-    if product == "shux" and END not in output.split(help_text, 1)[1]:
-        client.wait_for(END)
+    client.wait_for_text("Pane focus" if product == "shux" else "bind-key")
     client.read_for(2 * TICK)
     client.send(b"q")
 
     client.phase("menu")
     if product == "shux":
-        for event in (b"\x1b[<0;10;5M", b"\x1b[<32;22;5M", b"\x1b[<0;22;5m"):
-            client.send(event)
-            client.read_for(0.04)
-        client.send(b"\x1b[<2;12;5M")
-        output = client.wait_for(b"Clear")
-        if END not in output.split(b"Clear", 1)[1]:
-            client.wait_for(END)
-        client.read_for(2 * TICK)
-        client.send(b"\x1b")
+        shux_menu(client)
     else:
         tmux_menu(client, argv, env)
 
     vim_scenario(client, product, argv, env, area, flood=True)
     client.phase("final-resize")
-    client.resize(*FINAL_SIZE)
-    client.read_for(0.3)
+    resize_and_settle(client, FINAL_SIZE)
     client.phase("idle")
     client.read_for(HOLD)
 
@@ -419,27 +486,36 @@ def vim_scenario(
         for i in range(10_000):
             output.write(f"V{i:05d}  frame integrity in vim\n")
     second = ('stty -echo; printf "split-ready\\n"; read -r msg; printf "%s\\n" "$msg"; '
-              'read -r again; vim -Nu NONE -i NONE -n -R "$1" && : > "$2"')
+              # Vim clears, then draws, in writes a frame can land between. Marked
+              # as one update, a blank Vim pane can only be the multiplexer's.
+              r"""read -r again; vim -Nu NONE --cmd 'set ruler' --cmd 'let &t_cl = "\e[?2026h" . &t_cl' """
+              r"""--cmd 'let &t_ve .= "\e[?2026l"' -i NONE -n -R "$1" && : > "$2" """)
     if not flood:
         second += ' && printf "vim-finished\\n" && read -r hold'
     split = ["pane", "split", "-s", "frames", "-d", "vertical", "--"] if product == "shux" else ["split-window", "-h", "-t", "frames"]
     command([*argv, *split, "/bin/sh", "-c", second, "frame", str(text), str(vim_finished)], env)
-    client.wait_for(b"split-ready")
+    client.wait_for_text("split-ready")
     if flood:
         (area / "live-rate").touch()
     client.send(b"split-typed\r")
-    client.wait_for(b"split-typed")
+    client.wait_for_text("split-typed")
     scroll_vim(client)
     client.phase("vim-resize")
-    resize_sweep(client)
+    # The ruler sits on the pane's bottom row once Vim has drawn all of it.
+    bottom = -3 if product == "shux" else -2
+    resize_sweep(client, lambda rows: VIM_RULER.search(rows[bottom]) is not None)
     client.phase("drain")
     client.send(b":qa!\r")
     if flood:
-        client.wait_for(b"frame-done-", deadline=210)
+        client.wait_while_drawing("frame-done-")
     else:
-        client.wait_for(b"vim-finished")
-    if not vim_finished.exists():
-        raise RuntimeError("Vim did not exit after the resize sweep")
+        client.wait_for_text("vim-finished")
+    # The flood can end before Vim has read its quit command.
+    expires = time.monotonic() + 8
+    while not vim_finished.exists():
+        if time.monotonic() > expires:
+            raise RuntimeError("Vim did not exit after the resize sweep")
+        client.read_for(TICK)
 
 
 def scroll_vim(client: AttachPty) -> None:
@@ -449,7 +525,7 @@ def scroll_vim(client: AttachPty) -> None:
     scroll_view(client, VIM_ROW, [(b"\x06", 1), (b"\x06", 1), (b"\x15", -1)], initial_top=0)
 
 
-def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: float | None, *, vim_only: bool) -> None:
+def capture(binary: str, product: str, log_path: Path, smoke: bool, *, vim_only: bool) -> None:
     cols, rows = (100, 32) if smoke else (110, 42)
     with tempfile.TemporaryDirectory(prefix="shx-fr-", dir="/tmp") as runtime:
         area = Path(runtime)
@@ -498,18 +574,16 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, max_load: fl
                 try:
                     client.record("size", cols=cols, rows=rows)
                     if smoke:
-                        client.wait_for(b"frame-ready")
+                        client.wait_for_text("frame-ready")
                         client.send(b"frame-live\r")
-                        output = client.wait_for(b"frame-live")
-                        if product == "shux" and END not in output.split(b"frame-live", 1)[1]:
-                            client.wait_for(END)
+                        client.wait_for_text("frame-live")
                         client.send(REFRESH)
                         client.wait_for(END)
                     elif vim_only:
-                        client.wait_for(b"frame-ready")
+                        client.wait_for_text("frame-ready")
                         vim_scenario(client, product, server, env, area, flood=False)
                     else:
-                        flood_scenarios(client, product, server, env, area, max_load)
+                        flood_scenarios(client, product, server, env, area)
                     client.record("end")
                     client.detach()
                 finally:
@@ -666,20 +740,19 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
         errors.append(f"{product}: drawing bytes before the first synchronized update")
     if smoke:
         return errors
-    first, peak = 0, 0
-    for i, t in enumerate(replay.frames):
-        while replay.frames[first] <= t - 1:
-            first += 1
-        peak = max(peak, i - first + 1)
+    # A stalled reader sees late frames in a burst, so no short window can be
+    # held to the cap. The whole run can: a stall moves frames, never adds one.
+    span = replay.frames[-1] - replay.frames[0]
+    rate = (len(replay.frames) - 1) / span if span else 0.0
     print(
-        f"{product}: {flood:,} flood bytes, {peak} ESUs/s, held {window_bytes['held']} B and "
+        f"{product}: {flood:,} flood bytes, {rate:.1f} ESUs/s, held {window_bytes['held']} B and "
         f"{len(held)} views, idle {window_bytes['idle']} B",
         flush=True,
     )
     if flood < FLOOD_BYTES:
         errors.append(f"{product}: fewer than {FLOOD_BYTES:,} fixture bytes reached the pane")
-    if product == "shux" and peak > 62:
-        errors.append(f"{product}: {peak} frames in a one-second window")
+    if product == "shux" and rate > 62:
+        errors.append(f"{product}: {rate:.1f} frames a second, over the display rate")
 
     def report_defect(message: str, detail: str = "") -> None:
         if product == "tmux":
@@ -724,19 +797,6 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     return errors
 
 
-def wait_for_flood_slot(max_load: float) -> None:
-    deadline = time.monotonic() + 300
-    while True:
-        active = subprocess.run(["pgrep", "-xl", "stress-ng(-.*)?"], check=False)
-        load = os.getloadavg()[0]
-        print(f"▶ Flood preflight: one-minute load {load:.2f}, limit {max_load:g}", flush=True)
-        if active.returncode == 1 and load < max_load:
-            return
-        if active.returncode not in (0, 1) or time.monotonic() >= deadline:
-            raise RuntimeError("machine load or active stress workers prevented this run")
-        time.sleep(15)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shux")
@@ -747,8 +807,6 @@ def main() -> int:
     modes.add_argument("--vim-only", action="store_true", help="exercise the Vim split, scrolling and resize without a flood")
     parser.add_argument("--replay", action="store_true", help="check existing recordings")
     parser.add_argument("--product", choices=("shux", "tmux"), action="append")
-    parser.add_argument("--max-load", type=float, default=8 if sys.platform == "darwin" else None,
-                        help="wait for the one-minute load to fall below this limit (macOS default: 8)")
     args = parser.parse_args()
     if args.flood:
         build_log(args.flood)
@@ -763,9 +821,7 @@ def main() -> int:
         path = args.out / f"{product}.jsonl"
         if not args.replay:
             try:
-                if not (args.smoke or args.vim_only) and args.max_load is not None:
-                    wait_for_flood_slot(args.max_load)
-                capture(args.shux, product, path, args.smoke, args.max_load, vim_only=args.vim_only)
+                capture(args.shux, product, path, args.smoke, vim_only=args.vim_only)
             except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
                 errors.append(f"{product}: {exc}")
                 continue

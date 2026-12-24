@@ -24,8 +24,7 @@
 printf '\033[2J\033[3J\033[H'
 stty raw -echo
 
-# Static wait_for sentinel + colour legend (truecolor/256/basic; house rule).
-printf '\033[1;1H\033[1;38;2;250;250;250mLENS-F4-KEYS\033[0m'
+# Colour legend (truecolor/256/basic; house rule).
 printf '\033[21;3H'
 n=16
 while [ "$n" -lt 88 ]; do printf '\033[48;5;%dm ' "$n"; n=$((n + 1)); done
@@ -36,8 +35,6 @@ while [ "$b" -le 7 ]; do printf '\033[4%dm  \033[10%dm  ' "$b" "$b"; b=$((b + 1)
 printf '\033[0m'
 printf '\033[23;3H\033[38;2;120;220;160mtruecolor-legend\033[0m'
 
-park() { printf '\033[24;1H'; }
-
 # Focus marker at ANSI positions for marker indices 0/1/2.
 marker_ansi() {
 	case "$1" in
@@ -47,9 +44,11 @@ marker_ansi() {
 	esac
 }
 
-# Initial marker at grid (8,5) (index 0).
-printf '\033[9;6H\033[38;2;80;220;220m▶\033[0m'
-park
+# Every draw from here on is one synchronized write that ends with the cursor
+# parked: a caller sees all of it or none of it.
+
+# Initial marker at grid (8,5) (index 0) and, last, the wait_for sentinel.
+printf '\033[?2026h\033[9;6H\033[38;2;80;220;220m▶\033[0m\033[1;1H\033[1;38;2;250;250;250mLENS-F4-KEYS\033[0m\033[24;1H\033[?2026l'
 
 pressed_a=0
 marker_idx=0
@@ -63,15 +62,11 @@ while :; do
 	# command substitution) are never sent.
 	[ -n "$c" ] || break
 	if [ "$c" = a ]; then
-		printf '\033[3;3H\033[38;2;220;40;40m█\033[0m'
-		printf '\033[6;11H\033[1;38;2;40;200;80mA-PRESSED\033[0m'
+		printf '\033[?2026h\033[3;3H\033[38;2;220;40;40m█\033[0m\033[6;11H\033[1;38;2;40;200;80mA-PRESSED\033[0m\033[24;1H\033[?2026l'
 		pressed_a=1
-		park
 	elif [ "$c" = s ]; then
 		if [ "$pressed_a" -eq 1 ]; then
-			printf '\033[3;3H\033[38;2;40;210;210m█\033[0m'
-			printf '\033[6;11H\033[1;38;2;240;220;60;48;2;30;40;120mA-PRESSED\033[0m'
-			park
+			printf '\033[?2026h\033[3;3H\033[38;2;40;210;210m█\033[0m\033[6;11H\033[1;38;2;240;220;60;48;2;30;40;120mA-PRESSED\033[0m\033[24;1H\033[?2026l'
 		fi
 	elif [ "$c" = "$tab" ]; then
 		old=$(marker_ansi "$marker_idx")
@@ -79,7 +74,6 @@ while :; do
 		new=$(marker_ansi "$marker_idx")
 		# Clear the old marker cell (default space), then draw the new marker:
 		# exactly 2 cells change.
-		printf '\033[%s\033[0m \033[%s\033[38;2;80;220;220m▶\033[0m' "$old" "$new"
-		park
+		printf '\033[?2026h\033[%s\033[0m \033[%s\033[38;2;80;220;220m▶\033[0m\033[24;1H\033[?2026l' "$old" "$new"
 	fi
 done

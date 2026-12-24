@@ -78,52 +78,28 @@ fn s2_settle_flake_gate_100x() {
     }
 }
 
-/// S3's quiet window and timeout. Equal, so the pane can only settle across a
-/// pump gap as long as the whole wait: a loaded machine stretches the gaps
-/// between tokens, never to that length.
-const S3_WAIT_MS: u64 = 5_000;
-
-// S3 — settle timeout under a continuous 100 ms input pump.
+// S3 — a flipping pane holds the answer back, and a wait that cannot settle
+// times out. `production_wait_settled_times_out_while_the_pane_changes` pins
+// the two together, on a pane that never goes quiet.
 #[test]
 fn s3_settle_timeout() {
     let h = Harness::new();
     let f = h.launch_fixture("f3_flip.sh", 80, 24, "AAAAAAAAAA");
 
-    h.with_token_pump(&f.pane_id, 100, || {
-        let env = h.rpc_raw(
-            "pane.wait_settled",
-            serde_json::json!({ "pane_id": f.pane_id, "quiet_ms": S3_WAIT_MS, "timeout_ms": S3_WAIT_MS }),
-        );
-        let settled = env.expect_result("S3 wait_settled rpc");
-        assert_eq!(
-            settled["settled"],
-            serde_json::Value::Bool(false),
-            "S3: must NOT settle while flipping"
-        );
-        let waited = settled["waited_ms"].as_u64().expect("waited_ms");
-        // why: a lower bound the monotonic clock orders; load only adds to it
-        // ast-grep-ignore: test-wall-clock-assert
-        assert!(
-            waited >= S3_WAIT_MS,
-            "S3: timed out after {waited}ms, before the {S3_WAIT_MS}ms timeout"
-        );
-    });
+    h.assert_repaints_restart_the_window(&f.pane_id, "quiet_ms", "S3 flipping");
 
-    // CLI twin under a FRESH pump that outlives the whole CLI call — it must
-    // also observe a never-quiet pane and exit 1.
-    h.with_token_pump(&f.pane_id, 100, || {
-        let wait = format!("{S3_WAIT_MS}ms");
-        let out = h.cli(&[
-            "pane",
-            "wait-settled",
-            &f.pane_id,
-            "--quiet",
-            &wait,
-            "--timeout",
-            &wait,
-        ]);
-        assert_eq!(out.status.code(), Some(1), "S3: CLI exit 1 on timeout");
-    });
+    // The timeout itself, on a pane no load can settle: it is idle now, and
+    // stable frames only count new repaints.
+    let out = h.cli(&[
+        "pane",
+        "wait-settled",
+        &f.pane_id,
+        "--timeout",
+        "1s",
+        "--stable-frames",
+        "3",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "S3: CLI exit 1 on timeout");
 
     h.kill_session(&f.session_id);
 }
@@ -188,7 +164,7 @@ fn s4_already_still_returns_immediately() {
     let f = h.launch_fixture("f1_static.sh", 80, 24, "दृश्यते");
 
     // First call legitimately waits and establishes quiet.
-    let quiet_ms: u64 = 2_000;
+    let quiet_ms: u64 = 300;
     let env1 = h.rpc_raw(
         "pane.wait_settled",
         serde_json::json!({ "pane_id": f.pane_id, "quiet_ms": quiet_ms, "timeout_ms": BUDGET_MS }),
@@ -196,21 +172,18 @@ fn s4_already_still_returns_immediately() {
     let s1 = env1.expect_result("S4 wait_settled #1");
     assert_eq!(s1["settled"], serde_json::Value::Bool(true));
 
-    // Second call must return settled immediately (watch-channel race-free).
-    // Same quiet window: a waiter that restarts the window at its own call
-    // reports at least `quiet_ms`, however fast the machine.
+    // Second call: still settled, on the same revision. That it answers
+    // without waiting at all is pinned on a paused clock by
+    // `production_wait_settled_answers_a_still_pane_at_once`.
     let env2 = h.rpc_raw(
         "pane.wait_settled",
         serde_json::json!({ "pane_id": f.pane_id, "quiet_ms": quiet_ms, "timeout_ms": BUDGET_MS }),
     );
     let s2 = env2.expect_result("S4 wait_settled #2");
     assert_eq!(s2["settled"], serde_json::Value::Bool(true));
-    let waited = s2["waited_ms"].as_u64().expect("waited_ms");
-    // why: an honest answer waits ~0ms, so only a 2s stall inside one RPC can fail this
-    // ast-grep-ignore: test-wall-clock-assert
-    assert!(
-        waited < quiet_ms,
-        "S4: already-still must not wait out a fresh {quiet_ms}ms quiet window, waited {waited}"
+    assert_eq!(
+        s1["revision"], s2["revision"],
+        "S4: a still pane keeps its revision"
     );
 
     h.kill_session(&f.session_id);

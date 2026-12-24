@@ -228,46 +228,30 @@ pub(crate) async fn wait_settled_frame_stability(
 ) -> Result<serde_json::Value, shux_rpc::RpcError> {
     use shux_vt::{FrameEnvelope, FrameStability, frame_stability_hash};
 
-    // Read the current presented frame's (revision, hash) together under one lock so the seed is
-    // a consistent snapshot. NOT_FOUND if the pane was torn down (never settle on a dead pane).
-    let read_frame = |io: &Arc<Mutex<PaneIoState>>| {
-        let io = io.clone();
-        let masks = masks.clone();
-        async move {
-            let state = io.lock().await;
-            state
-                .vts
-                .get(&pane_id)
-                .map(|vt| {
-                    (
-                        vt.content_revision(),
-                        frame_stability_hash(&FrameEnvelope::from_terminal(vt, &masks)),
-                    )
-                })
-                .ok_or_else(|| shux_rpc::RpcError::not_found("pane VT", &pane_id.to_string()))
-        }
-    };
-
-    // Seed the frame AND the watch cursor under ONE io lock (impl-review Surface 1 seed race):
-    // the PTY task bumps `content_revision` and publishes the watch under this SAME lock, so while
-    // we hold it the VT and the watch are frozen at the same batch. Marking the cursor here — not
-    // after releasing the lock — closes the window where the frame advances (the watch is
-    // last-value-wins, so its cursor would jump PAST the seeded frame) and the loop then settles
-    // in hold mode on a STALE seed that no longer matches the pane.
-    let (seed_rev, seed_hash) = {
+    // Read the presented frame's (revision, hash) and mark the watch read under ONE io lock: the
+    // PTY task bumps `content_revision` and publishes the watch under this SAME lock, so what is
+    // unread afterwards is exactly what this frame lacks. NOT_FOUND if the pane was torn down
+    // (never settle on a dead pane).
+    let read_frame = async |rx: &mut watch::Receiver<PaneRevision>| {
         let state = io.lock().await;
         let vt = state
             .vts
             .get(&pane_id)
             .ok_or_else(|| shux_rpc::RpcError::not_found("pane VT", &pane_id.to_string()))?;
-        let seed = (
+        rx.borrow_and_update();
+        Ok::<_, shux_rpc::RpcError>((
             vt.content_revision(),
             frame_stability_hash(&FrameEnvelope::from_terminal(vt, masks)),
-        );
-        rx.borrow_and_update();
-        seed
+        ))
     };
-    let mut stability = FrameStability::seed(seed_rev, seed_hash, shux_vt::monotonic_now_ns());
+
+    // The hold is measured on the clock that wakes the loop.
+    let waited_ns =
+        |now: tokio::time::Instant| now.saturating_duration_since(accept).as_nanos() as u64;
+
+    let (seed_rev, seed_hash) = read_frame(rx).await?;
+    let seeded_ns = waited_ns(tokio::time::Instant::now());
+    let mut stability = FrameStability::seed(seed_rev, seed_hash, seeded_ns);
 
     let waited_ms = |now: tokio::time::Instant| -> u64 {
         now.saturating_duration_since(accept)
@@ -275,9 +259,20 @@ pub(crate) async fn wait_settled_frame_stability(
             .min(u128::from(u32::MAX)) as u64
     };
 
+    let mut changed = false;
     loop {
-        let now_ns = shux_vt::monotonic_now_ns();
+        // Fold in what is unread, whatever woke the loop: a late wake finds the deadline and a
+        // revision ready together, and must not call the older frame held.
+        if changed || rx.has_changed().unwrap_or(true) {
+            if rx.has_changed().is_err() {
+                // Pane teardown mid-wait → NOT_FOUND (never settle on a dead pane).
+                *rx = settle_reacquire_watch(io, pane_id).await?;
+            }
+            let (rev, hash) = read_frame(rx).await?;
+            stability.observe(rev, hash, waited_ns(tokio::time::Instant::now()));
+        }
         let now_inst = tokio::time::Instant::now();
+        let now_ns = waited_ns(now_inst);
         if stability.is_settled(stable_frames, hold_ms, now_ns) {
             return Ok(serde_json::json!({
                 "settled": true,
@@ -311,21 +306,11 @@ pub(crate) async fn wait_settled_frame_stability(
             reason = "settling holds for a quiet window and gives up at its timeout"
         )]
         let woken = tokio::time::sleep_until(wake);
-        tokio::select! {
-            changed = rx.changed() => {
-                if changed.is_err() {
-                    // Pane teardown mid-wait → NOT_FOUND (never settle on a dead pane).
-                    *rx = settle_reacquire_watch(io, pane_id).await?;
-                    continue;
-                }
-                rx.borrow_and_update();
-                let (rev, hash) = read_frame(io).await?;
-                stability.observe(rev, hash, shux_vt::monotonic_now_ns());
-            }
-            _ = woken => {
-                // Hold-deadline / silence wake: re-evaluate `is_settled` at the top.
-            }
-        }
+        // `changed()` marks the revision read, so remember that it is not folded in yet.
+        changed = tokio::select! {
+            _ = rx.changed() => true,
+            _ = woken => false,
+        };
     }
 }
 
@@ -554,6 +539,96 @@ mod tests {
             timeout,
             "the hold wake never exceeds the timeout"
         );
+    }
+
+    const HOLD_MS: u64 = 10;
+
+    /// A 10ms hold in a daemon that looks only after the window has run out,
+    /// by when the pane has drawn `repaint`. Checks every round's answer, given
+    /// that repaint's revision.
+    ///
+    /// `select!` polls its ready branches in random order, so one round can
+    /// miss a wait that lets the deadline win.
+    async fn hold_through_a_late_repaint(
+        timeout: Duration,
+        repaint: impl Fn(u32) -> String,
+        check: impl Fn(&serde_json::Value, u64),
+    ) {
+        let masks = shux_vt::MaskSet::default();
+        let pane = shux_core::model::PaneId::new();
+        let io = Arc::new(Mutex::new(PaneIoState::new()));
+        let (tx, mut rx) = watch::channel(PaneRevision {
+            content_revision: 0,
+            last_mutation_ns: 1,
+        });
+        {
+            let mut state = io.lock().await;
+            let mut vt = shux_vt::VirtualTerminal::new(6, 40);
+            vt.process(repaint(0).as_bytes());
+            state.vts.insert(pane, vt);
+            state.revisions.insert(pane, tx);
+        }
+        for round in 1..=32 {
+            let accept = tokio::time::Instant::now();
+            let mut wait = std::pin::pin!(wait_settled_frame_stability(
+                &io,
+                pane,
+                &mut rx,
+                &masks,
+                HOLD_MS,
+                1,
+                accept,
+                accept + timeout,
+            ));
+            assert!(futures::poll!(wait.as_mut()).is_pending());
+
+            let repainted = {
+                let mut state = io.lock().await;
+                let vt = state.vts.get_mut(&pane).expect("vt");
+                vt.process(repaint(round).as_bytes());
+                let rev = PaneRevision {
+                    content_revision: vt.content_revision(),
+                    last_mutation_ns: vt.last_mutation_ns(),
+                };
+                assert!(state.publish_revision(pane, rev));
+                rev.content_revision
+            };
+            tokio::time::advance(Duration::from_millis(2 * HOLD_MS)).await;
+
+            let answer = wait.await.expect("an answer");
+            check(&answer, repainted);
+        }
+    }
+
+    /// A frame that changed inside the hold window restarts it, even when a
+    /// late wake finds the window's end and the change ready together.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_queued_at_the_hold_deadline_restarts_the_hold() {
+        hold_through_a_late_repaint(
+            // timeout-allow: Out of reach, so only the hold can end the wait.
+            Duration::from_secs(600),
+            |round| format!("\rframe {round}"),
+            |answer, repainted| {
+                assert_eq!(answer["settled"], true, "{answer}");
+                assert_eq!(
+                    answer["revision"], repainted,
+                    "held a frame that had already changed: {answer}"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// An identical repaint leaves the frame held, even when a late wake
+    /// finds it ready together with the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn an_identical_repaint_queued_at_the_timeout_is_still_held() {
+        hold_through_a_late_repaint(
+            Duration::from_millis(HOLD_MS),
+            |_| "\rframe".to_string(),
+            |answer, _| assert_eq!(answer["settled"], true, "{answer}"),
+        )
+        .await;
     }
 
     #[test]
