@@ -268,8 +268,9 @@ The flake gate sees only the tests a branch touches. At 02:00 Pacific
 the gate's load, on one Ubuntu and one macOS runner, for 35 minutes at most
 (the job is cut off at 45). It is never a required check and never holds up a
 PR: it does not start while a PR or main run is queued or running, and stops
-within about 30 seconds when one comes. The runs it finished still count: about
-11 on Ubuntu and 6 on macOS in half an hour.
+when one comes, within about 30 seconds while it searches and about a minute
+while a runner is still being set up. The runs it finished still count: about 11
+on Ubuntu and 6 on macOS in half an hour.
 
 Each test that failed gets one issue labelled `flaky-tests`, with the failure
 text, how often it failed on each runner and a link to the run. While that

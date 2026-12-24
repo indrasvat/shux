@@ -32,7 +32,10 @@ case "${STRESS_IGNORE_DEFAULT_FILTER:-}" in
 *) echo "test-stress: STRESS_IGNORE_DEFAULT_FILTER must be 1 or unset, not '$STRESS_IGNORE_DEFAULT_FILTER'" >&2; exit 2 ;;
 esac
 junit_dir="${STRESS_JUNIT_DIR:-}"
-[[ -z "$junit_dir" ]] || mkdir -p "$junit_dir"
+if [[ -n "$junit_dir" ]]; then
+    [[ "$base_profile" == default ]] || { echo "test-stress: STRESS_JUNIT_DIR needs the default NEXTEST_PROFILE, not '$base_profile'" >&2; exit 2; }
+    mkdir -p "$junit_dir"
+fi
 root="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/loaded-run.sh
 source "$root/scripts/loaded-run.sh"

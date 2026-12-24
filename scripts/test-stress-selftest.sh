@@ -258,6 +258,12 @@ if ((status == 0)) && [[ -s "$work/kept/run-1.xml" ]]; then
 else
     bad "a single run keeps its report too (exit $status)"
 fi
+PROFILE=ci run 2
+if ((status == 2)) && [[ ! -e "$work/log/run1.args" ]] && grep -q 'STRESS_JUNIT_DIR needs the default NEXTEST_PROFILE' "$work/out"; then
+    ok "STRESS_JUNIT_DIR with another profile is refused before a run"
+else
+    bad "STRESS_JUNIT_DIR with another profile is refused before a run (exit $status, $(tail -n 1 "$work/out"))"
+fi
 unset STRESS_JUNIT_DIR
 
 IGNORE=1 run 2
