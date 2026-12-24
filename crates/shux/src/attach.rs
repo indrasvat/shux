@@ -16247,6 +16247,124 @@ mod tests {
         h.stop().await;
     }
 
+    /// The pane's part of a client's screen: what it says, and each cell's
+    /// background, which is how a selection and the copy cursor show.
+    fn drawn_in(client: &Client, rect: Rect) -> Vec<(String, Vec<shux_vt::Color>)> {
+        let grid = client.screen.grid();
+        (rect.y..rect.y + rect.height)
+            .map(|y| {
+                let row = grid.visible_row(usize::from(y));
+                (rect.x..rect.x + rect.width)
+                    .map(|x| &row[usize::from(x)])
+                    .map(|cell| (cell.ch, cell.style.bg))
+                    .unzip()
+            })
+            .collect()
+    }
+
+    /// What two readers see and copy while the pane's program does `noise`
+    /// before each thing they do. One scrolls, searches and selects across a
+    /// resize; the other stays where it opened copy mode.
+    async fn read_while(noise: &[u8]) -> Vec<(String, Vec<(String, Vec<shux_vt::Color>)>)> {
+        let mut h = InputHarness::new(64).await;
+        let config = shux_vt::GridConfig {
+            max_scrollback: 60,
+            ..Default::default()
+        };
+        let mut vt = shux_vt::VirtualTerminal::with_config(10, 40, config);
+        for i in 0..90 {
+            vt.process(format!("\x1b[3{}mline-{i:02}\x1b[m\r\n", i % 8).as_bytes());
+        }
+        h.show(vt).await;
+        let rect = h.first_rect().await;
+        let mut still = h.peer().await;
+        h.catch_up().await;
+        still.catch_up().await;
+        let (at, still_at) = (h.written_frame, still.written_frame);
+        h.enter_copy_mode(at).await;
+        still.enter_copy_mode(still_at).await;
+        still.catch_up().await;
+
+        let mut seen = Vec::new();
+        for (step, keys) in [
+            ("open", &b""[..]),
+            ("scroll up", b"\x15"),
+            ("scroll up again", b"\x15"),
+            ("narrower", b""),
+            ("search", b"?line-5"),
+            ("found", b"\r"),
+            ("next match", b"n"),
+            ("select", b"v"),
+            ("wider selection", b"l"),
+            ("a row more", b"j"),
+        ] {
+            h.app_writes(noise).await;
+            if step == "narrower" {
+                let pane = h.fixture.first_pane;
+                let mut state = h.fixture.io_state.lock().await;
+                state.vts.get_mut(&pane).expect("vt").resize(10, 30);
+                state.render_pulse.bump();
+            }
+            for key in keys {
+                h.key(&[*key]).await;
+            }
+            h.catch_up().await;
+            still.catch_up().await;
+            seen.push((format!("reader, {step}"), drawn_in(&h, rect)));
+            seen.push((format!("second client, {step}"), drawn_in(&still, rect)));
+        }
+        h.app_writes(noise).await;
+        h.key(b"y").await;
+        let copied = h.yanked().await.unwrap_or_else(|| "nothing".into());
+        seen.push(("reader, copied text".into(), vec![(copied, Vec::new())]));
+        still.stop().await;
+        h.stop().await;
+        seen
+    }
+
+    /// Copy mode shows what its reader did, never what the pane's program did
+    /// meanwhile: each picture is the one a silent pane would have given.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_view_shows_nothing_its_pane_does() {
+        let mut lines = String::new();
+        for i in 0..100 {
+            lines.push_str(&format!("new-{i:02}\r\n"));
+        }
+        let quiet = read_while(b"").await;
+        let copied = &quiet.last().expect("a copy").1[0].0;
+        assert_eq!(copied, "line-58\nli", "the silent run read nothing");
+        let mut moved = Vec::new();
+        for (what, noise) in [
+            ("a few new lines", "new\r\n"),
+            ("a full history of new lines", lines.as_str()),
+            ("a repaint in place", "\x1b[H\x1b[41mREPAINTED\x1b[m"),
+            ("a cleared history", "\x1b[H\x1b[2J\x1b[3J"),
+            (
+                "a full-screen program",
+                "\x1b[?1049h\x1b[HEDITOR\x1b[?1049l",
+            ),
+        ] {
+            let busy = read_while(noise.as_bytes()).await;
+            for who in ["reader", "second client"] {
+                let wrong = quiet
+                    .iter()
+                    .zip(&busy)
+                    .find_map(|((step, want), (_, got))| {
+                        let row = want.iter().zip(got).find(|(want, got)| want != got)?;
+                        step.starts_with(who).then_some((step, row))
+                    });
+                if let Some((step, (want, got))) = wrong {
+                    let (want, got) = match (want.0.trim(), got.0.trim()) {
+                        (want, got) if want == got => (want, "the same text in other colours"),
+                        rows => rows,
+                    };
+                    moved.push(format!("{what}: {step}: {got:?} where {want:?} belongs"));
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{}", moved.join("\n"));
+    }
+
     /// A selection whose lines scroll out of the pane's history is dropped,
     /// not stretched over whatever slid into their place: `y` then copies
     /// nothing, and says why.
