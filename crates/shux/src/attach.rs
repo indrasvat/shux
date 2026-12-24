@@ -1186,13 +1186,8 @@ fn size_previews(
     layout: &shux_core::layout::WindowLayout,
     border: BorderStyle,
     (cols, rows): (u16, u16),
-    geometry: &shux_ui::FrameGeometry,
     held: impl Fn(&PaneId) -> bool,
 ) -> HashMap<PaneId, shux_vt::VirtualTerminal> {
-    let fits = |view: &PaneViewport| shux_ui::viewport::size_label(view, false).is_none();
-    if geometry.views.values().all(fits) {
-        return HashMap::new();
-    }
     window_sizes(layout, border, cols, rows)
         .into_iter()
         .filter(|(pane, _)| state.resizers.contains_key(pane) && !held(pane))
@@ -2969,19 +2964,6 @@ async fn run_render_loop(
         }
         let tree = hostless.as_ref().map_or(&win.layout.tree, |(tree, _)| tree);
         let border_style = BorderStyle::parse(&last_border_style);
-        let prepare = |vts: &HashMap<PaneId, &shux_vt::VirtualTerminal>| {
-            shux_ui::prepare_frame(&shux_ui::FrameInputs {
-                layout: tree,
-                zoom: win.layout.zoom.as_ref(),
-                cols,
-                rows,
-                status_bar_height: bar_rows,
-                border_style,
-                panes: &shux_ui::PresentedPane::of_vts(vts),
-                now_ns: now(),
-            })
-        };
-        let mut geometry = prepare(&vt_refs);
         let pane_ids = win.layout.tree.pane_ids();
         let sizing = clients.session_view(attached.session_id, attached.client, &pane_ids);
         // A frame never shows a grid older than its layout. Copy mode does: it
@@ -2989,22 +2971,22 @@ async fn run_render_loop(
         let previews = if sizing.driving {
             let copying = attached.copy_mode.as_ref().map(|cm| cm.pane);
             let held = |pane: &PaneId| sizing.pinned.contains(pane) || copying == Some(*pane);
-            size_previews(
-                &state,
-                &win.layout,
-                border_style,
-                (cols, rows),
-                &geometry,
-                held,
-            )
+            size_previews(&state, &win.layout, border_style, (cols, rows), held)
         } else {
             HashMap::new()
         };
         let mut drawn_vts = vt_refs.clone();
-        if !previews.is_empty() {
-            drawn_vts.extend(previews.iter().map(|(pane, vt)| (*pane, vt)));
-            geometry = prepare(&drawn_vts);
-        }
+        drawn_vts.extend(previews.iter().map(|(pane, vt)| (*pane, vt)));
+        let mut geometry = shux_ui::prepare_frame(&shux_ui::FrameInputs {
+            layout: tree,
+            zoom: win.layout.zoom.as_ref(),
+            cols,
+            rows,
+            status_bar_height: bar_rows,
+            border_style,
+            panes: &shux_ui::PresentedPane::of_vts(&drawn_vts),
+            now_ns: now(),
+        });
         // Modal copy mode draws its pane through its own view, as resolved.
         let mut modal = None;
         let mut copy_view = None;

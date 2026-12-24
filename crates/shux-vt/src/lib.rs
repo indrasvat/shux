@@ -1601,9 +1601,6 @@ impl VirtualTerminal {
         }
     }
 
-    /// Borrow everything the alternate-screen swap needs. Shares one
-    /// definition with the parser's `DECSET 1047/1049` and `RIS` paths, so a
-    /// buffer retired through one route is reused by the other.
     /// What this terminal will show at `rows`x`cols`: a throwaway terminal
     /// holding the presented screen and the history about to come into view,
     /// put through [`Self::resize_shown`]. `None` when the presented grid
@@ -1622,15 +1619,13 @@ impl VirtualTerminal {
         loop {
             let mut behind = std::collections::VecDeque::new();
             let mut whole = true;
-            if !self.is_alternate_screen() {
-                for line in (0..self.presented_history_len()).rev() {
-                    let row = self.presented_row(line)?;
-                    if behind.len() >= need && (!row.wrapped || behind.len() >= most) {
-                        whole = false;
-                        break;
-                    }
-                    behind.push_front(row.into_owned());
+            for line in (0..self.presented_history_len()).rev() {
+                let row = self.presented_row(line)?;
+                if behind.len() >= need && (!row.wrapped || behind.len() >= most) {
+                    whole = false;
+                    break;
                 }
+                behind.push_front(row.into_owned());
             }
             let vt = self.preview_over(behind, rows, cols);
             // Blanks at a line's end give way, so rows that filled the old
@@ -1661,6 +1656,9 @@ impl VirtualTerminal {
         vt
     }
 
+    /// Borrow everything the alternate-screen swap needs. Shares one
+    /// definition with the parser's `DECSET 1047/1049` and `RIS` paths, so a
+    /// buffer retired through one route is reused by the other.
     fn screen_swap(&mut self) -> screen::ScreenSwap<'_> {
         screen::ScreenSwap {
             grid: &mut self.grid,
