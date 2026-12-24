@@ -3367,21 +3367,18 @@ async fn run_render_loop(
             let now = tokio::time::Instant::now();
             last_frame = Some(now);
             if !bytes.is_empty() {
-                // Charge an early resize to the slot it borrowed and keep
-                // consecutive resize paints a full frame apart.
-                // An early answer starts a new slot instead: pushing the next
-                // one out would hold back every other pane.
-                let slot = if early {
+                // An early frame starts a new slot: pushing the next one out
+                // would hold back every other pane.
+                let resize = resized || resize_sequence;
+                let slot = if early || resize {
                     now
                 } else {
                     now.max(next_paint.unwrap_or(now))
                 };
                 next_paint = Some(slot + MIN_FRAME_INTERVAL);
-                next_resize_paint = Some(if resized || resize_sequence {
-                    slot.max(now + MIN_FRAME_INTERVAL)
-                } else {
-                    slot
-                });
+                // The client drops a frame once a newer size is there. Waiting
+                // a whole display interval would lose most of a drag's.
+                next_resize_paint = resize.then_some(now + EARLY_FRAME_GAP);
             }
             frame_number += 1;
             if compositor.image_cache_changed() {
@@ -7060,7 +7057,8 @@ mod tests {
             "a live paint delayed the first resize frame"
         );
 
-        // Another immediate size receipt stays paced after the early paint.
+        // A host sends sizes as often as its display draws. Waiting that long
+        // after a frame would bring the next one as the size after it arrives.
         size.lock().await.resized((104, 22), Some(7), resize_at);
         pulse.bump();
         assert!(matches!(
@@ -7071,7 +7069,13 @@ mod tests {
             }))
         ));
         assert!(!recv_render_text(&mut rx).await.is_empty());
-        assert!(tokio::time::Instant::now() >= resize_at + MIN_FRAME_INTERVAL);
+        let waited = tokio::time::Instant::now() - resize_at;
+        // timeout-allow: The paused clock ticks in milliseconds.
+        let tick = Duration::from_millis(1);
+        assert!(
+            (EARLY_FRAME_GAP..=EARLY_FRAME_GAP + tick).contains(&waited),
+            "the next size waited {waited:?}"
+        );
 
         cancel.cancel();
         render.await.expect("render loop");
