@@ -126,11 +126,12 @@ pub(crate) fn register_pane_methods(
                 // not found", and the RPC had already returned success
                 // (issue #125 follow-up).
                 let resize_io = io.clone();
+                let size = crate::attach::unattended_spawn_size(&gh, &io, new_pane_id).await;
                 if let Err(e) = spawn_pane_pty(
                     new_pane_id,
                     cwd,
                     command,
-                    shux_pty::handle::PtySize::default(),
+                    size,
                     Vec::new(),
                     false,
                     io,

@@ -1191,7 +1191,7 @@ fn window_sizes(
 
 /// The window the ratios may ask for when no terminal sizes a session. It
 /// still fits a `window snapshot`'s pixel cap.
-const UNATTENDED_MAX: (u16, u16) = (500, 150);
+const UNATTENDED_MAX: (u16, u16) = (500, 140);
 
 /// Each unpinned pane's size in a window no client has sized. Empty while
 /// every split halves, which leaves panes as they are, and while zoomed.
@@ -1255,8 +1255,7 @@ pub(crate) async fn settle_unattended(
 }
 
 /// The size a pane about to spawn should start at: its rect for its session's
-/// driver, as last sized, or what the layout's ratios give a session no client
-/// has sized. None when nothing sizes it (the driver is gone, or pinned).
+/// driver, as last sized. None when nothing sizes it (no driver yet, or pinned).
 pub(crate) async fn spawn_size(
     graph: &GraphHandle,
     io_state: &Arc<Mutex<PaneIoState>>,
@@ -1269,13 +1268,6 @@ pub(crate) async fn spawn_size(
     // still attached sizes a new pane.
     if state.clients.is_pinned(pane) {
         return None;
-    }
-    if state.clients.driver(window.session_id).is_none()
-        && !state.layout_basis.contains_key(&window.session_id)
-    {
-        return unattended_sizes(&state, &window.layout)
-            .into_iter()
-            .find_map(|(pid, size)| (pid == pane).then_some(size));
     }
     // The client that drives now, which may not have sized anything yet: one
     // that just reconnected must not start a pane at its predecessor's size.
@@ -1294,6 +1286,32 @@ pub(crate) async fn spawn_size(
     )
     .into_iter()
     .find_map(|(pid, size)| (pid == pane).then_some(size))
+}
+
+/// The size a split or template starts `pane` at in a session no client has
+/// sized, else the default. Only they ask: a restored pane keeps its saved size.
+pub(crate) async fn unattended_spawn_size(
+    graph: &GraphHandle,
+    io_state: &Arc<Mutex<PaneIoState>>,
+    pane: PaneId,
+) -> PtySize {
+    let snap = graph.snapshot();
+    let window = snap
+        .panes
+        .get(&pane)
+        .and_then(|p| snap.windows.get(&p.window_id));
+    let state = io_state.lock().await;
+    window
+        .filter(|w| {
+            state.clients.driver(w.session_id).is_none()
+                && !state.layout_basis.contains_key(&w.session_id)
+        })
+        .and_then(|w| {
+            unattended_sizes(&state, &w.layout)
+                .into_iter()
+                .find_map(|(pid, size)| (pid == pane).then_some(size))
+        })
+        .unwrap_or_default()
 }
 
 /// A pane takes the layout's size unless it is pinned or was last asked for
@@ -6255,6 +6273,15 @@ mod tests {
         tokio::time::timeout(patience * 2, settle_unattended(&h.graph, &h.io, session))
             .await
             .expect("settle waited past its deadline");
+        h.stop().await;
+    }
+
+    /// A restored pane saved at 80x24 asks for its size too, and must keep it.
+    #[tokio::test]
+    async fn a_spawn_no_split_asked_for_is_not_sized_from_the_ratios() {
+        let (h, _, pane) = unsized_uneven_split().await;
+        let size = spawn_size(&h.graph, &h.io, pane).await;
+        assert!(size.is_none(), "{:?}", size.map(|s| (s.cols, s.rows)));
         h.stop().await;
     }
 

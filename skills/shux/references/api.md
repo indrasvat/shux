@@ -670,7 +670,7 @@ the PTY read source before VT processing and before sampled
 // sizes the new one). Above 0.0, below 1.0, held in 0.05..0.95. Same in state.apply.
 // In a session no client has attached to: while every split is 0.5, panes stay
 // 80x24. A window with another ratio is sized as on the smallest terminal giving
-// every pane 80x24, 500x150 at most (vertical 0.3: 80 and 185 cols).
+// every pane 80x24, 500x140 at most (vertical 0.3: 80 and 185 cols).
 // Sizes change only on a split or state.apply, not on pane.resize or pane.kill.
 // After a client has attached and left, sizes stay; a new split's pane is 80x24
 // (a daemon restart forgets the client).

@@ -72,11 +72,12 @@ pub(crate) fn register_state_methods(
                         let command = pane.command.clone();
                         let spawn_io = io.clone();
                         let spawn_ct = ct.clone();
+                        let size = crate::attach::unattended_spawn_size(&gh, &io, pane_id).await;
                         match spawn_pane_pty(
                             pane_id,
                             cwd,
                             command,
-                            shux_pty::handle::PtySize::default(),
+                            size,
                             Vec::new(),
                             false,
                             spawn_io,

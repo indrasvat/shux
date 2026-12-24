@@ -2110,7 +2110,7 @@ impl Env {
                     "--boundaries",
                     "markers",
                     "-c",
-                    "stty size",
+                    "set +m; stty size",
                 ]);
                 let size = run["stdout"].as_str().expect("stdout").trim().to_string();
                 (id, size)
@@ -2196,6 +2196,30 @@ fn a_split_ratio_sizes_the_panes_of_a_never_attached_session() {
         assert_eq!(env.snapshot_cells("ratio", window), cells, "{window}");
         split.insert(window, first);
     }
+
+    // Past the largest window both ways: the sizes still tile it, and it still
+    // fits a snapshot's pixel cap.
+    let first = env.split_window("ratio", "cap", &["-d", "vertical", "-r", "0.05"]);
+    env.ok(&[
+        "pane",
+        "split",
+        "-s",
+        "ratio",
+        "-p",
+        &first,
+        "-d",
+        "horizontal",
+        "-r",
+        "0.95",
+    ]);
+    let mut sizes: Vec<_> = env
+        .stty_sizes("ratio", "cap")
+        .into_iter()
+        .map(|(_, size)| size)
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, ["115 80", "140 419", "24 80"]);
+    assert_eq!(env.snapshot_cells("ratio", "cap"), (502, 143));
 
     // A restarted daemon keeps the sizes.
     let first = split["v8"].clone();
