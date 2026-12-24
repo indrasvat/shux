@@ -37,6 +37,8 @@ SURFACE = re.compile(
     r"|crates/shux-core/src/(?:config|theme)\.rs|crates/shux-rpc/src/(?:error|types)\.rs"
 )
 LITERAL_DURATION = re.compile(r"(?:.*::)?Duration::(?:new|from_\w+)")
+# The Entire app adds this to a description, sometimes above its first line.
+LINK_BLOCK = re.compile(r"\A<!-- entire-trail-link-start -->.*?<!-- entire-trail-link-end -->(?:[ \t]*\r?\n)+", re.S)
 MASKED_FAILURE = re.compile(r"\|\|[ \t]*true(?:[ \t]*[;#)}]|[ \t]*$)")
 
 
@@ -213,7 +215,7 @@ def pull_request(pr: dict) -> dict:
 
 
 def pr_errors(body: str, added: int, head: str) -> list[str]:
-    lines = body.splitlines()
+    lines = LINK_BLOCK.sub("", body).splitlines()
     errors = []
     if not lines or not re.fullmatch(r"(?:Closes|Part of) #[1-9][0-9]*", lines[0]):
         errors.append("first line must be Closes #N or Part of #N")
@@ -232,9 +234,9 @@ def pr_errors(body: str, added: int, head: str) -> list[str]:
         errors.append("verification matrix needs checklist rows")
     for row in rows:
         if row.startswith("- [ ]") and not re.search(r"\b(?:N/A|Pending)\s+[—–-]\s+\S", row):
-            errors.append(f"explain unchecked row with N/A or Pending and a reason: {row}")
+            errors.append(f'an unchecked row must contain "N/A - reason" or "Pending - reason": {row}')
     if not any(re.search(r"\b(?:local )?[1-5]/5\b.+\S", row) for row in rows):
-        errors.append("name the local review rounds used (N/5) and their reviewers")
+        errors.append('one checklist row must give the local review rounds used, 1/5 to 5/5, then the reviewer: "- [x] review budget: 1/5, Claude Sonnet"')
     if added > 200:
         hashes = re.findall(
             r"\b[0-9a-f]{7,40}\b",
