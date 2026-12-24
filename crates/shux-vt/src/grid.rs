@@ -2849,6 +2849,7 @@ mod tests {
                     stashed_cursor: &mut stashed_cursor,
                     spare: &mut spare,
                     reuse: true,
+                    auto_wrap: true,
                     alt_images: &mut alt_images,
                     swaps: &mut swaps,
                 }

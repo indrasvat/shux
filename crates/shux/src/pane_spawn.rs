@@ -345,16 +345,32 @@ impl LastRewrap {
         grid.cols() != usize::from(size.cols)
             && rate * grid.scrollback_bytes() as f64 > state.resize_hold.slow.as_nanos() as f64
     }
+
+    fn measure(
+        &mut self,
+        vt: &mut shux_vt::VirtualTerminal,
+        resize: impl FnOnce(&mut shux_vt::VirtualTerminal),
+    ) {
+        let primary = vt.primary_grid();
+        let (width, bytes) = (primary.cols(), primary.scrollback_bytes());
+        let started = std::time::Instant::now();
+        resize(vt);
+        if bytes >= Self::MEASURED && vt.primary_grid().cols() != width {
+            self.0 = Some((started.elapsed(), bytes));
+        }
+    }
 }
 
 /// Give the program and the grid `size` in one hold of the state, and wake the
-/// render loops. Returns whether the pane's dimensions changed.
+/// render loops. `hidden` is whether the history behind a full-screen program
+/// goes along. Returns whether the pane's dimensions changed.
 fn resize_pane(
     handle: &mut shux_pty::handle::PtyHandle,
     state: &mut PaneIoState,
     pane_id: shux_core::model::PaneId,
     incarnation: u64,
     size: shux_pty::handle::PtySize,
+    hidden: bool,
     last_rewrap: &mut LastRewrap,
 ) -> bool {
     if let Err(e) = handle.resize(size) {
@@ -367,12 +383,11 @@ fn resize_pane(
         // Only a dims change is a Class-A "pane resize" (LENS-R-032); a
         // same-size resize keeps checkpoints.
         let before = (vt.grid().rows(), vt.grid().cols());
-        let primary = vt.primary_grid();
-        let (width, bytes) = (primary.cols(), primary.scrollback_bytes());
-        let started = std::time::Instant::now();
-        vt.resize(size.rows as usize, size.cols as usize);
-        if bytes >= LastRewrap::MEASURED && vt.primary_grid().cols() != width {
-            last_rewrap.0 = Some((started.elapsed(), bytes));
+        let (rows, cols) = (size.rows as usize, size.cols as usize);
+        if hidden {
+            last_rewrap.measure(vt, |vt| vt.resize(rows, cols));
+        } else {
+            vt.resize_shown(rows, cols);
         }
         dims_changed = (vt.grid().rows(), vt.grid().cols()) != before;
         let rev = PaneRevision {
@@ -429,7 +444,8 @@ async fn run_pane_pty_task(
     let mut pending = PtyInputQueue::default();
     let mut input_scan = InputScan::default();
     // A size not applied yet, and when it will be: the program and the grid
-    // both stay at the old one until then.
+    // both stay at the old one until then. Under a full-screen program only
+    // the hidden history does.
     let mut held_size: Option<(shux_pty::handle::PtySize, tokio::time::Instant)> = None;
     let mut last_rewrap = LastRewrap::default();
 
@@ -475,18 +491,25 @@ async fn run_pane_pty_task(
                     acks.extend(newer.ack);
                 }
                 // A caller waiting for the size gets it now.
-                if acks.is_empty() && last_rewrap.is_slow(&state, pane_id, req.size) {
-                    let until = tokio::time::Instant::now() + state.resize_hold.settle;
-                    held_size = Some((req.size, until));
+                let slow = acks.is_empty() && last_rewrap.is_slow(&state, pane_id, req.size);
+                let until = tokio::time::Instant::now() + state.resize_hold.settle;
+                held_size = slow.then_some((req.size, until));
+                // The slow history of a full-screen program is hidden, so only
+                // the history waits.
+                let full_screen = state
+                    .vts
+                    .get(&pane_id)
+                    .is_some_and(|vt| vt.modes().alternate_screen);
+                if slow && !full_screen {
                     continue;
                 }
-                held_size = None;
                 let changed = resize_pane(
                     &mut handle,
                     &mut state,
                     pane_id,
                     incarnation,
                     req.size,
+                    !slow,
                     &mut last_rewrap,
                 );
                 drop(state);
@@ -522,14 +545,24 @@ async fn run_pane_pty_task(
                     held_size = Some((size, until));
                     continue;
                 }
-                let changed = resize_pane(
-                    &mut handle,
-                    &mut state,
-                    pane_id,
-                    incarnation,
-                    size,
-                    &mut last_rewrap,
-                );
+                let shown = (usize::from(size.rows), usize::from(size.cols));
+                let changed = match state.vts.get_mut(&pane_id) {
+                    // Only the hidden history is behind. A resize would reset
+                    // the margins the program has set since.
+                    Some(vt) if (vt.grid().rows(), vt.grid().cols()) == shown => {
+                        last_rewrap.measure(vt, shux_vt::VirtualTerminal::resize_hidden);
+                        false
+                    }
+                    _ => resize_pane(
+                        &mut handle,
+                        &mut state,
+                        pane_id,
+                        incarnation,
+                        size,
+                        true,
+                        &mut last_rewrap,
+                    ),
+                };
                 state.resize_hold.next = Some(tokio::time::Instant::now() + state.resize_hold.gap);
                 drop(state);
                 if changed {
@@ -848,6 +881,7 @@ async fn run_pane_pty_task(
             pane_id,
             incarnation,
             size,
+            true,
             &mut last_rewrap,
         );
     }
@@ -2611,6 +2645,44 @@ mod tests {
         })
         .await;
         assert_eq!(shown().await.0, 30, "the last size went with the program");
+        h.stop().await;
+    }
+
+    /// A full-screen program takes each size of a drag at once. Only the history
+    /// it hides waits, and catching that up leaves the program's margins alone.
+    /// The clock is paused, so nothing settles until the test itself waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_screen_program_takes_every_size_at_once() {
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let gate = shux_testkit::gate(dir.path(), "exit");
+        let (_s, pane, resizer) = deep_pane(&h, &gate, std::time::Duration::ZERO).await;
+        let program = |output: &'static [u8]| {
+            let io = h.io.clone();
+            async move { io.lock().await.vts.get_mut(&pane).unwrap().process(output) }
+        };
+        let widths = || async {
+            let state = h.io.lock().await;
+            let vt = &state.vts[&pane];
+            (vt.grid().cols(), vt.primary_grid().cols())
+        };
+        program(b"\x1b[?1049h").await;
+        let hidden = widths().await.1;
+        for cols in [70, 60, 50] {
+            let size = shux_pty::handle::PtySize::new(cols, 24);
+            resizer.try_send(ResizeRequest { size, ack: None }).unwrap();
+            sizes_read(&resizer).await;
+            assert_eq!(widths().await, (usize::from(cols), hidden));
+        }
+        program(b"\x1b[3;9r").await;
+        shux_testkit::wait_until_async("the hidden history to catch up", || async {
+            widths().await == (50, 50)
+        })
+        .await;
+        let state = h.io.lock().await;
+        let margins = state.vts[&pane].scroll_region();
+        assert_eq!((margins.top, margins.bottom), (2, 8), "margins were reset");
+        drop(state);
         h.stop().await;
     }
 

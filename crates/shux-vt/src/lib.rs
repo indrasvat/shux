@@ -1515,6 +1515,22 @@ impl VirtualTerminal {
     /// This resizes both primary and alternate grids, adjusts the scroll
     /// region, and clamps the cursor position.
     pub fn resize(&mut self, rows: usize, cols: usize) {
+        self.resize_shown(rows, cols);
+        self.resize_hidden();
+    }
+
+    /// Bring a primary screen that [`Self::resize_shown`] left behind to the
+    /// pane's size. Nothing shown changes.
+    pub fn resize_hidden(&mut self) {
+        if self.modes.alternate_screen {
+            self.screen_swap().fit_stashed();
+        }
+    }
+
+    /// [`Self::resize`], but the primary screen behind a full-screen program
+    /// keeps its size until [`Self::resize_hidden`] or until the program
+    /// leaves: a long history is slow to rewrap, and nobody can see it.
+    pub fn resize_shown(&mut self, rows: usize, cols: usize) {
         let (rows, cols) = clamp_dims(rows, cols);
         // A resize RELEASES any open synchronized-output window.
         //
@@ -1551,27 +1567,13 @@ impl VirtualTerminal {
         let auto_wrap = self.modes.auto_wrap;
         if self.modes.alternate_screen {
             self.grid.resize_canvas(rows, cols);
-            let carried = self.cursor.saved.take();
+            // A cursor saved on the primary screen moves with that screen.
+            let mut carried = self.cursor.saved.take();
             self.cursor.clamp(rows, cols);
-            self.cursor.saved = carried;
-            // The stashed primary grid is resized whether or not a saved
-            // cursor came with it. DECSET 1047 enters the alternate screen
-            // WITHOUT saving a cursor, so gating the whole branch on
-            // `alt_cursor` left the primary grid at its pre-resize size: on
-            // leaving 1047 the pane reported one geometry and rendered
-            // another, and the next erase/insert indexed a row that was no
-            // longer there (issue #107 adversarial review). 1049 was never
-            // affected, which is why this survived.
-            if let Some(primary) = &mut self.alt_grid {
-                resize_primary(
-                    primary,
-                    rows,
-                    cols,
-                    auto_wrap,
-                    self.alt_cursor.as_mut(),
-                    self.cursor.saved.as_mut(),
-                );
+            if let Some(slot) = carried.as_mut().filter(|slot| slot.on_alternate) {
+                place_slot(slot, &mut std::iter::empty(), rows, cols);
             }
+            self.cursor.saved = carried;
         } else {
             let cursor = Some(&mut self.cursor);
             resize_primary(&mut self.grid, rows, cols, auto_wrap, cursor, None);
@@ -1611,6 +1613,7 @@ impl VirtualTerminal {
             spare: &mut self.alt_spare,
             swaps: &mut self.swaps,
             reuse: self.reuse_retired_grids,
+            auto_wrap: self.modes.auto_wrap,
             alt_images: &mut self.graphics.stores[1],
         }
     }
@@ -2195,6 +2198,83 @@ mod tests {
             (1, 2),
             "alternate slot"
         );
+    }
+
+    /// However the primary screen comes back, it is as if it had been resized
+    /// all along: its history, its cursor and the cursor saved on it.
+    #[test]
+    fn a_hidden_screen_catches_up_with_the_sizes_it_missed() {
+        // `None` never leaves: the pane's owner catches it up.
+        for (enter, leave) in [
+            ("1049", Some("\x1b[?1049l")),
+            ("1047", Some("\x1b[?1047l")),
+            ("47", Some("\x1b[?47l\x1b8")),
+            ("1049", Some("\x1b[?1047l\x1b8")),
+            ("1049", None),
+        ] {
+            for (rows, cols) in [(6, 7), (3, 31), (9, 20), (4, 12)] {
+                let start = || {
+                    let mut vt = VirtualTerminal::new(4, 12);
+                    for n in 0..40 {
+                        vt.process(format!("{n} {}界\r\n", "ab ".repeat(n % 9)).as_bytes());
+                    }
+                    vt.process(format!("0123456789AB\x1b7CD\x1b[?{enter}hfull").as_bytes());
+                    vt
+                };
+                let (mut waited, mut steady) = (start(), start());
+                for step in [(5, 40), (8, 30), (rows, cols)] {
+                    waited.resize_shown(step.0, step.1);
+                    assert_eq!(waited.primary_grid().cols(), 12, "rewrapped unseen");
+                    assert_eq!((waited.grid().rows(), waited.grid().cols()), step);
+                }
+                steady.resize(rows, cols);
+                if let Some(leave) = leave {
+                    waited.process(leave.as_bytes());
+                    steady.process(leave.as_bytes());
+                } else {
+                    waited.resize_hidden();
+                }
+                let screen = |vt: &VirtualTerminal| {
+                    let text = |row: &Row| -> String {
+                        row.cells.iter().map(Cell::display_text).collect()
+                    };
+                    let grid = vt.primary_grid();
+                    let rows: Vec<(bool, String)> =
+                        grid.lines().map(|row| (row.wrapped, text(&row))).collect();
+                    (rows, vt.cursor().row, vt.cursor().col)
+                };
+                assert_eq!(
+                    screen(&waited),
+                    screen(&steady),
+                    "?{enter}h, {rows}x{cols}, {leave:?}"
+                );
+            }
+        }
+    }
+
+    /// A full-screen program sets its margins again as soon as it knows its
+    /// size, so the hidden screen catching up later must leave them alone.
+    #[test]
+    fn a_hidden_screen_catches_up_without_touching_what_is_shown() {
+        let mut vt = VirtualTerminal::new(4, 12);
+        vt.process(b"shell text that wraps\r\n\x1b[?1049h");
+        vt.resize_shown(6, 20);
+        vt.process(b"\x1b[2;4r\x1b[3g\x1b[3;5Hx");
+        let shown = |vt: &VirtualTerminal| {
+            let region = vt.scroll_region();
+            (
+                region.top,
+                region.bottom,
+                vt.cursor().col,
+                vt.content_revision(),
+            )
+        };
+        let before = shown(&vt);
+        vt.resize_hidden();
+        assert_eq!(vt.primary_grid().cols(), 20);
+        assert_eq!(shown(&vt), before);
+        vt.process(b"\t");
+        assert_eq!(vt.cursor().col, 19, "a cleared tab stop came back");
     }
 
     #[test]

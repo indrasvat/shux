@@ -288,6 +288,7 @@ impl<'a> VtHandler<'a> {
             stashed_cursor: self.alt_cursor,
             spare: self.alt_spare,
             reuse: self.reuse_retired_grids,
+            auto_wrap: self.modes.auto_wrap,
             alt_images: &mut self.image_stores[1],
             swaps: self.swaps,
         }

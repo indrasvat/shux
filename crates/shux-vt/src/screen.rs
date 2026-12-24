@@ -47,6 +47,7 @@ pub(crate) struct ScreenSwap<'a> {
     /// differential tests run a second terminal with it `false` so the
     /// recycling path can be compared against the allocate-every-time one.
     pub reuse: bool,
+    pub auto_wrap: bool,
     /// The alternate screen's images: emptied on the way in and out.
     pub alt_images: &'a mut crate::graphics::image::ImageStore,
     pub swaps: &'a mut Swaps,
@@ -71,6 +72,26 @@ impl Swaps {
 }
 
 impl ScreenSwap<'_> {
+    /// Bring the stashed primary screen, its cursor and the cursor saved on it
+    /// to the size of the live one, however many resizes they missed.
+    pub(crate) fn fit_stashed(&mut self) {
+        let (rows, cols) = (self.grid.rows(), self.grid.cols());
+        // With or without a stashed cursor: `1047` leaves none, and a primary
+        // screen of another size would then be written past its end.
+        if let Some(primary) = self.stashed_grid.as_mut()
+            && (primary.rows(), primary.cols()) != (rows, cols)
+        {
+            crate::resize_primary(
+                primary,
+                rows,
+                cols,
+                self.auto_wrap,
+                self.stashed_cursor.as_mut(),
+                self.cursor.saved.as_mut(),
+            );
+        }
+    }
+
     /// Switch to the alternate screen. The caller has already checked that the
     /// primary screen is live.
     ///
@@ -142,6 +163,7 @@ impl ScreenSwap<'_> {
     /// `restore_cursor` is the `1047`/`1049` distinction again: only `1049`
     /// parked a cursor to put back.
     pub(crate) fn leave(&mut self, restore_cursor: bool) {
+        self.fit_stashed();
         self.swaps.live += 1;
         self.alt_images.clear();
         if let Some(primary) = self.stashed_grid.take() {
