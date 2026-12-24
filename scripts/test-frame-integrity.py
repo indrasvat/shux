@@ -156,10 +156,7 @@ class ResizeCheckTest(unittest.TestCase):
                 return "\n".join(frame["check_resize"](Path(log.name)))
 
     def drawn(self, phase: str, rows: dict[int, str] | None = None) -> dict[str, object]:
-        title = "╭─ log ─┬─ new ─╮" if phase == "new-split" else "╭─ log ─╮"
-        width = title.find("┬") if phase == "new-split" else self.COLS
-        self.assertGreater(width, 0)
-        page = {row: text[:width] for row, text in (rows or build(1, 6)).items()}
+        title, page = "╭─ log ─╮", rows or build(1, 6)
         if phase == "new-split":
             title = "╭" + "─" * 54 + "┬" + "─" * 53 + "╮"
             page = rows or {row: f"│B{row // 2:08d}  Compiling" if row % 2 == 0 else "│==" for row in range(2, 8)}

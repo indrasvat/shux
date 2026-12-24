@@ -1522,9 +1522,7 @@ impl VirtualTerminal {
     /// Bring a primary screen that [`Self::resize_shown`] left behind to the
     /// pane's size. Nothing shown changes.
     pub fn resize_hidden(&mut self) {
-        if self.modes.alternate_screen {
-            self.screen_swap().fit_stashed();
-        }
+        self.screen_swap().fit_stashed();
     }
 
     /// [`Self::resize`], but the primary screen behind a full-screen program
@@ -2330,6 +2328,43 @@ mod tests {
         assert_eq!(shown(&vt), before);
         vt.process(b"\t");
         assert_eq!(vt.cursor().col, 19, "a cleared tab stop came back");
+
+        vt.resize_shown(6, 10);
+        vt.process(b"\x1b[1;10HX\x1b7\x1b[H");
+        vt.resize_hidden();
+        vt.process(b"\x1b8Y");
+        assert_eq!(visible_text(&vt, 0), "         X", "a saved wrap was lost");
+        assert_eq!(visible_text(&vt, 1), "Y", "a saved wrap was lost");
+    }
+
+    #[test]
+    fn a_hidden_screen_catches_up_as_the_shell_left_it() {
+        // The cursor saved behind a wrapped line, restored by the program.
+        let start = || {
+            let mut vt = VirtualTerminal::new(6, 12);
+            vt.process(b"0123456789ABCDEFGH\x1b[?1049h");
+            vt
+        };
+        let (mut waited, mut steady) = (start(), start());
+        waited.resize_shown(6, 5);
+        steady.resize(6, 5);
+        for vt in [&mut waited, &mut steady] {
+            vt.process(b"\x1b8Q");
+        }
+        assert_eq!(waited.capture_text(None), steady.capture_text(None));
+
+        // The wrap mode a program sets is its own, before or after the resize.
+        for (before, after) in [("", "\x1b[?7l"), ("\x1b[?7l", "")] {
+            let mut vt = VirtualTerminal::new(4, 12);
+            vt.process(format!("0123456789AB\x1b[?1049h{before}").as_bytes());
+            vt.resize_shown(4, 20);
+            vt.process(format!("{after}\x1b[?1049l\x1b[?7hCD").as_bytes());
+            assert_eq!(
+                visible_text(&vt, 0),
+                "0123456789ABCD",
+                "{before:?} {after:?}"
+            );
+        }
     }
 
     #[test]

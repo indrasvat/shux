@@ -54,11 +54,13 @@ pub(crate) struct ScreenSwap<'a> {
 }
 
 /// How many times the screens have been swapped, live and as the presented
-/// frame was frozen with.
+/// frame was frozen with, and what the primary screen was left with.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Swaps {
     pub live: u64,
     pub frozen: Option<u64>,
+    /// DECAWM when the primary screen was put away.
+    pub primary_auto_wrap: bool,
 }
 
 impl Swaps {
@@ -85,9 +87,9 @@ impl ScreenSwap<'_> {
                 primary,
                 rows,
                 cols,
-                self.auto_wrap,
+                self.swaps.primary_auto_wrap,
                 self.stashed_cursor.as_mut(),
-                self.cursor.saved.as_mut(),
+                self.cursor.saved.as_mut().filter(|slot| !slot.on_alternate),
             );
         }
     }
@@ -100,6 +102,7 @@ impl ScreenSwap<'_> {
     /// the cursor across untouched.
     pub(crate) fn enter(&mut self, save_cursor: bool) {
         self.swaps.live += 1;
+        self.swaps.primary_auto_wrap = self.auto_wrap;
         self.alt_images.clear();
         let rows = self.grid.rows();
         let cols = self.grid.cols();

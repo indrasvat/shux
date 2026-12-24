@@ -1393,8 +1393,6 @@ mod tests {
             update.contains("other-row"),
             "unchanged row may have moved on the host: {update:?}"
         );
-        // iTerm2 joins a row it once wrapped unless an erase reaches its last
-        // column, which one after text ending there cannot.
         for row in 1..=5 {
             let (_, painted) = update.split_once(&format!("\x1b[{row};1H")).unwrap();
             let erase = painted.find("\x1b[2K").expect("a row not erased");

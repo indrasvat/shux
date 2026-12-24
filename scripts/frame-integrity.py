@@ -1016,6 +1016,8 @@ def main() -> int:
         parser.error("--vim-only requires a live capture")
     args.out.mkdir(parents=True, exist_ok=True)
     products = args.product or ("shux", "tmux")
+    if args.resize_only and "shux" not in products:
+        parser.error("--resize-only records shux alone")
     mode = "smoke" if args.smoke else "vim" if args.vim_only else "flood"
     runs = [] if args.resize_only else [(product, mode) for product in products]
     if mode == "flood" and "shux" in products:

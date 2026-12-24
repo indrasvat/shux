@@ -384,11 +384,16 @@ fn resize_pane(
         // same-size resize keeps checkpoints.
         let before = (vt.grid().rows(), vt.grid().cols());
         let (rows, cols) = (size.rows as usize, size.cols as usize);
-        if hidden {
-            last_rewrap.measure(vt, |vt| vt.resize(rows, cols));
-        } else {
-            vt.resize_shown(rows, cols);
-        }
+        last_rewrap.measure(vt, |vt| {
+            // A program that already has the size is not told of it, so the
+            // margins it set must stay.
+            if before != (rows, cols) {
+                vt.resize_shown(rows, cols);
+            }
+            if hidden {
+                vt.resize_hidden();
+            }
+        });
         dims_changed = (vt.grid().rows(), vt.grid().cols()) != before;
         let rev = PaneRevision {
             content_revision: vt.content_revision(),
@@ -494,8 +499,6 @@ async fn run_pane_pty_task(
                 let slow = acks.is_empty() && last_rewrap.is_slow(&state, pane_id, req.size);
                 let until = tokio::time::Instant::now() + state.resize_hold.settle;
                 held_size = slow.then_some((req.size, until));
-                // The slow history of a full-screen program is hidden, so only
-                // the history waits.
                 let full_screen = state
                     .vts
                     .get(&pane_id)
@@ -545,24 +548,15 @@ async fn run_pane_pty_task(
                     held_size = Some((size, until));
                     continue;
                 }
-                let shown = (usize::from(size.rows), usize::from(size.cols));
-                let changed = match state.vts.get_mut(&pane_id) {
-                    // Only the hidden history is behind. A resize would reset
-                    // the margins the program has set since.
-                    Some(vt) if (vt.grid().rows(), vt.grid().cols()) == shown => {
-                        last_rewrap.measure(vt, shux_vt::VirtualTerminal::resize_hidden);
-                        false
-                    }
-                    _ => resize_pane(
-                        &mut handle,
-                        &mut state,
-                        pane_id,
-                        incarnation,
-                        size,
-                        true,
-                        &mut last_rewrap,
-                    ),
-                };
+                let changed = resize_pane(
+                    &mut handle,
+                    &mut state,
+                    pane_id,
+                    incarnation,
+                    size,
+                    true,
+                    &mut last_rewrap,
+                );
                 state.resize_hold.next = Some(tokio::time::Instant::now() + state.resize_hold.gap);
                 drop(state);
                 if changed {
@@ -2679,6 +2673,22 @@ mod tests {
             widths().await == (50, 50)
         })
         .await;
+        let state = h.io.lock().await;
+        let margins = state.vts[&pane].scroll_region();
+        assert_eq!((margins.top, margins.bottom), (2, 8), "margins were reset");
+
+        // There and back while the pane's task is held up: its program is not
+        // told, so it cannot set its margins again.
+        let ask = |cols, ack| {
+            let size = shux_pty::handle::PtySize::new(cols, 24);
+            resizer.try_send(ResizeRequest { size, ack }).unwrap();
+        };
+        ask(60, None);
+        sizes_read(&resizer).await;
+        let (ack, applied) = oneshot::channel();
+        ask(50, Some(ack));
+        drop(state);
+        applied.await.unwrap();
         let state = h.io.lock().await;
         let margins = state.vts[&pane].scroll_region();
         assert_eq!((margins.top, margins.bottom), (2, 8), "margins were reset");
