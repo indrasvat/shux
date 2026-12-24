@@ -1,3 +1,10 @@
+## [0.77.3](https://github.com/indrasvat/shux/compare/v0.77.2...v0.77.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **pane:** size a never-attached session's panes from its split ratios ([#433](https://github.com/indrasvat/shux/issues/433)) ([096824c](https://github.com/indrasvat/shux/commit/096824ca7cbeb90122f34ede332fe5d3b2ecc301)), closes [#253](https://github.com/indrasvat/shux/issues/253)
+
 ## [0.77.2](https://github.com/indrasvat/shux/compare/v0.77.1...v0.77.2) (2026-12-24)
 
 
