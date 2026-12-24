@@ -802,6 +802,8 @@ async fn a_terminal_that_stopped_reading_rings_once_when_it_reads_again() {
             .iter()
             .filter(|&&byte| byte == 0x07)
             .count();
+        // why: a ceiling derived from elapsed time; load adds time, so it only loosens
+        // ast-grep-ignore: test-wall-clock
         let most = 1 + resumed.elapsed().as_secs() as usize;
         assert!(
             (1..=most).contains(&rang),
