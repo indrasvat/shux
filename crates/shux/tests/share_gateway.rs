@@ -74,6 +74,25 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("runtime")
 }
 
+/// A client attaches as soon as the daemon answers an RPC, so the attach
+/// socket has to be there before the RPC server runs.
+#[test]
+fn the_attach_socket_is_there_once_the_daemon_has_started() {
+    let socket = dirs().runtime.path().join("order.sock");
+    let attach = shux::daemon::attach_socket_path_for(&socket).expect("attach path");
+    // One thread: a task the daemon only spawned has not run by the check.
+    let one_thread = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    one_thread.block_on(async {
+        let daemon = InProcess::start(socket).await.expect("daemon services");
+        let attached = std::os::unix::net::UnixStream::connect(&attach);
+        daemon.shutdown().await;
+        attached.expect("the attach socket came after the daemon started");
+    });
+}
+
 struct Rig {
     daemon: Option<InProcess>,
     gw: Gateway,
@@ -88,15 +107,11 @@ impl Rig {
             .await
             .expect("daemon services");
         let gw = daemon.gateway.clone();
-        let attach = shux::daemon::attach_socket_path_for(&socket).expect("attach path");
-        for path in [&socket, &attach] {
-            let p = path.clone();
-            shux_testkit::wait_until_async("the daemon's sockets", || {
-                let p = p.clone();
-                async move { UnixStream::connect(&p).await.is_ok() }
-            })
-            .await;
-        }
+        shux_testkit::wait_until_async("the daemon's RPC socket", || {
+            let p = socket.clone();
+            async move { UnixStream::connect(&p).await.is_ok() }
+        })
+        .await;
         let addr = gw
             .listen("127.0.0.1:0".parse().unwrap())
             .await
