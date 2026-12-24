@@ -464,10 +464,13 @@ jobs:
       # the ceiling is lifted rather than inherited — a coverage run being slow
       # is expected, not a symptom. Leak-guarded like every other lane that
       # starts daemons.
+      # `--failure-mode all`: tests kill shux processes, and one unreadable
+      # profile must not discard the rest. It is left out with a warning; a
+      # failed test, or no readable profile at all, still fails the job.
       - name: Generate coverage report
         env:
           NEXTEST_SLOW_TIMEOUT_PERIOD: 120s
-        run: .shux/scripts/no_leak_guard.sh cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
+        run: .shux/scripts/no_leak_guard.sh cargo llvm-cov nextest --workspace --failure-mode all --lcov --output-path lcov.info
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
@@ -480,7 +483,7 @@ jobs:
           use_oidc: ${{ !(github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]')) }}
 
       - name: Export coverage summary
-        run: cargo llvm-cov report --lcov --summary-only --output-path coverage-summary.txt
+        run: cargo llvm-cov report --failure-mode all --lcov --summary-only --output-path coverage-summary.txt
 
       - name: Upload coverage artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
