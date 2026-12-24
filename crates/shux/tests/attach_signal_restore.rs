@@ -1216,7 +1216,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
     assert!(
         find(
             &client.seen(),
-            b"\x1b[?2026hPARTIAL-\x18\x1b\\REPAINTED-GEOMETRY\x1b[?2026l"
+            b"\x1b[?2026hPARTIAL-\x18\x1b\\\x1b]8;;\x1b\\REPAINTED-GEOMETRY\x1b[?2026l"
         ),
         "the obsolete frame leaked after resizing or ended synchronization before the replacement"
     );

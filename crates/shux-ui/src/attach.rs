@@ -684,8 +684,9 @@ async fn run_loop(
                         }
                         if matches!(result, ScreenWriteResult::Interrupted) {
                             // A partial write may stop inside CSI, OSC or APC.
-                            // Cancel it before sending the replacement frame.
-                            pending = Some(ScreenWrite { body: Bytes::from_static(b"\x18\x1b\\"), ..Default::default() });
+                            // Cancel it before sending the replacement frame,
+                            // which cannot know of a link left open.
+                            pending = Some(ScreenWrite { body: Bytes::from_static(b"\x18\x1b\\\x1b]8;;\x1b\\"), ..Default::default() });
                         }
                         multipart = false;
                         report_size(&mut sink, &mut last_size, current_sequence == accepted_resize).await?;
