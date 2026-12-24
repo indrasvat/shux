@@ -33,7 +33,9 @@ has attached to, there is no terminal to share:
 - Once a window has any other ratio, its panes are sized as on the smallest
   terminal that gives each of them 80x24: `-d vertical -r 0.3` gives 80 and 185
   columns. The other panes of that window fill their share too.
-- That terminal is at most 500x140, so an extreme ratio is only approached.
+- That terminal is at most 500x140, so an extreme ratio is only approached. A
+  window with too many panes to fit it at 80x24 each puts every pane back to
+  80x24, programs already running included.
 
 `stty size` and `window snapshot` show these sizes. They are set when a pane is
 split (or a template applied); closing a pane or `pane resize` leaves the sizes
