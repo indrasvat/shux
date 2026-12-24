@@ -247,7 +247,7 @@ impl<W: Write> RenderBackend<W> {
     /// Render a list of dirty cells as a standalone synchronized update.
     pub fn render_diff(&mut self, dirty: &[DirtyCell]) -> io::Result<()> {
         self.begin_frame();
-        self.render_cells(dirty, None)?;
+        self.render_cells(dirty, None, false)?;
         self.end_frame()
     }
 
@@ -259,6 +259,7 @@ impl<W: Write> RenderBackend<W> {
         &mut self,
         dirty: &[DirtyCell],
         whole_row_width: Option<u16>,
+        erase_rows: bool,
     ) -> io::Result<()> {
         if dirty.is_empty() {
             return Ok(());
@@ -276,6 +277,14 @@ impl<W: Write> RenderBackend<W> {
         let blank = RenderCell::default();
         let mut dirty = dirty.iter().peekable();
         while let Some(cell) = dirty.next() {
+            // iTerm2 joins a row it once wrapped to the next, unless an erase
+            // reaches its last column. After text ending there, none can.
+            if erase_rows && cell.col == 0 {
+                self.out.queue(MoveTo(0, cell.row))?;
+                self.apply_style(&blank)?;
+                self.out.write_all(b"\x1b[2K")?;
+                cursor = Some((0, cell.row));
+            }
             if cursor != Some((cell.col, cell.row)) {
                 self.out.queue(MoveTo(cell.col, cell.row))?;
             }
@@ -755,7 +764,7 @@ mod tests {
             .collect();
         let mut backend = RenderBackend::new(Vec::new());
         backend.begin_frame();
-        backend.render_cells(&dirty, Some(8)).unwrap();
+        backend.render_cells(&dirty, Some(8), false).unwrap();
         backend.end_frame().unwrap();
 
         let output = backend.inner();
@@ -770,6 +779,21 @@ mod tests {
             assert_eq!(cell.ch, ' ');
             assert_eq!(cell.style.bg, shux_vt::Color::Rgb(7, 80, 130));
         }
+
+        // The next row's erase must not carry that color past its own text on
+        // a host that already grew.
+        let below = (0..8).map(|col| DirtyCell {
+            col,
+            row: 1,
+            cell: RenderCell::text('x'),
+        });
+        let dirty: Vec<_> = dirty.into_iter().chain(below).collect();
+        let mut backend = RenderBackend::new(Vec::new());
+        backend.render_cells(&dirty, Some(8), true).unwrap();
+        let mut screen = shux_vt::VirtualTerminal::new(2, 10);
+        screen.process(backend.inner());
+        let past = &screen.grid().visible_row(1)[9];
+        assert_eq!(past.style.bg, shux_vt::Color::Default);
     }
 
     #[test]

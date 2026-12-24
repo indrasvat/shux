@@ -1137,16 +1137,19 @@ pub fn copy_menu_action_at(
 
 pub fn compose_copy_menu(buf: &mut FrameBuffer, col: u16, row: u16, theme: &Theme) {
     let (x, y) = copy_menu_origin(col, row, buf.width(), buf.height());
-    for (offset, (label, bg)) in [(" Copy", theme.status_accent), (" Clear", theme.status_bg)]
-        .into_iter()
-        .enumerate()
+    for (offset, (label, fg, bg)) in [
+        (" Copy", theme.status_bg, theme.status_accent),
+        (" Clear", theme.status_fg, theme.status_bg),
+    ]
+    .into_iter()
+    .enumerate()
     {
         buf.paint_row(
             x,
             y + offset as u16,
             COPY_MENU_WIDTH,
             label,
-            &tile_style(theme.status_fg, bg, false),
+            &tile_style(fg, bg, false),
         );
     }
 }
@@ -1714,6 +1717,26 @@ mod tests {
         let selected = tile_style(theme.status_bg, theme.status_accent, true);
         assert_eq!(buf.cell(1, 0).unwrap().bg, selected.bg);
         assert_eq!(buf.cell(1, 0).unwrap().fg, selected.fg);
+    }
+
+    #[test]
+    fn both_rows_of_the_copy_menu_can_be_read() {
+        // The WCAG contrast ratio; body text needs 4.5.
+        let light = |color: Option<crossterm::style::Color>| {
+            let Some(crossterm::style::Color::Rgb { r, g, b }) = color else {
+                panic!("a menu cell without its own colour");
+            };
+            let part = |c: u8| (f64::from(c) / 255.0).powf(2.2);
+            0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b) + 0.05
+        };
+        let mut buf = FrameBuffer::new(20, 4);
+        compose_copy_menu(&mut buf, 0, 0, &Theme::DEFAULT);
+        for row in 0..COPY_MENU_HEIGHT {
+            let cell = buf.cell(1, row).unwrap();
+            let (text, tile) = (light(cell.fg), light(cell.bg));
+            let ratio = text.max(tile) / text.min(tile);
+            assert!(ratio >= 4.5, "{:?} has a contrast of {ratio:.1}", cell.ch);
+        }
     }
 
     /// Draw the overlay into a fresh VT and read back the cell at `(col, row)`.
