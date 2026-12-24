@@ -212,8 +212,34 @@ impl LayoutNode {
         size_of: &impl Fn(PaneId) -> Option<(u16, u16)>,
         max: u16,
     ) -> Option<(LayoutNode, (u16, u16))> {
-        let (tree, from) = self.reratioed(size_of)?;
-        let size = tree.grown(from, size_of, (max, max));
+        let (tree, (mut w, mut h)) = self.reratioed(size_of)?;
+        let deficit = |w: u16, h: u16, axis: fn(&Rect, (u16, u16)) -> u16| {
+            tree.compute_rects(Rect::new(0, 0, w, h))
+                .iter()
+                .filter_map(|(pane, rect)| size_of(*pane).map(|size| axis(rect, size)))
+                .max()
+                .unwrap_or(0)
+        };
+        // A clamped ratio can still leave a pane short. Widths depend only on
+        // the viewport's width and heights only on its height, so each axis
+        // grows on its own. A pane gains at most one cell per cell the
+        // viewport gains, so growing by the largest shortfall never passes
+        // the smallest viewport that fits.
+        loop {
+            let short = deficit(w, h, |r, (cols, _)| cols.saturating_sub(r.width));
+            if short == 0 || w >= max {
+                break;
+            }
+            w = w.saturating_add(short).min(max);
+        }
+        loop {
+            let short = deficit(w, h, |r, (_, rows)| rows.saturating_sub(r.height));
+            if short == 0 || h >= max {
+                break;
+            }
+            h = h.saturating_add(short).min(max);
+        }
+        let size = (w.min(max), h.min(max));
         Some((tree, size))
     }
 
@@ -260,7 +286,15 @@ impl LayoutNode {
         {
             return self.pane_ids().into_iter().map(|p| (p, min)).collect();
         }
-        let (w, h) = self.grown((0, 0), &|_| Some(min), max);
+        // Widths depend only on the viewport's width and heights only on its
+        // height, and neither shrinks as it grows.
+        let rects = |w, h| self.compute_rects(Rect::new(0, 0, w, h));
+        let w = (min.0..max.0)
+            .find(|&w| rects(w, max.1).iter().all(|(_, r)| r.width >= min.0))
+            .unwrap_or(max.0);
+        let h = (min.1..max.1)
+            .find(|&h| rects(max.0, h).iter().all(|(_, r)| r.height >= min.1))
+            .unwrap_or(max.1);
         let mut sizes = Vec::new();
         self.sizes_holding(Rect::new(0, 0, w, h), min, &mut sizes);
         sizes
@@ -315,43 +349,6 @@ impl LayoutNode {
                 (*ratio - 0.5).abs() > 0.001 || a.has_uneven_split() || b.has_uneven_split()
             }
         }
-    }
-
-    /// `from` grown until [`Self::compute_rects`] gives every pane at least
-    /// `size_of(pane)`, stopping at `max`.
-    fn grown(
-        &self,
-        (mut w, mut h): (u16, u16),
-        size_of: &impl Fn(PaneId) -> Option<(u16, u16)>,
-        (max_w, max_h): (u16, u16),
-    ) -> (u16, u16) {
-        let deficit = |w: u16, h: u16, axis: fn(&Rect, (u16, u16)) -> u16| {
-            self.compute_rects(Rect::new(0, 0, w, h))
-                .iter()
-                .filter_map(|(pane, rect)| size_of(*pane).map(|size| axis(rect, size)))
-                .max()
-                .unwrap_or(0)
-        };
-        // A clamped ratio can still leave a pane short. Widths depend only on
-        // the viewport's width and heights only on its height, so each axis
-        // grows on its own. A pane gains at most one cell per cell the
-        // viewport gains, so growing by the largest shortfall never passes
-        // the smallest viewport that fits.
-        loop {
-            let short = deficit(w, h, |r, (cols, _)| cols.saturating_sub(r.width));
-            if short == 0 || w >= max_w {
-                break;
-            }
-            w = w.saturating_add(short).min(max_w);
-        }
-        loop {
-            let short = deficit(w, h, |r, (_, rows)| rows.saturating_sub(r.height));
-            if short == 0 || h >= max_h {
-                break;
-            }
-            h = h.saturating_add(short).min(max_h);
-        }
-        (w.min(max_w), h.min(max_h))
     }
 
     /// Compute the position and size of each pane given the available viewport.

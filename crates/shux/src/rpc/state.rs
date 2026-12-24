@@ -108,10 +108,13 @@ pub(crate) fn register_state_methods(
                 }
                 // A split grows panes that already run; they take their size
                 // before the reply.
-                let sessions: std::collections::HashSet<_> =
-                    result.outputs.iter().filter_map(|o| o.session_id).collect();
-                for session in sessions {
-                    crate::attach::settle_unattended(&gh, &io, session).await;
+                let windows: std::collections::HashSet<_> = result
+                    .outputs
+                    .iter()
+                    .filter_map(|o| Some(snap.panes.get(&o.pane_id?)?.window_id))
+                    .collect();
+                for window in windows {
+                    crate::attach::settle_unattended(&gh, &io, window).await;
                 }
                 // `state.apply` deliberately keeps a pane whose PTY never
                 // started (codex P0 #1: no rollback), and the batch focuses the

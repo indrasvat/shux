@@ -29,7 +29,7 @@ Values are held between 0.05 and 0.95; layout templates' `ratio` means the same.
 Attached, the panes share your terminal at that ratio. In a session no client
 has attached to, there is no terminal to share:
 
-- While every split is at 0.5 (the default), every pane stays 80x24.
+- A window split only at 0.5 (the default) keeps every pane 80x24.
 - Once a window has any other ratio, its panes are sized as on the smallest
   terminal that gives each of them 80x24: `-d vertical -r 0.3` gives 80 and 185
   columns. The other panes of that window fill their share too.
@@ -37,9 +37,9 @@ has attached to, there is no terminal to share:
   window with too many panes to fit it at 80x24 each puts every pane back to
   80x24, programs already running included.
 
-`stty size` and `window snapshot` show these sizes. They are set when a pane is
-split (or a template applied); closing a pane or `pane resize` leaves the sizes
-as they are until the next split. Once a client has attached, detaching leaves
+`stty size` and `window snapshot` show these sizes. They are set when a pane of
+that window is split (or a template applied); closing a pane or `pane resize`
+leaves the sizes as they are until a split there with an uneven ratio. Once a client has attached, detaching leaves
 the panes at the sizes it gave them, and a pane split after that is 80x24 until
 the next attach. A daemon restart forgets that a client attached.
 

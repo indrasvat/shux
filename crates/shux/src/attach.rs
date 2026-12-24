@@ -1197,9 +1197,12 @@ const UNATTENDED_MAX: (u16, u16) = (500, 140);
 /// every split halves, which leaves panes as they are, and while zoomed.
 fn unattended_sizes(
     state: &PaneIoState,
-    layout: &shux_core::layout::WindowLayout,
+    window: &shux_core::model::Window,
 ) -> Vec<(PaneId, PtySize)> {
-    if layout.is_zoomed() || !layout.tree.has_uneven_split() {
+    let layout = &window.layout;
+    let sized = state.clients.driver(window.session_id).is_some()
+        || state.layout_basis.contains_key(&window.session_id);
+    if sized || layout.is_zoomed() || !layout.tree.has_uneven_split() {
         return Vec::new();
     }
     let min = PtySize::default();
@@ -1212,28 +1215,22 @@ fn unattended_sizes(
         .collect()
 }
 
-/// Size the panes of a session no client has ever sized from its ratios, and
+/// Size the panes of a window no client has ever sized from its ratios, and
 /// return once they hold their sizes, so a command that follows a split reads
 /// them. Only a split calls this: nothing else resizes such a session.
 pub(crate) async fn settle_unattended(
     graph: &GraphHandle,
     io_state: &Arc<Mutex<PaneIoState>>,
-    session: SessionId,
+    window: shux_core::model::WindowId,
 ) {
     let applied = async {
         loop {
             let mut pending = Pending::default();
             {
                 let mut state = io_state.lock().await;
-                if state.clients.driver(session).is_some()
-                    || state.layout_basis.contains_key(&session)
-                {
-                    return;
-                }
                 // Read under the lock, so a later call cannot queue an older layout.
-                let snap = graph.snapshot();
-                for window in snap.windows.values().filter(|w| w.session_id == session) {
-                    let sizes = unattended_sizes(&state, &window.layout);
+                if let Some(window) = graph.snapshot().windows.get(&window) {
+                    let sizes = unattended_sizes(&state, window);
                     queue_sizes(&mut state, sizes, Some(&mut pending));
                 }
             }
@@ -1250,7 +1247,7 @@ pub(crate) async fn settle_unattended(
     };
     let patience = crate::patience::peer_patience();
     if tokio::time::timeout(patience, applied).await.is_err() {
-        tracing::warn!(%session, "a pane has not taken its size in {patience:?}");
+        tracing::warn!(%window, "a pane has not taken its size in {patience:?}");
     }
 }
 
@@ -1302,12 +1299,8 @@ pub(crate) async fn unattended_spawn_size(
         .and_then(|p| snap.windows.get(&p.window_id));
     let state = io_state.lock().await;
     window
-        .filter(|w| {
-            state.clients.driver(w.session_id).is_none()
-                && !state.layout_basis.contains_key(&w.session_id)
-        })
         .and_then(|w| {
-            unattended_sizes(&state, &w.layout)
+            unattended_sizes(&state, w)
                 .into_iter()
                 .find_map(|(pid, size)| (pid == pane).then_some(size))
         })
@@ -6244,14 +6237,18 @@ mod tests {
     use tokio::net::UnixStream;
 
     /// A session no client has sized, split unevenly: (harness, session, pane).
-    async fn unsized_uneven_split() -> (crate::rpc::test_harness::RpcHarness, SessionId, PaneId) {
+    async fn unsized_uneven_split() -> (
+        crate::rpc::test_harness::RpcHarness,
+        (SessionId, shux_core::model::WindowId),
+        PaneId,
+    ) {
         let h = crate::rpc::test_harness::RpcHarness::new();
-        let (session, _window, pane) = h.seed_session("unsized").await;
+        let (session, window, pane) = h.seed_session("unsized").await;
         h.seed_io(pane, b"").await;
         let split = shux_core::layout::Direction::Vertical;
         let new = h.graph.split_pane(pane, split, 0.3).await.unwrap();
         h.seed_io(new, b"").await;
-        (h, session, pane)
+        (h, (session, window), pane)
     }
 
     /// Only the split that asks for a ratio sizes by it: a pass that resized
@@ -6259,18 +6256,18 @@ mod tests {
     /// split that then failed to spawn.
     #[tokio::test]
     async fn the_reconciler_leaves_a_never_sized_session_alone() {
-        let (h, session, _) = unsized_uneven_split().await;
+        let (h, (session, _), _) = unsized_uneven_split().await;
         assert!(!reconcile_session(&h.graph, &h.io, &h.config, session).await);
         h.stop().await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_pane_that_never_applies_its_size_does_not_hold_the_split_reply() {
-        let (h, session, pane) = unsized_uneven_split().await;
+        let (h, (_, window), pane) = unsized_uneven_split().await;
         let (silent, _unread) = mpsc::channel(8);
         h.io.lock().await.resizers.insert(pane, silent);
         let patience = crate::patience::peer_patience();
-        tokio::time::timeout(patience * 2, settle_unattended(&h.graph, &h.io, session))
+        tokio::time::timeout(patience * 2, settle_unattended(&h.graph, &h.io, window))
             .await
             .expect("settle waited past its deadline");
         h.stop().await;
@@ -6288,7 +6285,7 @@ mod tests {
     /// Nothing else sizes such a session, so a full queue must not lose the size.
     #[tokio::test(start_paused = true)]
     async fn a_full_resize_queue_still_gets_the_split_size() {
-        let (h, session, pane) = unsized_uneven_split().await;
+        let (h, (_, window), pane) = unsized_uneven_split().await;
         let (tx, mut rx) = mpsc::channel(1);
         let size = PtySize::new(1, 1);
         tx.try_send(crate::pane_io::ResizeRequest { size, ack: None })
@@ -6302,7 +6299,7 @@ mod tests {
                 .expect("the split's size never arrived")
                 .expect("channel open");
         };
-        tokio::join!(settle_unattended(&h.graph, &h.io, session), received);
+        tokio::join!(settle_unattended(&h.graph, &h.io, window), received);
         h.stop().await;
     }
 

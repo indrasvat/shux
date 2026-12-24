@@ -153,7 +153,7 @@ pub(crate) fn register_pane_methods(
                     .windows
                     .get(&new_pane.window_id)
                     .ok_or_else(|| shux_rpc::RpcError::internal("window not in snapshot"))?;
-                crate::attach::settle_unattended(&gh, &resize_io, window.session_id).await;
+                crate::attach::settle_unattended(&gh, &resize_io, window.id).await;
 
                 Ok(serde_json::json!({
                     "pane": pane_to_json(new_pane, window),

@@ -2197,6 +2197,29 @@ fn a_split_ratio_sizes_the_panes_of_a_never_attached_session() {
         split.insert(window, first);
     }
 
+    // A split sizes its own window: a ratio changed since in another one
+    // waits for a split there.
+    env.ok(&[
+        "pane",
+        "resize",
+        "-s",
+        "ratio",
+        "-w",
+        "v3",
+        "-p",
+        &split["v3"],
+        "-d",
+        "vertical",
+        "--delta",
+        "0.3",
+    ]);
+    env.split_window("ratio", "other", &["-d", "vertical", "-r", "0.3"]);
+    assert_eq!(
+        env.pair("ratio", "v3", &split["v3"]),
+        ["24 80", "24 185"],
+        "a split elsewhere resized this window"
+    );
+
     // Past the largest window both ways: the sizes still tile it, and it still
     // fits a snapshot's pixel cap.
     let first = env.split_window("ratio", "cap", &["-d", "vertical", "-r", "0.05"]);
