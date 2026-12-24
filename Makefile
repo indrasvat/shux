@@ -688,7 +688,7 @@ test-doc: rust-ready ## Run doc tests
 test-coverage: nextest-ready $(CHECK_BIN)/cargo-llvm-cov ## Run tests with coverage report
 	@echo "$(COLOR_BLUE)▶ Running tests with coverage...$(COLOR_RESET)"
 	@mkdir -p $(COVERAGE_DIR)
-	@.shux/scripts/no_leak_guard.sh "$(CARGO)" llvm-cov nextest --workspace --lcov --output-path $(COVERAGE_DIR)/lcov.info
+	@.shux/scripts/no_leak_guard.sh "$(CARGO)" llvm-cov nextest --workspace --failure-mode all --lcov --output-path $(COVERAGE_DIR)/lcov.info
 	@echo "$(COLOR_GREEN)✓ Coverage report: $(COVERAGE_DIR)/lcov.info$(COLOR_RESET)"
 
 .PHONY: bench

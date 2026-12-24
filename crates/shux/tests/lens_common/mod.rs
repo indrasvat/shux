@@ -480,6 +480,55 @@ impl Harness {
         );
     }
 
+    /// Assert that `pane.wait_settled` with `stable_frames` times out on a pane
+    /// that shows a new frame with every repaint. Only the repaints that landed
+    /// while the wait was watching count: a still pane times out as well.
+    ///
+    /// The fixture must present each line token as exactly one revision, and
+    /// be still on entry.
+    pub fn assert_repaints_never_settle(&self, pane_id: &str, ctx: &str) {
+        use std::time::Instant;
+        const STABLE_FRAMES: usize = 3;
+
+        let base = self.pane_revision(pane_id);
+        let mut sent = Vec::new();
+        // A machine too busy to repaint often enough gets a longer wait.
+        for timeout_ms in [2_000, 8_000, BUDGET_MS] {
+            let params = serde_json::json!({
+                "pane_id": pane_id, "quiet_ms": 300, "timeout_ms": timeout_ms,
+                "stable_frames": STABLE_FRAMES,
+            });
+            let (answer, answered) = std::thread::scope(|scope| {
+                let wait = scope.spawn(|| {
+                    let answer = self.rpc_raw("pane.wait_settled", params);
+                    (answer.expect_result(ctx), Instant::now())
+                });
+                while !wait.is_finished() {
+                    sent.push(Instant::now());
+                    self.send_line_token(pane_id, "");
+                    let revision = base + sent.len() as u64;
+                    assert!(
+                        wait_until(BUDGET, || self.pane_revision(pane_id) == revision),
+                        "{ctx}: repaint {} never landed as one revision",
+                        sent.len()
+                    );
+                }
+                wait.join().expect("the wait panicked")
+            });
+            assert_eq!(answer["settled"], false, "{ctx}: settled: {answer}");
+
+            // The wait began no later than this.
+            let waited = answer["waited_ms"].as_u64().expect("waited_ms");
+            let began = answered - Duration::from_millis(waited);
+            let last = answer["revision"].as_u64().expect("revision") - base;
+            let watched = sent[..last as usize].iter().filter(|&&at| at >= began);
+            if watched.count() >= STABLE_FRAMES {
+                return;
+            }
+        }
+        panic!("{ctx}: no wait saw {STABLE_FRAMES} repaints");
+    }
+
     /// The pane's current `content_revision`.
     fn pane_revision(&self, pane_id: &str) -> u64 {
         self.rpc_ok(
