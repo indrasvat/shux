@@ -12,7 +12,6 @@ from collections.abc import Callable
 from contextlib import suppress
 import errno
 import fcntl
-from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -28,6 +27,7 @@ import time
 from typing import BinaryIO
 
 import pyte
+from pyte import modes
 
 
 BEGIN = b"\x1b[?2026h"
@@ -41,8 +41,12 @@ FLOOD_HELD = (20, 0.05)
 FLOOD_LIVE = (64, 0.005)
 COPY_SIZE = (104, 40)
 FINAL_SIZE = (132, 45)
+# Enough history that shux puts off a pane's rewrap, in rows of every length up
+# to the edge of a 110-column window. A window of that height shows them all.
+RESIZE_HISTORY = 50_000
+RESIZE_ROWS = range(72, 108)
+RESIZE_START, RESIZE_BIG, RESIZE_SMALL = (110, 42), (200, 60), (80, 24)
 BUILD_ROW = re.compile(r"\bB(\d{8})\b")
-CUT_BUILD_ROW = re.compile(r"^│(\d{1,8}) +Compiling ")
 CURSOR_ROW = re.compile(rb"\x1b\[(\d+);\d+H")
 VIM_ROW = re.compile(r"\bV(\d{5})\b")
 VIM_RULER = re.compile(r"\d+,\d+ +(?:Top|Bot|\d+%)")
@@ -77,10 +81,54 @@ class Screen(pyte.Screen):
         self.dirty.update(rows)
 
 
+class NarrowedHost(Screen):
+    """An iTerm2 window that has just narrowed: it has marked every row as wrapped onto the next.
+
+    A row loses the mark when an erase reaches its last column, or when text runs
+    past that column. A row that keeps it joins the next one once the window grows.
+    """
+
+    def __init__(self, client: Screen, narrower: int) -> None:
+        super().__init__(client.columns - narrower, client.lines)
+        self.mode = set(client.mode)
+        self.wrapped = set(range(self.lines))
+
+    def draw(self, data: str) -> None:
+        for char in data:
+            # With text filling the row exactly, the cursor waits past the edge.
+            if self.cursor.x == self.columns and modes.DECAWM not in self.mode:
+                self.wrapped.discard(self.cursor.y)
+            super().draw(char)
+
+    def erase_in_line(self, how: int = 0, private: bool = False) -> None:
+        if how == 2 or how == 0 and self.cursor.x < self.columns:
+            self.wrapped.discard(self.cursor.y)
+        super().erase_in_line(how, private)
+
+    def erase_characters(self, count: int | None = None) -> None:
+        if self.cursor.x + (count or 1) >= self.columns:
+            self.wrapped.discard(self.cursor.y)
+        super().erase_characters(count)
+
+
+def joined_row(frame: bytes, client: Screen) -> str | None:
+    """A row of `frame` a narrower iTerm2 window would join to the one below it."""
+    for narrower in range(1, 7):
+        host = NarrowedHost(client, narrower)
+        ByteStream(host).feed(frame)
+        for row in sorted(host.wrapped - {host.lines - 1}):
+            return f"row {row + 1} at {host.columns} columns: {host.display[row].rstrip()!r}"
+    return None
+
+
 class ByteStream(pyte.ByteStream):
     # pyte 0.8.2 lacks CSI S/T, which tmux uses to scroll a margin region.
     csi = pyte.ByteStream.csi | {"S": "scroll_up", "T": "scroll_down"}
     events = pyte.ByteStream.events | {"scroll_up", "scroll_down"}
+
+
+def paints_all(frame: bytes, rows: int) -> bool:
+    return {int(row) for row in CURSOR_ROW.findall(frame)} == set(range(1, rows + 1))
 
 
 class Replay:
@@ -98,6 +146,7 @@ class Replay:
         self.inspect = inspect
         self.pending = b""
         self.sync = False
+        self.frame = bytearray()
         self.frames: list[float] = []
         self.startup_outside = bytearray()
         self.outside = 0
@@ -139,6 +188,7 @@ class Replay:
             if buf.startswith(BEGIN):
                 self.bad_delimiters += self.sync
                 self.sync = True
+                self.frame.clear()
                 self.frame_revision = self.resize_revision
                 buf = buf[len(BEGIN):]
             elif buf.startswith(END):
@@ -160,16 +210,18 @@ class Replay:
                 self.outside += len(data)
             else:
                 self.startup_outside.extend(data)
-        elif self.new_size:
-            self.unplaced.extend(data)
-            return
+        else:
+            self.frame.extend(data)
+            if self.new_size:
+                self.unplaced.extend(data)
+                return
         self.stream.feed(data)
 
     def place(self) -> None:
         """Draw a frame that ended after a resize, at the size it was drawn for."""
         if self.new_size:
             cols, rows = self.new_size
-            if {int(row) for row in CURSOR_ROW.findall(self.unplaced)} == set(range(1, rows + 1)):
+            if paints_all(self.unplaced, rows):
                 self.screen.resize(lines=rows, columns=cols)
                 self.new_size = None
         self.stream.feed(bytes(self.unplaced))
@@ -388,6 +440,110 @@ def build_log(start: Path) -> None:
     sys.stdin.read()
 
 
+def resize_log(start: Path) -> None:
+    """A long history, then a live log. The cursor waits at the end of each row."""
+    print("frame-ready", flush=True)
+    start.read_bytes()
+    line = 0
+    while True:
+        batch = 500 if line < RESIZE_HISTORY else FLOOD_HELD[0]
+        for _ in range(batch):
+            line += 1
+            text = f"B{line:08d}  Compiling "
+            sys.stdout.write("\n" + text.ljust(RESIZE_ROWS[line % len(RESIZE_ROWS)], "="))
+        sys.stdout.flush()
+        time.sleep(FLOOD_HELD[1] if line >= RESIZE_HISTORY else 0.01)
+
+
+def least_log_rows(rows: tuple[str, ...]) -> int:
+    """How many rows of `resize_log` a left-hand pane of this frame must show."""
+    width = rows[0].find("┬") - 1 if "┬" in rows[0] else len(rows[0]) - 2
+    return (len(rows) - 3) // -(-max(RESIZE_ROWS) // width) - 1
+
+
+def resize_scenarios(client: AttachPty, binary: str, env: dict[str, str], area: Path) -> None:
+    def resize_to(size: tuple[int, int]) -> None:
+        client.resize(*size)
+        replay = Replay(*size, lambda *args: None)
+        expires = time.monotonic() + 8
+        while "frames" not in (rows := replay.shown())[-1] or len(numbered_rows(rows, BUILD_ROW)) < least_log_rows(rows):
+            if (remaining := expires - time.monotonic()) <= 0:
+                raise RuntimeError(f"the log never filled its pane at {size[0]}x{size[1]}")
+            replay.feed(0, client.read(remaining))
+        client.read_for(0.1)
+
+    client.wait_for_text("frame-ready")
+    (area / "start").write_bytes(b"1")
+    replay = Replay(client.cols, client.rows, lambda *args: None)
+    # Only a pane that never reads its program's output gets this far.
+    expires = time.monotonic() + 300
+    while max((number for _, number in numbered_rows(replay.shown(), BUILD_ROW)), default=0) < RESIZE_HISTORY:
+        if time.monotonic() > expires:
+            raise RuntimeError("the pane never read its history")
+        replay.feed(0, client.read(8))
+    client.phase("jump")
+    for size in (RESIZE_BIG, RESIZE_SMALL, RESIZE_BIG, RESIZE_START):
+        resize_to(size)
+    client.phase("drag")
+    resize_sweep(client)
+    resize_to(RESIZE_START)
+    client.phase("new-split")
+    command([binary, "pane", "split", "-s", "frames", "-d", "vertical", "--", "/bin/sh", "-c",
+             'printf "split-ready\\n"; read -r hold'], env)
+    client.wait_for_text("split-ready")
+    client.read_for(0.2)
+
+
+def check_resize(path: Path) -> list[str]:
+    """Every frame of a resize fills the pane with whole rows, and joins none in iTerm2."""
+    phase = "startup"
+    replay: Replay | None = None
+    short: dict[str, list[str]] = {}
+    torn: dict[str, list[str]] = {}
+    joined: list[str] = []
+    counts: Counter[str] = Counter()
+
+    def inspect(t: float, rows: tuple[str, ...], reason: str) -> None:
+        if phase == "startup" or reason != "ESU":
+            return
+        counts[phase] += 1
+        numbers = numbered_rows(rows, BUILD_ROW)
+        size = f"{len(rows[0])}x{len(rows)}"
+        if len(numbers) < (least := least_log_rows(rows)):
+            short.setdefault(phase, []).append(f"{len(numbers)} of at least {least} log rows at {size}, {t:.3f} s")
+        elif gap := first_discontinuity(numbers):
+            torn.setdefault(phase, []).append(f"{gap[0][1]} above {gap[1][1]} at {size}, {t:.3f} s")
+        assert replay is not None
+        if phase == "drag" and paints_all(replay.frame, len(rows)):
+            counts["full"] += 1
+            if row := joined_row(bytes(replay.frame), replay.screen):
+                joined.append(f"{row}, {t:.3f} s")
+
+    ended = False
+    with path.open("rb") as records:
+        for record in map(json.loads, records):
+            t = record["t"]
+            if replay is None:
+                replay = Replay(record["cols"], record["rows"], inspect, repaints=True)
+            elif record["kind"] == "size":
+                replay.resize(t, record["cols"], record["rows"])
+            elif record["kind"] == "output":
+                replay.feed(t, base64.b64decode(record["data"]))
+            elif record["kind"] == "phase":
+                phase = record["label"]
+            elif record["kind"] == "end":
+                ended = True
+                break
+    if not ended or replay is None or any(not counts[name] for name in ("jump", "drag", "new-split", "full")):
+        return [f"shux: incomplete resize capture: {dict(counts)}"]
+    print(f"shux: resize frames {dict(counts)}", flush=True)
+    faults = [(short, "drew a pane without its rows"), (torn, "mixed rows"), ({"drag": joined} if joined else {}, "left rows iTerm2 joins")]
+    return [
+        f"shux: {phase} {what} in {len(found)} of {counts[phase]} frames, first {found[0]}"
+        for by_phase, what in faults for phase, found in by_phase.items()
+    ]
+
+
 def resize_sweep(client: AttachPty, redrew: Callable[[tuple[str, ...]], bool] | None = None) -> None:
     """Resize again and again, each time not before the pane's program `redrew` at the last size."""
     sizes = [(110 - offset, 42 - offset // 2, 1 / 30) for offset in (*range(2, 16, 2), *range(14, -2, -2))]
@@ -556,15 +712,15 @@ def scroll_vim(client: AttachPty) -> None:
     scroll_view(client, VIM_ROW, [(b"\x06", 1), (b"\x06", 1), (b"\x15", -1)], initial_top=0)
 
 
-def capture(binary: str, product: str, log_path: Path, smoke: bool, *, vim_only: bool) -> None:
-    cols, rows = (100, 32) if smoke else (110, 42)
+def capture(binary: str, product: str, log_path: Path, mode: str) -> None:
+    cols, rows = (100, 32) if mode == "smoke" else (110, 42)
     with tempfile.TemporaryDirectory(prefix="shx-fr-", dir="/tmp") as runtime:
         area = Path(runtime)
-        if smoke or vim_only:
+        if mode in ("smoke", "vim"):
             workload = ["/bin/sh", "-c", "stty -echo; printf 'frame-ready\\n'; read -r msg; printf '%s\\n' \"$msg\"; read -r hold"]
         else:
             os.mkfifo(area / "start")
-            workload = [sys.executable, str(Path(__file__).resolve()), "--flood", str(area / "start")]
+            workload = [sys.executable, str(Path(__file__).resolve()), f"--{mode}-log", str(area / "start")]
         env = os.environ | {
             "XDG_RUNTIME_DIR": runtime,
             "XDG_CONFIG_HOME": runtime,
@@ -575,6 +731,8 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, *, vim_only:
         }
         for key in ("SHUX_SOCKET", "SHUX_PANE_ID", "TMUX"):
             env.pop(key, None)
+        if mode == "resize":
+            env["TERM_PROGRAM"] = "iTerm.app"
         if product == "shux":
             config = area / "shux"
             config.mkdir()
@@ -604,13 +762,15 @@ def capture(binary: str, product: str, log_path: Path, smoke: bool, *, vim_only:
                 client = AttachPty(attach, env, log, cols, rows)
                 try:
                     client.record("size", cols=cols, rows=rows)
-                    if smoke:
+                    if mode == "smoke":
                         client.wait_for_text("frame-ready")
                         client.send(b"frame-live\r")
                         client.wait_for_text("frame-live")
                         client.send(REFRESH)
                         client.wait_for(END)
-                    elif vim_only:
+                    elif mode == "resize":
+                        resize_scenarios(client, binary, env, area)
+                    elif mode == "vim":
                         client.wait_for_text("frame-ready")
                         vim_scenario(client, product, server, env, area, flood=False)
                     else:
@@ -641,24 +801,6 @@ def first_discontinuity(numbers: tuple[tuple[int, int], ...]) -> tuple[tuple[int
         if lower[1] != upper[1] + 1:
             return upper, lower
     return None
-
-
-def shows_unsplit_grid(rows: tuple[str, ...]) -> bool:
-    """#431: a new split can show the right end of a grid not yet narrowed.
-
-    shux names the grid's size in the title, and every row still carries the
-    build log, in order, by the digits that are left of its numbers.
-    """
-    size = f"⤡ {len(rows[0]) - 2}×{len(rows) - 3}"
-    numbers = [match[1] for row in rows if (match := CUT_BUILD_ROW.search(row))]
-    return (
-        size in rows[0]
-        and len(numbers) == len(rows) - 3
-        and all(
-            len(upper) == len(lower) and (int(upper) + 1 - int(lower)) % 10 ** len(upper) == 0
-            for upper, lower in pairwise(numbers)
-        )
-    )
 
 
 def check(path: Path, product: str, smoke: bool) -> list[str]:
@@ -703,7 +845,7 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
                 torn_counts[reason] += 1
         if phase in BUILD_VIEW_PHASES:
-            if len(numbers) < 2 and not (phase == "split" and shows_unsplit_grid(rows)):
+            if len(numbers) < 2:
                 blank.setdefault(phase, round(t, 3))
                 blank_counts[phase] += 1
             if gap := first_discontinuity(numbers):
@@ -853,32 +995,44 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shux")
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--flood", type=Path, help=argparse.SUPPRESS)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--smoke", action="store_true", help="exercise only basic updates and wire framing")
-    modes.add_argument("--vim-only", action="store_true", help="exercise the Vim split, scrolling and resize without a flood")
+    parser.add_argument("--flood-log", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--resize-log", type=Path, help=argparse.SUPPRESS)
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--smoke", action="store_true", help="exercise only basic updates and wire framing")
+    only.add_argument("--vim-only", action="store_true", help="exercise the Vim split, scrolling and resize without a flood")
+    only.add_argument("--resize-only", action="store_true", help="resize and split a pane with a long history, without a flood")
     parser.add_argument("--replay", action="store_true", help="check existing recordings")
     parser.add_argument("--product", choices=("shux", "tmux"), action="append")
     args = parser.parse_args()
-    if args.flood:
-        build_log(args.flood)
+    if args.flood_log:
+        build_log(args.flood_log)
+        return 0
+    if args.resize_log:
+        resize_log(args.resize_log)
         return 0
     if args.out is None or (not args.replay and args.shux is None):
         parser.error("--out and --shux are required for recording")
     if args.replay and args.vim_only:
         parser.error("--vim-only requires a live capture")
     args.out.mkdir(parents=True, exist_ok=True)
+    products = args.product or ("shux", "tmux")
+    mode = "smoke" if args.smoke else "vim" if args.vim_only else "flood"
+    runs = [] if args.resize_only else [(product, mode) for product in products]
+    if mode == "flood" and "shux" in products:
+        runs.append(("shux", "resize"))
     errors = []
-    for product in args.product or ("shux", "tmux"):
-        path = args.out / f"{product}.jsonl"
+    for product, mode in runs:
+        path = args.out / (f"{product}-resize.jsonl" if mode == "resize" else f"{product}.jsonl")
         if not args.replay:
             try:
-                capture(args.shux, product, path, args.smoke, vim_only=args.vim_only)
+                capture(args.shux, product, path, mode)
             except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
                 errors.append(f"{product}: {exc}")
                 continue
-        if not args.vim_only:
-            errors.extend(check(path, product, args.smoke))
+        if mode == "resize":
+            errors.extend(check_resize(path))
+        elif mode != "vim":
+            errors.extend(check(path, product, mode == "smoke"))
     for error in errors:
         print(f"\033[31m✗ {error}\033[0m")
     if not errors:
