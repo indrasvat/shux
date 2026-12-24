@@ -45,8 +45,8 @@ elif args[1] == "comment":
 
 def junit(*cases: tuple[str, str | None]) -> str:
     body = "".join(
-        f'<testcase name="{name}" classname="shux::lens_loop">'
-        + (f'<failure message="x">m</failure><system-err>{said}</system-err>' if said else "")
+        f'<testcase name="{name}" classname="shux::lens_loop" time="120.017">'
+        + (f'<failure type="test timeout"/><system-err>{said}</system-err>' if said else "")
         + "</testcase>"
         for name, said in cases
     )
@@ -91,7 +91,7 @@ class Nightly(unittest.TestCase):
         self.assertEqual([i["title"] for i in issues], ["Flaky test: shux::lens_loop b"])
         said = issues[0]["said"][0]
         self.assertIn("flakes-linux: failed 2 of 3 runs", said)
-        self.assertIn("why red ```\n````", said)
+        self.assertIn("[flakes-linux: test timeout after 120.017 s]\nwhy red ```\n````", said)
         self.assertIn("https://run", said)
         issues = self.night(bad)
         self.assertEqual(len(issues), 1)
