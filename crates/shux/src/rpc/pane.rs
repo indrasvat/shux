@@ -125,11 +125,13 @@ pub(crate) fn register_pane_methods(
                 // with `exit_status: null`, every later verb answered "pane VT
                 // not found", and the RPC had already returned success
                 // (issue #125 follow-up).
+                let resize_io = io.clone();
+                let size = crate::attach::unattended_spawn_size(&gh, &io, new_pane_id).await;
                 if let Err(e) = spawn_pane_pty(
                     new_pane_id,
                     cwd,
                     command,
-                    shux_pty::handle::PtySize::default(),
+                    size,
                     Vec::new(),
                     false,
                     io,
@@ -151,6 +153,7 @@ pub(crate) fn register_pane_methods(
                     .windows
                     .get(&new_pane.window_id)
                     .ok_or_else(|| shux_rpc::RpcError::internal("window not in snapshot"))?;
+                crate::attach::settle_unattended(&gh, &resize_io, window.id).await;
 
                 Ok(serde_json::json!({
                     "pane": pane_to_json(new_pane, window),

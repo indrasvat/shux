@@ -72,11 +72,12 @@ pub(crate) fn register_state_methods(
                         let command = pane.command.clone();
                         let spawn_io = io.clone();
                         let spawn_ct = ct.clone();
+                        let size = crate::attach::unattended_spawn_size(&gh, &io, pane_id).await;
                         match spawn_pane_pty(
                             pane_id,
                             cwd,
                             command,
-                            shux_pty::handle::PtySize::default(),
+                            size,
                             Vec::new(),
                             false,
                             spawn_io,
@@ -104,6 +105,16 @@ pub(crate) fn register_state_methods(
                             }),
                         }
                     }
+                }
+                // A split grows panes that already run; they take their size
+                // before the reply.
+                let windows: std::collections::HashSet<_> = result
+                    .outputs
+                    .iter()
+                    .filter_map(|o| Some(snap.panes.get(&o.pane_id?)?.window_id))
+                    .collect();
+                for window in windows {
+                    crate::attach::settle_unattended(&gh, &io, window).await;
                 }
                 // `state.apply` deliberately keeps a pane whose PTY never
                 // started (codex P0 #1: no rollback), and the batch focuses the

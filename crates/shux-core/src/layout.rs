@@ -88,11 +88,22 @@ fn clamp_ratio(ratio: f32) -> f32 {
     ratio.clamp(MIN_RATIO, MAX_RATIO)
 }
 
+/// The first side's share of `total` cells. Neither side is empty while there
+/// is a cell for each.
+fn first_share(total: u16, ratio: f32) -> u16 {
+    let share = (f32::from(total) * ratio).round() as u16;
+    if total < 2 {
+        share
+    } else {
+        share.clamp(1, total - 1)
+    }
+}
+
 fn split_rect(viewport: Rect, dir: Direction, ratio: f32) -> (Rect, Rect) {
     match dir {
         Direction::Vertical => {
             let total = viewport.width.saturating_sub(SEPARATOR_SIZE);
-            let a_width = (total as f32 * ratio).round() as u16;
+            let a_width = first_share(total, ratio);
             let b_width = total.saturating_sub(a_width);
             (
                 Rect::new(viewport.x, viewport.y, a_width, viewport.height),
@@ -106,7 +117,7 @@ fn split_rect(viewport: Rect, dir: Direction, ratio: f32) -> (Rect, Rect) {
         }
         Direction::Horizontal => {
             let total = viewport.height.saturating_sub(SEPARATOR_SIZE);
-            let a_height = (total as f32 * ratio).round() as u16;
+            let a_height = first_share(total, ratio);
             let b_height = total.saturating_sub(a_height);
             (
                 Rect::new(viewport.x, viewport.y, viewport.width, a_height),
@@ -262,6 +273,80 @@ impl LayoutNode {
                 };
                 let ratio = f32::from(x) / f32::from(x.saturating_add(y).max(1));
                 Some((LayoutNode::split(*dir, ratio, a, b), size))
+            }
+        }
+    }
+
+    /// Pane sizes for a window no terminal sizes: those of the smallest
+    /// viewport, at most `max`, giving every pane `min`. Past `max` the ratios
+    /// yield to `min`; a tree with too many panes for `max` gets `min` each.
+    pub fn unattended_sizes(&self, min: (u16, u16), max: (u16, u16)) -> Vec<(PaneId, (u16, u16))> {
+        if self.min_extent(Direction::Vertical, min.0) > max.0
+            || self.min_extent(Direction::Horizontal, min.1) > max.1
+        {
+            return self.pane_ids().into_iter().map(|p| (p, min)).collect();
+        }
+        // Widths depend only on the viewport's width and heights only on its
+        // height, and neither shrinks as it grows.
+        let rects = |w, h| self.compute_rects(Rect::new(0, 0, w, h));
+        let w = (min.0..max.0)
+            .find(|&w| rects(w, max.1).iter().all(|(_, r)| r.width >= min.0))
+            .unwrap_or(max.0);
+        let h = (min.1..max.1)
+            .find(|&h| rects(max.0, h).iter().all(|(_, r)| r.height >= min.1))
+            .unwrap_or(max.1);
+        let mut sizes = Vec::new();
+        self.sizes_holding(Rect::new(0, 0, w, h), min, &mut sizes);
+        sizes
+    }
+
+    /// Cells along `axis` that give every pane under this node `min` of them.
+    fn min_extent(&self, axis: Direction, min: u16) -> u16 {
+        match self {
+            Self::Leaf { .. } => min,
+            Self::Split { dir, a, b, .. } => {
+                let (a, b) = (a.min_extent(axis, min), b.min_extent(axis, min));
+                if *dir == axis {
+                    a.saturating_add(SEPARATOR_SIZE).saturating_add(b)
+                } else {
+                    a.max(b)
+                }
+            }
+        }
+    }
+
+    /// [`Self::compute_rects`]'s sizes, but no split takes a side below what
+    /// its panes need for `min`. `viewport` must hold [`Self::min_extent`].
+    fn sizes_holding(
+        &self,
+        viewport: Rect,
+        min: (u16, u16),
+        sizes: &mut Vec<(PaneId, (u16, u16))>,
+    ) {
+        match self {
+            Self::Leaf { pane } => sizes.push((*pane, (viewport.width, viewport.height))),
+            Self::Split { dir, ratio, a, b } => {
+                let (total, cells) = match dir {
+                    Direction::Vertical => (viewport.width, min.0),
+                    Direction::Horizontal => (viewport.height, min.1),
+                };
+                let total = total - SEPARATOR_SIZE;
+                let first = first_share(total, *ratio)
+                    .clamp(a.min_extent(*dir, cells), total - b.min_extent(*dir, cells));
+                let held = f32::from(first) / f32::from(total);
+                let (ra, rb) = split_rect(viewport, *dir, held);
+                a.sizes_holding(ra, min, sizes);
+                b.sizes_holding(rb, min, sizes);
+            }
+        }
+    }
+
+    /// Whether any split asks for something other than two equal halves.
+    pub fn has_uneven_split(&self) -> bool {
+        match self {
+            Self::Leaf { .. } => false,
+            Self::Split { ratio, a, b, .. } => {
+                (*ratio - 0.5).abs() > 0.001 || a.has_uneven_split() || b.has_uneven_split()
             }
         }
     }
@@ -770,6 +855,60 @@ mod tests {
     }
 
     // ── Ratio clamping ────────────────────────────────────────
+
+    #[test]
+    fn an_extreme_ratio_leaves_no_pane_without_a_cell() {
+        for dir in [Direction::Vertical, Direction::Horizontal] {
+            for ratio in [MIN_RATIO, MAX_RATIO] {
+                let layout =
+                    LayoutNode::split(dir, ratio, LayoutNode::leaf(p(1)), LayoutNode::leaf(p(2)));
+                for (_, rect) in layout.compute_rects(Rect::new(0, 0, 9, 9)) {
+                    assert!(rect.is_visible(), "{dir:?} {ratio}: {rect:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unattended_sizes_hold_nested_ratios_and_stop_at_the_cap() {
+        let leaf = |n| LayoutNode::leaf(p(n));
+        let sizes = |layout: LayoutNode| -> Vec<(u16, u16)> {
+            let sizes = layout.unattended_sizes((80, 24), (500, 140));
+            sizes.into_iter().map(|(_, size)| size).collect()
+        };
+        let v = Direction::Vertical;
+        // The even split inside the grown side shares what that side gained.
+        let nested =
+            LayoutNode::split(v, 0.3, leaf(1), LayoutNode::split(v, 0.5, leaf(2), leaf(3)));
+        assert_eq!(sizes(nested), [(80, 24), (92, 24), (92, 24)]);
+
+        let extreme = |ratio| sizes(LayoutNode::split(v, ratio, leaf(1), leaf(2)));
+        assert_eq!(extreme(MIN_RATIO), [(80, 24), (419, 24)]);
+        assert_eq!(extreme(MAX_RATIO), [(419, 24), (80, 24)]);
+
+        // A long chain of extreme splits never shrinks a pane.
+        let chain = (2..40).fold(leaf(1), |tree, n| {
+            LayoutNode::split(v, MIN_RATIO, tree, leaf(n))
+        });
+        for (cols, rows) in sizes(chain) {
+            assert!((80..=500).contains(&cols) && rows == 24, "{cols}x{rows}");
+        }
+    }
+
+    /// Past the cap the sizes must still fit one window, or a snapshot cannot
+    /// draw them.
+    #[test]
+    fn unattended_sizes_past_the_cap_still_tile_one_window() {
+        let leaf = |n| LayoutNode::leaf(p(n));
+        let left = LayoutNode::split(Direction::Horizontal, 0.95, leaf(1), leaf(2));
+        let layout = LayoutNode::split(Direction::Vertical, 0.5, left, leaf(3));
+        let sizes: Vec<_> = layout
+            .unattended_sizes((80, 24), (500, 140))
+            .into_iter()
+            .map(|(_, size)| size)
+            .collect();
+        assert_eq!(sizes, [(80, 115), (80, 24), (80, 140)]);
+    }
 
     #[test]
     fn test_ratio_clamped_to_min() {

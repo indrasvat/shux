@@ -1107,6 +1107,17 @@ async fn restore_one(
         },
         _ => shux_pty::handle::PtySize::default(),
     };
+    let floor = shux_pty::handle::PtySize::default();
+    if size.cols > floor.cols || size.rows > floor.rows {
+        let snap = graph.snapshot();
+        let window = snap
+            .panes
+            .get(&pane)
+            .and_then(|p| snap.windows.get(&p.window_id));
+        if let Some(window) = window {
+            io.lock().await.kept_sizes.insert(window.session_id);
+        }
+    }
     let notice_head = match &history {
         Some(Err(reason)) => {
             format!("{NOTICE}\x1b[33mshux: scrollback not restored: {reason}\x1b[0m\r\n")

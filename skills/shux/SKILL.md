@@ -20,8 +20,8 @@ built-in rasterizer that returns any pane as a PNG with no terminal emulator in 
   unset; otherwise the command talks to another daemon, or starts a new one.
 - **Always pass `-p <pane>`, and `-w <window>` where a verb takes it.** Without them a
   verb acts on the session's active pane or window, which is often not the one you mean.
-  `-w 1` is the window **number** as `window list` shows it. `pane split -d vertical`
-  puts the new pane beside the old one; `-d horizontal`, below it.
+  `-w 1` is the window **number** as `window list` shows it. `pane split -d vertical` puts the
+  new pane beside the old one, `horizontal` below; `-r` is the **old** pane's share (tmux `-l`: new).
 - **Submit typed lines with C-j** (`send-keys --data Cg==`), one line per `--text`.
 - **Never `sleep` and re-capture.** Every kind of wait has its own command (see *Which
   route when* below).

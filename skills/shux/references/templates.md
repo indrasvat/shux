@@ -86,7 +86,8 @@ command   = ["argv", ...]  # empty → default shell at PTY spawn
 cwd       = "~/optional"   # per-pane cwd; inherits window/session
 direction = "vertical"     # split direction relative to prior pane (ignored on first pane of a window)
                            # "vertical" → splits left/right; "horizontal" → splits top/bottom
-ratio     = 0.5            # split ratio in (0.0, 1.0); ignored on first pane
+ratio     = 0.5            # share the PRIOR pane keeps, in (0.0, 1.0); ignored on first pane
+                           # (sizes before any attach: api.md, "Pane management")
 ```
 
 ## Atomicity contract

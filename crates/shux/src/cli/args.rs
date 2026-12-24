@@ -1288,7 +1288,9 @@ pub enum PaneCommand {
         #[arg(short, long)]
         direction: Option<String>,
 
-        /// Split ratio — above 0.0 and below 1.0 (default 0.5)
+        /// Share the pane being split keeps; the new pane gets the rest (tmux
+        /// -l sizes the new one). Above 0.0 and below 1.0, held in 0.05..0.95
+        /// (default 0.5)
         #[arg(short, long, value_parser = parse_ratio)]
         ratio: Option<f64>,
 
