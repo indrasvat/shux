@@ -225,12 +225,15 @@ proptest! {
     fn a_resized_terminal_matches_a_new_one((mut rows, mut cols, lines, ops) in case()) {
         let mut vt = VirtualTerminal::new(rows, cols);
         let (mut printed, mut tape) = (Printed::default(), String::new());
-        let mut held = Vec::new();
+        let (mut held, mut longest) = (Vec::new(), 0);
         for op in std::iter::once(Op::Print(lines)).chain(ops) {
             match op {
                 Op::Print(lines) => {
                     let mut out = String::new();
-                    lines.iter().for_each(|l| printed.print(l, &mut out));
+                    for line in &lines {
+                        printed.print(line, &mut out);
+                        longest = longest.max(line.len);
+                    }
                     vt.process(out.as_bytes());
                     tape.push_str(&out);
                 }
@@ -239,7 +242,9 @@ proptest! {
                     prop_assert_eq!(preview.is_none(), (r, c) == (rows, cols), "a preview");
                     (rows, cols) = (r, c);
                     vt.resize(rows, cols);
-                    if let Some(preview) = preview {
+                    if let Some(preview) = preview
+                        && longest <= VirtualTerminal::PREVIEW_LINE_CELLS
+                    {
                         prop_assert_eq!(screen(&preview), screen(&vt), "the preview of a resize");
                     }
                 }

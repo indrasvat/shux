@@ -1599,27 +1599,34 @@ impl VirtualTerminal {
         }
     }
 
+    /// How far past the rows it needs [`Self::preview`] looks for the start of
+    /// a line. One that began earlier may wrap elsewhere once the resize lands;
+    /// looking further would cost a drag its frames.
+    pub const PREVIEW_LINE_CELLS: usize = 1 << 13;
+
     /// What this terminal will show at `rows`x`cols`: a throwaway terminal
     /// holding the presented screen and the history about to come into view,
     /// put through [`Self::resize_shown`]. `None` when the presented grid
-    /// already has that size.
+    /// already has that size. Exact for lines up to
+    /// [`Self::PREVIEW_LINE_CELLS`].
     pub fn preview(&self, rows: usize, cols: usize) -> Option<VirtualTerminal> {
-        /// Past this many cells of history the result is taken as it is: a
-        /// line that began earlier may move when the resize lands.
+        /// How much it reads to fill the screen with lines that end in blanks.
         const MOST_CELLS: usize = 1 << 16;
         let (rows, cols) = clamp_dims(rows, cols);
         let shown = self.grid();
         if (shown.rows(), shown.cols()) == (rows, cols) {
             return None;
         }
-        let most = MOST_CELLS / shown.cols();
         let mut need = rows * cols.div_ceil(shown.cols());
         loop {
             let mut behind = std::collections::VecDeque::new();
             let mut whole = true;
             for line in (0..self.presented_history_len()).rev() {
                 let row = self.presented_row(line)?;
-                if behind.len() >= need && (!row.wrapped || behind.len() >= most) {
+                let past = behind.len().checked_sub(need);
+                if past
+                    .is_some_and(|n| !row.wrapped || n >= Self::PREVIEW_LINE_CELLS / shown.cols())
+                {
                     whole = false;
                     break;
                 }
@@ -1628,7 +1635,7 @@ impl VirtualTerminal {
             let vt = self.preview_over(behind, rows, cols);
             // Blanks at a line's end give way, so rows that filled the old
             // screen may not fill the new one.
-            if whole || vt.grid.scrollback_len() > 0 || need >= most {
+            if whole || vt.grid.scrollback_len() > 0 || need >= MOST_CELLS / shown.cols() {
                 return Some(vt);
             }
             need *= 4;
@@ -2365,6 +2372,18 @@ mod tests {
                 "{before:?} {after:?}"
             );
         }
+    }
+
+    /// A drag makes a preview for each frame, however long the line on screen.
+    #[test]
+    fn a_preview_reads_a_bounded_part_of_an_endless_line() {
+        let mut vt = VirtualTerminal::new(10, 100);
+        vt.process("x".repeat(100_000).as_bytes());
+        let preview = vt.preview(10, 90).unwrap();
+        let read = preview.grid().total_lines() * 90;
+        // The screen, what comes into view, and the way back.
+        let most = 2 * 10 * 100 + VirtualTerminal::PREVIEW_LINE_CELLS;
+        assert!(read <= most + 90, "read {read} cells, more than {most}");
     }
 
     #[test]
