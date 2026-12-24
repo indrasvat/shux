@@ -1,3 +1,10 @@
+## [0.77.5](https://github.com/indrasvat/shux/compare/v0.77.4...v0.77.5) (2026-12-24)
+
+
+### Bug Fixes
+
+* **attach:** open the attach socket before the daemon answers ([#444](https://github.com/indrasvat/shux/issues/444)) ([ee39749](https://github.com/indrasvat/shux/commit/ee397498ceeedf9675eeda82b31f48f0de852722)), closes [#441](https://github.com/indrasvat/shux/issues/441)
+
 ## [0.77.4](https://github.com/indrasvat/shux/compare/v0.77.3...v0.77.4) (2026-12-24)
 
 
