@@ -1143,9 +1143,17 @@ pub fn compose_copy_menu(buf: &mut FrameBuffer, col: u16, row: u16, theme: &Them
 /// Text on the accent colour: whichever of the bar's two colours stands out
 /// more, as a theme may pair a bright accent with a light bar.
 fn accent_tile(theme: &Theme, bold: bool) -> RenderCell {
-    let light = |c: Rgb| 299 * i32::from(c.r) + 587 * i32::from(c.g) + 114 * i32::from(c.b);
-    let apart = |c: Rgb| (light(c) - light(theme.status_accent)).abs();
-    let text = if apart(theme.status_fg) > apart(theme.status_bg) {
+    // Contrast is a ratio of luminances (WCAG), not a difference of RGB sums.
+    let light = |c: Rgb| {
+        let part = |v: u8| (f64::from(v) / 255.0).powf(2.2);
+        0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b) + 0.05
+    };
+    let accent = light(theme.status_accent);
+    let contrast = |c: Rgb| {
+        let text = light(c);
+        (text / accent).max(accent / text)
+    };
+    let text = if contrast(theme.status_fg) > contrast(theme.status_bg) {
         theme.status_fg
     } else {
         theme.status_bg
@@ -1733,7 +1741,11 @@ mod tests {
             status_fg: Rgb::new(0, 0, 0),
             ..Theme::DEFAULT
         };
-        for theme in [Theme::DEFAULT, light_bar] {
+        let mid_accent = Theme {
+            status_accent: Rgb::new(0, 0xaa, 0x44),
+            ..Theme::DEFAULT
+        };
+        for theme in [Theme::DEFAULT, light_bar, mid_accent] {
             let mut buf = FrameBuffer::new(20, 4);
             compose_copy_menu(&mut buf, 0, 0, &theme);
             for row in 0..COPY_MENU_HEIGHT {
