@@ -54,7 +54,7 @@ def read(reports: Path) -> dict[str, Test]:
             if not test.text:
                 output = [case.findtext("system-out"), case.findtext("system-err")]
                 said = "\n".join(part.strip() for part in output if part and part.strip())
-                test.text = f"{runner}: {said or failed.text or failed.get('message') or 'no output'}"
+                test.text = f"[on {runner}]\n{said or failed.text or failed.get('message') or 'no output'}"
     return tests
 
 
