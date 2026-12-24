@@ -260,3 +260,27 @@ online core count. On macOS the runner reports and caps stress workers and
 nextest jobs at the core count. CI keeps its configured jobs and stress load
 and skips the load-average refusal. Stress workers run in a separate process
 group, which the runner stops on completion, failure, or interruption.
+
+### The nightly search
+
+The flake gate sees only the tests a branch touches. At 02:00 Pacific
+`.github/workflows/nightly-flakes.yml` repeats the whole suite on `main` under
+the gate's load, on one Ubuntu and one macOS runner, for 35 minutes at most
+(the job is cut off at 45). It is never a required check and never holds up a
+PR: it does not start while a PR or main run is queued or running, and stops
+when one comes, within about 30 seconds while it searches and about a minute
+while a runner is still being set up. The runs it finished still count: about 11
+on Ubuntu and 6 on macOS in half an hour.
+
+Each test that failed gets one issue labelled `flaky-tests`, with the failure
+text, how often it failed on each runner and a link to the run. While that
+issue is open, later nights comment on it. More than 20 failing tests in one
+night means `main` or a runner is broken: the job fails, names them and opens
+no issue. Every finished run's JUnit report stays with the workflow run for 30
+days, so a rare flake's rate can be added up over nights.
+
+To fix one, find the cause and prove it as in [Proving a
+de-flake](#proving-a-de-flake), with `Closes #N`. To start a search by hand,
+run `gh workflow run nightly-flakes.yml`. A red search did not search: the
+tests did not build, no run ended in time, or GitHub did not answer. `make
+check-loaded-runs` tests the search itself against a stand-in `gh`.

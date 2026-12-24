@@ -1,0 +1,97 @@
+name: Nightly flake search
+
+# Never a required check, and gives way to PR and main runs:
+# docs/testing.md#the-nightly-search
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+      timezone: America/Los_Angeles
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nightly-flakes
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  quiet:
+    name: Is anyone waiting for a runner?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      hunt: ${{ steps.ask.outputs.hunt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - id: ask
+        run: |
+          status=0
+          bash scripts/nightly-flakes.sh busy || status=$?
+          case "$status" in
+          0) echo "::notice::a PR or main run is waiting or running: no search tonight" ;;
+          1) echo "hunt=yes" >>"$GITHUB_OUTPUT" ;;
+          *) exit "$status" ;;
+          esac
+
+  hunt:
+    name: Search (${{ matrix.os }})
+    needs: quiet
+    if: needs.quiet.outputs.hunt == 'yes'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install isolated rustup, stress-ng and bash
+        if: runner.os == 'macOS'
+        run: |
+          bash scripts/install-ci-rustup.sh
+          brew install stress-ng bash
+      - name: Install stress-ng
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends stress-ng
+      - name: Select the toolchain from rust-toolchain.toml
+        run: cargo --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Repeat the suite under load
+        env:
+          HUNT_SECONDS: 2100
+          STRESS_JUNIT_DIR: ${{ runner.temp }}/junit
+        # exec: GitHub signals only the step's own process when it cancels.
+        run: exec bash scripts/nightly-flakes.sh hunt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.os }}
+          path: ${{ runner.temp }}/junit
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: One issue per failing test
+    needs: [quiet, hunt]
+    if: always() && needs.quiet.outputs.hunt == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: File what failed
+        env:
+          LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --dir "$RUNNER_TEMP/reports" --pattern '*-latest'
+          python3 scripts/report-flakes.py "$RUNNER_TEMP/reports" --link "$LINK"

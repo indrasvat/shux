@@ -243,6 +243,29 @@ else
     bad "a hog that dies fails the stress run and leaves no temp files (exit $status)"
 fi
 
+export STRESS_JUNIT_DIR="$work/kept"
+STUB_FAIL_RUN=2 run 3
+if ((status == 100)) && [[ "$(cd "$work/kept" && echo *)" == "run-1.xml run-2.xml run-3.xml" ]] &&
+    grep -q 'name="a"' "$work/kept/run-3.xml" && [[ "$(priorities 3)" == "100 p a" ]]; then
+    ok "STRESS_JUNIT_DIR keeps one report per run, failed runs included"
+else
+    bad "STRESS_JUNIT_DIR keeps one report per run, failed runs included (exit $status)"
+fi
+rm -rf "$work/kept"
+run 1
+if ((status == 0)) && [[ -s "$work/kept/run-1.xml" ]]; then
+    ok "a single run keeps its report too"
+else
+    bad "a single run keeps its report too (exit $status)"
+fi
+PROFILE=ci run 2
+if ((status == 2)) && [[ ! -e "$work/log/run1.args" ]] && grep -q 'STRESS_JUNIT_DIR needs the default NEXTEST_PROFILE' "$work/out"; then
+    ok "STRESS_JUNIT_DIR with another profile is refused before a run"
+else
+    bad "STRESS_JUNIT_DIR with another profile is refused before a run (exit $status, $(tail -n 1 "$work/out"))"
+fi
+unset STRESS_JUNIT_DIR
+
 IGNORE=1 run 2
 if ((status == 0)) && grep -qx -- --ignore-default-filter "$work/log/run1.args" &&
     grep -qx -- --ignore-default-filter "$work/log/run2.args"; then

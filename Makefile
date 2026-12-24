@@ -1051,9 +1051,10 @@ flake-gate-selftest: $(CHECK_BIN)/ast-grep ## Prove the flake gate selects, tier
 	@bash scripts/flake-gate-selftest.sh && bash scripts/test-stress-selftest.sh
 
 .PHONY: check-loaded-runs
-check-loaded-runs: python-ready ## Reject unguarded stress and suite repetitions and test the machine lock
+check-loaded-runs: python-ready ## Reject unguarded stress and suite repetitions; test the machine lock and the nightly flake search
 	@"$(abspath $(CHECK_BIN)/python3)" scripts/check-loaded-runs.py
 	@"$(abspath $(CHECK_BIN)/python3)" scripts/test-loaded-run.py
+	@"$(abspath $(CHECK_BIN)/python3)" scripts/test-nightly-flakes.py
 
 .PHONY: flake-gate
 flake-gate: python-ready ## Run the tests a branch adds or edits FLAKE_COUNT times, and those it reaches through helpers FLAKE_HELPER_COUNT times, under CPU load (BASE=<ref>, FLAKE_LOAD)
