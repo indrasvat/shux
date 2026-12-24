@@ -67,7 +67,8 @@ jobs:
         env:
           HUNT_SECONDS: 2100
           STRESS_JUNIT_DIR: ${{ runner.temp }}/junit
-        run: bash scripts/nightly-flakes.sh hunt
+        # exec: GitHub signals only the step's own process when it cancels.
+        run: exec bash scripts/nightly-flakes.sh hunt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
