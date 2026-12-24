@@ -18151,9 +18151,9 @@ mod tests {
                 rang.push(ms);
             }
         }
-        assert_eq!(rang, [0, 1000, 2000]);
+        assert_eq!(rang, [0, 1100, 2200]);
 
-        // A full queue held one back: the second counts from when it left.
+        // A full queue held one back: the wait counts from when it left.
         bells.hear(at(4000));
         bells.ring(at(9000));
         bells.hear(at(9010));

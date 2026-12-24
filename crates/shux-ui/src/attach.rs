@@ -444,6 +444,7 @@ async fn run_loop(
     let (mut sink, mut stream) = (&mut conn.framed).split();
     let mut output = ScreenOutput::open();
     let mut pending: Option<ScreenWrite> = None;
+    let mut rung: Option<std::time::Instant> = None;
     // True once we've sent a PrefixTapped frame for this attach.
     // One-shot — no need to spam the wire on every prefix-arm.
     let mut prefix_announced = false;
@@ -509,6 +510,7 @@ async fn run_loop(
         let geometry = pending.as_ref().and_then(|write| write.geometry);
         let paints_frame = pending.as_ref().is_some_and(|write| write.frame.is_some());
         let ends_update = pending.as_ref().is_some_and(|write| write.end.is_some());
+        let rings = pending.as_ref().is_some_and(|write| write.rings);
         let current_sequence = last_size.sequence;
         let leader_deadline = router.armed_deadline();
         tokio::select! {
@@ -668,6 +670,9 @@ async fn run_loop(
                         if ends_update {
                             holding_update = false;
                         }
+                        if rings {
+                            rung = Some(std::time::Instant::now());
+                        }
                         if paints_frame {
                             written_resize = accepted_resize;
                             last_size.written_frame = written_frame.current();
@@ -746,10 +751,9 @@ async fn run_loop(
                             None => ScreenWrite { body: bytes, frame, ..Default::default() },
                         });
                     }
-                    AttachServerFrame::Bell => {
-                        let bell = if holding_update { b"\x07".as_slice() } else { b"\x1b[?2026h\x07\x1b[?2026l" };
-                        pending = Some(ScreenWrite { body: Bytes::from_static(bell), ..Default::default() });
-                    }
+                    // One that waited behind a terminal that was not reading.
+                    AttachServerFrame::Bell if rung.is_some_and(|at| at.elapsed() < BELL_GAP) => {}
+                    AttachServerFrame::Bell => pending = Some(ScreenWrite::bell(holding_update)),
                     AttachServerFrame::Resized { cols, rows, sequence } => {
                         let (wanted_cols, wanted_rows) = last_size.dimensions;
                         if sequence == last_size.sequence && (cols, rows) == clamp_viewport(wanted_cols, wanted_rows) {
@@ -778,6 +782,10 @@ async fn run_loop(
     }
 }
 
+/// A terminal rings at most once in this long, whatever its panes do.
+// timeout-allow: how often a flood of bells may ring, not a wait.
+pub const BELL_GAP: Duration = Duration::from_secs(1);
+
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
 /// The longest frame, marks included, written in one piece.
@@ -793,9 +801,26 @@ struct ScreenWrite {
     open: bool,
     /// The whole length of a frame whose body carries its own marks.
     whole: Option<usize>,
+    rings: bool,
 }
 
 impl ScreenWrite {
+    /// Its own end is written once the terminal took the bell, where the system
+    /// can tell, so bells wait in shux and not in the terminal's queue.
+    fn bell(holding_update: bool) -> Self {
+        let (body, end) = if holding_update {
+            (b"\x07".as_slice(), None)
+        } else {
+            (b"\x1b[?2026h\x07".as_slice(), Some(SYNC_END))
+        };
+        Self {
+            body: Bytes::from_static(body),
+            end: end.map(Bytes::from_static),
+            rings: true,
+            ..Self::default()
+        }
+    }
+
     /// A write that is only right at `geometry`. Its marks wait for the
     /// terminal, so a resize can take the body back, unless it is a small frame
     /// and the terminal has `settled`: shown one at this size already.
@@ -1678,6 +1703,34 @@ mod tests {
         assert!(resized.get(), "the first packet never arrived");
         assert!(!written, "the stale paint continued after resize");
         assert!((1..128 * 1024).contains(&queued.len()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_bell_is_not_done_until_the_terminal_took_it() {
+        let pair = nix::pty::openpty(None, None).expect("test PTY");
+        let mut output = ScreenOutput::open_tty(&pair.slave).expect("nonblocking terminal output");
+        let master = pty_reader(pair.master);
+        let written = WrittenFrame::default();
+        let mut pending = Some(ScreenWrite::bell(false));
+        let mut reads = Vec::new();
+        let mut buffer = [0; 1024];
+        let mut flush = std::pin::pin!(flush_screen(&mut output, &mut pending, &written, || Ok(
+            true
+        )));
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut flush => break result.expect("flush the bell"),
+                count = read_pty(&master, &mut buffer) => reads.push(buffer[..count].to_vec()),
+            }
+        };
+        assert_eq!(result, ScreenWriteResult::Written);
+        assert_eq!(
+            reads,
+            [b"\x1b[?2026h\x07"],
+            "the bell was done before the terminal read it"
+        );
     }
 
     #[cfg(target_os = "macos")]
