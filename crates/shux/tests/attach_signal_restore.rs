@@ -29,6 +29,9 @@ use shux_testkit::{BUDGET, poll, poll_until};
 use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
 
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
 struct Harness {
     bin: PathBuf,
     runtime: tempfile::TempDir,
@@ -91,6 +94,20 @@ impl Harness {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// The size the daemon has for its one attached client.
+    fn client_size(&self) -> Option<(u16, u16)> {
+        let out = self
+            .command()
+            .args(["--format", "json", "rpc", "call", "client.list"])
+            .output()
+            .expect("spawn shux rpc");
+        assert!(out.status.success(), "client.list failed: {out:?}");
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).expect("client.list");
+        let client = reply.pointer("/result/clients/0")?;
+        let side = |name: &str| client[name].as_u64()?.try_into().ok();
+        Some((side("cols")?, side("rows")?))
     }
 
     fn kill_session(&self, name: &str) {
@@ -810,6 +827,80 @@ async fn a_terminal_that_stopped_reading_rings_once_when_it_reads_again() {
             "{rang} of {BELLS} bells rang at once, with {queued_first} bytes queued before them"
         );
     }
+}
+
+/// Every size of a drag reaches the daemon while the terminal reads nothing.
+/// Once it reads again it gets the last size's picture, not a backlog.
+#[test]
+fn a_terminal_that_stopped_reading_during_a_drag_gets_only_the_last_size() {
+    const STEPS: u16 = 12;
+    const LAST: (u16, u16) = (200, 60);
+    let h = Harness::new();
+    // A colour for every cell: one frame is far more than a pty holds.
+    h.create_session_running(
+        "drag-stalled",
+        r#"awk 'BEGIN { for (r = 0; r < 80; r++) { for (c = 0; c < 190; c++) printf "\033[38;2;%d;220;%dmx", (c * 7 + r) % 256, c; print "" }
+        printf "\033[38;2;120;220;180mT\033[38;5;208mI\033[34mB\033[0m" }'; while :; do sleep 3600; done"#,
+    );
+    let mut client = AttachedClient::spawn(&h, "drag-stalled");
+    client.wait_until_drawing();
+    client.stop_reading();
+    drain(&client.master, &client.seen);
+    let before_drag = client.seen().len();
+
+    for step in 1..=STEPS {
+        let (cols, rows) = (
+            100 + (LAST.0 - 100) * step / STEPS,
+            30 + (LAST.1 - 30) * step / STEPS,
+        );
+        let size = nix::pty::Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ only reads `size`, which outlives the call.
+        let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+        assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+        assert!(
+            poll_until(BUDGET, || h.client_size() == Some((cols, rows))),
+            "the daemon never heard of {cols}x{rows}"
+        );
+        // The first size's frame has to be what fills the pty.
+        assert!(
+            poll_until(BUDGET, || unread_by_terminal(&client) > 0),
+            "nothing waited for the terminal; this test proves nothing"
+        );
+    }
+
+    client.reader = Some(Reader::spawn(&client.master, client.seen.clone()));
+    let last_row = format!("\x1b[{};1H", LAST.1).into_bytes();
+    let picture = |seen: &[u8]| {
+        let drag = &seen[before_drag..];
+        let row = drag.windows(last_row.len()).position(|w| w == last_row)?;
+        let end = drag[row..]
+            .windows(SYNC_END.len())
+            .position(|w| w == SYNC_END)?;
+        Some(drag[..row + end + SYNC_END.len()].to_vec())
+    };
+    let drag = poll(BUDGET, || picture(&lock(&client.seen)))
+        .expect("the last size was never drawn to its bottom row");
+
+    let begins = drag
+        .windows(SYNC_BEGIN.len())
+        .rposition(|w| w == SYNC_BEGIN)
+        .expect("a frame");
+    let mut screen = shux_vt::VirtualTerminal::new(LAST.1.into(), LAST.0.into());
+    screen.process(&drag[begins..]);
+    let text = screen.capture_text(None);
+    assert_eq!(text.lines().count(), usize::from(LAST.1), "{text}");
+    assert!(text.lines().all(|line| !line.trim().is_empty()), "{text}");
+    // The frame the stall caught, cut short, and the last one.
+    let frames = drag
+        .windows(SYNC_END.len())
+        .filter(|w| *w == SYNC_END)
+        .count();
+    assert_eq!(frames, 1, "{} bytes of old frames came first", drag.len());
 }
 
 /// Output queued behind the PTY that the terminal has not read. macOS only:
