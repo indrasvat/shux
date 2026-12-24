@@ -1017,36 +1017,6 @@ pub(crate) async fn run_rpc_server(
         cancel.clone(),
     );
 
-    // Spawn the attach UDS listener (separate socket, dedicated streaming
-    // protocol). The JSON-RPC socket below stays request-response.
-    let attach_path = daemon::attach_socket_path_for(&socket_path)?;
-    let attach_graph = graph_handle.clone();
-    let attach_io = io_state.clone();
-    let attach_cancel = cancel.clone();
-    let attach_config = config_handle.clone();
-    let attach_segments = segment_cache.clone();
-    let attach_meta = session_meta_cache.clone();
-    let attach_onboarding = onboarding.clone();
-    let attach_gate = rebind_gate.clone();
-    tokio::spawn(async move {
-        if let Err(e) = attach::run_attach_server(
-            attach_path,
-            attach_graph,
-            attach_io,
-            attach_config,
-            attach_segments,
-            attach_meta,
-            attach_onboarding,
-            daemon_start,
-            attach_gate,
-            attach_cancel,
-        )
-        .await
-        {
-            tracing::error!(error = %e, "attach server error");
-        }
-    });
-
     // Panes follow the driver of their session, whatever changed: a client,
     // a pin, a new pane, or a layout change made over RPC.
     tokio::spawn(attach::run_size_reconciler(
@@ -1231,6 +1201,7 @@ pub(crate) async fn run_rpc_server(
         }));
     }
 
+    let attach_path = daemon::attach_socket_path_for(&socket_path)?;
     let config = shux_rpc::ServerConfig {
         socket_path,
         tcp_addr: String::new(),
@@ -1238,25 +1209,46 @@ pub(crate) async fn run_rpc_server(
     };
 
     let server =
-        shux_rpc::Server::new(config, router, cancel.clone()).with_rebind_gate(rebind_gate);
+        shux_rpc::Server::new(config, router, cancel.clone()).with_rebind_gate(rebind_gate.clone());
     let connections = server.connections();
     let workspace_cancel = cancel.clone();
 
-    tokio::spawn(async move {
-        if let Err(e) = server.run().await {
+    // Both sockets are bound before RPC is served: a client connects to the
+    // attach socket as soon as RPC answers. RPC is bound first, so a daemon
+    // that lost that socket leaves the winner's attach socket alone.
+    match server.bind().await {
+        Ok(rpc) => {
+            match shux_rpc::uds::OwnedSocket::bind(&attach_path) {
+                Ok(socket) => {
+                    tracing::info!(path = %attach_path.display(), "attach UDS listener bound");
+                    tokio::spawn(attach::run_attach_server(
+                        socket,
+                        graph_handle.clone(),
+                        shutdown_io_state.clone(),
+                        config_handle.clone(),
+                        segment_cache,
+                        session_meta_cache,
+                        onboarding,
+                        daemon_start,
+                        rebind_gate,
+                        cancel.clone(),
+                    ));
+                }
+                Err(e) => tracing::error!(error = %e, "attach server error"),
+            }
+            tokio::spawn(async move {
+                if let Err(e) = rpc.serve().await {
+                    tracing::error!(error = %e, "RPC server error");
+                    cancel.cancel();
+                }
+            });
+        }
+        // A daemon without its RPC socket serves nobody, so it exits.
+        Err(e) => {
             tracing::error!(error = %e, "RPC server error");
-            // And then SHUT DOWN. A daemon whose RPC server failed to bind
-            // serves nobody, but it used to keep running anyway: the failure
-            // was logged inside a detached task, onto a subscriber whose
-            // output is /dev/null, while the state loop carried on. The client
-            // meanwhile retried its ten times, gave up, and left the thing
-            // running — once per invocation, each new daemon overwriting the
-            // pidfile so `daemon stop` could only ever reap the last of them.
-            // Cancelling the root token unwinds the state loop, which is how
-            // every other fatal daemon condition already exits.
             cancel.cancel();
         }
-    });
+    }
 
     // Serving already, so a large workspace never holds the socket back.
     tokio::spawn(crate::workspace::restore_panes(

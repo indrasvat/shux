@@ -415,11 +415,11 @@ async fn reserve_input(
     }
 }
 
-/// Run the attach UDS listener. Each accepted connection spawns an
+/// Serve the attach socket. Each accepted connection spawns an
 /// independent attach session task. Runs until `cancel` fires.
 #[expect(clippy::too_many_arguments, reason = "independent inputs")]
 pub async fn run_attach_server(
-    socket_path: std::path::PathBuf,
+    mut socket: shux_rpc::uds::OwnedSocket,
     graph: GraphHandle,
     io_state: Arc<Mutex<PaneIoState>>,
     config: ConfigHandle,
@@ -429,13 +429,11 @@ pub async fn run_attach_server(
     daemon_start: std::time::Instant,
     rebind_gate: shux_rpc::uds::RebindGate,
     cancel: CancellationToken,
-) -> anyhow::Result<()> {
-    let mut socket = shux_rpc::uds::OwnedSocket::bind(&socket_path)?;
+) {
     // Losing only the attach socket leaves the daemon serving everything else.
     let mut lost = false;
     let mut socket_check = tokio::time::interval(shux_rpc::uds::CHECK_INTERVAL);
     socket_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    info!(path = %socket_path.display(), "attach UDS listener bound");
 
     loop {
         tokio::select! {
@@ -474,8 +472,6 @@ pub async fn run_attach_server(
             }
         }
     }
-
-    Ok(())
 }
 
 /// Has this pane's PTY simply not started yet, as opposed to started and
