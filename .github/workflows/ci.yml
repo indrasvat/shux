@@ -123,11 +123,11 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Select the toolchain from rust-toolchain.toml
         run: cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - name: Install terminal fixtures
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends tmux vim
       - name: Check synchronized updates and replay the terminal scenarios
@@ -140,7 +140,7 @@ jobs:
               FRAME_INTEGRITY_OUT=".shux/out/frame-integrity/vim-$pass" \
               FRAME_INTEGRITY_ARGS='--vim-only --product shux'
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: failure()
         with:
           name: attach-pty-recordings
