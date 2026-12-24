@@ -1,3 +1,10 @@
+## [0.77.1](https://github.com/indrasvat/shux/compare/v0.77.0...v0.77.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **settle:** fix flaky tests by cause, and a hold that settled on an old frame ([#424](https://github.com/indrasvat/shux/issues/424)) ([66e02af](https://github.com/indrasvat/shux/commit/66e02af51cbcf535ab7dbefaa667a055b1df4c6c)), closes [#421](https://github.com/indrasvat/shux/issues/421) [#262](https://github.com/indrasvat/shux/issues/262)
+
 # [0.77.0](https://github.com/indrasvat/shux/compare/v0.76.3...v0.77.0) (2026-12-23)
 
 
