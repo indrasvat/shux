@@ -473,6 +473,27 @@ pub fn for_pane(token: &[u8], asked: KeyEncoding, widened: bool) -> Vec<u8> {
     key.write(asked)
 }
 
+/// An arrow, Home or End with nothing held, as a terminal types it unasked.
+fn is_cursor_key(token: &[u8]) -> bool {
+    matches!(token, [ESC, b'[', b'A'..=b'D' | b'F' | b'H'])
+}
+
+/// Whether [`type_cursor_keys`] has anything to do in `bytes`.
+pub fn has_cursor_keys(bytes: &[u8]) -> bool {
+    bytes.windows(3).any(is_cursor_key)
+}
+
+/// Puts each such key in `bytes` in the form a program that asked for `asked`
+/// reads, which is as long.
+pub fn type_cursor_keys(bytes: &mut [u8], asked: KeyEncoding) {
+    for at in 0..bytes.len().saturating_sub(2) {
+        let key = &mut bytes[at..at + 3];
+        if is_cursor_key(key) {
+            key.copy_from_slice(&for_pane(key, asked, false));
+        }
+    }
+}
+
 /// `token` for shux's own screens over a pane, which read legacy keys; empty
 /// for a key those have none for.
 pub fn for_overlay(token: &[u8]) -> Vec<u8> {

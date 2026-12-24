@@ -50,7 +50,7 @@ use shux_ui::{BorderStyle, CompositorConfig, MultiPaneFrame, RenderCompositor};
 use crate::pane_input::{InputPermit, Lane, PaneWriter};
 use crate::pane_io::{OpenPaste, PASTE_END, PASTE_START, PaneIoState};
 use crate::statusbar_runner::{SegmentCache, populate_bar};
-use crate::timeouts::EARLY_FRAME_GAP;
+use crate::timeouts::{BELL_QUIET, EARLY_FRAME_GAP};
 
 /// Client-screen dimensions (cols, rows) tracked per attached client.
 /// Used as the authoritative source of size when computing per-pane rects
@@ -899,6 +899,27 @@ impl AttachedSession {
 /// Frames queued to one client before the render loop waits for it.
 const OUTBOUND_FRAMES: usize = 64;
 
+/// One client's bells: at most one in [`BELL_QUIET`].
+#[derive(Default)]
+struct Bells {
+    rung: Option<tokio::time::Instant>,
+    /// One a full outbound queue has not taken yet.
+    owed: bool,
+}
+
+impl Bells {
+    /// One that comes too soon is dropped, so a flood stops when it stops.
+    fn hear(&mut self, now: tokio::time::Instant) {
+        self.owed = self
+            .rung
+            .is_none_or(|at| now.duration_since(at) >= BELL_QUIET);
+    }
+
+    fn ring(&mut self, now: tokio::time::Instant) {
+        (self.rung, self.owed) = (Some(now), false);
+    }
+}
+
 /// What one frame showed: each pane's slice, and copy mode's view when it
 /// was drawing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1430,6 +1451,9 @@ async fn run_attach_loop(
     let mut last_oversize_notice: Option<std::time::Instant> = None;
     // Clipboard writes a full outbound queue has not taken yet.
     let mut pending_clipboard: VecDeque<Arc<[u8]>> = VecDeque::new();
+    let bell = registered.bell();
+    let hears_bells = !hello.plain;
+    let mut bells = Bells::default();
     let (cols0, rows0) = client_size.lock().await.dimensions;
     if let Some(bus) = &bus {
         bus.publish(shux_core::event::EventData::ClientConnected {
@@ -1545,6 +1569,16 @@ async fn run_attach_loop(
                 break;
             }
             _ = alive_tick.tick() => {}
+            _ = bell.notified(), if hears_bells && !bells.owed => {
+                bells.hear(tokio::time::Instant::now());
+            }
+            room = out_tx.reserve(), if bells.owed => {
+                bells.ring(tokio::time::Instant::now());
+                // Closed: `conn` ends the loop.
+                if let Ok(room) = room {
+                    room.send(AttachServerFrame::Bell);
+                }
+            }
             room = out_tx.reserve(), if !pending_clipboard.is_empty() => {
                 match room {
                     Ok(room) => {
@@ -18099,6 +18133,89 @@ mod tests {
         );
 
         client.stop().await;
+        fixture.stop();
+    }
+
+    /// A flood of bells rings the terminal once a second and leaves nothing to
+    /// ring after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_of_bells_rings_once_a_second() {
+        let start = tokio::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut bells = Bells::default();
+        let mut rang = Vec::new();
+        for ms in (0..=2500).step_by(10) {
+            bells.hear(at(ms));
+            if bells.owed {
+                bells.ring(at(ms));
+                rang.push(ms);
+            }
+        }
+        assert_eq!(rang, [0, 1100, 2200]);
+
+        // A full queue held one back: the wait counts from when it left.
+        bells.hear(at(4000));
+        bells.ring(at(9000));
+        bells.hear(at(9010));
+        assert!(!bells.owed, "two bells left together");
+    }
+
+    /// A program in a window nobody looks at rings every terminal on the
+    /// session, read-only ones too, but not one that takes text and colour only.
+    #[tokio::test]
+    async fn a_pane_bell_rings_every_terminal_on_its_session_but_a_plain_one() {
+        let fixture = attach_fixture().await;
+        let _io = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
+        let mut clients = Vec::new();
+        for (plain, read_only) in [(false, false), (false, true), (true, false)] {
+            let opts = ClientOpts {
+                plain,
+                read_only,
+                ..ClientOpts::default()
+            };
+            let seen = crate::onboarding::OnboardingHandle::from_state_for_test(Default::default());
+            clients.push(Client::attach_as(&fixture, 80, 24, seen, opts).await);
+        }
+        crate::pane_spawn::spawn_pane_pty(
+            fixture.second_window_pane,
+            std::env::temp_dir(),
+            ["/bin/sh", "-c", "printf '\\a'; exec cat"]
+                .map(String::from)
+                .to_vec(),
+            shux_pty::handle::PtySize::default(),
+            Vec::new(),
+            false,
+            fixture.io_state.clone(),
+            fixture.cancel.child_token(),
+            fixture.graph.clone(),
+        )
+        .await
+        .expect("spawn the program that rings");
+
+        let mut plain = clients.pop().expect("the plain client");
+        for (client, who) in clients.iter_mut().zip(["a client", "a read-only client"]) {
+            assert!(
+                client
+                    .frames_until(|frame, _| matches!(frame, AttachServerFrame::Bell))
+                    .await,
+                "{who} never heard the bell"
+            );
+        }
+        plain.send(&AttachClientFrame::Detach).await;
+        let mut rang = false;
+        assert!(
+            plain
+                .frames_until(|frame, _| {
+                    rang |= matches!(frame, AttachServerFrame::Bell);
+                    matches!(frame, AttachServerFrame::DetachAck)
+                })
+                .await,
+            "the plain client never left"
+        );
+        assert!(!rang, "a bell reached a plain client");
+        for client in clients {
+            client.stop().await;
+        }
         fixture.stop();
     }
 

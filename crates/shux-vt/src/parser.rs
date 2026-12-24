@@ -273,6 +273,8 @@ pub struct VtHandler<'a> {
     /// The default colours when the alternate screen was entered: the
     /// shell's, which a full-screen program's OSC 10/11 do not change.
     pub(crate) primary_defaults: &'a mut TerminalDefaultColors,
+    /// Set by BEL, until the pane's owner takes it.
+    pub(crate) bell: &'a mut bool,
 }
 
 impl<'a> VtHandler<'a> {
@@ -1328,7 +1330,7 @@ impl<'a> vte::Perform for VtHandler<'a> {
         }
         match byte {
             // BEL -- bell.
-            0x07 => { /* emit bell event in the future */ }
+            0x07 => *self.bell = true,
             // BS -- backspace.
             0x08 => {
                 if self.cursor.col > 0 {
@@ -2707,6 +2709,7 @@ mod tests {
                 program_status: &mut None,
                 image_stores: &mut image_stores,
                 primary_defaults: &mut Default::default(),
+                bell: &mut false,
             };
             f(&mut handler, &mut self.parser)
         }

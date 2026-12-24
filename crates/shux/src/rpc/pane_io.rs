@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shux_rpc::{Policy, Sensitivity};
+use shux_ui::keyboard::{self, KeyEncoding};
 use tokio::sync::Mutex;
 
 use crate::clients::PinGuard;
@@ -141,7 +142,7 @@ pub(crate) fn register_pane_io_methods(
                     let pane_id = resolve_pane_id_from_params(&gh, &params)?;
                     refuse_own_pane(&params, pane_id)?;
 
-                    let bytes = if let Some(text) = params.get("text").and_then(|v| v.as_str()) {
+                    let mut bytes = if let Some(text) = params.get("text").and_then(|v| v.as_str()) {
                         text.as_bytes().to_vec()
                     } else if let Some(b64) = params.get("data").and_then(|v| v.as_str()) {
                         use base64::Engine;
@@ -155,12 +156,21 @@ pub(crate) fn register_pane_io_methods(
                             "missing 'text' or 'data' parameter",
                         ));
                     };
+                    let as_typed = match params.get("as_typed") {
+                        None => false,
+                        Some(v) => v.as_bool().ok_or_else(|| {
+                            shux_rpc::RpcError::invalid_params("'as_typed' must be true or false")
+                        })?,
+                    };
 
                     // Not held while waiting for room: it is a second copy.
                     drop(params);
                     let len = bytes.len();
                     let patience = tokio::time::Instant::now() + crate::resume_restore::HANDOFF_PATIENCE;
                     crate::resume_restore::await_handoff(&io, pane_id, patience).await?;
+                    if as_typed && let Some(vt) = io.lock().await.vts.get(&pane_id) {
+                        keyboard::type_cursor_keys(&mut bytes, KeyEncoding::of(vt.modes()));
+                    }
                     send_to_pane(&io, pane_id, bytes).await?;
 
                     Ok(serde_json::json!({
@@ -2677,6 +2687,46 @@ mod tests {
         )
         .await;
         assert_eq!(writer_rx.recv().await.unwrap(), b"\x1b[201~\x03");
+        harness.stop().await;
+    }
+
+    /// `as_typed` puts arrows, Home and End in the form the pane's program
+    /// asked for, and leaves every other byte alone.
+    #[tokio::test]
+    async fn send_keys_as_typed_follows_the_programs_cursor_key_mode() {
+        let normal = "a\x1b[A\x1b\x1b[H\x1b[1;2D\x1b[3~\x1b[F";
+        let application = "a\x1bOA\x1b\x1bOH\x1b[1;2D\x1b[3~\x1bOF";
+        let harness = RpcHarness::new();
+        for (n, (modes, as_typed, want)) in [
+            ("", true, normal),
+            ("\x1b[?1h", true, application),
+            ("\x1b[?1h", false, normal),
+            ("\x1b[?1h\x1b[?1l", true, normal),
+            // The kitty protocol has one form for them, whatever DECCKM says.
+            ("\x1b[?1h\x1b[>1u", true, normal),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, _, pane_id) = harness.seed_session(&format!("arrows-{n}")).await;
+            let mut writer_rx = harness.seed_io(pane_id, modes.as_bytes()).await;
+            dispatch_ok(
+                &harness.router,
+                "pane.send_keys",
+                serde_json::json!({
+                    "pane_id": pane_id.to_string(),
+                    "text": normal,
+                    "as_typed": as_typed,
+                }),
+            )
+            .await;
+            let got = writer_rx.recv().await.unwrap();
+            assert_eq!(
+                got.escape_ascii().to_string(),
+                want.as_bytes().escape_ascii().to_string(),
+                "modes {modes:?}, as_typed {as_typed}"
+            );
+        }
         harness.stop().await;
     }
 

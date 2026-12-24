@@ -58,6 +58,13 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
 - With multiple attached clients, writes route only to the last writable, non-`--plain`
   client that sent input to that pane (never `--read-only`, `--plain`, or share guests).
 
+## The bell
+
+- A bell (BEL) from any pane of the session, focused or not and in any window, rings every
+  terminal attached to it, `--read-only` ones too, at most once a second. More within that
+  second are dropped, not queued.
+- `--plain` attaches and share guests never hear it.
+
 ## Long pastes on macOS
 
 - A program that stops reading holds the rest of a long paste in shux, in order, with

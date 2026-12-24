@@ -158,6 +158,8 @@ pub struct VirtualTerminal {
     pending_clipboard: Vec<Osc52Write>,
     /// Set when an OSC 52 write exceeded the configured cap since the last drain.
     clipboard_oversize: bool,
+    /// Set when the bell rang since the last [`Self::take_bell`].
+    bell: bool,
     commands: commands::CommandBoundaries,
     /// The absolute row the last prompt started on.
     prompt_row: Option<u64>,
@@ -359,6 +361,7 @@ impl VirtualTerminal {
             resume_held: 0,
             pending_clipboard: Vec::new(),
             clipboard_oversize: false,
+            bell: false,
             commands: commands::CommandBoundaries::default(),
             prompt_row: None,
             primary_defaults: TerminalDefaultColors::default(),
@@ -616,6 +619,7 @@ impl VirtualTerminal {
             program_status: &mut self.program_status,
             image_stores: &mut self.graphics.stores,
             primary_defaults: &mut self.primary_defaults,
+            bell: &mut self.bell,
         };
         self.parser.advance(&mut handler, bytes);
     }
@@ -839,6 +843,11 @@ impl VirtualTerminal {
     /// since the last call.
     pub fn take_clipboard_oversize(&mut self) -> bool {
         std::mem::take(&mut self.clipboard_oversize)
+    }
+
+    /// Whether the bell rang since the last call.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell)
     }
 
     /// Update the decoded byte limit for OSC 52 clipboard writes.

@@ -12,6 +12,11 @@ pub(crate) const INPUT_ANSWER: std::time::Duration = std::time::Duration::from_m
 /// its own input did.
 pub(crate) const EARLY_FRAME_GAP: std::time::Duration = std::time::Duration::from_millis(2);
 
+/// The space between bells sent to one client. Longer than the client's own,
+/// so that one a little late on the way does not cost the next.
+pub(crate) const BELL_QUIET: std::time::Duration =
+    shux_ui::attach::BELL_GAP.saturating_add(std::time::Duration::from_millis(100));
+
 /// The space between two waiting panes' rewraps.
 pub(crate) const REWRAP_GAP: std::time::Duration = std::time::Duration::from_millis(10);
 

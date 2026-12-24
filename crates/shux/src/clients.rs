@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use shux_core::event::ClientId;
 use shux_core::model::{PaneId, SessionId};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -78,6 +78,8 @@ struct Entry {
     focused: bool,
     /// Writable and not `--plain`: eligible to receive OSC 52 clipboard writes.
     clipboard_capable: bool,
+    /// Holds one permit however often it rings: a flood queues nothing.
+    bell: Arc<Notify>,
 }
 
 impl State {
@@ -235,6 +237,7 @@ impl ClientRegistry {
         on_remove: Option<Box<dyn FnOnce() + Send>>,
     ) -> Registered {
         let (id, votes) = (info.id, info.votes);
+        let bell = Arc::new(Notify::new());
         {
             let mut s = self.state();
             let seq = s.next_seq;
@@ -246,6 +249,7 @@ impl ClientRegistry {
                 end,
                 on_remove,
                 seq,
+                bell: bell.clone(),
             };
             s.clients.insert(id, entry);
         }
@@ -253,6 +257,16 @@ impl ClientRegistry {
         Registered {
             registry: self.clone(),
             id,
+            bell,
+        }
+    }
+
+    /// A pane of `session` rang its bell: tell every client attached to it.
+    pub fn ring(&self, session: SessionId) {
+        for entry in self.state().clients.values() {
+            if entry.info.session_id == session {
+                entry.bell.notify_one();
+            }
         }
     }
 
@@ -581,11 +595,17 @@ fn elect(current: Option<ClientId>, voters: &[&ClientInfo]) -> Option<ClientId> 
 pub struct Registered {
     registry: ClientRegistry,
     id: ClientId,
+    bell: Arc<Notify>,
 }
 
 impl Registered {
     pub fn id(&self) -> ClientId {
         self.id
+    }
+
+    /// Woken when a pane of this client's session rings.
+    pub fn bell(&self) -> Arc<Notify> {
+        self.bell.clone()
     }
 }
 

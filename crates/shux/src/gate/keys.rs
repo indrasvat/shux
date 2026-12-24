@@ -3,7 +3,8 @@
 //! A key string mixes literal text and `<...>` tokens, exactly like vim's `:normal`:
 //! `":wq<CR>"` → `:wq` + `0x0d`. Unknown `<...>` tokens are an ERROR (fail closed),
 //! not sent literally — a typo'd chord must not silently drive the TUI wrong. `<lt>`
-//! escapes a literal `<`. Arrow/function keys use xterm "normal" CSI forms.
+//! escapes a literal `<`. Arrow/function keys use xterm "normal" CSI forms; the daemon puts
+//! arrows, Home and End in the form the program asked for (`as_typed`).
 
 /// Decode one key string into the bytes to send to the PTY.
 pub fn encode(s: &str) -> Result<Vec<u8>, String> {

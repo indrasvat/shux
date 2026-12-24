@@ -15,6 +15,7 @@ use crate::gate::cell_compare::{
     mask_hash, unicode_width_version,
 };
 use shux_raster::Rasterizer;
+use shux_ui::keyboard::has_cursor_keys;
 use shux_vt::{FrameEnvelope, MaskSet, SCHEMA_VERSION};
 
 use tokio::net::UnixStream;
@@ -27,6 +28,7 @@ use super::outcome::{FrameKind, FrameOutcome, RunOutcome, TerminalOutcome};
 use super::scenario::{MaskSpec, Scenario, Step};
 use super::signal::{RunnerSignal, TimeoutClass};
 use crate::cli::{RpcClientError, rpc_call};
+use crate::client::DaemonTooOld;
 
 const FONT_SIZE: f32 = 16.0;
 /// The scratch quota (`lens_scratch::SCRATCH_QUOTA`) surfaced as a raw signal.
@@ -925,10 +927,10 @@ async fn drive_step(
             }
         }
 
-        Step::TypeText { text } => send_keys(stream, pane_id, text.as_bytes()).await,
+        Step::TypeText { text } => send_keys(stream, pane_id, text.as_bytes(), false, trace).await,
 
         Step::Keys { keys } => match keys::encode_all(keys) {
-            Ok(bytes) => send_keys(stream, pane_id, &bytes).await,
+            Ok(bytes) => send_keys(stream, pane_id, &bytes, has_cursor_keys(&bytes), trace).await,
             Err(e) => {
                 trace.emit(RunnerSignal::ParseError {
                     message: format!("step {idx}: {e}"),
@@ -937,7 +939,7 @@ async fn drive_step(
             }
         },
 
-        Step::Paste { text } => send_keys(stream, pane_id, text.as_bytes()).await,
+        Step::Paste { text } => send_keys(stream, pane_id, text.as_bytes(), false, trace).await,
 
         Step::Resize { rows, cols } => {
             let params = serde_json::json!({ "pane_id": pane_id, "cols": cols, "rows": rows });
@@ -1296,10 +1298,30 @@ async fn settle(
 /// NEXT step: an `expect_exit` consumes it (`expected_child_exit`), anything else reports
 /// it via the pre-step check (`child_exit`). Only `expect_exit` may bless an exit
 /// (council resolution — "next step is expect_exit" never blesses an exit mid-action).
-async fn send_keys(stream: &mut UnixStream, pane_id: &str, bytes: &[u8]) -> StepFlow {
+///
+/// `as_typed` asks for cursor keys in the form the program wants. A daemon too old for
+/// that typed nothing, which the step reports.
+async fn send_keys(
+    stream: &mut UnixStream,
+    pane_id: &str,
+    bytes: &[u8],
+    as_typed: bool,
+    trace: &mut Trace,
+) -> StepFlow {
     let text = String::from_utf8_lossy(bytes).to_string();
-    let params = serde_json::json!({ "pane_id": pane_id, "text": text });
-    let _ = rpc_call(stream, "pane.send_keys", params).await;
+    let mut params = serde_json::json!({ "pane_id": pane_id, "text": text });
+    if as_typed {
+        params["as_typed"] = true.into();
+    }
+    if let Err(RpcClientError::Rpc { code, data, .. }) =
+        rpc_call(stream, "pane.send_keys", params).await
+        && let Some(too_old) = DaemonTooOld::from_error(code, data.as_ref())
+    {
+        trace.emit(RunnerSignal::ParseError {
+            message: format!("arrow keys not sent: {too_old}"),
+        });
+        return StepFlow::Stop;
+    }
     StepFlow::Continue
 }
 

@@ -715,6 +715,103 @@ async fn a_signal_ends_a_client_whose_terminal_stopped_reading() {
     );
 }
 
+/// Bells rung while the terminal was not reading come to one, not a burst.
+#[tokio::test]
+async fn a_terminal_that_stopped_reading_rings_once_when_it_reads_again() {
+    const BELLS: usize = 5;
+    // More than a pty holds, so the client is mid-write when the bells come.
+    const STALLED_BYTES: usize = 1024 * 1024;
+    // Linux cannot tell the client that a bell alone was not read yet.
+    let queued_first: &[usize] = if cfg!(target_os = "macos") {
+        &[0, STALLED_BYTES]
+    } else {
+        &[STALLED_BYTES]
+    };
+    for &queued_first in queued_first {
+        let h = Harness::new();
+        let listener = h.stand_in_attach("bell-stalled").await;
+        let mut client = AttachedClient::spawn(&h, "bell-stalled");
+        let deadline = shux_testkit::Deadline::start();
+        let (stream, _) = deadline
+            .run(listener.accept())
+            .await
+            .expect("the client never connected")
+            .expect("accept");
+        let mut framed = Framed::new(stream, shux_rpc::create_codec());
+        deadline
+            .run(framed.next())
+            .await
+            .expect("no hello")
+            .expect("closed before the hello")
+            .expect("read hello");
+        let ready = AttachReady::Ok {
+            session_id: "stand-in".into(),
+            session_name: "bell-stalled".into(),
+            active_window_id: "stand-in".into(),
+            active_pane_id: "stand-in".into(),
+            protocol: ATTACH_PROTOCOL_VERSION,
+            plain: false,
+            read_only: false,
+            resize_sync: false,
+            key_mode: false,
+        };
+        let render = |bytes: &[u8]| AttachServerFrame::Render {
+            data: BASE64.encode(bytes),
+            frame: Some(1),
+        };
+        let encode = |frame: &AttachServerFrame| Bytes::from(serde_json::to_vec(frame).unwrap());
+        for first in [
+            Bytes::from(serde_json::to_vec(&ready).unwrap()),
+            encode(&render(
+                b"\x1b[38;2;120;220;180mT\x1b[38;5;208mI\x1b[38;5;4m",
+            )),
+        ] {
+            framed.send(first).await.expect("start the client");
+        }
+        client.wait_until_drawing();
+        client.stop_reading();
+        drain(&client.master, &client.seen);
+        assert_eq!(unread_by_terminal(&client), 0, "the start did not drain");
+        let started = client.seen().len();
+
+        let mut sent = Vec::new();
+        if queued_first > 0 {
+            sent.push(encode(&render(&vec![b'x'; queued_first])));
+        }
+        sent.extend((0..BELLS).map(|_| encode(&AttachServerFrame::Bell)));
+        sent.push(encode(&render(b"the end")));
+        for frame in sent {
+            deadline
+                .run(framed.send(frame))
+                .await
+                .expect("the client stopped taking frames")
+                .expect("send a frame");
+        }
+        assert!(
+            poll_until(BUDGET, || unread_by_terminal(&client) > 0),
+            "nothing waited for the terminal; this test proves nothing"
+        );
+
+        let resumed = std::time::Instant::now();
+        client.reader = Some(Reader::spawn(&client.master, client.seen.clone()));
+        assert!(
+            poll_until(BUDGET, || lock(&client.seen).ends_with(b"the end")),
+            "the client never wrote what came after the bells"
+        );
+        let rang = client.seen()[started..]
+            .iter()
+            .filter(|&&byte| byte == 0x07)
+            .count();
+        // why: a ceiling derived from elapsed time; load adds time, so it only loosens
+        // ast-grep-ignore: test-wall-clock
+        let most = 1 + resumed.elapsed().as_secs() as usize;
+        assert!(
+            (1..=most).contains(&rang),
+            "{rang} of {BELLS} bells rang at once, with {queued_first} bytes queued before them"
+        );
+    }
+}
+
 /// Output queued behind the PTY that the terminal has not read. macOS only:
 /// Linux reports 0 for a PTY slave whatever is queued.
 #[cfg(target_os = "macos")]
