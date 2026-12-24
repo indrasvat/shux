@@ -271,7 +271,11 @@ RULE_GIT = check-topic-branch check-commit-form check-frozen-docs check-committe
 RULE_WARNINGS = check-comment-density check-cargo-color check-test-on-base
 
 .PHONY: check-claude-rules
-check-claude-rules: python-ready $(RULE_CLIPPY) $(RULE_SOURCE) $(RULE_GIT) $(RULE_WARNINGS) check-test-shortcuts check-colour-probes test-agent-review-guard ## Enforce CLAUDE.md source, Git and PR rules
+check-claude-rules: python-ready $(RULE_CLIPPY) $(RULE_SOURCE) $(RULE_GIT) $(RULE_WARNINGS) check-test-shortcuts check-colour-probes test-agent-review-guard test-claude-rules ## Enforce CLAUDE.md source, Git and PR rules
+
+.PHONY: test-claude-rules
+test-claude-rules: python-ready ## Verify which PR descriptions the form check accepts
+	@"$(abspath $(CHECK_BIN)/uv)" run --script scripts/test-claude-rules.py
 
 .PHONY: $(RULE_CLIPPY)
 $(RULE_CLIPPY): check-rule-clippy

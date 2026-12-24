@@ -64,10 +64,10 @@ impl Harness {
     async fn stand_in_attach(&self, name: &str) -> tokio::net::UnixListener {
         self.create_session(name);
         let socket = self.runtime_dir().join("shux/attach.sock");
-        shux_testkit::wait_until_async("the daemon's attach socket", || {
-            std::future::ready(socket.exists())
-        })
-        .await;
+        assert!(
+            socket.exists(),
+            "the daemon answered without its attach socket"
+        );
         let pending = socket.with_extension("new");
         let listener = tokio::net::UnixListener::bind(&pending).expect("bind stand-in");
         // A gap between unlink and bind lets the daemon reclaim its socket.
