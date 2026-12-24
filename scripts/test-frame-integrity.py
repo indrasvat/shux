@@ -15,7 +15,7 @@ import runpy
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 frame = runpy.run_path(str(Path(__file__).with_name("frame-integrity.py")))
@@ -60,6 +60,32 @@ class VimStartTest(unittest.TestCase):
         with patch.dict(scroll_vim.__globals__, time=SimpleNamespace(monotonic=lambda: client.now)):
             scroll_vim(client)
         self.assertEqual(client.keys[-3:], [b"\x06", b"\x06", b"\x15"])
+
+
+class TypedSplit(FragmentedVim):
+    """tmux leaves the cursor in the new pane and writes the typed word there, just before a flood redraw."""
+
+    wait_for_text = frame["AttachPty"].wait_for_text
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.output.append(b"\x1b[1;57Hsplit-ready\x1b[2;57H")
+
+    def send(self, data: bytes) -> None:
+        if data == b"split-typed\r":
+            self.output.append(b"split-typed" + frame["BEGIN"] + b"\x1b[HB00000001  Compiling crate" + frame["END"])
+
+
+class SplitTest(unittest.TestCase):
+    def test_a_word_written_at_the_cursor_is_seen_before_a_flood_redraw(self) -> None:
+        client = TypedSplit()
+        scenario = frame["vim_scenario"]
+        typed = Mock(side_effect=InterruptedError)
+        fakes = {"command": Mock(), "scroll_vim": typed, "time": SimpleNamespace(monotonic=lambda: client.now)}
+        with tempfile.TemporaryDirectory() as area, patch.dict(scenario.__globals__, fakes):
+            with self.assertRaises(InterruptedError):
+                scenario(client, "tmux", [], {}, Path(area), flood=True)
+        typed.assert_called_once_with(client)
 
 
 def update(rows: dict[int, str]) -> dict[str, object]:
