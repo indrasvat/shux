@@ -3,11 +3,16 @@
 # requires-python = ">=3.14"
 # dependencies = ["pyte==0.8.2"]
 # ///
-"""Replay a Vim startup update split across two PTY reads."""
+"""Replay hand-made updates: a split Vim startup, a late frame, a new split."""
 
+import base64
 from collections import deque
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 import runpy
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -55,6 +60,68 @@ class VimStartTest(unittest.TestCase):
         with patch.dict(scroll_vim.__globals__, time=SimpleNamespace(monotonic=lambda: client.now)):
             scroll_vim(client)
         self.assertEqual(client.keys[-3:], [b"\x06", b"\x06", b"\x15"])
+
+
+def update(rows: dict[int, str]) -> dict[str, object]:
+    text = "".join(f"\x1b[{row};1H\x1b[K{text}" for row, text in rows.items()).encode()
+    return {"kind": "output", "data": base64.b64encode(frame["BEGIN"] + text + frame["END"]).decode()}
+
+
+def build(first: int, count: int, *, cut: int = 0) -> dict[int, str]:
+    return {row + 2: "│" + f"B{first + row:08d}  Compiling crate"[cut:] for row in range(count)}
+
+
+class CheckTest(unittest.TestCase):
+    COLS = 40
+    ROWS = 9
+
+    def defects(self, phase: str, *records: dict[str, object]) -> str:
+        """The torn and blank rows `check` finds in a shux recording of `records`."""
+        size = {"kind": "size", "cols": self.COLS, "rows": self.ROWS}
+        start = [size, update(build(1, 6) | {1: "top", 8: "end", 9: "frame-ready split-typed"}), {"kind": "phase", "label": phase}]
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as log:
+            for n, record in enumerate([*start, *records, {"kind": "end"}]):
+                print(json.dumps({"t": n / 10, **record}), file=log)
+            log.flush()
+            with redirect_stdout(StringIO()):
+                errors = frame["check"](Path(log.name), "shux", False)
+        return "\n".join(e for e in errors if "mixed rows" in e or "went blank" in e or "never repainted" in e)
+
+    SMALLER = {"kind": "size", "cols": 40, "rows": 7}
+    REPAINT = update(build(20, 4) | {1: "top", 6: "end", 7: "status"})
+
+    def test_a_frame_drawn_before_a_resize_is_read_at_its_own_size(self) -> None:
+        late = update({row: text for row, text in build(4, 6).items()})
+        self.assertEqual(self.defects("resize-live", self.SMALLER, late, self.REPAINT), "")
+
+    def test_torn_rows_around_a_resize_are_found(self) -> None:
+        torn = update(dict(list(build(4, 6).items())[:3]))
+        self.assertIn("mixed rows", self.defects("resize-live", self.SMALLER, torn, self.REPAINT))
+        self.assertIn("mixed rows", self.defects("resize-live", self.SMALLER, self.REPAINT, torn))
+        repaint = update(build(20, 2) | {4: "│B00000099"} | {1: "top", 5: "│B00000023", 6: "end", 7: "status"})
+        self.assertIn("mixed rows", self.defects("resize-live", self.SMALLER, repaint))
+
+    def test_a_full_frame_of_the_taller_size_is_not_the_repaint(self) -> None:
+        late = update(build(4, 5) | {1: "top", 7: "│B00000099", 8: "end", 9: "status"})
+        self.assertIn("mixed rows", self.defects("resize-live", self.SMALLER, late, self.REPAINT))
+
+    def test_a_resize_that_brings_no_repaint_is_found(self) -> None:
+        self.assertIn("never repainted at 40x7", self.defects("resize-live", self.SMALLER))
+
+    def test_only_a_grid_not_yet_narrowed_excuses_missing_rows_at_a_split(self) -> None:
+        def split(title: str, rows: dict[int, str], phase: str = "split") -> str:
+            return self.defects(phase, update(rows | {1: title}))
+
+        label = "╭─ python ⤡ 38×6 ─"
+        shifted = build(1, 6, cut=6)
+        self.assertEqual(split(label, shifted), "")
+        self.assertEqual(split(label, build(997, 6, cut=6)), "")
+        self.assertIn("went blank", split(label, shifted | {5: "│777  Compiling crate"}))
+        self.assertIn("went blank", split("╭─ python ─", shifted))
+        self.assertIn("went blank", split("╭─ python ⤡ 18×6 ─", shifted))
+        self.assertIn("went blank", split(label, shifted | {4: "│"}))
+        self.assertIn("went blank", split(label, dict.fromkeys(shifted, "│")))
+        self.assertIn("went blank", split(label, shifted, "resize-live"))
 
 
 if __name__ == "__main__":

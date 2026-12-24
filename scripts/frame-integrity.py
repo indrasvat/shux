@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import suppress
 import errno
 import fcntl
+from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,8 @@ FLOOD_LIVE = (64, 0.005)
 COPY_SIZE = (104, 40)
 FINAL_SIZE = (132, 45)
 BUILD_ROW = re.compile(r"\bB(\d{8})\b")
+CUT_BUILD_ROW = re.compile(r"^│(\d{1,8}) +Compiling ")
+CURSOR_ROW = re.compile(rb"\x1b\[(\d+);\d+H")
 VIM_ROW = re.compile(r"\bV(\d{5})\b")
 VIM_RULER = re.compile(r"\d+,\d+ +(?:Top|Bot|\d+%)")
 TERMINAL_SETUP = re.compile(rb"(?:\x1b\[\?(?:1049|1000|1002|1004|1006|2004)h|\x1b\[>0u)*")
@@ -81,9 +84,15 @@ class ByteStream(pyte.ByteStream):
 
 
 class Replay:
-    """Delay presentation during sync, even when a delimiter spans PTY reads."""
+    """Delay presentation during sync, even when a delimiter spans PTY reads.
 
-    def __init__(self, cols: int, rows: int, inspect: Callable[[float, tuple[str, ...], str], None]) -> None:
+    With `repaints`, a new size starts at the frame that addresses all of its
+    rows: frames drawn before the client heard of it are judged at the old one.
+    """
+
+    def __init__(
+        self, cols: int, rows: int, inspect: Callable[[float, tuple[str, ...], str], None], *, repaints: bool = False,
+    ) -> None:
         self.screen = Screen(cols, rows)
         self.stream = ByteStream(self.screen)
         self.inspect = inspect
@@ -97,6 +106,9 @@ class Replay:
         self.resize_revision = 0
         self.frame_revision = 0
         self.visible = tuple(self.screen.display)
+        self.repaints = repaints
+        self.new_size: tuple[int, int] | None = None
+        self.unplaced = bytearray()
 
     def shown(self) -> tuple[str, ...]:
         return self.visible if self.sync else tuple(self.screen.display)
@@ -131,6 +143,7 @@ class Replay:
                 buf = buf[len(BEGIN):]
             elif buf.startswith(END):
                 self.bad_delimiters += not self.sync
+                self.place()
                 self.sync = False
                 self.frames.append(t)
                 self.visible = tuple(self.screen.display)
@@ -147,12 +160,32 @@ class Replay:
                 self.outside += len(data)
             else:
                 self.startup_outside.extend(data)
+        elif self.new_size:
+            self.unplaced.extend(data)
+            return
         self.stream.feed(data)
+
+    def place(self) -> None:
+        """Draw a frame that ended after a resize, at the size it was drawn for."""
+        if self.new_size:
+            cols, rows = self.new_size
+            if {int(row) for row in CURSOR_ROW.findall(self.unplaced)} == set(range(1, rows + 1)):
+                self.set_size(cols, rows)
+                self.new_size = None
+                self.frame_revision = self.resize_revision
+        self.stream.feed(bytes(self.unplaced))
+        self.unplaced.clear()
+
+    def set_size(self, cols: int, rows: int) -> None:
+        self.screen.resize(lines=rows, columns=cols)
+        self.resize_revision += 1
 
     def resize(self, t: float, cols: int, rows: int) -> None:
         self.advance(t)
-        self.screen.resize(lines=rows, columns=cols)
-        self.resize_revision += 1
+        if not self.repaints:
+            self.set_size(cols, rows)
+        elif (cols, rows) != (self.screen.columns, self.screen.lines) or self.new_size:
+            self.new_size = (cols, rows)
 
 
 class AttachClosed(RuntimeError):
@@ -612,6 +645,21 @@ def first_discontinuity(numbers: tuple[tuple[int, int], ...]) -> tuple[tuple[int
     return None
 
 
+def shows_unsplit_grid(rows: tuple[str, ...]) -> bool:
+    """#431: a new split can show the right end of a grid not yet narrowed.
+
+    shux names the grid's size in the title, and every row still carries the
+    build log, in order, by the digits that are left of its numbers.
+    """
+    size = f"⤡ {len(rows[0]) - 2}×{len(rows) - 3}"
+    numbers = [match[1] for row in rows if (match := CUT_BUILD_ROW.search(row))]
+    return (
+        size in rows[0]
+        and len(numbers) == len(rows) - 3
+        and all((int(upper) + 1 - int(lower)) % 10 ** len(upper) == 0 for upper, lower in pairwise(numbers))
+    )
+
+
 def check(path: Path, product: str, smoke: bool) -> list[str]:
     phase = "startup"
     seen: set[str] = set()
@@ -654,7 +702,7 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
                 torn.setdefault(reason, (phase, round(t, 3), *gap))
                 torn_counts[reason] += 1
         if phase in BUILD_VIEW_PHASES:
-            if len(numbers) < 2:
+            if len(numbers) < 2 and not (phase == "split" and shows_unsplit_grid(rows)):
                 blank.setdefault(phase, round(t, 3))
                 blank_counts[phase] += 1
             if gap := first_discontinuity(numbers):
@@ -699,7 +747,8 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
             if replay is None:
                 if record["kind"] != "size":
                     return [f"{product}: capture must begin with its PTY dimensions"]
-                replay = Replay(record["cols"], record["rows"], inspect)
+                # tmux redraws a new size in several updates.
+                replay = Replay(record["cols"], record["rows"], inspect, repaints=product == "shux")
             elif record["kind"] == "size":
                 replay.resize(t, record["cols"], record["rows"])
             elif record["kind"] == "output":
@@ -727,6 +776,8 @@ def check(path: Path, product: str, smoke: bool) -> list[str]:
     print(f"{product}: {len(replay.frames)} ESUs, {replay.outside} bytes outside sync", flush=True)
     print(f"{product}: terminal setup {len(replay.startup_outside)} B outside sync, teardown {teardown_bytes} B", flush=True)
     errors = []
+    if replay.new_size:
+        errors.append(f"{product}: never repainted at {replay.new_size[0]}x{replay.new_size[1]}")
     delimiter_defects = replay.bad_delimiters + int(replay.sync) + bool(replay.pending)
     if delimiter_defects:
         message = f"{product}: unbalanced synchronized updates (count {delimiter_defects})"
