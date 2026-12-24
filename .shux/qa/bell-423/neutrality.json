@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "tool": "scripts/vt-neutrality.sh",
-  "base": "58bbb2dfba796e918bbe671e49a6ab27339f343f",
-  "head": "fdda55991b5ef2023bf606a4d92bff42826ac96f",
+  "base": "66e02af51cbcf535ab7dbefaa667a055b1df4c6c",
+  "head": "7bd87e98c0ca16673e0c1fb38f6a4a1c0f0acb9b",
   "dirty": false,
   "toolchain_key": "feb7d9ad0cab6c82",
   "base_cache_hit": false,
