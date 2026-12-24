@@ -1,3 +1,10 @@
+## [0.77.2](https://github.com/indrasvat/shux/compare/v0.77.1...v0.77.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **attach:** a bell in a pane rings your terminal, and lens gate types arrows as asked ([#425](https://github.com/indrasvat/shux/issues/425)) ([dec9fa0](https://github.com/indrasvat/shux/commit/dec9fa01804f820b00a9d2842616cd09abaee192)), closes [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423) [#423](https://github.com/indrasvat/shux/issues/423)
+
 ## [0.77.1](https://github.com/indrasvat/shux/compare/v0.77.0...v0.77.1) (2026-12-24)
 
 
