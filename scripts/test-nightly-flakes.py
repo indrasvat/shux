@@ -60,6 +60,8 @@ class Nightly(unittest.TestCase):
         gh.parent.mkdir()
         gh.write_text(FAKE_GH)
         gh.chmod(0o755)
+        (self.dir / "bin/cargo").write_text('#!/bin/sh\nexit "${FAKE_CARGO:-0}"\n')
+        (self.dir / "bin/cargo").chmod(0o755)
         self.issues([])
         self.env = {**os.environ, "PATH": f"{gh.parent}:{os.environ['PATH']}", "FAKE_GH": str(self.dir),
                     "GITHUB_REPOSITORY": "o/r"}
@@ -186,6 +188,9 @@ class Nightly(unittest.TestCase):
 
     def test_a_search_that_cannot_run_fails(self) -> None:
         self.assertEqual(self.end(self.start("false"))[0], 1)
+        self.env["FAKE_CARGO"] = "101"
+        code, said = self.end(self.start(self.TESTS))
+        self.assertEqual((code, "running" in said), (1, False), said)
 
 
 if __name__ == "__main__":

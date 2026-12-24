@@ -44,9 +44,14 @@ hunt() {
     : "${HUNT_SECONDS:?}"
     mkdir -p "${STRESS_JUNIT_DIR:?}"
     cores="$(getconf _NPROCESSORS_ONLN)"
-    # Its own process group, so ending it ends the tests too.
+    # Its own process group, so ending it ends the tests too. The build comes
+    # first: beside the load it takes twice as long.
     set -m
-    STRESS_COUNT=1000 STRESS_LOAD=$((2 * cores)) make -C "$root" test-stress &
+    (
+        cd "$root"
+        cargo test --workspace --no-run
+        STRESS_COUNT=1000 STRESS_LOAD=$((2 * cores)) exec make test-stress
+    ) &
     search=$!
     set +m
     # GitHub cancels a step with INT, then TERM.
