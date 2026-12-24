@@ -532,8 +532,13 @@ const EVENTS: [Event; 3] = [Event::Press, Event::Repeat, Event::Release];
 /// What a program that asked for `asked` is to read for `key`, where shux had
 /// `kind` tell more keys apart: what the terminal would type at it bare, or
 /// the form named, for the reason given.
-fn wanted(kind: Terminal, asked: Modes, key: Key, event: Event) -> (Vec<u8>, &'static str) {
-    let bare = kind.encode(asked, key, event);
+fn wanted(
+    kind: Terminal,
+    asked: Modes,
+    key: Key,
+    event: Event,
+    bare: Vec<u8>,
+) -> (Vec<u8>, &'static str) {
     let kitty = |key| Terminal::Kitty.encode(asked, key, event);
     let held = key.mods & !LOCKS;
     let xterm = matches!(key.code, Code::F(13..) | Code::Special(_));
@@ -605,19 +610,26 @@ fn every_key_takes_the_form_asked_for(kind: Terminal) {
     let mut wrong = std::collections::BTreeMap::<String, (usize, Vec<String>)>::new();
     let mut named = std::collections::BTreeMap::<&str, usize>::new();
     for key in every_key_held(kind) {
-        for asked in every_mode(key) {
-            for (added, why) in [(5, "a binding"), (7, "the leader held")] {
-                let kitty = asked.kitty | added;
-                let widened = Modes { kitty, ..asked };
-                if widened == asked {
-                    continue;
+        // Each encoding serves as the bare form of one mode and as what is
+        // typed in the modes widened to it.
+        let typed: Vec<_> = every_mode(key)
+            .map(|modes| EVENTS.map(|event| kind.encode(modes, key, event)))
+            .collect();
+        for (n, asked) in every_mode(key).enumerate() {
+            for (e, event) in EVENTS.into_iter().enumerate() {
+                let bare = &typed[n][e];
+                let (want, name) = wanted(kind, asked, key, event, bare.clone());
+                if want != *bare {
+                    *named.entry(name).or_default() += 1;
                 }
-                for event in EVENTS {
-                    let typed = kind.encode(widened, key, event);
-                    let (want, name) = wanted(kind, asked, key, event);
-                    if want != kind.encode(asked, key, event) {
-                        *named.entry(name).or_default() += 1;
+                // The kitty flags are the low bits of `n`.
+                let mut last = n;
+                for (widened, why) in [(n | 5, "a binding"), (n | 7, "the leader held")] {
+                    if widened == last {
+                        continue;
                     }
+                    last = widened;
+                    let typed = &typed[widened][e];
                     let have = match &typed[..] {
                         [] => Vec::new(),
                         typed => for_pane(typed, encoding(asked), true),

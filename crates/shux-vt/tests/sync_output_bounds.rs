@@ -393,13 +393,16 @@ fn a_taken_snapshot_does_not_scale_with_retained_history() {
 /// and is not what this is about.
 #[test]
 fn a_window_that_scrolls_all_history_costs_little_more_than_the_scroll_alone() {
+    const WINDOWS: usize = 2;
+    let lines = format!("{}\r\n", "x".repeat(COLS - 1)).repeat(SCROLLBACK);
     let sweep = |open: &[u8], close: &[u8]| {
-        let mut seq: Vec<u8> = open.to_vec();
-        for _ in 0..80 {
-            seq.extend_from_slice(format!("\x1b[{ROWS}S").as_bytes());
-        }
-        seq.extend_from_slice(close);
-        cost(&mut used_pane(ROWS, COLS, SCROLLBACK), 200, &seq)
+        let mut vt = used_pane(ROWS, COLS, SCROLLBACK);
+        // Full, so every line that scrolls in drops one.
+        vt.set_history_limit(vt.grid().scrollback_bytes());
+        let full = vt.scrollback_len();
+        let swept = cost(&mut vt, WINDOWS, &[open, lines.as_bytes(), close].concat());
+        assert_eq!(vt.scrollback_len(), full, "history was not full");
+        swept
     };
     let synced = sweep(b"\x1b[?2026h", b"\x1b[?2026l");
     let plain = sweep(b"\x1b[?1000h", b"\x1b[?1000l");
@@ -410,14 +413,13 @@ fn a_window_that_scrolls_all_history_costs_little_more_than_the_scroll_alone() {
     // difference rather than a ratio: a ratio would pass just as happily if
     // both sides grew, and it is the extra that is the bug.
     let one_screen = (ROWS * COLS * std::mem::size_of::<shux_vt::Cell>()) as u64;
-    let extra_per_window = synced.bytes.saturating_sub(plain.bytes) / 200;
+    let extra_per_window = synced.bytes.saturating_sub(plain.bytes) / WINDOWS as u64;
     assert!(
         extra_per_window < one_screen * 2,
-        "scrolling {} lines inside a synchronized window added {extra_per_window} bytes per \
+        "scrolling {SCROLLBACK} lines inside a synchronized window added {extra_per_window} bytes per \
          window over the identical scroll with no window open, against a screen's \
          {one_screen} ({} vs {} in total); the frozen frame is pinning history, so the live \
          grid is allocating a replacement for every line it scrolls",
-        80 * ROWS,
         synced.bytes,
         plain.bytes,
     );

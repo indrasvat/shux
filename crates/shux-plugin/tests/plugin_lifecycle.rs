@@ -1123,9 +1123,9 @@ done
 
 /// The other half of #160: raising the budget must NOT slow down detection of
 /// a plugin that actually died. That case never depended on the timeout —
-/// stdout closes and the read returns EOF — so it fails with the paused clock
-/// never having moved.
-#[tokio::test(start_paused = true)]
+/// stdout closes and the read returns EOF. On the real clock: ending a plugin
+/// that is slow to disappear waits on timers.
+#[tokio::test]
 async fn install_still_fails_fast_when_the_plugin_exits_without_a_manifest() {
     let tmp = tempfile::tempdir().unwrap();
     let dies = r#"#!/usr/bin/env bash
@@ -1134,17 +1134,14 @@ exit 3
 "#;
     let script = write_script(tmp.path(), "dies.sh", dies);
 
-    let _hold = hold_clock();
     let mgr = PluginManager::with_state_root(EventBus::new(), tmp.path().join("state"));
-    let start = tokio::time::Instant::now();
     let err = within_budget(tokio::spawn(async move {
         mgr.install(PluginSource::from_path(&script)).await
     }))
     .await
     .expect_err("a plugin that exits without a manifest must fail");
-    assert_eq!(
-        start.elapsed(),
-        Duration::ZERO,
+    assert!(
+        matches!(&err, shux_plugin::PluginError::HandshakeFailed(m) if m == "plugin closed stdout"),
         "a dead plugin must be detected by EOF, not by a timer; error was: {err}"
     );
 }

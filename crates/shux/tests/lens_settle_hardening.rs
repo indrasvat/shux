@@ -55,19 +55,7 @@ fn stable_frames_never_settles_perpetual_animation() {
     let h = Harness::new();
     let f = h.launch_fixture("f3_flip.sh", 80, 24, "AAAAAAAAAA");
 
-    let ok = h.with_token_pump(&f.pane_id, 60, || {
-        let env = h.rpc_raw(
-            "pane.wait_settled",
-            serde_json::json!({
-                "pane_id": f.pane_id, "quiet_ms": 300, "timeout_ms": 2_000, "stable_frames": 3
-            }),
-        );
-        settled(&env, "F3 flip stable_frames")
-    });
-    assert!(
-        !ok,
-        "a genuine A/B animation must never settle under stable_frames"
-    );
+    h.assert_repaints_never_settle(&f.pane_id, "F3 flip stable_frames");
 
     h.kill_session(&f.session_id);
 }
@@ -114,6 +102,9 @@ fn masked_churn_settles_unmasked_does_not() {
     let h = Harness::new();
     let f = h.launch_fixture("f8_repaint.sh", 80, 24, "LENS-F8-REPAINT");
 
+    // Unmasked first: the pump below can leave a token in flight.
+    h.assert_repaints_never_settle(&f.pane_id, "F8 unmasked stable_frames");
+
     // Mask the churning row (0-based row 10, whole 80-col span) → stable → settles.
     let masked = h.with_token_pump(&f.pane_id, 60, || {
         let env = h.rpc_raw(
@@ -128,21 +119,6 @@ fn masked_churn_settles_unmasked_does_not() {
     assert!(
         masked,
         "masking the churning region must let stable_frames settle"
-    );
-
-    // Unmasked: the row-10 churn keeps changing the frame → never K identical → no settle.
-    let unmasked = h.with_token_pump(&f.pane_id, 60, || {
-        let env = h.rpc_raw(
-            "pane.wait_settled",
-            serde_json::json!({
-                "pane_id": f.pane_id, "quiet_ms": 300, "timeout_ms": 2_000, "stable_frames": 3
-            }),
-        );
-        settled(&env, "F8 unmasked stable_frames")
-    });
-    assert!(
-        !unmasked,
-        "an unmasked churning region must prevent stable_frames from settling"
     );
 
     h.kill_session(&f.session_id);
