@@ -318,6 +318,8 @@ pub(crate) struct Scrollback {
     scratch: Vec<u8>,
     scratch_reservation: Option<Reservation>,
     budget: Option<HistoryBudget>,
+    /// Shared with every [`Self::kept`] copy, so the writer knows of its readers.
+    readers: Arc<()>,
 }
 
 impl Clone for Scrollback {
@@ -332,6 +334,7 @@ impl Clone for Scrollback {
             scratch: Vec::new(),
             scratch_reservation: None,
             budget: self.budget.clone(),
+            readers: Arc::default(),
         }
     }
 }
@@ -365,9 +368,41 @@ impl Scrollback {
             self,
             Self {
                 budget,
+                readers: self.readers.clone(),
                 ..Self::default()
             },
         )
+    }
+
+    /// The oldest `len` rows for one reader to keep: their pages are shared,
+    /// and nothing the copy does or adds counts toward the budget.
+    pub(crate) fn kept(&self, len: usize) -> Self {
+        let mut kept = Self {
+            budget: None,
+            readers: self.readers.clone(),
+            ..self.clone()
+        };
+        while kept.len > len {
+            kept.pop();
+        }
+        kept
+    }
+
+    /// How many [`Self::kept`] copies are alive.
+    pub(crate) fn readers(&self) -> usize {
+        Arc::strong_count(&self.readers) - 1
+    }
+
+    /// Whether `page` belongs to a history this one only reads.
+    fn borrows(&self, page: &Page) -> bool {
+        self.budget.is_none() && page.reservation.is_some()
+    }
+
+    /// Drop every row. Pages a reader still holds stop being charged.
+    pub(crate) fn clear(&mut self) {
+        for slice in self.take().pages {
+            slice.page.uncharge();
+        }
     }
 
     /// Take the oldest page, or what is retained of it.
@@ -405,8 +440,13 @@ impl Scrollback {
         }
     }
 
+    /// Drop the oldest page. One that only a passing reader (a save, a search)
+    /// shares stays unless `include_shared`: dropping it frees nothing yet. One
+    /// kept by copy mode goes, or its pane's history would be spared at the
+    /// expense of the others.
     pub(crate) fn release_oldest_page(&mut self, include_shared: bool) -> usize {
         self.free = None;
+        let include_shared = include_shared || self.readers() > 0;
         self.scratch = Vec::new();
         self.scratch_reservation = None;
         if let Some(slice) = self.pages.front() {
@@ -560,6 +600,9 @@ impl Scrollback {
         let appended = self.pages.back_mut().and_then(|tail| {
             let end = tail.end;
             let page = Arc::get_mut(&mut tail.page)?;
+            if self.budget.is_none() && page.reservation.is_some() {
+                return None;
+            }
             if end != page.rows.len() || end >= PAGE_ROWS || tail.last_wrap_override.is_some() {
                 return None;
             }
@@ -637,6 +680,9 @@ impl Scrollback {
     /// Keep a page nobody else reads for the next one to fill.
     pub(crate) fn recycle(&mut self, page: Arc<Page>) {
         self.forget_cached(&page);
+        if self.borrows(&page) {
+            return;
+        }
         match Arc::try_unwrap(page) {
             Ok(mut page) => {
                 let payload = page.payload.get_mut().expect("history page lock");

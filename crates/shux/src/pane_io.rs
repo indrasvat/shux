@@ -1272,6 +1272,59 @@ mod tests {
         assert_eq!(state.history_budget.used(), 0);
     }
 
+    /// Copy mode's lines are outside the budget: reading a pane, at any width,
+    /// neither charges anyone nor changes whose history makes room for output.
+    /// Pages are cut at other lines, so the pane's own share can differ by one.
+    #[test]
+    fn a_reader_changes_nothing_about_who_keeps_what() {
+        let after_output = |reads: bool| {
+            let mut state = PaneIoState::new();
+            let [read, other] = nearly_full(&mut state);
+            let limit = state.history_budget.used();
+            state.history_budget.set_limit(limit);
+            let reader = reads.then(|| {
+                let kept = state.vts[&read].kept();
+                let (narrow, _) = kept.kept_at(8, 20, [(0, 0); 3]);
+                assert_eq!(state.history_budget.used(), limit, "reading was charged");
+                (kept, narrow)
+            });
+            for from in (3000..6000).step_by(100) {
+                numbered(&mut state, read, from..from + 100);
+                if let Some(target) = state.history_budget.take_pressure_target() {
+                    state.reclaim_history_pages(target, 8);
+                }
+            }
+            let left = (
+                oldest_line(&state, read),
+                oldest_line(&state, other),
+                state.history_budget.used(),
+            );
+            state.vts.get_mut(&read).unwrap().process(b"\x1b[3J");
+            let cleared = state.history_budget.used();
+            drop(reader);
+            assert_eq!(
+                state.history_budget.used(),
+                cleared,
+                "charged after a clear"
+            );
+            state.vts.clear();
+            assert_eq!(state.history_budget.used(), 0);
+            (left, cleared)
+        };
+        const PAGE: (usize, usize) = (32 * 1024, 64);
+        let ((oldest, others, used), cleared) = after_output(true);
+        let ((oldest_alone, others_alone, used_alone), cleared_alone) = after_output(false);
+        assert_eq!((others, cleared), (others_alone, cleared_alone));
+        assert!(
+            used.abs_diff(used_alone) < PAGE.0,
+            "{used} for {used_alone}"
+        );
+        assert!(
+            oldest.abs_diff(oldest_alone) < PAGE.1,
+            "{oldest} for {oldest_alone}"
+        );
+    }
+
     #[test]
     fn output_during_a_save_evicts_only_the_oldest_history() {
         let mut state = PaneIoState::new();

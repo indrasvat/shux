@@ -129,7 +129,15 @@ your input to the running program.
 
 For scrollback, search, or keyboard-only selection, use copy mode:
 `Ctrl+Space [` enters copy mode, `/` and `?` search, `v` starts selection,
-`y` yanks, and `q` / `Esc` exits.
+`y` yanks, and `q` / `Esc` exits. Scrolling up with the wheel opens it too, and
+scrolling back down to the bottom leaves it.
+
+While you read, the lines stay as they were when you started: nothing the
+program prints, clears or redraws moves or replaces them, however long you stay.
+That includes the rows at the bottom, which are not live either. The label says
+`new output below` once there is something new to go back to, and `no older lines`
+at the top of the history. A new window size keeps your place and your search,
+and drops the selection.
 
 Each pane keeps about 50 MB of history, about 512 MB across all panes; both
 limits are [configurable](configuration.md#scrollback). Search and copy cover

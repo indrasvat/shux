@@ -248,6 +248,9 @@ pub struct FrameGeometry {
     pub views: HashMap<PaneId, PaneViewport>,
     /// Panes still applying this client's resize, without size chrome until they settle.
     pub pane_sizes_pending: HashSet<PaneId>,
+    /// The pane copy mode reads, and how many rows back into its history the
+    /// view starts: its pictures move down by as many.
+    pub scrolled_back: Option<(PaneId, usize)>,
     /// The earliest pending hidden-cursor latch: a frame drawn then differs.
     pub deadline_ns: Option<u64>,
 }
@@ -296,6 +299,7 @@ pub fn prepare_frame(inputs: &FrameInputs<'_>) -> FrameGeometry {
         views.insert(*pid, view);
     }
     FrameGeometry {
+        scrolled_back: None,
         content,
         borders_on,
         rects,

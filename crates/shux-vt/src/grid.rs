@@ -1489,6 +1489,19 @@ impl Grid {
         }
     }
 
+    /// Give a viewport clone the oldest `len` lines of the history behind it to
+    /// keep, whatever `of` drops later and at any width.
+    pub(crate) fn keep_history(&mut self, of: &Grid, len: usize) {
+        self.history = of.history.kept(len);
+        self.history_limit = usize::MAX;
+        self.config.max_scrollback = usize::MAX;
+        self.evicted = of.evicted;
+    }
+
+    pub(crate) fn readers(&self) -> usize {
+        self.history.readers()
+    }
+
     fn archive_row(&mut self, row: &Row) {
         let dropped = self
             .history
@@ -1868,7 +1881,7 @@ impl Grid {
     /// Clear the scrollback buffer entirely.
     pub fn clear_scrollback(&mut self) {
         let sb = self.scrollback_len();
-        self.history.take();
+        self.history.clear();
         self.evicted = self.evicted.saturating_add(sb as u64);
         self.clears = self.clears.saturating_add(1);
     }

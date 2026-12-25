@@ -64,8 +64,9 @@ pub(crate) struct Keyed {
     placement: ComposedPlacement,
 }
 
-/// `pane`'s placements in the frame that shows it through `view`.
-pub(crate) fn keyed(pane: PaneId, view: &PaneViewport, src: &Grid) -> Vec<Keyed> {
+/// `pane`'s placements in the frame that shows it through `view`, scrolled
+/// `back` rows into its history.
+pub(crate) fn keyed(pane: PaneId, view: &PaneViewport, src: &Grid, back: usize) -> Vec<Keyed> {
     let all = src.placements();
     let addressed = |q: &shux_vt::Placement| q.image_id != 0 && q.placement_id != 0;
     all.iter()
@@ -88,10 +89,9 @@ pub(crate) fn keyed(pane: PaneId, view: &PaneViewport, src: &Grid) -> Vec<Keyed>
                     nth: all[..i].iter().filter(same).count(),
                 }
             };
-            Keyed {
-                key,
-                placement: crate::composed::resolve_placement(view, src, p),
-            }
+            let mut placement = crate::composed::resolve_placement(view, src, p);
+            placement.row += back as i64;
+            Keyed { key, placement }
         })
         .collect()
 }

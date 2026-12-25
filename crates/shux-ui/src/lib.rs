@@ -37,7 +37,8 @@ pub use compositor::{
     CompositorConfig, MultiPaneFrame, RenderCompositor, RenderStats, pane_viewport,
 };
 pub use copy_mode::{
-    CopyKey, CopyModeState, CopyView, Drawn, Selection, handle_key as copy_mode_key, osc52_copy,
+    CopyKey, CopyModeState, CopyView, Drawn, KeptLines, Selection, handle_key as copy_mode_key,
+    osc52_copy,
 };
 pub use keybinding::{BindingTarget, KeybindingError, KeybindingRegistry};
 pub use keys::{KeyPress, KeyValue, Modifiers, NamedKey};

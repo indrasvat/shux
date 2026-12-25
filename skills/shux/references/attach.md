@@ -74,11 +74,18 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
   these keys off (raw mode, such as vim), and inside a paste, it is input like any other
   and waits its turn. A `send-keys` call that sends only that key does the same.
 
-## Resizing in copy mode
+## Copy mode shows the lines it opened with
 
-- Growing the window at the end of copy mode shows older rows above the last line;
-  shrinking it back returns to the rows held before, unless you moved, or the oldest history was dropped,
-  in between.
+- The view, the search and the copy read the pane as it was when the reader entered
+  (`Prefix [`, or the wheel scrolled up). Output, a clear, a full-screen program or a
+  full history changes none of it, and **the bottom rows are not live**. The label says
+  `new output below` once the program has written, `no older lines` at the top.
+- Leaving (`q`, `Esc`, `y`, the wheel back at the bottom, moving focus) shows the live
+  pane at once. To watch output while reading, attach a second client.
+- `pane capture`, `wait-for` and snapshots always read the live pane, never a reader's view.
+- A new size keeps the place and the search and drops the selection. Growing the window at
+  the end shows older rows above the last line; shrinking it back returns to the rows held
+  before, unless you moved in between.
 
 ## Focus events and cursor
 

@@ -231,6 +231,8 @@ pub struct VirtualTerminal {
     /// never decreases, not persisted. Independent of `SessionGraph` version
     /// and `DirtyState` (LENS-R-005, §4.4).
     content_revision: u64,
+    /// How many of those batches were resizes, not output.
+    resizes: u64,
     /// Monotonic-clock nanoseconds at the last Class-A batch (LENS-R-002),
     /// INITIALIZED to pane-creation time so a fresh pane never reports
     /// "settled" before `quiet_ms` of genuine silence.
@@ -387,6 +389,7 @@ impl VirtualTerminal {
             // LENS-R-001/002: revision starts at 1; last-mutation clock is
             // seeded at creation so settle can't fire before real silence.
             content_revision: 1,
+            resizes: 0,
             last_mutation_ns: monotonic_now_ns(),
             sync_hidden_class_a: false,
             palette_overridden: false,
@@ -1310,6 +1313,12 @@ impl VirtualTerminal {
         self.content_revision
     }
 
+    /// [`Self::content_revision`], less the batches that were resizes: it moves
+    /// only when the program changed what the pane shows.
+    pub fn output_revision(&self) -> u64 {
+        self.content_revision - self.resizes
+    }
+
     /// Monotonic-clock nanoseconds at the last Class-A batch (LENS-R-002),
     /// seeded at pane creation. Basis for `pane.wait_settled` (P3).
     pub fn last_mutation_ns(&self) -> u64 {
@@ -1427,9 +1436,6 @@ impl VirtualTerminal {
             frozen: self.frozen_grid.as_ref().map(|frozen| frozen.grid.clone()),
             history: self.presented_history_len(),
             total: self.presented_total_lines(),
-            evicted: self.presented_evicted(),
-            reflow: self.presented_reflow_generation(),
-            screen: self.presented_screen(),
         }
     }
 
@@ -1595,6 +1601,7 @@ impl VirtualTerminal {
             frozen_cursor.clamp(rows, cols);
         }
         if dims_changed {
+            self.resizes += 1;
             self.record_class_a_batch();
         }
     }
@@ -1642,6 +1649,40 @@ impl VirtualTerminal {
         }
     }
 
+    /// What this terminal shows and the history behind it, for one reader to
+    /// keep: nothing the pane does later reaches it, and it loses no line at
+    /// any size. History pages are shared, not copied.
+    pub fn kept(&self) -> VirtualTerminal {
+        let mut grid = self.grid().clone_presented_viewport();
+        grid.keep_history(self.presented_history_grid(), self.presented_history_len());
+        self.showing(grid)
+    }
+
+    /// How many [`Self::kept`] copies are still read.
+    pub fn readers(&self) -> usize {
+        self.presented_history_grid().readers()
+    }
+
+    /// This kept copy at `rows`x`cols`, and the presented `(line, column)` each
+    /// of `positions` has there. One left below the last line is on it.
+    pub fn kept_at(
+        &self,
+        rows: usize,
+        cols: usize,
+        positions: [(usize, usize); 3],
+    ) -> (VirtualTerminal, [(usize, usize); 3]) {
+        let mut vt = self.kept();
+        let first = vt.presented_evicted();
+        let anchors =
+            vt.track_presented_reflow(positions.map(|(line, col)| (first + line as u64, col)));
+        vt.resize_shown(rows, cols);
+        let last = vt.presented_total_lines() - 1;
+        let positions = vt
+            .presented_reflow_anchors(&anchors)
+            .map(|position| position.unwrap_or((last, 0)));
+        (vt, positions)
+    }
+
     fn preview_over(
         &self,
         behind: std::collections::VecDeque<Row>,
@@ -1650,6 +1691,13 @@ impl VirtualTerminal {
     ) -> VirtualTerminal {
         let mut grid = self.grid().clone_presented_viewport();
         grid.set_recent_history(behind, self.presented_history_grid());
+        let mut vt = self.showing(grid);
+        vt.resize_shown(rows, cols);
+        vt
+    }
+
+    /// A terminal presenting `grid` with this one's cursor, colours and modes.
+    fn showing(&self, grid: Grid) -> VirtualTerminal {
         let mut vt = VirtualTerminal::new(1, 1);
         (vt.rows, vt.cols) = (grid.rows(), grid.cols());
         vt.grid = grid;
@@ -1657,7 +1705,6 @@ impl VirtualTerminal {
         vt.default_colors = self.default_colors();
         vt.modes = self.modes.clone();
         vt.modes.alternate_screen = self.is_alternate_screen();
-        vt.resize_shown(rows, cols);
         vt
     }
 
@@ -1882,9 +1929,6 @@ pub struct PresentedRows {
     frozen: Option<Grid>,
     history: usize,
     total: usize,
-    evicted: u64,
-    reflow: u64,
-    screen: u64,
 }
 
 impl PresentedRows {
@@ -1901,16 +1945,6 @@ impl PresentedRows {
             (Some(grid), Some(index)) => grid.row(index),
             _ => self.grid.row(index),
         }
-    }
-
-    /// Translate a captured index while the same history is still presented.
-    pub fn rebase_row(&self, index: usize, vt: &VirtualTerminal) -> Option<usize> {
-        if self.reflow != vt.presented_reflow_generation() || self.screen != vt.presented_screen() {
-            return None;
-        }
-        let absolute = self.evicted.checked_add(index as u64)?;
-        let row = usize::try_from(absolute.checked_sub(vt.presented_evicted())?).ok()?;
-        (row < vt.presented_total_lines()).then_some(row)
     }
 }
 

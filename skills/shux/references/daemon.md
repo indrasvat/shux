@@ -100,13 +100,14 @@ page allocations across the daemon and reserves space for compression and
 readers. Both exclude the live terminal screen. Set either to zero to disable
 history at that level. Changes apply to running panes and the next restore.
 When a pane runs out of room, its oldest history is discarded first. Copy mode
-holds its row while that row survives, then clamps to the oldest retained row.
-A selection with an evicted endpoint is cleared. Search and copy include cold
-history and join soft wraps. If a selection exceeds the size of one clipboard
+keeps its own hold on the lines it opened with, outside both budgets, until the
+reader leaves: they stay readable, searchable and selectable after the pane has
+discarded or cleared them (from memory only; nothing of it is saved). Search and
+copy include cold history and join soft wraps. If a selection exceeds the size of one clipboard
 write, copy mode keeps the selection and shows a message.
 
 When a pane gets a new width, all of its history rewraps, however deep: every
-row has the pane's width, and a held copy view, a selection and images stay on
+row has the pane's width, and images, a copy-mode view and its search stay on
 their text. A pane whose history takes more than a few milliseconds to rewrap
 waits until its size has been still for 50 ms, so a drag costs it one resize.
 Until then its program and its grid both keep the old size, which is what
