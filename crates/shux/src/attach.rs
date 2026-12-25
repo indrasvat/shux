@@ -63,6 +63,7 @@ struct ClientViewport {
     dimensions: (u16, u16),
     sequence: Option<u64>,
     resized_at: Option<tokio::time::Instant>,
+    resize_quiet_until: Option<tokio::time::Instant>,
     written_frame: Option<u64>,
 }
 
@@ -74,8 +75,13 @@ impl ClientViewport {
         received: tokio::time::Instant,
     ) {
         // The client can discover a size just before SIGWINCH reports it.
-        if dimensions != self.dimensions {
+        // A second receipt of that size does not start or extend a burst.
+        let changed = dimensions != self.dimensions;
+        if changed {
             self.resized_at = Some(received);
+        }
+        if sequence.is_none() || changed {
+            self.resize_quiet_until = sequence.map(|_| received + RESIZE_QUIET);
         }
         self.dimensions = dimensions;
         self.sequence = sequence;
@@ -87,6 +93,7 @@ fn client_viewport(dimensions: (u16, u16)) -> ClientSize {
         dimensions,
         sequence: None,
         resized_at: None,
+        resize_quiet_until: None,
         written_frame: None,
     }))
 }
@@ -2853,7 +2860,30 @@ async fn run_render_loop(
 
         // A resize publishes its viewport after reconciling the session.
         // Take the graph snapshot after reading the acknowledged viewport.
-        let client_viewport = *client_size.lock().await;
+        let client_viewport = loop {
+            let viewport = *client_size.lock().await;
+            // Paint the next size at the usual cadence. While the host is
+            // dragging, fold intervening output into those frames so an
+            // unrelated paint cannot start late at an obsolete size.
+            let Some(after) = viewport.resize_quiet_until.filter(|&after| {
+                viewport.sequence == last_resize && after > tokio::time::Instant::now()
+            }) else {
+                break viewport;
+            };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "coalesces output between resize redraws"
+            )]
+            let settled = tokio::time::sleep_until(after);
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = pulse.changed() => {
+                    if changed.is_err() { return; }
+                }
+                _ = own_redraw.notified() => {}
+                _ = settled => {}
+            }
+        };
         // A browser watching a session nothing sizes draws its panes whole,
         // with the tree and grid that fit them as they are now.
         // One graph snapshot for the whole frame: the tree fitted below and
@@ -2875,6 +2905,7 @@ async fn run_render_loop(
                 dimensions: *size,
                 sequence: None,
                 resized_at: None,
+                resize_quiet_until: None,
                 written_frame: None,
             },
             None => client_viewport,
@@ -3367,18 +3398,21 @@ async fn run_render_loop(
             let now = tokio::time::Instant::now();
             last_frame = Some(now);
             if !bytes.is_empty() {
-                // An early frame starts a new slot: pushing the next one out
-                // would hold back every other pane.
-                let resize = resized || resize_sequence;
-                let slot = if early || resize {
+                // Charge an early resize to the slot it borrowed and keep
+                // consecutive resize paints a full frame apart.
+                // An early answer starts a new slot instead: pushing the next
+                // one out would hold back every other pane.
+                let slot = if early {
                     now
                 } else {
                     now.max(next_paint.unwrap_or(now))
                 };
                 next_paint = Some(slot + MIN_FRAME_INTERVAL);
-                // The client drops a frame once a newer size is there. Waiting
-                // a whole display interval would lose most of a drag's.
-                next_resize_paint = resize.then_some(now + EARLY_FRAME_GAP);
+                next_resize_paint = Some(if resized || resize_sequence {
+                    slot.max(now + MIN_FRAME_INTERVAL)
+                } else {
+                    slot
+                });
             }
             frame_number += 1;
             if compositor.image_cache_changed() {
@@ -3450,6 +3484,10 @@ const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
 /// A key's answer often comes in pieces: the echo, then a prompt or a hint.
 const KEY_FRAMES: u8 = 3;
+
+/// Time after a size change when a second resize can come during a normal draw.
+// timeout-allow: Keep the attach-specific resize window next to the frame cadence.
+const RESIZE_QUIET: Duration = Duration::from_millis(64);
 
 /// Give a pane time to follow its driver's resize before showing a size mismatch.
 // timeout-allow: Size chrome appears only after a real mismatch has persisted.
@@ -6989,7 +7027,7 @@ mod tests {
         );
 
         let pulse = fixture.io_state.lock().await.render_pulse.clone();
-        // timeout-allow: Test observation window on the paused clock.
+        // timeout-allow: Test observation window inside the paused resize debounce.
         let within_burst = Duration::from_millis(30);
         size.lock()
             .await
@@ -7027,15 +7065,13 @@ mod tests {
             .rename_window(fixture.first_window, "after-drag".into(), None)
             .await
             .expect("window rename");
-        let drawn_by = tokio::time::Instant::now() + MIN_FRAME_INTERVAL;
         pulse.bump();
-        assert!(recv_render_text(&mut rx).await.contains("after-drag"));
-        // The paused clock ticks in milliseconds.
-        let late = tokio::time::Instant::now().saturating_duration_since(drawn_by);
+        let between_sizes = tokio::time::timeout(drag_step, rx.recv()).await;
         assert!(
-            late <= Duration::from_millis(1),
-            "output after a resize waited {late:?} past its frame"
+            between_sizes.is_err(),
+            "paint between sizes: {between_sizes:?}"
         );
+        assert!(!recv_render_text(&mut rx).await.is_empty());
 
         // Match the Rex shrink during live output: a normal paint has just
         // gone out. The host needs the new geometry before the next tick.
@@ -7057,8 +7093,7 @@ mod tests {
             "a live paint delayed the first resize frame"
         );
 
-        // A host sends sizes as often as its display draws. Waiting that long
-        // after a frame would bring the next one as the size after it arrives.
+        // Another immediate size receipt stays paced after the early paint.
         size.lock().await.resized((104, 22), Some(7), resize_at);
         pulse.bump();
         assert!(matches!(
@@ -7069,13 +7104,7 @@ mod tests {
             }))
         ));
         assert!(!recv_render_text(&mut rx).await.is_empty());
-        let waited = tokio::time::Instant::now() - resize_at;
-        // timeout-allow: The paused clock ticks in milliseconds.
-        let tick = Duration::from_millis(1);
-        assert!(
-            (EARLY_FRAME_GAP..=EARLY_FRAME_GAP + tick).contains(&waited),
-            "the next size waited {waited:?}"
-        );
+        assert!(tokio::time::Instant::now() >= resize_at + MIN_FRAME_INTERVAL);
 
         cancel.cancel();
         render.await.expect("render loop");
