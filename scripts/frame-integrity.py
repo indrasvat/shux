@@ -357,6 +357,8 @@ class AttachPty:
         try:
             with suppress(ProcessLookupError):
                 os.kill(self.pid, signal.SIGTERM)
+                # A stopped client acts on the signal only once it runs again.
+                os.kill(self.pid, signal.SIGCONT)
         finally:
             os.close(self.fd)
             os.waitpid(self.pid, 0)

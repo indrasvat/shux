@@ -31,6 +31,13 @@ One reviewer from another model family (Gemini, through Antigravity). Verdict: s
 - P2, two tests of the unfinished frame could pass with the fix taken out, because the client could finish its frame before the new size reached it. Fixed: both now stop the client first and check that part of the frame is unwritten. Without the fix each one fails, three runs of three for the recording.
 - P2, a key's answer during the hold can let the next size's frame go out sooner than one display interval. Declined: this code is the same as in 0.77.5, and nothing is drawn wrong.
 
-No P0 or P1, so there was no closure round.
+No P0 or P1. Round 5 reviews the commits made after it.
 
 The terminal gate then found one P3 in 0.77.5 and this branch: a signal could leave a link open in the terminal. Fixed in `a940677` with a test seen failing first, and confirmed by the gate.
+
+## Round 5 of 5, the last, `b5b24d1..a940677`
+
+The same reviewer, on the fix commits only: the two stronger tests and the closed link. The closed link had no finding.
+
+- P1, the recording script could hang for ever: if it failed while the attach client was stopped, its cleanup waited for a client that could not end. Reproduced with the real client by planting such a failure. Fixed with a test seen failing first; the planted failure now ends in 4 seconds with its own error.
+- P2, not fixed: if the client dies in the instant before it is stopped, the script fails with a message about its cleanup and not about the client. The run is red either way.

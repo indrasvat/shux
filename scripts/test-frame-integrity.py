@@ -8,10 +8,12 @@
 import base64
 from collections import deque
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
 import runpy
+import signal
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -211,6 +213,30 @@ class ResizeCheckTest(unittest.TestCase):
         self.assertIn("incomplete", self.check([start, {"kind": "end"}]))
         self.assertIn("incomplete", self.check([start, {"kind": "phase", "label": "jump"}, self.drawn("jump"), {"kind": "end"}]))
         self.assertIn("incomplete", self.check([]))
+
+
+class CloseTest(unittest.TestCase):
+    def test_a_client_left_stopped_is_closed(self) -> None:
+        # It catches the signals, as the attach client does.
+        program = 'trap "exit 0" HUP TERM; echo ready; while :; do read -r line; done'
+        client = frame["AttachPty"](["/bin/sh", "-c", program], dict(os.environ), BytesIO(), 80, 24)
+        client.wait_for(b"ready")
+        os.kill(client.pid, signal.SIGSTOP)
+        os.waitpid(client.pid, os.WUNTRACED)
+        hung = []
+
+        def end_the_wait(*args: object) -> None:
+            hung.append(True)
+            os.kill(client.pid, signal.SIGKILL)
+
+        previous = signal.signal(signal.SIGALRM, end_the_wait)
+        signal.alarm(5)
+        try:
+            client.close()
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertFalse(hung, "close waited for a client that was still stopped")
 
 
 if __name__ == "__main__":
