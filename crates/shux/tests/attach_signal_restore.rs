@@ -21,6 +21,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::termios::{LocalFlags, Termios, tcgetattr};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, AttachClientFrame, AttachHello, AttachReady, AttachServerFrame,
@@ -907,44 +908,114 @@ fn a_terminal_that_stopped_reading_during_a_drag_gets_only_the_last_size() {
 }
 
 /// A size that came and went while a frame was being written may have clipped
-/// what was drawn of it, so a whole frame follows.
-#[test]
-fn a_size_that_passes_inside_a_frame_brings_a_whole_one_after_it() {
+/// what was drawn of it, so the client asks for a whole frame, though its size
+/// is the one it reported last.
+#[tokio::test]
+async fn a_size_that_passes_inside_a_frame_asks_for_a_whole_one() {
     let h = Harness::new();
-    h.create_session_running("passing-size", COLOURED_SCREEN);
+    let listener = h.stand_in_attach("passing-size").await;
     let mut client = AttachedClient::spawn(&h, "passing-size");
-    client.wait_until_drawing();
+    let deadline = shux_testkit::Deadline::start();
+    let (stream, _) = deadline
+        .run(listener.accept())
+        .await
+        .expect("the client never connected")
+        .expect("accept");
+    let mut framed = Framed::new(stream, shux_rpc::create_codec());
+    deadline
+        .run(framed.next())
+        .await
+        .expect("no hello")
+        .expect("closed before the hello")
+        .expect("read hello");
+    let ready = AttachReady::Ok {
+        session_id: "stand-in".into(),
+        session_name: "passing-size".into(),
+        active_window_id: "stand-in".into(),
+        active_pane_id: "stand-in".into(),
+        protocol: ATTACH_PROTOCOL_VERSION,
+        plain: false,
+        read_only: false,
+        resize_sync: true,
+        key_mode: false,
+    };
+    let encode = |frame: &AttachServerFrame| Bytes::from(serde_json::to_vec(frame).unwrap());
+    let render = |number, drawn: &[u8]| {
+        encode(&AttachServerFrame::Render {
+            data: BASE64.encode([SYNC_BEGIN, drawn, SYNC_END].concat()),
+            frame: Some(number),
+        })
+    };
+    let first = b"\x1b[38;2;120;220;180mFIRST";
+    for bytes in [
+        Bytes::from(serde_json::to_vec(&ready).unwrap()),
+        render(1, first),
+    ] {
+        framed.send(bytes).await.expect("send the first frame");
+    }
+    assert!(
+        poll_until(BUDGET, || find(&client.seen(), first)),
+        "the first frame was never drawn"
+    );
     client.stop_reading();
     drain(&client.master, &client.seen);
-    let before = client.seen().len();
 
     client.resize(200, 60);
+    let reported = next_resize(&mut framed, &deadline).await;
+    assert_eq!((reported.0, reported.1), (200, 60));
+    // Far more than a pty holds, so part of it unread means the client is mid-write.
+    const STALLED_BYTES: usize = 1024 * 1024;
+    let accepted = AttachServerFrame::Resized {
+        cols: 200,
+        rows: 60,
+        sequence: reported.2,
+    };
+    for bytes in [encode(&accepted), render(2, &vec![b'x'; STALLED_BYTES])] {
+        framed.send(bytes).await.expect("send the frame of 200x60");
+    }
     assert!(
         poll_until(BUDGET, || unread_by_terminal(&client) > 0),
         "nothing waited for the terminal; this test proves nothing"
     );
+
     // Stopped, the client learns of both sizes from one signal.
     let pid = Pid::from_raw(client.child.id() as i32);
     kill(pid, Signal::SIGSTOP).expect("stop the client");
+    assert_eq!(
+        waitpid(pid, Some(WaitPidFlag::WUNTRACED)),
+        Ok(WaitStatus::Stopped(pid, Signal::SIGSTOP))
+    );
     client.resize(100, 30);
     client.resize(200, 60);
     kill(pid, Signal::SIGCONT).expect("continue the client");
-
-    client.reader = Some(Reader::spawn(&client.master, client.seen.clone()));
-    let bottom_row = b"\x1b[60;1H";
-    let whole_frames = || {
-        let seen = lock(&client.seen);
-        let drawn = &seen[before..];
-        drawn
-            .windows(bottom_row.len())
-            .filter(|w| w == bottom_row)
-            .count()
-    };
-    assert!(
-        poll_until(BUDGET, || whole_frames() == 2),
-        "{} whole frames were drawn",
-        whole_frames()
+    assert_eq!(
+        next_resize(&mut framed, &deadline).await,
+        (200, 60, reported.2.map(|sequence| sequence + 1))
     );
+}
+
+/// The next size the client reports: columns, rows and its number.
+async fn next_resize(
+    framed: &mut Framed<UnixStream, tokio_util::codec::LengthDelimitedCodec>,
+    deadline: &shux_testkit::Deadline,
+) -> (u16, u16, Option<u64>) {
+    loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("the client reported no size")
+            .expect("the client hung up")
+            .expect("read frame");
+        if let Ok(AttachClientFrame::Resize {
+            cols,
+            rows,
+            sequence,
+            ..
+        }) = serde_json::from_slice(&frame)
+        {
+            return (cols, rows, sequence);
+        }
+    }
 }
 
 /// Output queued behind the PTY that the terminal has not read. macOS only:

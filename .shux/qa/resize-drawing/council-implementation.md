@@ -23,3 +23,12 @@ Two reviewers: terminal state and preview; client, frame timing and bytes.
 - Client: one P2. Text on a mid-tone accent colour was picked by RGB sums and could have a contrast of 2.1. Fixed in `f4d1b1d` with a test seen failing first.
 
 No P0 or P1, so there was no closure round.
+
+## Round 4 of 5, `928496b..b5b24d1`
+
+One reviewer from another model family (Gemini, through Antigravity). Verdict: ship, no P0 or P1. The range finishes a frame a resize lands in, and takes back two changes of this branch: output waits again while a drag moves, and size frames are again one display interval apart, both as in 0.77.5.
+
+- P2, two tests of the unfinished frame could pass with the fix taken out, because the client could finish its frame before the new size reached it. Fixed: both now stop the client first and check that part of the frame is unwritten. Without the fix each one fails, three runs of three for the recording.
+- P2, a key's answer during the hold can let the next size's frame go out sooner than one display interval. Declined: this code is the same as in 0.77.5, and nothing is drawn wrong.
+
+No P0 or P1, so there was no closure round.

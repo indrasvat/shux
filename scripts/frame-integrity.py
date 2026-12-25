@@ -453,12 +453,17 @@ def resize_log(start: Path) -> None:
     print("frame-ready", flush=True)
     start.read_bytes()
     line = 0
+    # A colour per cell makes one frame more than any pty holds unread.
+    colored = start.with_name("colored")
     while True:
         batch = 500 if line < RESIZE_HISTORY else FLOOD_HELD[0]
+        colors = colored.exists()
         for _ in range(batch):
             line += 1
             text = f"B{line:08d}  Compiling "
-            sys.stdout.write("\n" + text.ljust(RESIZE_ROWS[line % len(RESIZE_ROWS)], "="))
+            bar = range(RESIZE_ROWS[line % len(RESIZE_ROWS)] - len(text))
+            fill = "".join(f"\x1b[38;2;{(line + cell) % 256};180;220m=" for cell in bar) + "\x1b[0m" if colors else "=" * len(bar)
+            sys.stdout.write(f"\n{text}{fill}")
         sys.stdout.flush()
         time.sleep(FLOOD_HELD[1] if line >= RESIZE_HISTORY else 0.01)
 
@@ -469,15 +474,28 @@ def least_log_rows(rows: tuple[str, ...]) -> int:
     return (len(rows) - 3) // -(-max(RESIZE_ROWS) // width) - 1
 
 
+def stopped_inside_a_frame(client: AttachPty) -> bool:
+    """Stop the client as it draws. True if the rest of a frame it began is still unwritten."""
+    client.read(1)
+    os.kill(client.pid, signal.SIGSTOP)
+    os.waitpid(client.pid, os.WUNTRACED)
+    # What it wrote before it stopped may hold the end of the frame.
+    while client.read(0):
+        pass
+    return client.in_frame and not client.drawn.endswith(BEGIN[1:])
+
+
 def resize_inside_a_frame(client: AttachPty, size: tuple[int, int], daemon: int) -> None:
     """Resize once the client has written part of a frame, and hold the next frame back."""
     expires = time.monotonic() + 8
-    while not (client.read(1) and client.in_frame and not client.drawn.endswith(BEGIN[1:])):
+    while not stopped_inside_a_frame(client):
+        os.kill(client.pid, signal.SIGCONT)
         if time.monotonic() > expires:
             raise RuntimeError("the log never drew a frame in more than one piece")
     os.kill(daemon, signal.SIGSTOP)
     try:
         client.resize(*size, between_frames=False)
+        os.kill(client.pid, signal.SIGCONT)
         expires = time.monotonic() + 1
         while client.in_frame and (remaining := expires - time.monotonic()) > 0:
             client.read(remaining)
@@ -517,10 +535,12 @@ def resize_scenarios(client: AttachPty, binary: str, env: dict[str, str], area: 
     resize_to(RESIZE_START)
     client.phase("cut")
     daemon = int((area / "shux" / "shux.pid").read_text())
+    (area / "colored").touch()
     for taller in (2, 4, 6):
         size = (RESIZE_START[0], RESIZE_START[1] + taller)
         resize_inside_a_frame(client, size, daemon)
         wait_until_full(size)
+    (area / "colored").unlink()
     resize_to(RESIZE_START)
     client.phase("new-split")
     command([binary, "pane", "split", "-s", "frames", "-d", "vertical", "--", "/bin/sh", "-c",
