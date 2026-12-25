@@ -32,3 +32,5 @@ One reviewer from another model family (Gemini, through Antigravity). Verdict: s
 - P2, a key's answer during the hold can let the next size's frame go out sooner than one display interval. Declined: this code is the same as in 0.77.5, and nothing is drawn wrong.
 
 No P0 or P1, so there was no closure round.
+
+The terminal gate then found one P3 in 0.77.5 and this branch: a signal could leave a link open in the terminal. Fixed in `a940677` with a test seen failing first, and confirmed by the gate.
