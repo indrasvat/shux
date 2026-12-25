@@ -308,6 +308,18 @@ impl AttachedClient {
         }
     }
 
+    fn resize(&self, cols: u16, rows: u16) {
+        let size = nix::pty::Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ only reads `size`, which outlives the call.
+        let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+        assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    }
+
     fn seen(&self) -> Vec<u8> {
         lock(&self.seen).clone()
     }
@@ -829,6 +841,10 @@ async fn a_terminal_that_stopped_reading_rings_once_when_it_reads_again() {
     }
 }
 
+/// A colour for every cell, so one frame is far more than a pty holds.
+const COLOURED_SCREEN: &str = r#"awk 'BEGIN { for (r = 0; r < 80; r++) { for (c = 0; c < 190; c++) printf "\033[38;2;%d;220;%dmx", (c * 7 + r) % 256, c; print "" }
+        printf "\033[38;2;120;220;180mT\033[38;5;208mI\033[34mB\033[0m" }'; while :; do sleep 3600; done"#;
+
 /// Every size of a drag reaches the daemon while the terminal reads nothing.
 /// Once it reads again it gets the last size's picture, not a backlog.
 #[test]
@@ -836,12 +852,7 @@ fn a_terminal_that_stopped_reading_during_a_drag_gets_only_the_last_size() {
     const STEPS: u16 = 12;
     const LAST: (u16, u16) = (200, 60);
     let h = Harness::new();
-    // A colour for every cell: one frame is far more than a pty holds.
-    h.create_session_running(
-        "drag-stalled",
-        r#"awk 'BEGIN { for (r = 0; r < 80; r++) { for (c = 0; c < 190; c++) printf "\033[38;2;%d;220;%dmx", (c * 7 + r) % 256, c; print "" }
-        printf "\033[38;2;120;220;180mT\033[38;5;208mI\033[34mB\033[0m" }'; while :; do sleep 3600; done"#,
-    );
+    h.create_session_running("drag-stalled", COLOURED_SCREEN);
     let mut client = AttachedClient::spawn(&h, "drag-stalled");
     client.wait_until_drawing();
     client.stop_reading();
@@ -853,15 +864,7 @@ fn a_terminal_that_stopped_reading_during_a_drag_gets_only_the_last_size() {
             100 + (LAST.0 - 100) * step / STEPS,
             30 + (LAST.1 - 30) * step / STEPS,
         );
-        let size = nix::pty::Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: TIOCSWINSZ only reads `size`, which outlives the call.
-        let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
-        assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+        client.resize(cols, rows);
         assert!(
             poll_until(BUDGET, || h.client_size() == Some((cols, rows))),
             "the daemon never heard of {cols}x{rows}"
@@ -895,12 +898,53 @@ fn a_terminal_that_stopped_reading_during_a_drag_gets_only_the_last_size() {
     let text = screen.capture_text(None);
     assert_eq!(text.lines().count(), usize::from(LAST.1), "{text}");
     assert!(text.lines().all(|line| !line.trim().is_empty()), "{text}");
-    // The frame the stall caught, cut short, and the last one.
+    // The frame the stall caught, and the last one.
     let frames = drag
         .windows(SYNC_END.len())
         .filter(|w| *w == SYNC_END)
         .count();
-    assert_eq!(frames, 1, "{} bytes of old frames came first", drag.len());
+    assert_eq!(frames, 2, "{} bytes of old frames came first", drag.len());
+}
+
+/// A size that came and went while a frame was being written may have clipped
+/// what was drawn of it, so a whole frame follows.
+#[test]
+fn a_size_that_passes_inside_a_frame_brings_a_whole_one_after_it() {
+    let h = Harness::new();
+    h.create_session_running("passing-size", COLOURED_SCREEN);
+    let mut client = AttachedClient::spawn(&h, "passing-size");
+    client.wait_until_drawing();
+    client.stop_reading();
+    drain(&client.master, &client.seen);
+    let before = client.seen().len();
+
+    client.resize(200, 60);
+    assert!(
+        poll_until(BUDGET, || unread_by_terminal(&client) > 0),
+        "nothing waited for the terminal; this test proves nothing"
+    );
+    // Stopped, the client learns of both sizes from one signal.
+    let pid = Pid::from_raw(client.child.id() as i32);
+    kill(pid, Signal::SIGSTOP).expect("stop the client");
+    client.resize(100, 30);
+    client.resize(200, 60);
+    kill(pid, Signal::SIGCONT).expect("continue the client");
+
+    client.reader = Some(Reader::spawn(&client.master, client.seen.clone()));
+    let bottom_row = b"\x1b[60;1H";
+    let whole_frames = || {
+        let seen = lock(&client.seen);
+        let drawn = &seen[before..];
+        drawn
+            .windows(bottom_row.len())
+            .filter(|w| w == bottom_row)
+            .count()
+    };
+    assert!(
+        poll_until(BUDGET, || whole_frames() == 2),
+        "{} whole frames were drawn",
+        whole_frames()
+    );
 }
 
 /// Output queued behind the PTY that the terminal has not read. macOS only:
@@ -1070,15 +1114,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
 
     // Two resizes back to back once running: the last one is what sticks.
     for (cols, rows) in [(130, 45), (140, 50)] {
-        let size = nix::pty::Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: TIOCSWINSZ only reads `size`, which outlives the call.
-        let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
-        assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+        client.resize(cols, rows);
     }
     let sequence = loop {
         let frame = deadline
@@ -1307,9 +1343,9 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
     assert!(
         find(
             &client.seen(),
-            b"\x1b[?2026hPARTIAL-\x18\x1b\\\x1b]8;;\x1b\\REPAINTED-GEOMETRY\x1b[?2026l"
+            b"\x1b[?2026hPARTIAL-TAIL\x1b[?2026l\x1b[?2026hREPAINTED-GEOMETRY\x1b[?2026l"
         ),
-        "the obsolete frame leaked after resizing or ended synchronization before the replacement"
+        "the frame the resize landed in was not finished before the replacement"
     );
 }
 
