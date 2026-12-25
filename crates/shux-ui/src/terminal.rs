@@ -103,7 +103,7 @@ impl TerminalGuard {
             return;
         }
         // An exit can land between the parts of a frame, leaving an APC
-        // string or a synchronized update open; close both before restoring.
+        // string, a synchronized update or a link open; close them first.
         let _ = execute!(out, CloseInterruptedFrame);
         if self.focus_change {
             let _ = execute!(out, DisableFocusChange);
@@ -274,7 +274,7 @@ struct CloseInterruptedFrame;
 
 impl Command for CloseInterruptedFrame {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
-        f.write_str("\x1b\\\x1b[?2026l\x1b[?7h")
+        f.write_str("\x1b\\\x1b[?2026l\x1b]8;;\x1b\\\x1b[?7h")
     }
 }
 
@@ -482,6 +482,7 @@ mod tests {
             .split_once("\x1b[?1049l")
             .expect("leave alternate screen");
         for sequence in [
+            "\x1b]8;;\x1b\\",
             "\x1b[<1u",
             "\x1b[?1l\x1b>\x1b[>4m",
             "\x1b[?1000l",
@@ -553,7 +554,7 @@ mod tests {
         restore_after_panic(&mut out);
         let out = String::from_utf8(out).unwrap();
         assert!(
-            out.starts_with("\x1b\\\x1b[?2026l"),
+            out.starts_with("\x1b\\\x1b[?2026l\x1b]8;;\x1b\\"),
             "the restore can land inside an open frame: {out:?}"
         );
         assert!(
