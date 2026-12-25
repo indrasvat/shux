@@ -145,7 +145,19 @@ class ResizeCheckTest(unittest.TestCase):
         for name in ("jump", "drag", "new-split"):
             drawn = frame_drawn if name == phase and frame_drawn else self.drawn(name)
             records += [{"kind": "phase", "label": name}, drawn]
-        return self.check([*records, {"kind": "end"}])
+        return self.check([*records, *self.resized_inside_a_frame(), {"kind": "end"}])
+
+    def resized_inside_a_frame(self, left_out: int = 0) -> list[dict[str, object]]:
+        """A taller size that lands after two rows of a newer frame, which ends without its last log rows."""
+        rows = [f"\x1b[{row};1H\x1b[2K{line}".encode() for row, line in build(4, 6).items()]
+        rest = b"".join(rows[2:len(rows) - left_out])
+        return [
+            {"kind": "phase", "label": "cut"}, self.drawn("cut"),
+            {"kind": "output", "data": base64.b64encode(frame["BEGIN"] + b"".join(rows[:2])).decode()},
+            {"kind": "size", "rows": self.ROWS + 2},
+            {"kind": "output", "data": base64.b64encode(rest + (b"\x18" if left_out else frame["END"])).decode()},
+            {"kind": "phase", "label": "cut-shown"},
+        ]
 
     def check(self, records: list[dict[str, object]]) -> str:
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as log:
@@ -188,6 +200,11 @@ class ResizeCheckTest(unittest.TestCase):
         self.assertIn("drag left rows iTerm2 joins in 1 of 1 frames, first row 4 at 108 columns", self.defects("drag", painted("", "\x1b[K")))
         self.assertEqual(self.defects("drag", painted("\x1b[2K", "")), "")
         self.assertEqual(self.defects("drag", painted("\x1b[K", "")), "")
+
+    def test_a_frame_a_resize_leaves_half_drawn_is_found(self) -> None:
+        phases = [record for name in ("jump", "drag", "new-split") for record in ({"kind": "phase", "label": name}, self.drawn(name))]
+        found = self.check([{"kind": "size"}, *phases, *self.resized_inside_a_frame(left_out=2), {"kind": "end"}])
+        self.assertIn("a resize left a frame half drawn 1 times in 1, first 7 above 5", found)
 
     def test_a_recording_without_every_phase_fails(self) -> None:
         start = {"kind": "size"}

@@ -236,6 +236,14 @@ class Replay:
             self.new_size = (cols, rows)
 
 
+class ShowsOnResize(Replay):
+    """Ghostty and iTerm2: a resize ends the hiding, so a half-drawn update shows."""
+
+    def resize(self, t: float, cols: int, rows: int) -> None:
+        super().resize(t, cols, rows)
+        self.sync = False
+
+
 class AttachClosed(RuntimeError):
     pass
 
@@ -263,11 +271,11 @@ class AttachPty:
         os.write(self.fd, data)
         self.record("input", data=base64.b64encode(data).decode())
 
-    def resize(self, cols: int, rows: int) -> None:
+    def resize(self, cols: int, rows: int, *, between_frames: bool = True) -> None:
         # Read what was drawn for the old size first, up to the gap after a frame:
         # replayed at the new size, it would look torn.
         expires = time.monotonic() + 1
-        while (remaining := expires - time.monotonic()) > 0 and (
+        while between_frames and (remaining := expires - time.monotonic()) > 0 and (
             self.in_frame or select.select([self.fd], [], [], 0)[0]
         ):
             self.read(remaining)
@@ -461,9 +469,29 @@ def least_log_rows(rows: tuple[str, ...]) -> int:
     return (len(rows) - 3) // -(-max(RESIZE_ROWS) // width) - 1
 
 
+def resize_inside_a_frame(client: AttachPty, size: tuple[int, int], daemon: int) -> None:
+    """Resize once the client has written part of a frame, and hold the next frame back."""
+    expires = time.monotonic() + 8
+    while not (client.read(1) and client.in_frame and not client.drawn.endswith(BEGIN[1:])):
+        if time.monotonic() > expires:
+            raise RuntimeError("the log never drew a frame in more than one piece")
+    os.kill(daemon, signal.SIGSTOP)
+    try:
+        client.resize(*size, between_frames=False)
+        expires = time.monotonic() + 1
+        while client.in_frame and (remaining := expires - time.monotonic()) > 0:
+            client.read(remaining)
+        client.phase("cut-shown")
+    finally:
+        os.kill(daemon, signal.SIGCONT)
+
+
 def resize_scenarios(client: AttachPty, binary: str, env: dict[str, str], area: Path) -> None:
     def resize_to(size: tuple[int, int]) -> None:
         client.resize(*size)
+        wait_until_full(size)
+
+    def wait_until_full(size: tuple[int, int]) -> None:
         replay = Replay(*size, lambda *args: None)
         expires = time.monotonic() + 8
         while "frames" not in (rows := replay.shown())[-1] or len(numbered_rows(rows, BUILD_ROW)) < least_log_rows(rows):
@@ -487,6 +515,13 @@ def resize_scenarios(client: AttachPty, binary: str, env: dict[str, str], area: 
     client.phase("drag")
     resize_sweep(client)
     resize_to(RESIZE_START)
+    client.phase("cut")
+    daemon = int((area / "shux" / "shux.pid").read_text())
+    for taller in (2, 4, 6):
+        size = (RESIZE_START[0], RESIZE_START[1] + taller)
+        resize_inside_a_frame(client, size, daemon)
+        wait_until_full(size)
+    resize_to(RESIZE_START)
     client.phase("new-split")
     command([binary, "pane", "split", "-s", "frames", "-d", "vertical", "--", "/bin/sh", "-c",
              'printf "split-ready\\n"; read -r hold'], env)
@@ -495,9 +530,14 @@ def resize_scenarios(client: AttachPty, binary: str, env: dict[str, str], area: 
 
 
 def check_resize(path: Path) -> list[str]:
-    """Every frame of a resize fills the pane with whole rows, and joins none in iTerm2."""
+    """Every frame of a resize fills the pane with whole rows, and joins none in iTerm2.
+
+    A size that lands inside a frame leaves no part of it on a host that shows it.
+    """
     phase = "startup"
     replay: Replay | None = None
+    host: ShowsOnResize | None = None
+    cut: list[str] = []
     short: dict[str, list[str]] = {}
     torn: dict[str, list[str]] = {}
     joined: list[str] = []
@@ -523,25 +563,35 @@ def check_resize(path: Path) -> list[str]:
     with path.open("rb") as records:
         for record in map(json.loads, records):
             t = record["t"]
-            if replay is None:
+            if replay is None or host is None:
                 replay = Replay(record["cols"], record["rows"], inspect, repaints=True)
+                host = ShowsOnResize(record["cols"], record["rows"], lambda *args: None)
             elif record["kind"] == "size":
+                counts["inside"] += phase == "cut" and host.sync
                 replay.resize(t, record["cols"], record["rows"])
+                host.resize(t, record["cols"], record["rows"])
             elif record["kind"] == "output":
                 replay.feed(t, base64.b64decode(record["data"]))
+                host.feed(t, base64.b64decode(record["data"]))
+            elif record["kind"] == "phase" and record["label"] == "cut-shown":
+                if gap := first_discontinuity(numbered_rows(host.shown(), BUILD_ROW)):
+                    cut.append(f"{gap[0][1]} above {gap[1][1]}, {t:.3f} s")
             elif record["kind"] == "phase":
                 phase = record["label"]
             elif record["kind"] == "end":
                 ended = True
                 break
-    if not ended or replay is None or any(not counts[name] for name in ("jump", "drag", "new-split", "full")):
+    if not ended or replay is None or any(not counts[name] for name in ("jump", "drag", "cut", "inside", "new-split", "full")):
         return [f"shux: incomplete resize capture: {dict(counts)}"]
     print(f"shux: resize frames {dict(counts)}", flush=True)
     faults = [(short, "drew a pane without its rows"), (torn, "mixed rows"), ({"drag": joined} if joined else {}, "left rows iTerm2 joins")]
-    return [
+    errors = [
         f"shux: {phase} {what} in {len(found)} of {counts[phase]} frames, first {found[0]}"
         for by_phase, what in faults for phase, found in by_phase.items()
     ]
+    if cut:
+        errors.append(f"shux: a resize left a frame half drawn {len(cut)} times in {counts['inside']}, first {cut[0]}")
+    return errors
 
 
 def resize_sweep(client: AttachPty, redrew: Callable[[tuple[str, ...]], bool] | None = None) -> None:
