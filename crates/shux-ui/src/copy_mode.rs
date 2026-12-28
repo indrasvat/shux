@@ -194,6 +194,9 @@ pub struct CopyModeState {
     pub pane: PaneId,
     /// The pane's lines as they were when it opened.
     pub lines: KeptLines,
+    /// What is shown while the pane is too narrow for them: a blank screen of
+    /// its size. They stay at the last width they fitted.
+    blank: Option<KeptLines>,
     pub view: CopyView,
     /// Source `(column, line)` of the copy cursor, always inside the slice.
     pub cursor: (usize, usize),
@@ -247,6 +250,7 @@ impl CopyModeState {
         Some(Self {
             pane,
             lines,
+            blank: None,
             view,
             cursor,
             anchor: None,
@@ -274,14 +278,38 @@ impl CopyModeState {
 
     /// The same lines and place at the pane's new grid size, read once, off
     /// any lock: rewrapping a long history takes tens of milliseconds. A
-    /// selection belongs to the old rows and is dropped. `None` when the lines
-    /// would take more than [`MOST_KEPT_ROWS`] there.
-    pub fn resized(mut self, rows: usize, cols: usize) -> Option<Self> {
-        let (vt, held) = self.lines.kept_at(rows, cols, MOST_KEPT_ROWS, self.held)?;
+    /// selection belongs to the old rows and is dropped. Lines that would take
+    /// more than [`MOST_KEPT_ROWS`] there stay as they are, and unseen.
+    pub fn resized(mut self, rows: usize, cols: usize) -> Self {
+        let Some((vt, held)) = self.lines.kept_at(rows, cols, MOST_KEPT_ROWS, self.held) else {
+            self.blank = Some(KeptLines::new(VirtualTerminal::new(rows, cols)));
+            return self;
+        };
         self.lines = KeptLines::new(vt);
+        self.blank = None;
         self.anchor = None;
         self.show(self.view.entry.rect, held);
-        Some(self)
+        self
+    }
+
+    /// Whether the pane is too narrow to show the lines.
+    pub fn too_narrow(&self) -> bool {
+        self.blank.is_some()
+    }
+
+    /// The lines a frame draws: a blank screen while the pane is too narrow.
+    pub fn shown_lines(&self) -> &KeptLines {
+        self.blank.as_ref().unwrap_or(&self.lines)
+    }
+
+    /// This as a frame draws it: over [`Self::shown_lines`].
+    pub fn shown(mut self) -> Self {
+        if let Some(blank) = &self.blank {
+            self.lines = blank.clone();
+            self.anchor = None;
+            self.show(self.view.entry.rect, [(0, 0); 3]);
+        }
+        self
     }
 
     /// Show the lines at `held` in `rect`. Where that would leave rows blank
@@ -1014,9 +1042,11 @@ pub fn compose_copy_overlay(
         buf.paint_row(pane.x + at, row, width - at, &right, &notice);
     }
 
-    let (x, y) = state.cursor_local();
-    let cursor = tile_style(theme.status_bg, theme.status_fg, false);
-    highlight(buf, pane, y, x, x, &cursor);
+    if !state.too_narrow() {
+        let (x, y) = state.cursor_local();
+        let cursor = tile_style(theme.status_bg, theme.status_fg, false);
+        highlight(buf, pane, y, x, x, &cursor);
+    }
 }
 
 pub fn compose_selection_overlay(
@@ -1472,7 +1502,7 @@ mod tests {
 
     /// `copy` once its pane fills a `cols`x`rows` screen.
     fn at_size(copy: CopyModeState, rows: u16, cols: u16) -> CopyModeState {
-        let mut copy = copy.resized(rows.into(), cols.into()).expect("few rows");
+        let mut copy = copy.resized(rows.into(), cols.into());
         copy.place(Rect::new(0, 0, cols, rows));
         copy
     }
@@ -1577,7 +1607,7 @@ mod tests {
         let mut copy = modal(&vt, rect);
         copy.set_cursor((2, 1));
         assert_eq!(selected(&copy), "M");
-        copy = copy.resized(5, 40).expect("few rows");
+        copy = copy.resized(5, 40);
         assert_eq!((selected(&copy), copy.cursor), ("M".into(), (22, 0)));
         assert!(copy.view.local(copy.cursor).is_some(), "{:?}", copy.view);
     }

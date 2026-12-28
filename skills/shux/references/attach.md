@@ -86,10 +86,10 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
 - A new size keeps the place and the search and drops the selection. Growing the window at
   the end shows older rows above the last line; shrinking it back returns to the rows held
   before, unless you moved in between.
-- Copy mode closes, with a message in the status bar, when a new width would wrap the kept
-  lines into more than 1.5 million rows: a pane of a few columns with a nearly full history.
-  Keys, pastes and wheel turns that follow without a pause of one second were meant for it
-  and are dropped; after that they reach the program.
+- A new width that would wrap the kept lines into more than 1.5 million rows (a pane of a few
+  columns with a nearly full history) shows a blank pane and `too narrow for so much history`
+  in the status bar. Copy mode is still open: keys are its own, a search goes on, the mouse
+  does nothing there, `q` leaves. A wide enough pane shows the same lines again.
 
 ## Focus events and cursor
 

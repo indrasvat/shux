@@ -137,8 +137,9 @@ program prints, clears or redraws moves or replaces them, however long you stay.
 That includes the rows at the bottom, which are not live either. The label says
 `new output below` once there is something new to go back to, and `no older lines`
 at the top of the history. A new window size keeps your place and your search,
-and drops the selection. A pane squeezed to a few columns while its history is
-nearly full closes copy mode and says so.
+and drops the selection. A pane squeezed to a few columns can be too narrow for
+a nearly full history: it goes blank and the status bar says so. Widen it to read on
+at the same line, or press `q`.
 
 Each pane keeps about 50 MB of history, about 512 MB across all panes; both
 limits are [configurable](configuration.md#scrollback). Search and copy cover
