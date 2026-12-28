@@ -648,7 +648,8 @@ fn check_resizes(
     for &(rows, cols) in steps {
         vt.resize(rows, cols);
         if let Some((copy, _)) = &mut held {
-            assert!(copy.reshape(entry(&vt), &vt), "copy mode survives a resize");
+            *copy = copy.clone().resized(rows, cols);
+            copy.place(entry(&vt).rect);
         }
     }
 
@@ -678,7 +679,10 @@ fn check_resizes(
             // Past the end it shows older rows; the hint covers its last one.
             .min((want.len() + 1).saturating_sub(rows));
         for (n, want) in want[top..].iter().take(rows).enumerate() {
-            let got = vt.presented_row(copy.view.top + n).expect("a held row");
+            let got = copy
+                .lines
+                .presented_row(copy.view.top + n)
+                .expect("a held row");
             check("held", n, &got, want);
         }
     }

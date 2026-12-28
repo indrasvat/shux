@@ -561,7 +561,9 @@ impl<W: Write> RenderCompositor<W> {
                 self.pane_views.insert(*pid, *view);
                 self.compose_pane(*view, vt, geometry.pane_sizes_pending.contains(pid));
                 if self.images.enabled() {
-                    placements.extend(crate::kitty_emit::keyed(*pid, view, vt.grid()));
+                    let back = geometry.scrolled_back.filter(|(p, _)| p == pid);
+                    let back = back.map_or(0, |(_, rows)| rows);
+                    placements.extend(crate::kitty_emit::keyed(*pid, view, vt.grid(), back));
                 }
             } else {
                 // Missing VT: render an "(no output)" placeholder so the

@@ -118,7 +118,8 @@ fires. Do not use `Shift+Space`: Ghostty and kitty type a plain space for it. Se
 
 History is limited by size, not by a line count. `pane_bytes` is how much
 history one pane keeps, counted before compression. `total_bytes` caps the
-memory all panes' history takes together. The live screen is outside both. Set
+memory all panes' history takes together. The live screen is outside both, and
+so are lines someone is reading in copy mode after their pane dropped them. Set
 either to `0` to keep no history. A pane that runs out of room drops its oldest
 lines first. Changes apply to running panes.
 

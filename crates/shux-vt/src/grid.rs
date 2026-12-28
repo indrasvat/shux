@@ -726,51 +726,13 @@ pub struct Grid {
 type ReflowPositions = [Option<(u64, usize)>; 3];
 type ReflowReaders = Arc<Mutex<Vec<Weak<Mutex<ReflowPositions>>>>>;
 
-/// Positions carried through column reflows for one copy view. Rows include
-/// the eviction count. A clone keeps the same positions until it moves.
-#[derive(Debug, Clone)]
+/// Positions carried through column reflows. Rows include the eviction count.
+#[derive(Debug)]
 pub struct ReflowAnchors {
-    readers: ReflowReaders,
-    source: (u64, [(u64, usize); 3]),
     positions: Arc<Mutex<ReflowPositions>>,
 }
 
-impl PartialEq for ReflowAnchors {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.positions, &other.positions)
-    }
-}
-
-impl Eq for ReflowAnchors {}
-
 impl ReflowAnchors {
-    fn new(readers: ReflowReaders, generation: u64, positions: [(u64, usize); 3]) -> Self {
-        let anchors = Self {
-            readers,
-            source: (generation, positions),
-            positions: Arc::new(Mutex::new(positions.map(Some))),
-        };
-        anchors.register();
-        anchors
-    }
-
-    fn register(&self) {
-        let mut readers = self
-            .readers
-            .lock()
-            .expect("reflow reader registry poisoned");
-        readers.retain(|reader| reader.strong_count() != 0);
-        readers.push(Arc::downgrade(&self.positions));
-    }
-
-    pub fn update(&mut self, generation: u64, positions: [(u64, usize); 3]) {
-        if self.source != (generation, positions) {
-            self.source = (generation, positions);
-            self.positions = Arc::new(Mutex::new(positions.map(Some)));
-            self.register();
-        }
-    }
-
     pub(crate) fn positions(&self) -> ReflowPositions {
         *self
             .positions
@@ -1179,7 +1141,7 @@ impl Grid {
         if limit != self.history_limit {
             self.history_limit = limit;
             let dropped = if limit == 0 {
-                self.history.take().len()
+                self.history.clear()
             } else {
                 self.history.trim(limit, self.config.max_scrollback)
             };
@@ -1489,6 +1451,19 @@ impl Grid {
         }
     }
 
+    /// Give a viewport clone the oldest `len` lines of the history behind it to
+    /// keep, whatever `of` drops later and at any width.
+    pub(crate) fn keep_history(&mut self, of: &Grid, len: usize) {
+        self.history = of.history.kept(len);
+        self.history_limit = usize::MAX;
+        self.config.max_scrollback = usize::MAX;
+        self.evicted = self.evicted.saturating_sub(len as u64);
+    }
+
+    pub(crate) fn readers(&self) -> usize {
+        self.history.readers()
+    }
+
     fn archive_row(&mut self, row: &Row) {
         let dropped = self
             .history
@@ -1635,6 +1610,16 @@ impl Grid {
             (point.row, point.col) = self.visible_cursor_from_abs(abs_row.unwrap_or(0), point.col);
             point.past_glyph &= on_screen;
         }
+    }
+
+    /// Whether every retained row, laid out at `cols`, takes at most `most`.
+    pub(crate) fn fits_in(&self, most: usize, cols: usize) -> bool {
+        // Counting costs a pass over the history. A row of the old width needs
+        // no more than this, with one column in each lost beside a wide glyph.
+        let each = self.cols.div_ceil(cols.saturating_sub(1).max(1));
+        cols >= self.cols
+            || self.total_lines().saturating_mul(each) <= most
+            || Rewrap::fits_in(most, self.history.clone(), self.raw.clone(), cols)
     }
 
     /// Lay every retained row out at `new_cols`, once. See [`crate::rewrap`].
@@ -1851,11 +1836,14 @@ impl Grid {
     }
 
     pub(crate) fn track_reflow(&self, positions: [(u64, usize); 3]) -> ReflowAnchors {
-        ReflowAnchors::new(
-            self.reflow_readers.clone(),
-            self.reflow_generation,
-            positions,
-        )
+        let positions = Arc::new(Mutex::new(positions.map(Some)));
+        let mut readers = self
+            .reflow_readers
+            .lock()
+            .expect("reflow reader registry poisoned");
+        readers.retain(|reader| reader.strong_count() != 0);
+        readers.push(Arc::downgrade(&positions));
+        ReflowAnchors { positions }
     }
 
     fn visible_cursor_from_abs(&self, abs_row: usize, col: usize) -> (usize, usize) {
@@ -1868,7 +1856,7 @@ impl Grid {
     /// Clear the scrollback buffer entirely.
     pub fn clear_scrollback(&mut self) {
         let sb = self.scrollback_len();
-        self.history.take();
+        self.history.clear();
         self.evicted = self.evicted.saturating_add(sb as u64);
         self.clears = self.clears.saturating_add(1);
     }
@@ -1888,7 +1876,7 @@ impl Grid {
     /// below to fill the screen. Returns the visible row of that first blank
     /// line, where the cursor goes. The last line never soft-wraps into it.
     pub(crate) fn seed(&mut self, lines: impl IntoIterator<Item = Row>) -> usize {
-        self.history.take();
+        self.history.clear();
         self.raw.clear();
         for row in lines {
             if self.raw.len() == self.rows {

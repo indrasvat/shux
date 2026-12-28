@@ -32,6 +32,25 @@ fn a_transmitted_image_is_placed_by_a_put() {
     assert_eq!((placed[0].image_id, placed[0].col), (7, 4));
 }
 
+/// A copy kept while a redraw is open shows the picture where the pane does,
+/// though the pane has dropped the lines above it.
+#[test]
+fn a_copy_kept_during_a_redraw_holds_its_picture_in_place() {
+    let config = shux_vt::GridConfig {
+        max_scrollback: 4,
+        ..Default::default()
+    };
+    let mut vt = VirtualTerminal::with_config(20, 40, config);
+    vt.process(&b"line\r\n".repeat(40));
+    vt.process(&transmit(7, 30, 60));
+    vt.process(b"\x1b[3;5H");
+    vt.process(&apc("a=p,i=7"));
+    vt.process(b"\x1b[?2026h\x1b[20;1H");
+    vt.process(&b"hidden\r\n".repeat(10));
+    let row = |vt: &VirtualTerminal| vt.grid().placements()[0].viewport_row(vt.grid());
+    assert_eq!((row(&vt), row(&vt.kept())), (2, 2));
+}
+
 /// "If you send two placements with the same image id and placement id the
 /// second one will replace the first." Without a placement id, each adds one.
 #[test]

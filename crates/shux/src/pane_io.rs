@@ -1191,7 +1191,7 @@ mod tests {
         }
         let before = state.vts[&idle].primary_grid().scrollback_len();
         let pinned_rows = state.vts[&pinned].primary_grid().scrollback_len();
-        let reader = state.vts[&pinned].presented_rows_snapshot();
+        let reader = state.vts[&pinned].primary_grid().clone();
         let limit = state.history_budget.used() + 8192;
         state.history_budget.set_limit(limit);
         for _ in 0..18 {
@@ -1251,7 +1251,7 @@ mod tests {
         let [read, other] = nearly_full(&mut state);
         let limit = state.history_budget.used() + 64 * 1024;
         state.history_budget.set_limit(limit);
-        let reader = state.vts[&read].presented_rows_snapshot();
+        let reader = state.vts[&read].primary_grid().clone();
         let other_rows = state.vts[&other].primary_grid().scrollback_len();
         let kept = |state: &PaneIoState, when: &str| {
             assert_eq!(oldest_line(state, read), 0, "{when}");
@@ -1272,13 +1272,79 @@ mod tests {
         assert_eq!(state.history_budget.used(), 0);
     }
 
+    /// A pane whose history is turned off is charged nothing for the lines its
+    /// reader keeps.
+    #[test]
+    fn history_turned_off_under_a_reader_is_not_charged() {
+        let mut state = PaneIoState::new();
+        let [read, other] = nearly_full(&mut state);
+        let reader = state.vts[&read].kept();
+        state.vts.remove(&other);
+        state.vts.get_mut(&read).unwrap().set_history_limit(0);
+        assert_eq!(state.history_budget.used(), 0);
+        drop(reader);
+    }
+
+    /// Copy mode's lines are outside the budget: reading a pane, at any width,
+    /// neither charges anyone nor changes whose history makes room for output.
+    /// Pages are cut at other lines, so the pane's own share can differ by one.
+    #[test]
+    fn a_reader_changes_nothing_about_who_keeps_what() {
+        let after_output = |reads: bool| {
+            let mut state = PaneIoState::new();
+            let [read, other] = nearly_full(&mut state);
+            let limit = state.history_budget.used();
+            state.history_budget.set_limit(limit);
+            let reader = reads.then(|| {
+                let kept = state.vts[&read].kept();
+                let narrow = kept.kept_at(8, 20, usize::MAX, [(0, 0); 3]);
+                assert_eq!(state.history_budget.used(), limit, "reading was charged");
+                (kept, narrow)
+            });
+            for from in (3000..6000).step_by(100) {
+                numbered(&mut state, read, from..from + 100);
+                if let Some(target) = state.history_budget.take_pressure_target() {
+                    state.reclaim_history_pages(target, 8);
+                }
+            }
+            let left = (
+                oldest_line(&state, read),
+                oldest_line(&state, other),
+                state.history_budget.used(),
+            );
+            state.vts.get_mut(&read).unwrap().process(b"\x1b[3J");
+            let cleared = state.history_budget.used();
+            drop(reader);
+            assert_eq!(
+                state.history_budget.used(),
+                cleared,
+                "charged after a clear"
+            );
+            state.vts.clear();
+            assert_eq!(state.history_budget.used(), 0);
+            (left, cleared)
+        };
+        const PAGE: (usize, usize) = (32 * 1024, 64);
+        let ((oldest, others, used), cleared) = after_output(true);
+        let ((oldest_alone, others_alone, used_alone), cleared_alone) = after_output(false);
+        assert_eq!((others, cleared), (others_alone, cleared_alone));
+        assert!(
+            used.abs_diff(used_alone) < PAGE.0,
+            "{used} for {used_alone}"
+        );
+        assert!(
+            oldest.abs_diff(oldest_alone) < PAGE.1,
+            "{oldest} for {oldest_alone}"
+        );
+    }
+
     #[test]
     fn output_during_a_save_evicts_only_the_oldest_history() {
         let mut state = PaneIoState::new();
         let [read, other] = nearly_full(&mut state);
         let limit = state.history_budget.used();
         state.history_budget.set_limit(limit);
-        let reader = state.vts[&read].presented_rows_snapshot();
+        let reader = state.vts[&read].primary_grid().clone();
 
         numbered(&mut state, read, 3000..3100);
         let lost = oldest_line(&state, read);

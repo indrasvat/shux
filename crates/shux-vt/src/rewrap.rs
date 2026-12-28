@@ -96,6 +96,9 @@ pub(crate) struct Rewrap<'a> {
     padding: Vec<Blanks>,
     marks: Vec<(usize, Mark)>,
     next_mark: usize,
+
+    /// Only count [`Self::rows`], until there are more than this.
+    count_to: Option<usize>,
 }
 
 impl<'a> Rewrap<'a> {
@@ -130,12 +133,27 @@ impl<'a> Rewrap<'a> {
             padding: Vec::new(),
             marks: Vec::new(),
             next_mark: usize::MAX,
+            count_to: None,
         }
+    }
+
+    /// Whether `history` and the `screen` below it take at most `most` rows at
+    /// `cols`. Reads them as a rewrap does and keeps nothing.
+    pub fn fits_in(most: usize, history: Scrollback, screen: VecDeque<Row>, cols: usize) -> bool {
+        let mut none = Scrollback::default();
+        let mut pass = Rewrap::new(&mut none, (0, 0), cols, Vec::new());
+        pass.count_to = Some(most);
+        pass.read_history(history);
+        pass.read_screen(screen, 0);
+        pass.rows <= most
     }
 
     pub fn read_history(&mut self, mut source: Scrollback) {
         let mut unpacked = Vec::new();
         while let Some(slice) = source.pop_slice() {
+            if self.count_to.is_some_and(|most| self.rows > most) {
+                return;
+            }
             let end = self.source_row + slice.rows();
             if !self.open
                 && slice.fits(self.cols)
@@ -143,7 +161,9 @@ impl<'a> Rewrap<'a> {
             {
                 self.rows += slice.rows();
                 self.source_row = end;
-                self.dropped += self.history.push_slice(slice, self.limits);
+                if self.count_to.is_none() {
+                    self.dropped += self.history.push_slice(slice, self.limits);
+                }
                 continue;
             }
             slice.read(&mut unpacked, |record, bytes| self.read_row(record, bytes));
@@ -480,6 +500,9 @@ impl<'a> Rewrap<'a> {
 
     fn emit(&mut self, record: Record, bytes: &[u8]) {
         self.rows += 1;
+        if self.count_to.is_some() {
+            return;
+        }
         if let Some(rows) = self.screen_rows {
             self.screen.push_back((record, bytes.to_vec()));
             self.archive_above(rows);
@@ -541,5 +564,24 @@ mod tests {
         pass.read_screen(VecDeque::from([last]), 5);
         assert_eq!((pass.rows, pass.screen.len()), (2_002, 6));
         assert_eq!(history.len(), 1_996);
+    }
+
+    /// The count that decides about a rewrap is the number of rows it makes.
+    #[test]
+    fn a_count_is_what_the_rewrap_makes() {
+        let mut vt = crate::VirtualTerminal::new(4, 30);
+        for n in 0..200 {
+            let (gap, glyphs) = (" ".repeat(n % 41), "宽e\u{301}字".repeat(n % 13));
+            vt.process(format!("{n}{gap}\x1b[44m{glyphs}\x1b[K\x1b[m{gap}\r\n").as_bytes());
+        }
+        vt.process(b"the last line has no end");
+        let kept = vt.kept();
+        for cols in 1..=20 {
+            let at = |most| kept.kept_at(4, cols, most, [(0, 0); 3]);
+            let rows = at(usize::MAX).expect("no limit").0.presented_total_lines();
+            assert!(rows > kept.presented_total_lines());
+            assert!(at(rows).is_some(), "{rows} rows at {cols} columns");
+            assert!(at(rows - 1).is_none(), "{rows} rows at {cols} columns");
+        }
     }
 }

@@ -2,12 +2,12 @@
 //! (terminal-driven system clipboard).
 //!
 //! Activated by `prefix + [` (tmux convention) → `ActionKind::EnterCopyMode`,
-//! or by the wheel over a pane with history. Modal copy mode freezes the
-//! slice of the pane the client was shown when it began ([`CopyView`]) and
-//! reads the presented buffer through it while the application keeps
-//! writing: its text, highlight, cursor, hit-testing and yank all go through
-//! that one view. Cursor and anchor are SOURCE coordinates (column, presented
-//! line), so moving the view keeps a selection.
+//! or by the wheel over a pane with history. Modal copy mode keeps the pane's
+//! lines as they were when it began ([`KeptLines`]) and reads nothing else:
+//! its text, highlight, cursor, hit-testing, search and yank all go through one
+//! [`CopyView`] of them, whatever the program does meanwhile. Cursor and
+//! anchor are SOURCE coordinates (column, kept line), so moving the view keeps
+//! a selection.
 //!
 //! A mouse selection outside copy mode is a [`Selection`] over the slice one
 //! frame showed.
@@ -18,8 +18,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use shux_core::layout::Rect;
 use shux_core::model::PaneId;
 use shux_core::theme::{Rgb, Theme};
-use shux_vt::{Cell, PresentedRows, ReflowAnchors, Row, VirtualTerminal};
+use shux_vt::{Cell, Row, VirtualTerminal};
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::buffer::{FrameBuffer, RenderAttrs, RenderCell};
 use crate::viewport::{PaneViewport, blank_like};
@@ -31,24 +33,59 @@ pub struct Selection {
     pub anchor: Option<(u16, u16)>,
 }
 
-/// The slice of one pane modal copy mode reads, frozen when it began.
+/// The lines modal copy mode reads, at one size. A clone shares them.
+#[derive(Clone)]
+pub struct KeptLines {
+    vt: Arc<VirtualTerminal>,
+    id: u64,
+}
+
+impl KeptLines {
+    fn new(vt: VirtualTerminal) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            vt: Arc::new(vt),
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl std::ops::Deref for KeptLines {
+    type Target = VirtualTerminal;
+
+    fn deref(&self) -> &VirtualTerminal {
+        &self.vt
+    }
+}
+
+impl PartialEq for KeptLines {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for KeptLines {}
+
+impl std::fmt::Debug for KeptLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeptLines({})", self.id)
+    }
+}
+
+/// The slice of one pane's kept lines that modal copy mode shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyView {
-    /// The pane's viewport in the frame copy mode began from.
+    /// The pane's viewport in the frame copy mode began from, or at the
+    /// pane's place and size since.
     pub entry: PaneViewport,
-    /// Presented line (history counted from 0) at the top when it began.
+    /// Line (history counted from 0) at the top when it began.
     pub entry_top: usize,
-    /// Presented line at the top now.
+    /// Line at the top now.
     pub top: usize,
     /// First source column shown.
     pub col: usize,
-    anchor_col: usize,
-    entry_anchor_col: usize,
-    /// The presented history's eviction count both lines are counted against.
-    evicted: u64,
-    reflow: u64,
-    /// [`VirtualTerminal::presented_screen`] when it began.
-    screen: u64,
+    /// Which [`KeptLines`] the lines are counted in.
+    lines: u64,
 }
 
 /// Where a pane's presented lines stood when a frame drew it: output since
@@ -72,47 +109,18 @@ impl Drawn {
         }
     }
 
-    /// Whether `vt` still presents the screen these lines were on.
-    pub fn on_screen_of(&self, vt: &VirtualTerminal) -> bool {
-        self.screen == vt.presented_screen()
-    }
-
-    /// Whether the line at the top of `entry`, drawn when lines stood here,
-    /// is still in `vt`'s history.
-    pub fn keeps_top_of(&self, entry: &PaneViewport, vt: &VirtualTerminal) -> bool {
+    /// The line at the top of `entry`, drawn when lines stood here, as `vt`
+    /// counts them now. `None` once it is dropped, or `vt` presents another
+    /// screen.
+    pub fn top_of(&self, entry: &PaneViewport, vt: &VirtualTerminal) -> Option<usize> {
         let gone = vt.presented_evicted().saturating_sub(self.evicted);
-        usize::try_from(gone).is_ok_and(|gone| gone <= self.history + entry.row_offset)
+        (self.history + entry.row_offset)
+            .checked_sub(usize::try_from(gone).ok()?)
+            .filter(|_| self.screen == vt.presented_screen())
     }
 }
 
 impl CopyView {
-    /// `entry`, drawn when `vt`'s lines stood at `drawn`, over `vt` as it
-    /// presents now; `None` once `vt`'s grid or screen is not the one
-    /// `entry` showed, or its top line has been evicted.
-    pub fn new(entry: PaneViewport, drawn: Drawn, vt: &VirtualTerminal) -> Option<Self> {
-        let grid = vt.grid();
-        if (grid.rows(), grid.cols()) != (entry.grid_rows, entry.grid_cols)
-            || !drawn.on_screen_of(vt)
-            || drawn.reflow != vt.presented_reflow_generation()
-            || !drawn.keeps_top_of(&entry, vt)
-        {
-            return None;
-        }
-        let top = drawn.history + entry.row_offset;
-        let view = Self {
-            entry,
-            entry_top: top,
-            top,
-            col: entry.col_offset,
-            anchor_col: 0,
-            entry_anchor_col: 0,
-            evicted: drawn.evicted,
-            reflow: drawn.reflow,
-            screen: drawn.screen,
-        };
-        Some(view.rebased(vt))
-    }
-
     pub fn rect(&self) -> Rect {
         self.entry.rect
     }
@@ -124,60 +132,6 @@ impl CopyView {
 
     pub fn cols(&self) -> usize {
         self.entry.shown_cols()
-    }
-
-    /// Whether this view still names the cells it did in a frame drawing the
-    /// pane in `rect`: the same rect, grid size and screen.
-    pub fn maps(&self, rect: Rect, vt: &VirtualTerminal) -> bool {
-        let grid = vt.grid();
-        rect == self.entry.rect
-            && (grid.rows(), grid.cols()) == (self.entry.grid_rows, self.entry.grid_cols)
-            && self.on_screen_of(vt)
-            && self.reflow == vt.presented_reflow_generation()
-    }
-
-    /// Whether `vt` still presents the screen this view began on.
-    pub fn on_screen_of(&self, vt: &VirtualTerminal) -> bool {
-        self.screen == vt.presented_screen()
-    }
-
-    fn evicted_since(&self, vt: &VirtualTerminal) -> usize {
-        let gone = vt.presented_evicted().saturating_sub(self.evicted);
-        usize::try_from(gone).unwrap_or(usize::MAX)
-    }
-
-    /// This view with its lines counted against `vt`'s history now.
-    pub fn rebased(self, vt: &VirtualTerminal) -> Self {
-        let gone = self.evicted_since(vt);
-        Self {
-            top: self.top.saturating_sub(gone),
-            entry_top: self.entry_top.saturating_sub(gone),
-            anchor_col: if gone > self.top { 0 } else { self.anchor_col },
-            entry_anchor_col: if gone > self.entry_top {
-                0
-            } else {
-                self.entry_anchor_col
-            },
-            evicted: vt.presented_evicted(),
-            ..self
-        }
-    }
-
-    /// [`Self::rebased`], or `None` once the line at its top has been evicted:
-    /// what it showed is no longer there to name.
-    pub fn rebased_intact(self, vt: &VirtualTerminal) -> Option<Self> {
-        (self.evicted_since(vt) <= self.top).then(|| self.rebased(vt))
-    }
-
-    /// The last line readable at the bottom, above the hint bar.
-    fn max_top(&self, vt: &VirtualTerminal) -> usize {
-        vt.presented_total_lines().saturating_sub(self.readable())
-    }
-
-    /// Whether the view is back down where it began, or at the bottom when a
-    /// taller view cannot reach that far.
-    pub fn back_at_entry(&self, vt: &VirtualTerminal) -> bool {
-        self.top >= self.entry_top.min(self.max_top(vt))
     }
 
     /// Lines a page moves: the hint bar covers the last row of a slice as
@@ -207,30 +161,6 @@ impl CopyView {
         Some((x as u16, y as u16))
     }
 
-    /// The viewport the frame draws the pane with, and whether the copy view
-    /// is drawn over it: a slice reaching into history, or past the grid's
-    /// own columns, shows lines the grid does not. Pictures follow it, so
-    /// they keep the copy view's column and, under history, the frozen rows.
-    pub fn frame_view(&self, vt: &VirtualTerminal) -> (PaneViewport, bool) {
-        let history = history_len(vt);
-        let within = self.top >= history;
-        let row_offset = if within {
-            self.top - history
-        } else {
-            self.entry.row_offset
-        };
-        let max_col = self
-            .entry
-            .grid_cols
-            .saturating_sub(self.entry.rect.width.into());
-        let view = PaneViewport {
-            row_offset,
-            col_offset: self.col,
-            ..self.entry
-        };
-        (view, !within || self.col > max_col)
-    }
-
     /// The cell drawn at local column `x` of presented `line`: a wide glyph
     /// cut by either edge of the slice is its blank half.
     fn cell<'v>(&self, row: &'v Row, x: usize) -> Option<Cow<'v, Cell>> {
@@ -253,11 +183,20 @@ fn history_len(vt: &VirtualTerminal) -> usize {
     vt.presented_total_lines().saturating_sub(vt.grid().rows())
 }
 
+/// The most rows a new width may turn the lines one reader keeps into. A full
+/// history in one column would be ten million of them, and hold 760 MB.
+pub const MOST_KEPT_ROWS: usize = 1_500_000;
+
 /// One client's modal copy mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyModeState {
     /// The pane it opened on; it ends when focus leaves it.
     pub pane: PaneId,
+    /// The pane's lines as they were when it opened.
+    pub lines: KeptLines,
+    /// What is shown while the pane is too narrow for them: a blank screen of
+    /// its size. They stay at the last width they fitted.
+    blank: Option<KeptLines>,
     pub view: CopyView,
     /// Source `(column, line)` of the copy cursor, always inside the slice.
     pub cursor: (usize, usize),
@@ -273,25 +212,45 @@ pub struct CopyModeState {
     /// keyboard back, once the wheel brings the view back down to where it
     /// began. Starting a search makes it deliberate.
     pub wheel_initiated: bool,
-    /// A selection was dropped, its lines evicted, and none started since.
-    selection_evicted: bool,
-    reflow_anchors: ReflowAnchors,
+    /// The pane's [`VirtualTerminal::output_revision`] when it opened.
+    opened_at: u64,
+    /// The pane's program has written since, which this view does not show.
+    pub output_below: bool,
+    /// Where the view, its beginning and the cursor were last put, as
+    /// `(line, column)`: what a resize keeps in place.
+    held: [(usize, usize); 3],
 }
 
 impl CopyModeState {
     /// Copy mode on `pane` over the slice `entry` showed of `vt` when its
     /// lines stood at `drawn`, its cursor at the slice's top-left. `None`
-    /// when `vt` no longer has that grid.
+    /// when `vt` no longer has that grid, screen or line.
     pub fn enter(
         pane: PaneId,
         entry: PaneViewport,
         drawn: Drawn,
         vt: &VirtualTerminal,
     ) -> Option<Self> {
-        let view = CopyView::new(entry, drawn, vt)?;
+        let grid = vt.grid();
+        if (grid.rows(), grid.cols()) != (entry.grid_rows, entry.grid_cols)
+            || drawn.reflow != vt.presented_reflow_generation()
+        {
+            return None;
+        }
+        let top = drawn.top_of(&entry, vt)?;
+        let lines = KeptLines::new(vt.kept());
+        let view = CopyView {
+            entry,
+            entry_top: top,
+            top,
+            col: entry.col_offset,
+            lines: lines.id,
+        };
         let cursor = (view.col, view.top);
         Some(Self {
             pane,
+            lines,
+            blank: None,
             view,
             cursor,
             anchor: None,
@@ -299,67 +258,122 @@ impl CopyModeState {
             last_search: None,
             pending_g: false,
             wheel_initiated: false,
-            selection_evicted: false,
-            reflow_anchors: vt.track_presented_reflow(reflow_positions(view, cursor)),
+            opened_at: vt.output_revision(),
+            output_below: false,
+            held: [(top, 0), (top, 0), (top, view.col)],
         })
     }
 
-    /// This state counted against `vt`'s history now. A selection with
-    /// either end on a line since evicted is dropped.
-    pub fn rebase(&mut self, vt: &VirtualTerminal) {
-        let gone = self.view.evicted_since(vt);
-        if gone == 0 {
-            return;
-        }
-        self.view = self.view.rebased(vt);
-        let cursor_kept = self.cursor.1 >= gone;
-        self.cursor.1 = self.cursor.1.saturating_sub(gone);
-        if let Some((col, line)) = self.anchor {
-            self.anchor = line
-                .checked_sub(gone)
-                .filter(|_| cursor_kept)
-                .map(|line| (col, line));
-            self.selection_evicted = self.anchor.is_none();
-        }
-        self.keep_cursor_in_view();
+    /// Take note of what `vt`, the live pane, has done since this opened.
+    pub fn notice_output(&mut self, vt: &VirtualTerminal) {
+        self.output_below |= vt.output_revision() != self.opened_at;
     }
 
-    /// Keep a scrolled viewport on the same content after a resize. When the
-    /// top was evicted, start at the oldest row still present. Where that
-    /// would leave rows blank below the last line, show older lines instead,
-    /// and return to the held ones once they fill the view. An active
-    /// selection belongs to the old grid.
-    pub fn reshape(&mut self, entry: PaneViewport, vt: &VirtualTerminal) -> bool {
-        if self.anchor.is_some() || self.search.is_some() || !self.view.on_screen_of(vt) {
-            return false;
+    /// Show the kept lines in `rect`, where the pane is now.
+    pub fn place(&mut self, rect: Rect) {
+        if rect != self.view.entry.rect {
+            self.show(rect, self.held);
         }
-        let old = self.view;
-        let [top, entry_anchor, cursor] = vt.presented_reflow_anchors(&self.reflow_anchors);
-        let (top, anchor_col) = top.unwrap_or((0, 0));
-        let (entry_top, entry_anchor_col) = entry_anchor.unwrap_or((top, anchor_col));
-        let (cursor_row, cursor_col) = cursor.unwrap_or((top, anchor_col));
-        let col = old
-            .col
-            .min(entry.grid_cols.saturating_sub(entry.shown_cols()));
+    }
+
+    /// The same lines and place at the pane's new grid size, read once, off
+    /// any lock: rewrapping a long history takes tens of milliseconds. A
+    /// selection belongs to the old rows and is dropped. Lines that would take
+    /// more than [`MOST_KEPT_ROWS`] there stay as they are, and unseen.
+    pub fn resized(mut self, rows: usize, cols: usize) -> Self {
+        let Some((vt, held)) = self.lines.kept_at(rows, cols, MOST_KEPT_ROWS, self.held) else {
+            self.blank = Some(KeptLines::new(VirtualTerminal::new(rows, cols)));
+            return self;
+        };
+        self.lines = KeptLines::new(vt);
+        self.blank = None;
+        self.anchor = None;
+        self.show(self.view.entry.rect, held);
+        self
+    }
+
+    /// Whether the pane is too narrow to show the lines.
+    pub fn too_narrow(&self) -> bool {
+        self.blank.is_some()
+    }
+
+    /// The lines a frame draws: a blank screen while the pane is too narrow.
+    pub fn shown_lines(&self) -> &KeptLines {
+        self.blank.as_ref().unwrap_or(&self.lines)
+    }
+
+    /// This as a frame draws it: over [`Self::shown_lines`].
+    pub fn shown(mut self) -> Self {
+        if let Some(blank) = &self.blank {
+            self.lines = blank.clone();
+            self.anchor = None;
+            self.show(self.view.entry.rect, [(0, 0); 3]);
+        }
+        self
+    }
+
+    /// Show the lines at `held` in `rect`. Where that would leave rows blank
+    /// below the last line, show older lines instead, and return to the held
+    /// ones once they fill the view.
+    fn show(&mut self, rect: Rect, held: [(usize, usize); 3]) {
+        let entry = PaneViewport::of(rect, &self.lines, 0);
+        let [(top, _), (entry_top, _), (row, col)] = held;
         self.view = CopyView {
             entry,
             entry_top,
-            entry_anchor_col,
             top,
-            anchor_col,
-            col,
-            reflow: vt.presented_reflow_generation(),
-            evicted: vt.presented_evicted(),
-            screen: old.screen,
+            // Panned as far as the cursor needs, within the lines.
+            col: self
+                .view
+                .col
+                .max((col + 1).saturating_sub(entry.shown_cols()))
+                .min(col)
+                .min(entry.grid_cols.saturating_sub(entry.shown_cols())),
+            lines: self.lines.id,
         };
-        // Anchors the held top, before the view moves off it.
-        self.set_cursor((cursor_col, cursor_row));
-        let last = self.view.max_top(vt);
-        if self.view.top > last {
-            self.view.top = last;
-            self.view.anchor_col = 0;
-        }
-        true
+        // Scrolled as far as the cursor needs, too.
+        self.view.top = top.max((row + 1).saturating_sub(self.view.readable()));
+        self.set_cursor((col, row));
+        self.view.top = self.view.top.min(self.max_top());
+        // Until the reader moves, the place to come back to is the one held.
+        self.held = held;
+    }
+
+    /// The last line readable at the bottom, above the hint bar.
+    fn max_top(&self) -> usize {
+        self.lines
+            .presented_total_lines()
+            .saturating_sub(self.view.readable())
+    }
+
+    /// Whether the view is back down where it began, or at the bottom when a
+    /// taller view cannot reach that far.
+    pub fn back_at_entry(&self) -> bool {
+        self.view.top >= self.view.entry_top.min(self.max_top())
+    }
+
+    /// The viewport the frame draws the kept lines with, how many rows further
+    /// back into history the view starts, and whether the view is drawn over
+    /// it: a slice reaching into history, or past the grid's own columns,
+    /// shows lines the grid does not.
+    pub fn frame_view(&self) -> (PaneViewport, usize, bool) {
+        let view = &self.view;
+        let history = history_len(&self.lines);
+        let row_offset = view
+            .top
+            .checked_sub(history)
+            .unwrap_or(view.entry.row_offset);
+        let back = history + row_offset - view.top;
+        let max_col = view
+            .entry
+            .grid_cols
+            .saturating_sub(view.entry.rect.width.into());
+        let frame = PaneViewport {
+            row_offset,
+            col_offset: view.col,
+            ..view.entry
+        };
+        (frame, back, back > 0 || view.col > max_col)
     }
 
     /// The cursor's position in the slice.
@@ -367,9 +381,8 @@ impl CopyModeState {
         self.view.local(self.cursor).unwrap_or((0, 0))
     }
 
-    /// Start a selection at the cursor: an evicted one no longer stands in.
+    /// Start a selection at the cursor.
     pub fn select_from_cursor(&mut self) {
-        self.selection_evicted = false;
         self.anchor = Some(self.cursor);
     }
 
@@ -386,12 +399,15 @@ impl CopyModeState {
             col.clamp(v.col, v.col + v.cols().saturating_sub(1)),
             line.clamp(v.top, v.top + v.readable() - 1),
         );
-        self.update_reflow_anchors();
+        self.hold();
     }
 
-    fn update_reflow_anchors(&mut self) {
-        self.reflow_anchors
-            .update(self.view.reflow, reflow_positions(self.view, self.cursor));
+    /// Hold on to where the reader has gone.
+    fn hold(&mut self) {
+        if self.held[0].0 != self.view.top {
+            self.held[0] = (self.view.top, 0);
+        }
+        self.held[2] = (self.cursor.1, self.cursor.0);
     }
 
     /// Move the view's top to `top`, carrying the cursor with it.
@@ -401,19 +417,10 @@ impl CopyModeState {
             return false;
         }
         self.view.top = top;
-        self.view.anchor_col = 0;
         self.cursor.1 = (self.cursor.1 + top).saturating_sub(old);
         self.keep_cursor_in_view();
         true
     }
-}
-
-fn reflow_positions(view: CopyView, (cursor_col, cursor_row): (usize, usize)) -> [(u64, usize); 3] {
-    [
-        (view.evicted + view.top as u64, view.anchor_col),
-        (view.evicted + view.entry_top as u64, view.entry_anchor_col),
-        (view.evicted + cursor_row as u64, cursor_col),
-    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,50 +451,21 @@ pub enum CopyKey {
     Yank,
     /// User pressed `q` / `Esc` — caller should exit copy mode.
     Exit,
-    /// `y` with nothing to yank: the selection's lines left history. Copy
-    /// mode stays, and the caller says why nothing was copied.
-    SelectionEvicted,
     /// Search the captured history outside the pane lock.
     Search(SearchMatch),
     /// Key not bound; ignored.
     Ignored,
 }
 
-/// Decode raw bytes from a single Input frame and update `state`, reading
-/// `vt` through its view. The caller has checked the view still maps `vt`.
+/// Decode raw bytes from a single Input frame and update `state`.
 ///
 /// Only the first byte that maps to a known action is consumed; everything
 /// else is dropped. This keeps key-repeat behavior predictable when terminals
 /// send escape sequences for arrow keys.
-pub fn handle_key(bytes: &[u8], state: &mut CopyModeState, vt: &VirtualTerminal) -> CopyKey {
-    match handle_key_deferred(bytes, state, vt) {
-        CopyKey::Search(search) => {
-            if let Some(hit) = find_hit(
-                vt.presented_total_lines(),
-                |i| vt.presented_row(i),
-                state.cursor,
-                &search,
-                || true,
-            ) {
-                reveal(state, vt, hit);
-                CopyKey::Updated
-            } else {
-                CopyKey::Ignored
-            }
-        }
-        action => action,
-    }
-}
-
-pub fn handle_key_deferred(
-    bytes: &[u8],
-    state: &mut CopyModeState,
-    vt: &VirtualTerminal,
-) -> CopyKey {
+pub fn handle_key_deferred(bytes: &[u8], state: &mut CopyModeState) -> CopyKey {
     if bytes.is_empty() {
         return CopyKey::Ignored;
     }
-    state.rebase(vt);
     if state.search.is_some() {
         return handle_search_key(bytes, state);
     }
@@ -508,7 +486,7 @@ pub fn handle_key_deferred(
     if bytes.len() >= 4 && bytes[0] == 0x1b && bytes[1] == b'[' && bytes[3] == b'~' {
         match bytes[2] {
             b'5' => return scroll_up(state, page).then_updated(),
-            b'6' => return scroll_down(state, vt, page).then_updated(),
+            b'6' => return scroll_down(state, page).then_updated(),
             _ => {}
         }
     }
@@ -536,9 +514,9 @@ pub fn handle_key_deferred(
         b'N' => repeat_search(state, true),
         // Ctrl-b / Ctrl-f: full-page up/down. Ctrl-u / Ctrl-d: half-page.
         0x02 => scroll_up(state, page).then_updated(),
-        0x06 => scroll_down(state, vt, page).then_updated(),
+        0x06 => scroll_down(state, page).then_updated(),
         0x15 => scroll_up(state, page.div_ceil(2)).then_updated(),
-        0x04 => scroll_down(state, vt, page.div_ceil(2)).then_updated(),
+        0x04 => scroll_down(state, page.div_ceil(2)).then_updated(),
         b'g' => {
             if state.pending_g {
                 state.pending_g = false;
@@ -552,7 +530,7 @@ pub fn handle_key_deferred(
         }
         b'G' => {
             state.pending_g = false;
-            state.scroll_to(state.view.max_top(vt));
+            state.scroll_to(state.max_top());
             let v = state.view;
             state.set_cursor((v.col, v.top + v.readable() - 1));
             CopyKey::Updated
@@ -567,11 +545,7 @@ pub fn handle_key_deferred(
         }
         b'y' => {
             state.pending_g = false;
-            if state.selection_evicted {
-                CopyKey::SelectionEvicted
-            } else {
-                CopyKey::Yank
-            }
+            CopyKey::Yank
         }
         b'q' | 0x1b => {
             state.pending_g = false;
@@ -648,49 +622,15 @@ pub struct Hit {
     end: usize,
 }
 
-pub fn search_rows(
-    rows: &PresentedRows,
-    cursor: (usize, usize),
-    search: &SearchMatch,
-) -> Option<Hit> {
-    search_rows_while(rows, cursor, search, || true)
-}
-
-pub fn search_rows_while(
-    rows: &PresentedRows,
+/// The first match from `cursor` in `lines`, for as long as `keep_searching`.
+pub fn find_hit(
+    lines: &VirtualTerminal,
     cursor: (usize, usize),
     search: &SearchMatch,
     keep_searching: impl Fn() -> bool,
 ) -> Option<Hit> {
-    find_hit(rows.len(), |i| rows.row(i), cursor, search, keep_searching)
-}
-
-pub fn apply_search_hit(
-    state: &mut CopyModeState,
-    vt: &VirtualTerminal,
-    rows: &PresentedRows,
-    mut hit: Hit,
-) {
-    let (Some(line), Some(end_line)) = (
-        rows.rebase_row(hit.line, vt),
-        rows.rebase_row(hit.end_line, vt),
-    ) else {
-        return;
-    };
-    hit.line = line;
-    hit.end_line = end_line;
-    reveal(state, vt, hit);
-}
-
-fn find_hit<'a>(
-    total: usize,
-    row: impl Fn(usize) -> Option<Cow<'a, Row>>,
-    cursor: (usize, usize),
-    search: &SearchMatch,
-    keep_searching: impl Fn() -> bool,
-) -> Option<Hit> {
-    let query = &search.query;
-    if query.is_empty() || total == 0 {
+    let (query, total) = (&search.query, lines.presented_total_lines());
+    if query.is_empty() {
         return None;
     }
     let (col, line) = cursor;
@@ -715,7 +655,7 @@ fn find_hit<'a>(
                 if !keep_searching() {
                     return None;
                 }
-                let r = row(index)?;
+                let r = lines.presented_row(index)?;
                 for (c, cell) in (0..r.len()).map(|c| (c, &r[c])) {
                     if cell.is_wide_continuation() || (r.wrapped && cell.is_wide_gap()) {
                         continue;
@@ -770,12 +710,12 @@ fn find_hit<'a>(
 /// moves only as far as it must: vertically not at all while the hit is
 /// readable, else to centre it; across just enough to show it whole, or its
 /// first cell when it is wider than the slice.
-fn reveal(state: &mut CopyModeState, vt: &VirtualTerminal, hit: Hit) {
+pub fn reveal(state: &mut CopyModeState, hit: Hit) {
     let v = state.view;
     let readable = v.readable();
     if hit.line < v.top || hit.line >= v.top + readable {
         let top = hit.line.saturating_sub(readable.saturating_sub(1) / 2);
-        state.scroll_to(top.min(v.max_top(vt)));
+        state.scroll_to(top.min(state.max_top()));
     }
     let cols = v.cols();
     let end = if hit.line == hit.end_line {
@@ -791,7 +731,7 @@ fn reveal(state: &mut CopyModeState, vt: &VirtualTerminal, hit: Hit) {
         };
     }
     state.cursor = (hit.start, hit.line);
-    state.update_reflow_anchors();
+    state.hold();
     state.pending_g = false;
 }
 
@@ -811,9 +751,9 @@ pub fn scroll_up(state: &mut CopyModeState, lines: usize) -> bool {
     state.scroll_to(state.view.top.saturating_sub(lines.max(1)))
 }
 
-pub fn scroll_down(state: &mut CopyModeState, vt: &VirtualTerminal, lines: usize) -> bool {
+pub fn scroll_down(state: &mut CopyModeState, lines: usize) -> bool {
     state.pending_g = false;
-    let max = state.view.max_top(vt);
+    let max = state.max_top();
     let top = state.view.top.saturating_add(lines.max(1)).min(max);
     top > state.view.top && state.scroll_to(top)
 }
@@ -848,25 +788,10 @@ impl BoolExt for bool {
 /// The text modal copy mode's selection covers: inclusive at both ends, the
 /// cursor's cell alone with no anchor. Every line reads the columns the view
 /// shows, as drawn, widened to both ends when a pan has left one outside it.
-pub fn extract_selection(vt: &VirtualTerminal, state: &CopyModeState) -> String {
-    extract_rows(state, usize::MAX, |i| vt.presented_row(i)).unwrap_or_default()
-}
-
-/// Read a selection up to the clipboard transport's text limit.
-pub fn extract_snapshot_selection(
-    rows: &PresentedRows,
-    state: &CopyModeState,
-    max_bytes: usize,
-) -> Option<String> {
-    extract_rows(state, max_bytes, |i| rows.row(i))
-}
-
-fn extract_rows<'a>(
-    state: &CopyModeState,
-    max_bytes: usize,
-    row_at: impl Fn(usize) -> Option<Cow<'a, Row>>,
-) -> Option<String> {
-    let v = &state.view;
+/// `None` for more than `max_bytes`.
+pub fn extract_selection(state: &CopyModeState, max_bytes: usize) -> Option<String> {
+    // With a page cache of its own, so a long read leaves the renderer's alone.
+    let (v, lines) = (&state.view, state.lines.kept());
     let ends = ordered(state.anchor.unwrap_or(state.cursor), state.cursor);
     let ((a, _), (b, _)) = ends;
     let (first, last) = (
@@ -876,7 +801,8 @@ fn extract_rows<'a>(
     let ((_, start), (_, end)) = ends;
     let mut out = String::new();
     for line in start..=end {
-        let Some(row) = row_at(line).filter(|r| first < r.len()) else {
+        let row = lines.presented_row(line);
+        let Some(row) = row.filter(|r| first < r.len()) else {
             continue;
         };
         let join = row.wrapped && first == 0 && last >= row.len() - 1;
@@ -1006,8 +932,53 @@ fn frame_runs(selection: &Selection, view: &PaneViewport) -> Vec<(u16, u16, u16)
         .collect()
 }
 
-/// Compose the copy slice, including lines that have moved into history.
-pub fn compose_copy_view(buf: &mut FrameBuffer, vt: &VirtualTerminal, state: &CopyModeState) {
+/// The label on the view's last row: the keys, and at its right end what the
+/// reader cannot tell from the lines. Whole hints go, the first ones first,
+/// until both fit in `width` columns.
+fn label(state: &CopyModeState, width: usize) -> (String, String) {
+    if let Some(search) = &state.search {
+        let key = match search.direction {
+            SearchDirection::Forward => '/',
+            SearchDirection::Backward => '?',
+        };
+        return (format!(" {key}{}", search.query), String::new());
+    }
+    let oldest = state.view.top == 0 && history_len(&state.lines) > 0;
+    let right = match (oldest, state.output_below) {
+        (true, true) if width >= 48 => "no older lines  new output below",
+        (true, _) => "no older lines",
+        (false, true) => "new output below",
+        (false, false) => "",
+    };
+    let keys: &[&str] = if state.anchor.is_some() {
+        &["hjkl move", "/ ? search", "n/N next", "y yank", "q exit"]
+    } else {
+        &[
+            "hjkl move",
+            "PgUp/PgDn scroll",
+            "/ ? search",
+            "v select",
+            "y yank",
+            "q exit",
+        ]
+    };
+    let beside = |right: &str| {
+        let gap = if right.is_empty() { 1 } else { 3 };
+        (0..keys.len())
+            .map(|first| format!(" COPY  {}", keys[first..].join("  ")))
+            .chain([" COPY".into()])
+            .find(|left| left.len() + gap + right.len() <= width)
+    };
+    match beside(right) {
+        Some(left) => (left, right.into()),
+        None if right.len() <= width => (String::new(), right.into()),
+        None => (beside("").unwrap_or_default(), String::new()),
+    }
+}
+
+/// Compose the copy slice, including lines in history.
+pub fn compose_copy_view(buf: &mut FrameBuffer, state: &CopyModeState) {
+    let vt = &state.lines;
     let view = &state.view;
     let rect = view.rect();
     let defaults = vt.default_colors();
@@ -1045,31 +1016,17 @@ pub fn compose_copy_overlay(
             }
         }
     }
-    let hint = if let Some(search) = &state.search {
-        let key = match search.direction {
-            SearchDirection::Forward => '/',
-            SearchDirection::Backward => '?',
-        };
-        format!(" {key}{} ", search.query)
-    } else if state.anchor.is_some() {
-        " COPY  hjkl move  / ? search  n/N next  y yank  q exit ".into()
-    } else {
-        " COPY  hjkl move  PgUp/PgDn scroll  / ? search  v select  y yank  q exit ".into()
-    };
-    // Only the padding goes: spaces before it are part of the query.
-    let hint = if compact_hint {
-        hint.strip_suffix(' ').unwrap_or(&hint)
-    } else {
-        hint.as_str()
-    };
+    let (left, right) = label(state, pane.width.into());
     let row = pane.y + pane.height - 1;
     let mut width = pane.width;
+    let mut at = usize::from(width).saturating_sub(right.len() + 1);
     if compact_hint {
-        let text_width: usize = crate::chrome::text_cells(hint)
-            .iter()
-            .map(|(_, columns)| usize::from(*columns))
-            .sum();
-        width = text_width.min(usize::from(pane.width)) as u16;
+        let cells = crate::chrome::text_cells(&left);
+        at = cells.iter().map(|(_, columns)| usize::from(*columns)).sum();
+        if !left.is_empty() && !right.is_empty() {
+            at += 2;
+        }
+        width = (at + right.len()).min(usize::from(width)) as u16;
         buf.paint_row(
             pane.x + width,
             row,
@@ -1078,11 +1035,18 @@ pub fn compose_copy_overlay(
             &RenderCell::default(),
         );
     }
-    buf.paint_row(pane.x, row, width, hint, &accent_tile(theme, false));
+    buf.paint_row(pane.x, row, width, &left, &accent_tile(theme, false));
+    let at = at.min(width.into()) as u16;
+    if !right.is_empty() {
+        let notice = accent_tile(theme, true);
+        buf.paint_row(pane.x + at, row, width - at, &right, &notice);
+    }
 
-    let (x, y) = state.cursor_local();
-    let cursor = tile_style(theme.status_bg, theme.status_fg, false);
-    highlight(buf, pane, y, x, x, &cursor);
+    if !state.too_narrow() {
+        let (x, y) = state.cursor_local();
+        let cursor = tile_style(theme.status_bg, theme.status_fg, false);
+        highlight(buf, pane, y, x, x, &cursor);
+    }
 }
 
 pub fn compose_selection_overlay(
@@ -1248,6 +1212,25 @@ mod tests {
         modal(vt, Rect::new(0, 0, cols, rows))
     }
 
+    /// A key as the attach loop handles it, its search run to the end.
+    fn handle_key(bytes: &[u8], s: &mut CopyModeState) -> CopyKey {
+        let key = handle_key_deferred(bytes, s);
+        let CopyKey::Search(search) = &key else {
+            return key;
+        };
+        match find_hit(&s.lines, s.cursor, search, || true) {
+            Some(hit) => {
+                reveal(s, hit);
+                CopyKey::Updated
+            }
+            None => CopyKey::Ignored,
+        }
+    }
+
+    fn selected(s: &CopyModeState) -> String {
+        extract_selection(s, usize::MAX).expect("no limit")
+    }
+
     /// The cursor at local `(x, y)`, the anchor at local `anchor`.
     fn select(s: &mut CopyModeState, anchor: Option<(u16, u16)>, cursor: (u16, u16)) {
         s.anchor = anchor.map(|a| s.view.source(a));
@@ -1289,15 +1272,15 @@ mod tests {
     fn handle_key_hjkl_clamps_to_pane() {
         let vt = vt_with(5, 10, "");
         let mut s = whole(&vt);
-        assert_eq!(handle_key(b"h", &mut s, &vt), CopyKey::Ignored);
-        assert_eq!(handle_key(b"k", &mut s, &vt), CopyKey::Ignored);
+        assert_eq!(handle_key(b"h", &mut s), CopyKey::Ignored);
+        assert_eq!(handle_key(b"k", &mut s), CopyKey::Ignored);
         assert_eq!(s.cursor_local(), (0, 0));
-        assert_eq!(handle_key(b"j", &mut s, &vt), CopyKey::Updated);
-        assert_eq!(handle_key(b"l", &mut s, &vt), CopyKey::Updated);
+        assert_eq!(handle_key(b"j", &mut s), CopyKey::Updated);
+        assert_eq!(handle_key(b"l", &mut s), CopyKey::Updated);
         assert_eq!(s.cursor_local(), (1, 1));
         for _ in 0..20 {
-            handle_key(b"l", &mut s, &vt);
-            handle_key(b"j", &mut s, &vt);
+            handle_key(b"l", &mut s);
+            handle_key(b"j", &mut s);
         }
         // The last row is under the hint bar: never drawn, never reachable.
         assert_eq!(s.cursor_local(), (9, 3), "the cursor left what is readable");
@@ -1307,11 +1290,11 @@ mod tests {
     fn handle_key_arrow_keys_work() {
         let vt = vt_with(5, 10, "");
         let mut s = whole(&vt);
-        assert_eq!(handle_key(b"\x1b[B", &mut s, &vt), CopyKey::Updated);
-        assert_eq!(handle_key(b"\x1b[C", &mut s, &vt), CopyKey::Updated);
+        assert_eq!(handle_key(b"\x1b[B", &mut s), CopyKey::Updated);
+        assert_eq!(handle_key(b"\x1b[C", &mut s), CopyKey::Updated);
         assert_eq!(s.cursor_local(), (1, 1));
-        handle_key(b"\x1b[A", &mut s, &vt);
-        handle_key(b"\x1b[D", &mut s, &vt);
+        handle_key(b"\x1b[A", &mut s);
+        handle_key(b"\x1b[D", &mut s);
         assert_eq!(s.cursor_local(), (0, 0));
     }
 
@@ -1320,24 +1303,24 @@ mod tests {
         let vt = vt_with(5, 10, "");
         let mut s = whole(&vt);
         select(&mut s, None, (3, 2));
-        handle_key(b"v", &mut s, &vt);
+        handle_key(b"v", &mut s);
         assert_eq!(s.anchor, Some((3, 2)));
-        handle_key(b"v", &mut s, &vt);
+        handle_key(b"v", &mut s);
         assert_eq!(s.anchor, None);
     }
 
     #[test]
     fn handle_key_y_returns_yank() {
         let vt = vt_with(5, 10, "");
-        assert_eq!(handle_key(b"y", &mut whole(&vt), &vt), CopyKey::Yank);
+        assert_eq!(handle_key(b"y", &mut whole(&vt)), CopyKey::Yank);
     }
 
     #[test]
     fn handle_key_q_and_esc_exit() {
         let vt = vt_with(5, 10, "");
         let mut s = whole(&vt);
-        assert_eq!(handle_key(b"q", &mut s, &vt), CopyKey::Exit);
-        assert_eq!(handle_key(b"\x1b", &mut s, &vt), CopyKey::Exit);
+        assert_eq!(handle_key(b"q", &mut s), CopyKey::Exit);
+        assert_eq!(handle_key(b"\x1b", &mut s), CopyKey::Exit);
     }
 
     #[test]
@@ -1347,9 +1330,9 @@ mod tests {
         let vt = vt_with_lines(5, 10, 20);
         let mut s = whole(&vt);
         let top = s.view.top;
-        assert_eq!(handle_key(b"\x1b[5~", &mut s, &vt), CopyKey::Updated);
+        assert_eq!(handle_key(b"\x1b[5~", &mut s), CopyKey::Updated);
         assert_eq!(s.view.top, top - 4);
-        assert_eq!(handle_key(b"\x1b[6~", &mut s, &vt), CopyKey::Updated);
+        assert_eq!(handle_key(b"\x1b[6~", &mut s), CopyKey::Updated);
         assert_eq!(s.view.top, top);
     }
 
@@ -1365,7 +1348,7 @@ mod tests {
             let mut seen: Vec<usize> = Vec::new();
             for _ in 0..6 {
                 seen.extend(s.view.top..s.view.top + readable);
-                if handle_key(b"\x1b[5~", &mut s, &vt) != CopyKey::Updated {
+                if handle_key(b"\x1b[5~", &mut s) != CopyKey::Updated {
                     break;
                 }
             }
@@ -1385,10 +1368,10 @@ mod tests {
     fn gg_and_g_jump_between_history_edges() {
         let vt = vt_with_lines(5, 10, 20);
         let mut s = whole(&vt);
-        assert_eq!(handle_key(b"g", &mut s, &vt), CopyKey::Ignored);
-        assert_eq!(handle_key(b"g", &mut s, &vt), CopyKey::Updated);
+        assert_eq!(handle_key(b"g", &mut s), CopyKey::Ignored);
+        assert_eq!(handle_key(b"g", &mut s), CopyKey::Updated);
         assert_eq!((s.view.top, s.cursor), (0, (0, 0)));
-        assert_eq!(handle_key(b"G", &mut s, &vt), CopyKey::Updated);
+        assert_eq!(handle_key(b"G", &mut s), CopyKey::Updated);
         // Four rows readable: the last line sits just above the hint bar.
         assert_eq!(s.view.top, vt.presented_total_lines() - 4);
         assert_eq!(
@@ -1403,10 +1386,10 @@ mod tests {
         let vt = vt_with_lines(5, 20, 20);
         let mut s = whole(&vt);
         for key in ["/", "l", "i", "n", "e", "-", "0", "7", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
         assert!(s.view.top < s.view.entry_top, "{:?}", s.view);
-        assert_eq!(extract_selection(&vt, &s), "l");
+        assert_eq!(selected(&s), "l");
         assert_eq!(
             vt.presented_row(s.cursor.1).map(|r| r[5].ch),
             Some('0'),
@@ -1426,12 +1409,12 @@ mod tests {
         let vt = vt_with(5, 20, "apple\r\nbanana\r\napple\r\nbanana");
         let mut s = whole(&vt);
         for key in ["/", "a", "p", "p", "l", "e", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
         let first = s.cursor;
-        assert_eq!(handle_key(b"n", &mut s, &vt), CopyKey::Updated);
+        assert_eq!(handle_key(b"n", &mut s), CopyKey::Updated);
         assert_ne!(s.cursor, first);
-        assert_eq!(handle_key(b"N", &mut s, &vt), CopyKey::Updated);
+        assert_eq!(handle_key(b"N", &mut s), CopyKey::Updated);
         assert_eq!(s.cursor, first);
     }
 
@@ -1448,13 +1431,12 @@ mod tests {
         for page in vt.history_compression(usize::MAX) {
             page.run();
         }
-        let rows = vt.presented_rows_snapshot();
         let search = SearchMatch {
             direction: SearchDirection::Backward,
             query: "MAGIC".into(),
         };
         let mut state = whole(&vt);
-        let hit = search_rows(&rows, state.cursor, &search).expect("cross-page search hit");
+        let hit = find_hit(&vt, state.cursor, &search, || true).expect("cross-page search hit");
         assert_eq!(
             hit,
             Hit {
@@ -1464,15 +1446,12 @@ mod tests {
                 end: 0
             }
         );
-        apply_search_hit(&mut state, &vt, &rows, hit);
+        reveal(&mut state, hit);
         assert_eq!(state.cursor, (16, 63));
         state.anchor = Some(state.cursor);
         state.cursor = (0, 64);
-        assert_eq!(
-            extract_snapshot_selection(&rows, &state, 5).as_deref(),
-            Some("MAGIC")
-        );
-        assert_eq!(extract_snapshot_selection(&rows, &state, 4), None);
+        assert_eq!(extract_selection(&state, 5).as_deref(), Some("MAGIC"));
+        assert_eq!(extract_selection(&state, 4), None);
     }
 
     /// A search that pans the slice keeps the selection's source anchor: the
@@ -1481,10 +1460,10 @@ mod tests {
     fn a_pan_keeps_the_selection_it_started_with() {
         let vt = vt_with(3, 60, "abc\x1b[1;50Hzz\x1b[1;1H");
         let mut s = modal(&vt, Rect::new(0, 0, 20, 3));
-        handle_key(b"v", &mut s, &vt);
+        handle_key(b"v", &mut s);
         let anchor = s.anchor;
         for key in ["/", "z", "z", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
         assert_eq!(s.view.col, 49 + 2 - 20, "panned past what it had to");
         assert_eq!(s.anchor, anchor, "the pan moved the anchor");
@@ -1495,7 +1474,7 @@ mod tests {
         let vt = vt_with(5, 20, payload);
         let mut s = whole(&vt);
         select(&mut s, anchor, cursor);
-        extract_selection(&vt, &s)
+        selected(&s)
     }
 
     #[test]
@@ -1521,11 +1500,18 @@ mod tests {
         assert_eq!(yank("hello world", Some((10, 0)), (6, 0)), "world");
     }
 
+    /// `copy` once its pane fills a `cols`x`rows` screen.
+    fn at_size(copy: CopyModeState, rows: u16, cols: u16) -> CopyModeState {
+        let mut copy = copy.resized(rows.into(), cols.into());
+        copy.place(Rect::new(0, 0, cols, rows));
+        copy
+    }
+
     /// Copy mode scrolled to the top of history.
     fn at_top(vt: &VirtualTerminal) -> CopyModeState {
         let mut s = whole(vt);
-        handle_key(b"g", &mut s, vt);
-        handle_key(b"g", &mut s, vt);
+        handle_key(b"g", &mut s);
+        handle_key(b"g", &mut s);
         s
     }
 
@@ -1534,23 +1520,23 @@ mod tests {
         let vt = vt_with_lines(3, 20, 8);
         let mut s = at_top(&vt);
         select(&mut s, Some((0, 0)), (6, 0));
-        assert_eq!(extract_selection(&vt, &s), "line-00");
+        assert_eq!(selected(&s), "line-00");
     }
 
     #[test]
     fn render_copy_view_draws_scrolled_history() {
         let vt = vt_with_lines(3, 20, 8);
         let s = at_top(&vt);
-        let (_, over) = s.view.frame_view(&vt);
+        let (_, _, over) = s.frame_view();
         assert!(over, "history is not the grid's to draw");
         let mut buf = FrameBuffer::new(20, 3);
-        compose_copy_view(&mut buf, &vt, &s);
+        compose_copy_view(&mut buf, &s);
         let top: String = (0..7).map(|x| buf.cell(x, 0).unwrap().ch).collect();
         assert_eq!(top, "line-00");
     }
 
     #[test]
-    fn a_held_history_row_follows_coalesced_width_changes() {
+    fn a_held_history_row_follows_every_width_change() {
         let mut vt = VirtualTerminal::new(5, 36);
         for line in 0..12 {
             vt.process(format!("line {line}: wrapped wide text before the anchor\r\n").as_bytes());
@@ -1560,19 +1546,16 @@ mod tests {
             vt.process(b"after the anchor\r\n");
         }
         let mut copy = whole(&vt);
-        let find_anchor = |vt: &VirtualTerminal| {
-            (0..vt.presented_total_lines())
-                .find(|&row| vt.presented_row(row).unwrap()[0].ch == 'A')
+        let anchor = |copy: &CopyModeState| {
+            (0..copy.lines.presented_total_lines())
+                .find(|&row| copy.lines.presented_row(row).unwrap()[0].ch == 'A')
                 .unwrap()
         };
-        assert!(copy.scroll_to(find_anchor(&vt)));
-        for width in 18..28 {
-            vt.resize(7, width);
+        assert!(copy.scroll_to(anchor(&copy)));
+        for (rows, cols) in (18..28).map(|cols| (7, cols)).chain([(4, 28)]) {
+            copy = at_size(copy, rows, cols);
+            assert_eq!(copy.view.top, anchor(&copy), "{cols}x{rows}");
         }
-        vt.resize(4, 28);
-        let entry = PaneViewport::of(Rect::new(0, 0, 28, 4), &vt, 0);
-        assert!(copy.reshape(entry, &vt));
-        assert_eq!(copy.view.top, find_anchor(&vt));
     }
 
     #[test]
@@ -1584,39 +1567,109 @@ mod tests {
         }
         let mut copy = whole(&vt);
         assert!(copy.scroll_to(1));
-        assert_eq!(vt.presented_row(copy.view.top).unwrap()[0].ch, 'A');
+        let first = |copy: &CopyModeState| copy.lines.presented_row(copy.view.top).unwrap()[0].ch;
+        assert_eq!(first(&copy), 'A');
 
-        vt.resize(5, 20);
-        assert!(copy.reshape(PaneViewport::of(Rect::new(0, 0, 20, 5), &vt, 0), &vt));
+        copy = at_size(copy, 5, 20);
         assert_eq!(copy.cursor, (10, 0));
 
-        vt.resize(5, 10);
-        assert!(copy.reshape(PaneViewport::of(Rect::new(0, 0, 10, 5), &vt, 0), &vt));
+        copy = at_size(copy, 5, 10);
         assert_eq!(copy.cursor, (0, 1));
-        assert_eq!(vt.presented_row(copy.view.top).unwrap()[0].ch, 'A');
+        assert_eq!(first(&copy), 'A');
     }
 
     /// A view the wheel opened ends once it is back where it began: at the
     /// bottom of a taller window, but not there once the window shrinks back.
     #[test]
     fn growing_and_shrinking_keeps_where_the_view_began() {
+        let vt = vt_with_lines(5, 20, 40);
+        let mut copy = whole(&vt);
+        assert!(scroll_up(&mut copy, 3));
+        copy = at_size(copy, 15, 20);
+        assert!(copy.back_at_entry(), "nothing below to scroll to");
+        assert!(scroll_up(&mut copy, 3));
+        assert!(!copy.back_at_entry());
+        copy = at_size(copy, 5, 20);
+        assert!(scroll_down(&mut copy, 3));
+        assert!(!copy.back_at_entry(), "{:?}", copy.view);
+        while scroll_down(&mut copy, 3) {}
+        assert!(copy.back_at_entry());
+    }
+
+    /// A client that shows part of a wider pane keeps the cursor on its
+    /// character through a new width, and pans to show it.
+    #[test]
+    fn a_new_width_pans_to_the_cursor() {
+        let mut vt = VirtualTerminal::new(5, 20);
+        vt.process(b"0123456789abcdefghijKLMNOP");
+        vt.process(b"\x1b[1;1H");
+        let rect = Rect::new(0, 0, 10, 5);
+        let mut copy = modal(&vt, rect);
+        copy.set_cursor((2, 1));
+        assert_eq!(selected(&copy), "M");
+        copy = copy.resized(5, 40);
+        assert_eq!((selected(&copy), copy.cursor), ("M".into(), (22, 0)));
+        assert!(copy.view.local(copy.cursor).is_some(), "{:?}", copy.view);
+    }
+
+    /// A pane that gets shorter keeps the cursor on its line, and shows the
+    /// same rows again once it is as tall as before.
+    #[test]
+    fn a_shorter_pane_scrolls_to_the_cursor() {
+        let vt = vt_with_lines(10, 20, 40);
+        let mut copy = at_top(&vt);
+        copy.set_cursor((6, 8));
+        assert_eq!(selected(&copy), "8");
+        copy = at_size(copy, 5, 20);
+        assert_eq!((selected(&copy), copy.cursor), ("8".into(), (6, 8)));
+        assert_eq!(copy.view.top, 5, "further than it had to");
+        copy = at_size(copy, 10, 20);
+        assert_eq!((copy.view.top, copy.cursor), (0, (6, 8)));
+    }
+
+    /// Output a synchronized redraw hides is news once a resize shows it.
+    #[test]
+    fn a_resize_that_shows_hidden_output_says_so() {
         let mut vt = vt_with_lines(5, 20, 40);
         let mut copy = whole(&vt);
-        let resize = |copy: &mut CopyModeState, vt: &mut VirtualTerminal, rows: u16| {
-            vt.resize(rows.into(), 20);
-            let entry = PaneViewport::of(Rect::new(0, 0, 20, rows), vt, 0);
-            assert!(copy.reshape(entry, vt));
+        vt.resize(5, 21);
+        copy.notice_output(&vt);
+        assert!(!copy.output_below, "a resize alone is no output");
+        for hidden in ["\x1b[?2026hNEW", "\x1b[?2026h\x1b]11;#102030\x07"] {
+            let (mut vt, mut copy) = (vt_with_lines(5, 20, 40), copy.clone());
+            copy.opened_at = vt.output_revision();
+            vt.process(hidden.as_bytes());
+            copy.notice_output(&vt);
+            assert!(!copy.output_below, "nothing new is shown yet");
+            vt.resize(5, 21);
+            copy.notice_output(&vt);
+            assert!(copy.output_below, "{hidden:?}");
+        }
+    }
+
+    /// Narrowing a history that is full loses none of the lines being read,
+    /// and widening again shows them as they were.
+    #[test]
+    fn narrowing_a_full_history_keeps_its_oldest_lines() {
+        let config = shux_vt::GridConfig {
+            max_scrollback: 20,
+            ..Default::default()
         };
-        assert!(scroll_up(&mut copy, 3));
-        resize(&mut copy, &mut vt, 15);
-        assert!(copy.view.back_at_entry(&vt), "nothing below to scroll to");
-        assert!(scroll_up(&mut copy, 3));
-        assert!(!copy.view.back_at_entry(&vt));
-        resize(&mut copy, &mut vt, 5);
-        assert!(scroll_down(&mut copy, &vt, 3));
-        assert!(!copy.view.back_at_entry(&vt), "{:?}", copy.view);
-        while scroll_down(&mut copy, &vt, 3) {}
-        assert!(copy.view.back_at_entry(&vt));
+        let mut vt = VirtualTerminal::with_config(5, 20, config);
+        for i in 0..60 {
+            vt.process(format!("{i:02} a line of 20 col").as_bytes());
+            vt.process(b"\r\n");
+        }
+        let mut copy = at_top(&vt);
+        let text = |copy: &CopyModeState| {
+            let row = copy.lines.presented_row(copy.view.top).unwrap();
+            (0..2).map(|c| row[c].ch).collect::<String>()
+        };
+        let oldest = text(&copy);
+        for cols in [7, 40, 20] {
+            copy = at_size(copy, 5, cols);
+            assert_eq!((copy.view.top, text(&copy)), (0, oldest.clone()), "{cols}");
+        }
     }
 
     /// A grid taller than its rect, content and cursor at the top: the frame
@@ -1627,7 +1680,7 @@ mod tests {
         vt.process(b"TOPLINE-UNIQUE\r\n");
         let mut s = modal(&vt, Rect::new(0, 0, 40, 20));
         select(&mut s, Some((0, 0)), (13, 0));
-        assert_eq!(extract_selection(&vt, &s), "TOPLINE-UNIQUE");
+        assert_eq!(selected(&s), "TOPLINE-UNIQUE");
     }
 
     /// A grid that fits its rect opens copy mode on the live rows, below all
@@ -1641,7 +1694,7 @@ mod tests {
         let s = whole(&vt);
         assert_eq!(s.view.top, vt.presented_total_lines() - 24);
         let live = PaneViewport::of(s.view.rect(), &vt, 0);
-        assert_eq!(s.view.frame_view(&vt), (live, false));
+        assert_eq!(s.frame_view(), (live, 0, false));
     }
 
     /// The view opens where the frame showed the pane, on both axes, and the
@@ -1658,11 +1711,7 @@ mod tests {
         assert_eq!((entry.row_offset, entry.col_offset), (5, 15));
         let s = modal(&vt, rect);
         vt.process(b"\x1b[1;1H");
-        assert_eq!(s.view.frame_view(&vt), (entry, false));
-        assert!(s.view.maps(rect, &vt));
-        assert!(!s.view.maps(Rect::new(2, 1, 31, 10), &vt));
-        vt.resize(20, 59);
-        assert!(!s.view.maps(rect, &vt), "a resized grid still mapped");
+        assert_eq!(s.frame_view(), (entry, 0, false));
     }
 
     #[test]
@@ -1710,13 +1759,82 @@ mod tests {
         assert_eq!(draw(110, true), draw(132, true));
         assert_eq!(draw(132, false), 132);
     }
+
+    /// Every width keeps the way out for as long as a hint fits, and cuts no
+    /// hint short; what the reader cannot see stays at the right end.
+    #[test]
+    fn the_label_drops_whole_hints_and_keeps_the_notices() {
+        let vt = vt_with_lines(5, 20, 40);
+        let mut live = whole(&vt);
+        live.output_below = true;
+        let mut top = at_top(&vt);
+        assert_eq!(label(&top, 80).1, "no older lines");
+        top.output_below = true;
+        for (state, width, left, right) in [
+            (
+                &live,
+                91,
+                " COPY  hjkl move  PgUp/PgDn scroll  / ? search  v select  y yank  q exit",
+                "new output below",
+            ),
+            (
+                &live,
+                90,
+                " COPY  PgUp/PgDn scroll  / ? search  v select  y yank  q exit",
+                "new output below",
+            ),
+            (&live, 40, " COPY  y yank  q exit", "new output below"),
+            (&live, 32, " COPY  q exit", "new output below"),
+            (&live, 24, " COPY", "new output below"),
+            (&live, 20, "", "new output below"),
+            (&live, 17, "", "new output below"),
+            (&live, 16, "", "new output below"),
+            (&live, 15, " COPY  q exit", ""),
+            (&live, 4, "", ""),
+            (
+                &top,
+                77,
+                " COPY  v select  y yank  q exit",
+                "no older lines  new output below",
+            ),
+            (
+                &top,
+                48,
+                " COPY  q exit",
+                "no older lines  new output below",
+            ),
+            (&top, 47, " COPY  y yank  q exit", "no older lines"),
+        ] {
+            assert_eq!(label(state, width), (left.into(), right.into()), "{width}");
+            let mut buf = FrameBuffer::new(width as u16, 5);
+            let mut state = state.clone();
+            state.place(Rect::new(0, 0, width as u16, 5));
+            for compact in [false, true] {
+                compose_copy_overlay(&mut buf, &state, &Theme::DEFAULT, compact);
+                let row: String = (0..width as u16)
+                    .map(|x| buf.cell(x, 4).unwrap().ch)
+                    .collect();
+                let said = row.trim_end();
+                assert!(
+                    said.starts_with(left) && said.ends_with(right),
+                    "{width}: {row:?}"
+                );
+                let blank = width.saturating_sub(right.len()).min(1);
+                assert!(
+                    compact || row.ends_with(&format!("{right}{:blank$}", "")),
+                    "{row:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn render_overlay_with_vt_keeps_selected_text_legible() {
         let vt = vt_with(3, 20, "abcdef");
         let mut s = whole(&vt);
         select(&mut s, Some((0, 0)), (2, 0));
         let mut buf = FrameBuffer::new(20, 3);
-        compose_copy_view(&mut buf, &vt, &s);
+        compose_copy_view(&mut buf, &s);
         compose_copy_overlay(&mut buf, &s, &Theme::DEFAULT, false);
         let text: String = (0..3).map(|x| buf.cell(x, 0).unwrap().ch).collect();
         assert_eq!(text, "abc");
@@ -1758,10 +1876,10 @@ mod tests {
     }
 
     /// Draw the overlay into a fresh VT and read back the cell at `(col, row)`.
-    fn overlay_cell(vt: &VirtualTerminal, s: &CopyModeState, col: u16, row: u16) -> Cell {
+    fn overlay_cell(s: &CopyModeState, col: u16, row: u16) -> Cell {
         let r = s.view.rect();
         let mut buf = FrameBuffer::new(r.width, r.height);
-        compose_copy_view(&mut buf, vt, s);
+        compose_copy_view(&mut buf, s);
         compose_copy_overlay(&mut buf, s, &Theme::DEFAULT, false);
         let mut screen = VirtualTerminal::new(r.height as usize, r.width as usize);
         screen.process(&encode(&buf));
@@ -1785,7 +1903,7 @@ mod tests {
             "\x1b[38;2;120;220;180mTRUECOLOR\x1b[0m \x1b[38;5;208mINDEXED\x1b[0m \x1b[34mBASIC\x1b[0m",
         );
         let s = whole(&vt);
-        let cell = overlay_cell(&vt, &s, 0, 0);
+        let cell = overlay_cell(&s, 0, 0);
         assert_eq!(cell.display_text(), "T", "the cursor blanked the glyph");
         cursor_colours(&cell);
     }
@@ -1796,7 +1914,7 @@ mod tests {
         for col in [1, 2] {
             let mut s = whole(&vt);
             select(&mut s, None, (col, 0));
-            let cell = overlay_cell(&vt, &s, 1, 0);
+            let cell = overlay_cell(&s, 1, 0);
             assert_eq!(cell.display_text(), "漢", "cursor at {col} split it");
             assert!(cell.is_wide());
             cursor_colours(&cell);
@@ -1809,20 +1927,20 @@ mod tests {
         for (cursor, block) in [(0, 0), (6, 6), (7, 6)] {
             let mut s = whole(&vt);
             select(&mut s, None, (cursor, 0));
-            let cell = overlay_cell(&vt, &s, block, 0);
+            let cell = overlay_cell(&s, block, 0);
             assert!(cell.display_text().trim().is_empty(), "cursor at {cursor}");
             cursor_colours(&cell);
         }
         let mut s = whole(&vt);
         select(&mut s, Some((0, 0)), (5, 0));
-        let cell = overlay_cell(&vt, &s, 2, 0);
+        let cell = overlay_cell(&s, 2, 0);
         assert!(
             cell.display_text().trim().is_empty(),
             "the selection showed it"
         );
 
         let mut buf = FrameBuffer::new(20, 3);
-        compose_copy_view(&mut buf, &vt, &whole(&vt));
+        compose_copy_view(&mut buf, &whole(&vt));
         let mut screen = VirtualTerminal::new(3, 20);
         screen.process(&encode(&buf));
         let cell = &screen.grid().visible_row(0)[2];
@@ -1846,8 +1964,8 @@ mod tests {
             (2, 1),
             "a drag on the hint row named it"
         );
-        assert_eq!(extract_selection(&vt, &s), "one\ntwo");
-        let cell = overlay_cell(&vt, &s, 2, 1);
+        assert_eq!(selected(&s), "one\ntwo");
+        let cell = overlay_cell(&s, 2, 1);
         assert_eq!(cell.display_text(), "o");
         cursor_colours(&cell);
     }
@@ -1861,10 +1979,10 @@ mod tests {
         assert!(buf.diff().is_empty());
     }
 
-    /// A selection whose anchor line has been evicted from history is
-    /// dropped; the view and cursor move down with what is left.
+    /// Whatever the program does, and with every line being read dropped from
+    /// the pane's history, the view shows and `y` copies what they said.
     #[test]
-    fn rebasing_over_evicted_history_drops_the_selection() {
+    fn a_selection_outlives_its_lines_in_the_pane() {
         let config = shux_vt::GridConfig {
             max_scrollback: 4,
             ..Default::default()
@@ -1873,46 +1991,21 @@ mod tests {
         for i in 0..6 {
             vt.process(format!("e{i}\r\n").as_bytes());
         }
-        let mut s = whole(&vt);
-        handle_key(b"v", &mut s, &vt);
-        for i in 6..20 {
-            vt.process(format!("e{i}\r\n").as_bytes());
-        }
-        s.rebase(&vt);
-        assert_eq!(s.anchor, None);
-        assert!(s.view.local(s.cursor).is_some(), "the cursor left the view");
-    }
-
-    /// An upward selection whose CURSOR's line is evicted, its anchor still
-    /// in history, is dropped too: `y` says so rather than copy a shorter one.
-    #[test]
-    fn evicting_the_cursors_line_drops_an_upward_selection() {
-        let config = shux_vt::GridConfig {
-            max_scrollback: 6,
-            ..Default::default()
-        };
-        let mut vt = VirtualTerminal::with_config(3, 10, config);
-        for i in 0..9 {
-            vt.process(format!("e{i}\r\n").as_bytes());
-        }
         let mut s = at_top(&vt);
-        handle_key(b"j", &mut s, &vt);
-        handle_key(b"v", &mut s, &vt);
-        handle_key(b"k", &mut s, &vt);
-        assert_eq!(
-            (s.anchor.map(|a| a.1), s.cursor.1),
-            (Some(1), 0),
-            "setup: an upward selection from line 1 to 0"
-        );
-        let evicted = vt.presented_evicted();
-        vt.process(b"e9\r\n");
-        assert_eq!(
-            vt.presented_evicted(),
-            evicted + 1,
-            "setup: one more line evicted"
-        );
-        assert_eq!(handle_key(b"y", &mut s, &vt), CopyKey::SelectionEvicted);
-        assert_eq!(s.anchor, None);
+        for key in ["j", "v", "k"] {
+            handle_key(key.as_bytes(), &mut s);
+        }
+        let before = (s.clone(), selected(&s));
+        assert_eq!(before.1, "e0\ne");
+        for output in [
+            "e7\r\n".repeat(20).as_str(),
+            "\x1b[H\x1b[2J\x1b[3J",
+            "\x1b[?1049h",
+        ] {
+            vt.process(output.as_bytes());
+        }
+        assert_eq!(handle_key(b"y", &mut s), CopyKey::Yank);
+        assert_eq!((s.clone(), selected(&s)), before);
     }
 
     /// A search match on the last line is brought into the readable rows,
@@ -1923,7 +2016,7 @@ mod tests {
         let readable = 4;
         let mut s = at_top(&vt);
         for key in ["/", "L", "A", "S", "T", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
         assert_eq!(
             vt.presented_row(s.cursor.1).map(|r| r[0].ch),
@@ -1936,7 +2029,7 @@ mod tests {
             s.cursor_local()
         );
         let mut s = at_top(&vt);
-        handle_key(b"G", &mut s, &vt);
+        handle_key(b"G", &mut s);
         assert_eq!(
             vt.presented_row(s.cursor.1).map(|r| r[0].ch),
             Some('L'),
@@ -1945,7 +2038,7 @@ mod tests {
         assert!(s.cursor_local().1 < readable);
         // The frame draws it from the grid; the row past the grid's last is
         // the hint bar's.
-        let (view, over) = s.view.frame_view(&vt);
+        let (view, _, over) = s.frame_view();
         let y = usize::from(s.cursor_local().1);
         assert!(!over);
         assert_eq!(view.row_offset + y, 4, "the frame does not draw LAST there");
@@ -1978,26 +2071,23 @@ mod tests {
     }
 
     /// pane shows another screen, or went to the other and came back, it
-    /// opens nothing and maps nothing.
+    /// opens nothing.
     #[test]
     fn a_stamp_from_another_screen_opens_nothing() {
         let pane = PaneId::from_uuid(uuid::Uuid::from_u128(1));
         let rect = Rect::new(0, 0, 20, 5);
         let mut vt = vt_with_lines(5, 20, 10);
         let (entry, drawn) = (PaneViewport::of(rect, &vt, 0), Drawn::of(&vt));
-        let s = whole(&vt);
         vt.process(b"\x1b[?1049hALT");
         assert!(
             CopyModeState::enter(pane, entry, drawn, &vt).is_none(),
             "opened on the alternate screen"
         );
-        assert!(!s.view.maps(rect, &vt));
         vt.process(b"\x1b[?1049l");
         assert!(
             CopyModeState::enter(pane, entry, drawn, &vt).is_none(),
             "opened after a round trip through the alternate screen"
         );
-        assert!(!s.view.maps(rect, &vt), "mapped after a round trip");
 
         // Inside a synchronized update the frame still shows the screen it
         // froze; once released it shows the other.
@@ -2022,14 +2112,14 @@ mod tests {
         let vt = vt_with(3, 20, "abc中dzz\x1b[1;1H");
         let mut s = modal(&vt, Rect::new(0, 0, 4, 3));
         for key in ["/", "z", "z", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
-        handle_key(b"v", &mut s, &vt);
+        handle_key(b"v", &mut s);
         for key in ["?", "a", "b", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
         assert_eq!(s.view.col, 0, "setup: the search did not pan back");
-        assert_eq!(extract_selection(&vt, &s), "abc中dz");
+        assert_eq!(selected(&s), "abc中dz");
     }
 
     /// A pan by search keeps the whole selection: the yank reads its source
@@ -2043,23 +2133,23 @@ mod tests {
         let want = format!("ab中c{}文de{}z", " ".repeat(24), " ".repeat(16));
         // Right: `v` at column 0, then a search pans to `zz`.
         let mut s = modal(&vt, Rect::new(0, 0, 20, 3));
-        handle_key(b"v", &mut s, &vt);
+        handle_key(b"v", &mut s);
         for key in ["/", "z", "z", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
         assert!(s.view.col > 0, "setup: the search did not pan");
-        assert_eq!(extract_selection(&vt, &s), want, "panned right");
+        assert_eq!(selected(&s), want, "panned right");
         // Left: `v` on `zz`, then a backward search pans back to `ab`.
         let mut s = modal(&vt, Rect::new(0, 0, 20, 3));
         for key in ["/", "z", "z", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
-        handle_key(b"v", &mut s, &vt);
+        handle_key(b"v", &mut s);
         for key in ["?", "a", "b", "\r"] {
-            handle_key(key.as_bytes(), &mut s, &vt);
+            handle_key(key.as_bytes(), &mut s);
         }
         assert_eq!(s.view.col, 0, "setup: the search did not pan back");
-        assert_eq!(extract_selection(&vt, &s), want, "panned left");
+        assert_eq!(selected(&s), want, "panned left");
     }
 
     #[test]
@@ -2187,7 +2277,7 @@ mod tests {
         let mut buf = FrameBuffer::new(8, 2);
         buf.set_cell(5, 0, RenderCell::text('N'));
         buf.set_cell(6, 0, RenderCell::text('N'));
-        compose_copy_view(&mut buf, &vt, &s);
+        compose_copy_view(&mut buf, &s);
         let mut screen = VirtualTerminal::new(2, 8);
         screen.process(&encode(&buf));
         let row = screen.grid().visible_row(0);
@@ -2197,11 +2287,7 @@ mod tests {
             .collect();
         assert_eq!(shown, "a界b NN", "a glyph shifted or spilled");
         select(&mut s, Some((0, 0)), (4, 0));
-        assert_eq!(
-            extract_selection(&vt, &s),
-            "a界b",
-            "yanked what was not shown"
-        );
+        assert_eq!(selected(&s), "a界b", "yanked what was not shown");
     }
 
     #[test]

@@ -737,6 +737,23 @@ pub fn apply_confirm_kill(
     make_room_for_notice(bar, cols);
 }
 
+/// Say in the centre zone why a copy mode shows nothing, down to `q exit` in a
+/// narrow window, beside the sharing badge.
+pub fn apply_too_narrow(bar: &mut StatusBar, theme: &Theme, cols: u16, no_color: bool) {
+    let room = usize::from(cols).saturating_sub(sharing_reserved_width(bar));
+    let pill = [
+        "too narrow for so much history: widen the pane, or press q",
+        "too narrow: widen the pane, or press q",
+        "too narrow  q exit",
+        "q exit",
+    ]
+    .map(|text| mode_pill(text, theme.status_error, theme, no_color));
+    let fits = |pill: &StatusSegment| StatusBar::segments_width(std::slice::from_ref(pill)) <= room;
+    let last = pill[3].clone();
+    bar.center = vec![pill.into_iter().find(fits).unwrap_or(last)];
+    make_room_for_notice(bar, cols);
+}
+
 /// Show the armed-leader badge and compact live hints in the centre zone so
 /// the left session name never shifts on every leader press, while keeping
 /// any right-side sharing badge intact.
@@ -1418,6 +1435,24 @@ mod tests {
         assert!(row80.contains("|/- split"), "{row80:?}");
         assert!(row80.contains("g lock"), "{row80:?}");
         assert!(row80.contains("esc cancel"), "{row80:?}");
+    }
+
+    #[test]
+    fn the_too_narrow_notice_keeps_q_in_every_window() {
+        for (cols, says) in [
+            (
+                90,
+                "too narrow for so much history: widen the pane, or press q",
+            ),
+            (59, "too narrow: widen the pane, or press q"),
+            (39, "too narrow  q exit"),
+            (12, "q exit"),
+        ] {
+            let mut b = bar(" ◆ work ", " #1/1 bash ", "up 4m");
+            apply_too_narrow(&mut b, &Theme::DEFAULT, cols, false);
+            let row: String = b.render_row(cols).iter().map(|c| c.ch).collect();
+            assert!(row.contains(says), "{cols}: {row:?}");
+        }
     }
 
     #[test]
