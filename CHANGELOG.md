@@ -1,3 +1,10 @@
+## [0.77.6](https://github.com/indrasvat/shux/compare/v0.77.5...v0.77.6) (2026-12-28)
+
+
+### Bug Fixes
+
+* **attach:** draw every pane at its new size in the next frame ([#445](https://github.com/indrasvat/shux/issues/445)) ([79dab32](https://github.com/indrasvat/shux/commit/79dab32822490c6ada2580703ca17424a8c637d9)), closes [#442](https://github.com/indrasvat/shux/issues/442) [#431](https://github.com/indrasvat/shux/issues/431) [#394](https://github.com/indrasvat/shux/issues/394) [#442](https://github.com/indrasvat/shux/issues/442) [#431](https://github.com/indrasvat/shux/issues/431) [#00aa44](https://github.com/indrasvat/shux/issues/00aa44) [#3b82f6](https://github.com/indrasvat/shux/issues/3b82f6)
+
 ## [0.77.5](https://github.com/indrasvat/shux/compare/v0.77.4...v0.77.5) (2026-12-24)
 
 
