@@ -4123,11 +4123,15 @@ impl PendingCopySearch {
         let cancel = CancellationToken::new();
         let running = cancel.clone();
         let (lines, wanted) = (cm.lines.clone(), query.clone());
-        let task = tokio::task::spawn_blocking(move || {
+        let search = move || {
             // With a page cache of its own, as a yank reads.
             let lines = cm.lines.kept();
             shux_ui::copy_mode::find_hit(&lines, cm.cursor, &wanted, || !running.is_cancelled())
-        });
+        };
+        #[cfg(not(test))]
+        let task = tokio::task::spawn_blocking(search);
+        #[cfg(test)]
+        let task = tests::spawn_search(search);
         Self {
             task,
             cancel,
@@ -6292,6 +6296,43 @@ mod tests {
         /// that must see a frame only its own change caused turns it off.
         pub(super) static FALLBACK_TICK_OVERRIDE: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// Told of the next search to start, and what that search waits for.
+        static SEARCH_LATCH: SearchLatch = const { std::cell::RefCell::new(None) };
+    }
+    type SearchLatch = std::cell::RefCell<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >;
+
+    /// The next search reads its first line only once the sender returned is
+    /// used or dropped; the receiver hears that it has started.
+    fn latch_search() -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started, hears) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        SEARCH_LATCH.set(Some((started, held)));
+        (hears, release)
+    }
+
+    /// Waits as a task: a blocking thread held here would stop a paused clock.
+    pub(super) fn spawn_search<T: Send + 'static>(
+        search: impl FnOnce() -> Option<T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Option<T>> {
+        let Some((started, held)) = SEARCH_LATCH.take() else {
+            return tokio::task::spawn_blocking(search);
+        };
+        let _ = started.send(());
+        tokio::spawn(async move {
+            let _ = held.await;
+            tokio::task::spawn_blocking(search).await.ok().flatten()
+        })
     }
 
     /// No fallback tick for the rest of this test.
@@ -17069,71 +17110,85 @@ mod tests {
         h.stop().await;
     }
 
-    /// A new size during a search counts the lines anew: wherever it lands,
-    /// the match shown and copied is the searched word.
+    /// A new size during a search counts the lines anew: the match shown and
+    /// copied is still the searched word.
     #[tokio::test(start_paused = true)]
     async fn a_search_a_resize_overtakes_still_finds_its_word() {
-        for steps in 0..24 {
-            let mut h = InputHarness::new(64).await;
-            let mut vt = shux_vt::VirtualTerminal::new(10, 40);
-            vt.process(b"the needle\r\n");
-            for _ in 0..200 {
-                vt.process(b"a line longer than the pane will be soon\r\n");
-            }
-            h.show(vt).await;
-            h.catch_up().await;
-            let shown = h.written_frame;
-            h.enter_copy_mode(shown).await;
-            for key in b"?needle\r" {
-                h.key(&[*key]).await;
-            }
-            for _ in 0..steps {
-                tokio::task::yield_now().await;
-            }
-            {
-                let mut state = h.fixture.io_state.lock().await;
-                let pane = h.fixture.first_pane;
-                state.vts.get_mut(&pane).expect("vt").resize(10, 17);
-                state.render_pulse.bump();
-            }
-            h.catch_up().await;
-            for key in SELECT_SIX {
-                h.key(key).await;
-            }
-            assert_eq!(h.yanked().await.as_deref(), Some("needle"), "after {steps}");
-            h.stop().await;
+        let mut h = InputHarness::new(64).await;
+        let mut vt = shux_vt::VirtualTerminal::new(10, 40);
+        let longer = "a line longer than the pane will be soon\r\n".repeat(100);
+        for text in [&longer, "the needle\r\n", &longer] {
+            vt.process(text.as_bytes());
         }
+        h.show(vt).await;
+        h.catch_up().await;
+        let shown = h.written_frame;
+        let (started, release) = latch_search();
+        h.enter_copy_mode(shown).await;
+        for key in b"?needle\r" {
+            h.key(&[*key]).await;
+        }
+        started.await.expect("the search starts");
+        {
+            let mut state = h.fixture.io_state.lock().await;
+            let pane = h.fixture.first_pane;
+            state.vts.get_mut(&pane).expect("vt").resize(10, 17);
+            state.render_pulse.bump();
+        }
+        let rewrapped = |screen: &str| {
+            screen.contains("n the pane will b") && !screen.contains("than the pane")
+        };
+        assert!(
+            h.frames_until(|_, screen| rewrapped(screen)).await,
+            "the reader's lines never took the new size"
+        );
+        for key in SELECT_SIX {
+            h.key(key).await;
+        }
+        release.send(()).expect("the search still waits");
+        assert_eq!(h.yanked().await.as_deref(), Some("needle"));
+        h.stop().await;
     }
 
     /// The window's own resize lets a search finish: the keys behind it act on
     /// its match, not where the cursor was.
     #[tokio::test(start_paused = true)]
     async fn a_window_resize_during_a_search_keeps_its_match() {
-        for _ in 0..24 {
-            let mut h = InputHarness::new(64).await;
-            let mut vt = shux_vt::VirtualTerminal::new(10, 40);
-            vt.process(b"the needle\r\n");
-            vt.process("a line above\r\n".repeat(400).as_bytes());
-            h.show(vt).await;
-            h.catch_up().await;
-            let shown = h.written_frame;
-            h.enter_copy_mode(shown).await;
-            for key in b"?needle\r" {
-                h.key(&[*key]).await;
-            }
-            h.send(&AttachClientFrame::Resize {
-                cols: 90,
-                rows: 30,
-                sequence: None,
-                written_frame: None,
-            })
-            .await;
-            for key in SELECT_SIX {
-                h.key(key).await;
-            }
-            assert_eq!(h.yanked().await.as_deref(), Some("needle"));
-            h.stop().await;
+        let mut h = InputHarness::new(64).await;
+        let mut vt = shux_vt::VirtualTerminal::new(10, 40);
+        vt.process(b"the needle\r\n");
+        vt.process("a line above\r\n".repeat(400).as_bytes());
+        h.show(vt).await;
+        h.catch_up().await;
+        let shown = h.written_frame;
+        let (started, release) = latch_search();
+        h.enter_copy_mode(shown).await;
+        for key in b"?needle\r" {
+            h.key(&[*key]).await;
         }
+        started.await.expect("the search starts");
+        h.screen.resize(30, 90);
+        h.send(&AttachClientFrame::Resize {
+            cols: 90,
+            rows: 30,
+            sequence: None,
+            written_frame: None,
+        })
+        .await;
+        for key in SELECT_SIX {
+            h.key(key).await;
+        }
+        assert!(
+            h.frames_until(|_, screen| screen
+                .lines()
+                .nth(29)
+                .is_some_and(|bar| !bar.trim().is_empty()))
+                .await,
+            "no status bar on the new last row"
+        );
+        release.send(()).expect("the search still waits");
+        assert_eq!(h.yanked().await.as_deref(), Some("needle"));
+        h.stop().await;
     }
 
     /// A frame whose top line has been evicted since names lines no longer
