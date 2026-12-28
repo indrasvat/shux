@@ -1,3 +1,10 @@
+## [0.77.7](https://github.com/indrasvat/shux/compare/v0.77.6...v0.77.7) (2026-12-28)
+
+
+### Bug Fixes
+
+* **attach:** keep the lines you scrolled up to read ([#452](https://github.com/indrasvat/shux/issues/452)) ([d832b04](https://github.com/indrasvat/shux/commit/d832b04ff48bfea362d46287cc71a3f39df2cc4c)), closes [#443](https://github.com/indrasvat/shux/issues/443)
+
 ## [0.77.6](https://github.com/indrasvat/shux/compare/v0.77.5...v0.77.6) (2026-12-28)
 
 
