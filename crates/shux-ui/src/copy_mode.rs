@@ -298,8 +298,10 @@ impl CopyModeState {
                 .min(entry.grid_cols.saturating_sub(entry.shown_cols())),
             lines: self.lines.id,
         };
+        // Scrolled as far as the cursor needs, too.
+        self.view.top = top.max((row + 1).saturating_sub(self.view.readable()));
         self.set_cursor((col, row));
-        self.view.top = top.min(self.max_top());
+        self.view.top = self.view.top.min(self.max_top());
         // Until the reader moves, the place to come back to is the one held.
         self.held = held;
     }
@@ -927,15 +929,17 @@ fn label(state: &CopyModeState, width: usize) -> (String, String) {
             "q exit",
         ]
     };
-    let gap = if right.is_empty() { 1 } else { 3 };
-    let left = (0..keys.len())
-        .map(|first| format!(" COPY  {}", keys[first..].join("  ")))
-        .chain([" COPY".into()])
-        .find(|left| left.len() + gap + right.len() <= width);
-    match left {
+    let beside = |right: &str| {
+        let gap = if right.is_empty() { 1 } else { 3 };
+        (0..keys.len())
+            .map(|first| format!(" COPY  {}", keys[first..].join("  ")))
+            .chain([" COPY".into()])
+            .find(|left| left.len() + gap + right.len() <= width)
+    };
+    match beside(right) {
         Some(left) => (left, right.into()),
-        None if right.len() < width => (String::new(), right.into()),
-        None => (" COPY".into(), String::new()),
+        None if right.len() <= width => (String::new(), right.into()),
+        None => (beside("").unwrap_or_default(), String::new()),
     }
 }
 
@@ -1573,6 +1577,21 @@ mod tests {
         assert!(copy.view.local(copy.cursor).is_some(), "{:?}", copy.view);
     }
 
+    /// A pane that gets shorter keeps the cursor on its line, and shows the
+    /// same rows again once it is as tall as before.
+    #[test]
+    fn a_shorter_pane_scrolls_to_the_cursor() {
+        let vt = vt_with_lines(10, 20, 40);
+        let mut copy = at_top(&vt);
+        copy.set_cursor((6, 8));
+        assert_eq!(selected(&copy), "8");
+        copy = at_size(copy, 5, 20);
+        assert_eq!((selected(&copy), copy.cursor), ("8".into(), (6, 8)));
+        assert_eq!(copy.view.top, 5, "further than it had to");
+        copy = at_size(copy, 10, 20);
+        assert_eq!((copy.view.top, copy.cursor), (0, (6, 8)));
+    }
+
     /// Output a synchronized redraw hides is news once a resize shows it.
     #[test]
     fn a_resize_that_shows_hidden_output_says_so() {
@@ -1581,12 +1600,16 @@ mod tests {
         vt.resize(5, 21);
         copy.notice_output(&vt);
         assert!(!copy.output_below, "a resize alone is no output");
-        vt.process(b"\x1b[?2026hNEW");
-        copy.notice_output(&vt);
-        assert!(!copy.output_below, "nothing new is shown yet");
-        vt.resize(5, 20);
-        copy.notice_output(&vt);
-        assert!(copy.output_below);
+        for hidden in ["\x1b[?2026hNEW", "\x1b[?2026h\x1b]11;#102030\x07"] {
+            let (mut vt, mut copy) = (vt_with_lines(5, 20, 40), copy.clone());
+            copy.opened_at = vt.output_revision();
+            vt.process(hidden.as_bytes());
+            copy.notice_output(&vt);
+            assert!(!copy.output_below, "nothing new is shown yet");
+            vt.resize(5, 21);
+            copy.notice_output(&vt);
+            assert!(copy.output_below, "{hidden:?}");
+        }
     }
 
     /// Narrowing a history that is full loses none of the lines being read,
@@ -1730,7 +1753,9 @@ mod tests {
             (&live, 24, " COPY", "new output below"),
             (&live, 20, "", "new output below"),
             (&live, 17, "", "new output below"),
-            (&live, 16, " COPY", ""),
+            (&live, 16, "", "new output below"),
+            (&live, 15, " COPY  q exit", ""),
+            (&live, 4, "", ""),
             (
                 &top,
                 77,
@@ -1759,7 +1784,11 @@ mod tests {
                     said.starts_with(left) && said.ends_with(right),
                     "{width}: {row:?}"
                 );
-                assert!(compact || row.ends_with(&format!("{right} ")), "{row:?}");
+                let blank = width.saturating_sub(right.len()).min(1);
+                assert!(
+                    compact || row.ends_with(&format!("{right}{:blank$}", "")),
+                    "{row:?}"
+                );
             }
         }
     }
