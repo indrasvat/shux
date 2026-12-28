@@ -365,6 +365,10 @@ fn byte_count(n: usize) -> String {
 /// time.
 const INPUT_STALL: Duration = Duration::from_secs(1);
 
+/// Copy mode that closed by itself still takes what is typed, and drops it,
+/// until nothing came for this long: it was meant for copy mode.
+const TYPING_PAUSE: Duration = Duration::from_secs(1);
+
 /// Names each attach connection, for the pastes it leaves open.
 static NEXT_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -834,6 +838,8 @@ struct AttachedSession {
     /// Why the last action failed, for the status bar. Cleared by the next
     /// action or keystroke, so it stays up until the user has moved on.
     action_error: Option<String>,
+    /// When copy mode closed by itself, or the last input dropped since.
+    copy_closed: Option<tokio::time::Instant>,
     /// The prefix the client reported with `AttachClientFrame::Prefix`.
     /// Hints name it; `None` means the daemon config's prefix.
     client_prefix: Option<String>,
@@ -891,6 +897,18 @@ impl AttachedSession {
         } else {
             state.render_pulse.bump();
         }
+    }
+
+    /// Whether what arrives now was still meant for a copy mode that closed by
+    /// itself. See [`TYPING_PAUSE`].
+    fn typed_into_closed_copy_mode(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        let meant = self.copy_mode.is_none()
+            && self
+                .copy_closed
+                .is_some_and(|last| now - last < TYPING_PAUSE);
+        self.copy_closed = meant.then_some(now);
+        meant
     }
 }
 
@@ -1001,6 +1019,7 @@ fn attached_to(
         lock_badge_cols: 0,
         client_keys: None,
         action_error: None,
+        copy_closed: None,
         // Whether the toast actually renders is decided at attach
         // time by reading the onboarding state file; this stays
         // true here so the render loop can flip it off after dwell.
@@ -1904,7 +1923,7 @@ async fn run_attach_loop(
                                 continue;
                             }
                             let toast_dismissed = acts && std::mem::take(&mut s.show_welcome_toast);
-                            if (acts && s.action_error.take().is_some()) || toast_dismissed {
+                            if (acts && !s.typed_into_closed_copy_mode() && s.action_error.take().is_some()) || toast_dismissed {
                                 wake(read_only, &own_redraw, &io_state).await;
                             }
                             if toast_dismissed {
@@ -1994,6 +2013,7 @@ async fn run_attach_loop(
                                     None => {
                                         settle_copy_mode(&graph, &io_state, &render_session, &client_size, &config)
                                             .await
+                                            || render_session.lock().await.typed_into_closed_copy_mode()
                                     }
                                 };
                                 paste_in_copy_mode = more.then_some(swallow);
@@ -2054,6 +2074,12 @@ async fn run_attach_loop(
                                 }
                                 continue;
                             }
+                        }
+                        if paste.is_none() && render_session.lock().await.typed_into_closed_copy_mode() {
+                            if let Some(key) = key {
+                                overlay_keys.take(key);
+                            }
+                            continue;
                         }
                         // A key no overlay took reaches a pane only from a writer.
                         // Not one that only cleared a selection, or Escape.
@@ -2319,6 +2345,12 @@ async fn run_attach_loop(
                         // event is routed: it is the app's or a selection's.
                         settle_copy_mode(&graph, &io_state, &render_session, &client_size, &config)
                             .await;
+                        // One more turn would open it again, over the live pane.
+                        if matches!(kind, MouseKind::ScrollUp | MouseKind::ScrollDown)
+                            && render_session.lock().await.typed_into_closed_copy_mode()
+                        {
+                            continue;
+                        }
                         let unhandled_mouse = |error| {
                             warn!(?kind, %error, "attach: mouse handle failed");
                             false
@@ -4043,10 +4075,17 @@ async fn fit_copy_mode(io_state: &Arc<Mutex<PaneIoState>>, session: &Arc<Mutex<A
                 return;
             }
         };
+        let state = io_state.lock().await;
         let mut s = session.lock().await;
         // Input already on its way moved it meanwhile: again, from there.
         if s.copy_mode.as_ref() == Some(&seen) {
             if fitted.is_none() {
+                // Too narrow only for a size the pane has left again: the next
+                // frame or key fits them to the one it has.
+                if state.vts.get(&seen.pane).map(size) != Some((rows, cols)) {
+                    return;
+                }
+                s.copy_closed = Some(tokio::time::Instant::now());
                 s.action_error =
                     Some("copy mode closed: this pane is too narrow for so much history".into());
             }
@@ -7376,6 +7415,7 @@ mod tests {
             lock_badge_cols: 0,
             client_keys: None,
             action_error: None,
+            copy_closed: None,
             show_welcome_toast: true,
             shown: ShownFrames::default(),
             client: None,
@@ -12251,24 +12291,34 @@ mod tests {
         fixture.stop();
     }
 
-    /// `lines` numbered lines of 100 digits, read at the oldest one while
-    /// their pane goes from 100 columns to 1.
-    async fn read_into_one_column(lines: usize) -> (AttachFixture, Arc<Mutex<AttachedSession>>) {
-        let fixture = attach_fixture().await;
-        let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
-        let session = Arc::new(Mutex::new(fixture.attached.clone()));
-        let mut vt = shux_vt::VirtualTerminal::new(20, 100);
+    /// A pane of 100 columns, filled by each of its `lines` numbered lines.
+    fn numbered(rows: usize, lines: usize) -> shux_vt::VirtualTerminal {
+        let mut vt = shux_vt::VirtualTerminal::new(rows, 100);
         for n in 1..=lines {
             vt.process(format!("{n:0>100}\r\n").as_bytes());
         }
+        vt
+    }
+
+    /// Copy mode over such a pane.
+    async fn read_numbered(lines: usize) -> (AttachFixture, Arc<Mutex<AttachedSession>>) {
+        let fixture = attach_fixture().await;
+        let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
+        let session = Arc::new(Mutex::new(fixture.attached.clone()));
         fixture
             .io_state
             .lock()
             .await
             .vts
-            .insert(fixture.first_pane, vt);
+            .insert(fixture.first_pane, numbered(20, lines));
         let client_size: ClientSize = client_viewport((100, 30));
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
+        (fixture, session)
+    }
+
+    /// The same, once the pane has gone from 100 columns to 1.
+    async fn read_into_one_column(lines: usize) -> (AttachFixture, Arc<Mutex<AttachedSession>>) {
+        let (fixture, session) = read_numbered(lines).await;
         resize_vt(&fixture, fixture.first_pane, 20, 1).await;
         fit_copy_mode(&fixture.io_state, &session).await;
         (fixture, session)
@@ -12305,6 +12355,40 @@ mod tests {
         let state = fixture.io_state.lock().await;
         assert_eq!(state.vts[&fixture.first_pane].readers(), 0);
         drop(state);
+        fixture.stop();
+    }
+
+    /// A border dragged through one column and back, each size landing while
+    /// the lines are counted for the one before: the reader stays, at the same
+    /// line.
+    #[tokio::test]
+    async fn a_drag_through_a_width_too_narrow_keeps_copy_mode_and_its_line() {
+        let (fixture, session) = read_numbered(15_000).await;
+        let top = async || {
+            let s = session.lock().await;
+            let cm = s.copy_mode.as_ref().expect("copy mode ended");
+            let row = cm.lines.presented_row(cm.view.top).expect("a kept line");
+            let mut text = String::new();
+            (0..100).for_each(|col| row[col].push_display_text(&mut text));
+            text
+        };
+        {
+            let mut s = session.lock().await;
+            let cm = s.copy_mode.as_mut().expect("copy mode");
+            shux_ui::copy_mode::handle_key_deferred(b"\x02", cm);
+        }
+        let read = top().await;
+        for cols in [60, 9, 2, 1, 2, 9, 60, 100] {
+            let fit = {
+                let (io_state, session) = (fixture.io_state.clone(), session.clone());
+                tokio::spawn(async move { fit_copy_mode(&io_state, &session).await })
+            };
+            tokio::task::yield_now().await;
+            resize_vt(&fixture, fixture.first_pane, 20, cols).await;
+            fit.await.expect("fit");
+        }
+        fit_copy_mode(&fixture.io_state, &session).await;
+        assert_eq!(top().await, read);
         fixture.stop();
     }
 
@@ -16737,11 +16821,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_reader_whose_lines_no_longer_fit_is_back_at_the_live_pane() {
         let mut h = InputHarness::new(64).await;
-        let mut vt = shux_vt::VirtualTerminal::new(10, 100);
-        for n in 1..=15_000 {
-            vt.process(format!("{n:0>100}\r\n").as_bytes());
-        }
-        h.show(vt).await;
+        h.show(numbered(10, 15_000)).await;
         let rect = h.first_rect().await;
         let mut live = h.peer().await;
         h.catch_up().await;
@@ -16762,10 +16842,47 @@ mod tests {
         let bar = Rect::new(0, 23, 90, 1);
         assert!(says(&h, bar, "too narrow for so much history"));
         assert_eq!(h.readers().await, 0);
+        tokio::time::advance(TYPING_PAUSE).await;
         h.key(b"x").await;
         assert_eq!(h.next_input().await, b"x");
         live.stop().await;
         h.stop().await;
+    }
+
+    /// Whoever is typing a search as the pane gets too narrow for it types none
+    /// of it into the program, whether a key or a frame finds the new size
+    /// first. What comes after a pause is the program's.
+    #[tokio::test(start_paused = true)]
+    async fn a_search_typed_as_copy_mode_closes_never_reaches_the_program() {
+        for frame_first in [false, true] {
+            let mut h = InputHarness::new(64).await;
+            h.show(numbered(10, 15_000)).await;
+            h.catch_up().await;
+            let rect = h.first_rect().await;
+            let shown = h.written_frame;
+            h.enter_copy_mode(shown).await;
+            h.key(b"/").await;
+            h.catch_up().await;
+            resize_vt(&h.fixture, h.fixture.first_pane, 10, 1).await;
+            if frame_first {
+                h.app_writes(b"~").await;
+                h.catch_up().await;
+            }
+            for key in b"word\r" {
+                h.key(&[*key]).await;
+            }
+            h.paste(b"pasted", true).await;
+            mouse(&mut h, MouseKind::ScrollUp, rect.x + 1, rect.y + 1).await;
+            h.catch_up().await;
+            assert_eq!(h.readers().await, 0, "the wheel opened it again");
+            let screen = h.screen.capture_text(None);
+            assert!(screen.contains("too narrow"), "nothing said:\n{screen}");
+            tokio::time::advance(TYPING_PAUSE).await;
+            h.paste(b" and\r", false).await;
+            h.key(b"x").await;
+            assert_eq!(h.next_input().await, b"x", "frame first: {frame_first}");
+            h.stop().await;
+        }
     }
 
     /// The lines a reader keeps go with the reader, whether it detaches or its

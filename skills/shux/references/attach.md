@@ -88,6 +88,8 @@ Default interactive attach behaviour and its `[keys]` / `[clipboard]` settings i
   before, unless you moved in between.
 - Copy mode closes, with a message in the status bar, when a new width would wrap the kept
   lines into more than 1.5 million rows: a pane of a few columns with a nearly full history.
+  Keys, pastes and wheel turns that follow without a pause of one second were meant for it
+  and are dropped; after that they reach the program.
 
 ## Focus events and cursor
 
