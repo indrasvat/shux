@@ -1612,6 +1612,16 @@ impl Grid {
         }
     }
 
+    /// Whether every retained row, laid out at `cols`, takes at most `most`.
+    pub(crate) fn fits_in(&self, most: usize, cols: usize) -> bool {
+        // Counting costs a pass over the history. A row of the old width needs
+        // no more than this, with one column in each lost beside a wide glyph.
+        let each = self.cols.div_ceil(cols.saturating_sub(1).max(1));
+        cols >= self.cols
+            || self.total_lines().saturating_mul(each) <= most
+            || Rewrap::fits_in(most, self.history.clone(), self.raw.clone(), cols)
+    }
+
     /// Lay every retained row out at `new_cols`, once. See [`crate::rewrap`].
     fn rewrap(&mut self, new_rows: usize, new_cols: usize, points: &mut [ResizePoint]) {
         let before = self.evicted;

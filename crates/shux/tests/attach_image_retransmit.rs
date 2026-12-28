@@ -648,7 +648,7 @@ fn check_resizes(
     for &(rows, cols) in steps {
         vt.resize(rows, cols);
         if let Some((copy, _)) = &mut held {
-            *copy = copy.clone().resized(rows, cols);
+            *copy = copy.clone().resized(rows, cols).expect("few rows");
             copy.place(entry(&vt).rect);
         }
     }

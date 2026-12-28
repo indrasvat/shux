@@ -1656,14 +1656,20 @@ impl VirtualTerminal {
     }
 
     /// This kept copy at `rows`x`cols`, and the presented `(line, column)` each
-    /// of `positions` has there. One left below the last line is on it.
+    /// of `positions` has there. One left below the last line is on it. `None`,
+    /// before anything is laid out, when it would take more than `most` rows,
+    /// and more than it has.
     pub fn kept_at(
         &self,
         rows: usize,
         cols: usize,
+        most: usize,
         positions: [(usize, usize); 3],
-    ) -> (VirtualTerminal, [(usize, usize); 3]) {
+    ) -> Option<(VirtualTerminal, [(usize, usize); 3])> {
         let mut vt = self.kept();
+        if !vt.grid.fits_in(most.max(vt.grid.total_lines()), cols) {
+            return None;
+        }
         let first = vt.presented_evicted();
         let anchors =
             vt.track_presented_reflow(positions.map(|(line, col)| (first + line as u64, col)));
@@ -1672,7 +1678,7 @@ impl VirtualTerminal {
         let positions = vt
             .presented_reflow_anchors(&anchors)
             .map(|position| position.unwrap_or((last, 0)));
-        (vt, positions)
+        Some((vt, positions))
     }
 
     fn preview_over(

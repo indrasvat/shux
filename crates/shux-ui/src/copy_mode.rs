@@ -183,6 +183,10 @@ fn history_len(vt: &VirtualTerminal) -> usize {
     vt.presented_total_lines().saturating_sub(vt.grid().rows())
 }
 
+/// The most rows a new width may turn the lines one reader keeps into. A full
+/// history in one column would be ten million of them, and hold 760 MB.
+pub const MOST_KEPT_ROWS: usize = 1_500_000;
+
 /// One client's modal copy mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyModeState {
@@ -270,13 +274,14 @@ impl CopyModeState {
 
     /// The same lines and place at the pane's new grid size, read once, off
     /// any lock: rewrapping a long history takes tens of milliseconds. A
-    /// selection belongs to the old rows and is dropped.
-    pub fn resized(mut self, rows: usize, cols: usize) -> Self {
-        let (vt, held) = self.lines.kept_at(rows, cols, self.held);
+    /// selection belongs to the old rows and is dropped. `None` when the lines
+    /// would take more than [`MOST_KEPT_ROWS`] there.
+    pub fn resized(mut self, rows: usize, cols: usize) -> Option<Self> {
+        let (vt, held) = self.lines.kept_at(rows, cols, MOST_KEPT_ROWS, self.held)?;
         self.lines = KeptLines::new(vt);
         self.anchor = None;
         self.show(self.view.entry.rect, held);
-        self
+        Some(self)
     }
 
     /// Show the lines at `held` in `rect`. Where that would leave rows blank
@@ -1467,7 +1472,7 @@ mod tests {
 
     /// `copy` once its pane fills a `cols`x`rows` screen.
     fn at_size(copy: CopyModeState, rows: u16, cols: u16) -> CopyModeState {
-        let mut copy = copy.resized(rows.into(), cols.into());
+        let mut copy = copy.resized(rows.into(), cols.into()).expect("few rows");
         copy.place(Rect::new(0, 0, cols, rows));
         copy
     }
@@ -1572,7 +1577,7 @@ mod tests {
         let mut copy = modal(&vt, rect);
         copy.set_cursor((2, 1));
         assert_eq!(selected(&copy), "M");
-        copy = copy.resized(5, 40);
+        copy = copy.resized(5, 40).expect("few rows");
         assert_eq!((selected(&copy), copy.cursor), ("M".into(), (22, 0)));
         assert!(copy.view.local(copy.cursor).is_some(), "{:?}", copy.view);
     }

@@ -1297,7 +1297,7 @@ mod tests {
             state.history_budget.set_limit(limit);
             let reader = reads.then(|| {
                 let kept = state.vts[&read].kept();
-                let (narrow, _) = kept.kept_at(8, 20, [(0, 0); 3]);
+                let narrow = kept.kept_at(8, 20, usize::MAX, [(0, 0); 3]);
                 assert_eq!(state.history_budget.used(), limit, "reading was charged");
                 (kept, narrow)
             });

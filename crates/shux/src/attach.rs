@@ -4009,14 +4009,11 @@ fn resolve_copy_mode(
     true
 }
 
-/// Kept lines are not rewrapped narrower than this, but cut at the pane's edge:
-/// a full history in 5 columns would hold 230 MB.
-const NARROWEST_KEPT: usize = 20;
-
 /// Rewrap the lines the client's copy mode keeps once its pane's grid has
 /// another size: off every lock, one at a time, to the size of the moment.
 /// Both the client's frames and its input come through here first, so neither
-/// counts lines of the old size in the new ones.
+/// counts lines of the old size in the new ones. Copy mode ends when they
+/// would take too many rows.
 async fn fit_copy_mode(io_state: &Arc<Mutex<PaneIoState>>, session: &Arc<Mutex<AttachedSession>>) {
     let fitting = {
         let s = session.lock().await;
@@ -4035,8 +4032,7 @@ async fn fit_copy_mode(io_state: &Arc<Mutex<PaneIoState>>, session: &Arc<Mutex<A
         // A full-screen program's picture has nothing to rewrap: it is shown
         // cut at the pane's edge, and stays whole.
         let live = live.filter(|live| !cm.lines.is_alternate_screen() && *live != size(&cm.lines));
-        let wanted = live.map(|(rows, cols)| (rows, cols.max(NARROWEST_KEPT)));
-        let Some((rows, cols)) = wanted.filter(|wanted| *wanted != size(&cm.lines)) else {
+        let Some((rows, cols)) = live else {
             return;
         };
         let seen = cm.clone();
@@ -4050,7 +4046,11 @@ async fn fit_copy_mode(io_state: &Arc<Mutex<PaneIoState>>, session: &Arc<Mutex<A
         let mut s = session.lock().await;
         // Input already on its way moved it meanwhile: again, from there.
         if s.copy_mode.as_ref() == Some(&seen) {
-            s.copy_mode = Some(fitted);
+            if fitted.is_none() {
+                s.action_error =
+                    Some("copy mode closed: this pane is too narrow for so much history".into());
+            }
+            s.copy_mode = fitted;
             return;
         }
     }
@@ -12154,22 +12154,157 @@ mod tests {
         fixture.stop();
     }
 
-    /// A pane squeezed very narrow does not rewrap a long history into millions
-    /// of rows: its kept lines stop at a width and are cut at the edge.
+    /// All of `cm`'s lines in a pane `cols` wide and 20 rows high, soft wraps
+    /// joined: as drawn, paged through from the top, and as copied.
+    fn read_through(cm: &mut shux_ui::CopyModeState, cols: usize) -> [String; 2] {
+        use shux_ui::copy_mode::{compose_copy_view, extract_selection, handle_key_deferred};
+        cm.place(Rect::new(0, 0, cols as u16, 20));
+        for key in [b"g", b"g"] {
+            handle_key_deferred(key, cm);
+        }
+        let (total, mut drawn, mut line) = (cm.lines.presented_total_lines(), String::new(), 0);
+        while line < total {
+            let mut buf = shux_ui::FrameBuffer::new(cols as u16, 20);
+            compose_copy_view(&mut buf, cm);
+            let mut bytes = Vec::new();
+            shux_ui::RenderBackend::new(&mut bytes)
+                .render_diff(&buf.diff())
+                .expect("compose bytes");
+            let mut screen = shux_vt::VirtualTerminal::new(20, cols);
+            screen.process(&bytes);
+            let end = total.min(cm.view.top + 20);
+            for line in line..end {
+                let kept = cm.lines.presented_row(line).expect("a kept line");
+                let row = screen.grid().visible_row(line - cm.view.top);
+                for col in (0..cols).filter(|&col| !row[col].is_wide_continuation()) {
+                    if !(kept.wrapped && kept[col].is_wide_gap()) {
+                        row[col].push_display_text(&mut drawn);
+                    }
+                }
+                if !kept.wrapped {
+                    drawn.truncate(drawn.trim_end_matches(' ').len());
+                    drawn.push('\n');
+                }
+            }
+            line = end;
+            handle_key_deferred(b"\x06", cm);
+        }
+        (cm.anchor, cm.cursor) = (Some((0, 0)), (cols - 1, total - 1));
+        let copied = extract_selection(cm, usize::MAX).expect("no limit");
+        [drawn, copied].map(|text| text.trim_end().to_string())
+    }
+
+    /// A pane may take any width while it is read, and another after it: the
+    /// kept lines hold all of their text, drawn and copied.
     #[tokio::test]
-    async fn a_very_narrow_pane_cuts_the_kept_lines() {
+    async fn kept_lines_lose_no_text_at_any_width() {
+        const TEXT: [&str; 7] = [
+            "0 abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-end",
+            "1 日本語のテキスト, 한국어 and one odd一column",
+            "2 cafe\u{301} a\u{308}o\u{302}n\u{303} e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301} marks that sit on a letter",
+            "",
+            "4 short",
+            "5  gaps   that     fall       on         an           edge",
+            "6 一二三四五六七八九十一二三四五六七八九十",
+        ];
+        let text = [TEXT; 5].concat().join("\n");
         let fixture = attach_fixture().await;
         let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
         let session = Arc::new(Mutex::new(fixture.attached.clone()));
         let client_size: ClientSize = client_viewport((100, 30));
-        open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
-        for (pane, kept) in [(30, 30), (19, 20), (2, 20), (45, 45)] {
-            resize_vt(&fixture, fixture.first_pane, 20, pane).await;
+        let resized = async |cols: usize| {
+            resize_vt(&fixture, fixture.first_pane, 20, cols).await;
             fit_copy_mode(&fixture.io_state, &session).await;
-            let s = session.lock().await;
-            let lines = &s.copy_mode.as_ref().expect("copy mode").lines;
-            assert_eq!(lines.grid().cols(), kept, "a pane of {pane}");
+            let mut s = session.lock().await;
+            read_through(s.copy_mode.as_mut().expect("copy mode"), cols)
+        };
+        let mut lost = Vec::new();
+        for cols in (1..=40).chain([61, 80, 120, 200]) {
+            let mut vt = shux_vt::VirtualTerminal::new(20, 30);
+            vt.process(text.replace('\n', "\r\n").as_bytes());
+            fixture
+                .io_state
+                .lock()
+                .await
+                .vts
+                .insert(fixture.first_pane, vt);
+            session.lock().await.copy_mode = None;
+            open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
+            // One column cannot hold a glyph of two: both share one blank, in
+            // the pane as in the lines kept of it.
+            let expected: String = if cols == 1 {
+                let wide = |c| unicode_width::UnicodeWidthChar::width(c) == Some(2);
+                let blank = |line: &str| line.replace(wide, " ").trim_end().to_string();
+                text.lines().map(blank).collect::<Vec<_>>().join("\n")
+            } else {
+                text.clone()
+            };
+            for now in [cols, 30, cols, 200] {
+                for (how, got) in ["drawn", "copied"].into_iter().zip(resized(now).await) {
+                    if got != expected {
+                        lost.push(format!("{how} at {now}, by way of {cols}"));
+                    }
+                }
+            }
         }
+        assert_eq!(lost, [""; 0]);
+        fixture.stop();
+    }
+
+    /// `lines` numbered lines of 100 digits, read at the oldest one while
+    /// their pane goes from 100 columns to 1.
+    async fn read_into_one_column(lines: usize) -> (AttachFixture, Arc<Mutex<AttachedSession>>) {
+        let fixture = attach_fixture().await;
+        let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
+        let session = Arc::new(Mutex::new(fixture.attached.clone()));
+        let mut vt = shux_vt::VirtualTerminal::new(20, 100);
+        for n in 1..=lines {
+            vt.process(format!("{n:0>100}\r\n").as_bytes());
+        }
+        fixture
+            .io_state
+            .lock()
+            .await
+            .vts
+            .insert(fixture.first_pane, vt);
+        let client_size: ClientSize = client_viewport((100, 30));
+        open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
+        resize_vt(&fixture, fixture.first_pane, 20, 1).await;
+        fit_copy_mode(&fixture.io_state, &session).await;
+        (fixture, session)
+    }
+
+    /// 1,499,901 rows are still kept, all of them.
+    #[tokio::test]
+    async fn a_rewrap_to_almost_the_most_rows_keeps_every_line() {
+        let (fixture, session) = read_into_one_column(14_999).await;
+        {
+            let mut s = session.lock().await;
+            let cm = s.copy_mode.as_mut().expect("still reading");
+            assert_eq!(cm.lines.presented_total_lines(), 1_499_901);
+            (cm.anchor, cm.cursor) = (Some((0, 0)), (0, 1_499_900));
+            let copied = shux_ui::copy_mode::extract_selection(cm, usize::MAX).expect("no limit");
+            let numbers = copied
+                .lines()
+                .map(|line| line.parse::<usize>().expect("a number"));
+            assert!(numbers.eq(1..=14_999), "a line is wrong");
+        }
+        fixture.stop();
+    }
+
+    /// 1,500,001 rows are not: the reader is told, and nothing stays behind.
+    #[tokio::test]
+    async fn a_rewrap_past_the_most_rows_ends_copy_mode_and_says_so() {
+        let (fixture, session) = read_into_one_column(15_000).await;
+        {
+            let s = session.lock().await;
+            assert!(s.copy_mode.is_none(), "still reading");
+            let said = s.action_error.as_deref().unwrap_or_default();
+            assert!(said.contains("too narrow"), "it said {said:?}");
+        }
+        let state = fixture.io_state.lock().await;
+        assert_eq!(state.vts[&fixture.first_pane].readers(), 0);
+        drop(state);
         fixture.stop();
     }
 
@@ -16595,6 +16730,42 @@ mod tests {
             live.stop().await;
             h.stop().await;
         }
+    }
+
+    /// A pane made too narrow for the lines kept of it: the reader is told,
+    /// sees what a client that was not reading sees, and types into the pane.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_whose_lines_no_longer_fit_is_back_at_the_live_pane() {
+        let mut h = InputHarness::new(64).await;
+        let mut vt = shux_vt::VirtualTerminal::new(10, 100);
+        for n in 1..=15_000 {
+            vt.process(format!("{n:0>100}\r\n").as_bytes());
+        }
+        h.show(vt).await;
+        let rect = h.first_rect().await;
+        let mut live = h.peer().await;
+        h.catch_up().await;
+        let shown = h.written_frame;
+        h.enter_copy_mode(shown).await;
+        h.key(b"\x02").await;
+        h.key(b"v").await;
+        h.catch_up().await;
+        let says = |h: &InputHarness, rect: Rect, words: &str| {
+            drawn_in(h, rect).iter().any(|(row, _)| row.contains(words))
+        };
+        assert!(says(&h, rect, " COPY "), "never opened");
+        resize_vt(&h.fixture, h.fixture.first_pane, 10, 1).await;
+        h.app_writes(b"~").await;
+        h.catch_up().await;
+        live.catch_up().await;
+        assert!(drawn_in(&h, rect) == drawn_in(&live, rect));
+        let bar = Rect::new(0, 23, 90, 1);
+        assert!(says(&h, bar, "too narrow for so much history"));
+        assert_eq!(h.readers().await, 0);
+        h.key(b"x").await;
+        assert_eq!(h.next_input().await, b"x");
+        live.stop().await;
+        h.stop().await;
     }
 
     /// The lines a reader keeps go with the reader, whether it detaches or its
