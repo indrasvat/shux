@@ -3115,9 +3115,18 @@ async fn run_render_loop(
             nerd_fonts,
             &live_theme,
         );
+        // The size on a border is the pane's own, not that of the lines a
+        // reader keeps.
+        let mut live_sizes = std::borrow::Cow::Borrowed(&geometry);
+        if let Some((cm, _)) = &copy_view
+            && let Some(view) = live_sizes.to_mut().views.get_mut(&cm.pane)
+        {
+            let grid = vt_refs[&cm.pane].grid();
+            (view.grid_rows, view.grid_cols) = (grid.rows(), grid.cols());
+        }
         let bar_label = crate::pane_chrome::size_labels(
             &mut pane_chrome,
-            &geometry,
+            &live_sizes,
             &sizing.pinned,
             attached.active_pane_id,
         );
@@ -16678,6 +16687,12 @@ mod tests {
             state.render_pulse.bump();
             drop(state);
             h.catch_up().await;
+            let screen = h.screen.capture_text(None);
+            let label = format!("{cols}×{rows}");
+            assert!(
+                screen.contains(&label),
+                "no {label} on the border:\n{screen}"
+            );
         }
         assert!(drawn_in(&h, rect) == opened, "{:#?}", drawn_in(&h, rect));
         h.stop().await;
