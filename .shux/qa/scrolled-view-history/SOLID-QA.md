@@ -18,7 +18,9 @@ Both charters, `shux-vt-solid-qa` and `shux-tui-qa`, in three rounds:
 
 ## 2. Neutrality
 
-`neutrality.json`: status `pass`, base `d0307c3`, head `4d77777`. Cases, none failed: colour-probe 9, corpus-ab 19, corpus-goldens 19, fuzz 1, leaks 2, live-ab 15. Not re-run.
+After the audit, `6689ef9` changed test code only (`crates/shux/src/attach.rs`, two tests a bot review found to be hoping for their race). The gate was not run again for it; the cell comparison was.
+
+`neutrality.json`: status `pass`, base `d0307c3`, head `6689ef9`. Cases, none failed: colour-probe 9, corpus-ab 19, corpus-goldens 19, fuzz 1, leaks 2, live-ab 15. Not re-run.
 
 ## 3. New surface
 
