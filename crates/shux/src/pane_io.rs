@@ -1191,7 +1191,7 @@ mod tests {
         }
         let before = state.vts[&idle].primary_grid().scrollback_len();
         let pinned_rows = state.vts[&pinned].primary_grid().scrollback_len();
-        let reader = state.vts[&pinned].presented_rows_snapshot();
+        let reader = state.vts[&pinned].primary_grid().clone();
         let limit = state.history_budget.used() + 8192;
         state.history_budget.set_limit(limit);
         for _ in 0..18 {
@@ -1251,7 +1251,7 @@ mod tests {
         let [read, other] = nearly_full(&mut state);
         let limit = state.history_budget.used() + 64 * 1024;
         state.history_budget.set_limit(limit);
-        let reader = state.vts[&read].presented_rows_snapshot();
+        let reader = state.vts[&read].primary_grid().clone();
         let other_rows = state.vts[&other].primary_grid().scrollback_len();
         let kept = |state: &PaneIoState, when: &str| {
             assert_eq!(oldest_line(state, read), 0, "{when}");
@@ -1270,6 +1270,19 @@ mod tests {
         assert!(state.history_budget.used() <= limit);
         state.vts.clear();
         assert_eq!(state.history_budget.used(), 0);
+    }
+
+    /// A pane whose history is turned off is charged nothing for the lines its
+    /// reader keeps.
+    #[test]
+    fn history_turned_off_under_a_reader_is_not_charged() {
+        let mut state = PaneIoState::new();
+        let [read, other] = nearly_full(&mut state);
+        let reader = state.vts[&read].kept();
+        state.vts.remove(&other);
+        state.vts.get_mut(&read).unwrap().set_history_limit(0);
+        assert_eq!(state.history_budget.used(), 0);
+        drop(reader);
     }
 
     /// Copy mode's lines are outside the budget: reading a pane, at any width,
@@ -1331,7 +1344,7 @@ mod tests {
         let [read, other] = nearly_full(&mut state);
         let limit = state.history_budget.used();
         state.history_budget.set_limit(limit);
-        let reader = state.vts[&read].presented_rows_snapshot();
+        let reader = state.vts[&read].primary_grid().clone();
 
         numbered(&mut state, read, 3000..3100);
         let lost = oldest_line(&state, read);

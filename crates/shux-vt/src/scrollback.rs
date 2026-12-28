@@ -383,7 +383,7 @@ impl Scrollback {
             ..self.clone()
         };
         while kept.len > len {
-            kept.pop();
+            kept.drop_last();
         }
         kept
     }
@@ -398,11 +398,14 @@ impl Scrollback {
         self.budget.is_none() && page.reservation.is_some()
     }
 
-    /// Drop every row. Pages a reader still holds stop being charged.
-    pub(crate) fn clear(&mut self) {
-        for slice in self.take().pages {
+    /// Drop every row, returning how many. Pages a reader still holds stop
+    /// being charged.
+    pub(crate) fn clear(&mut self) -> usize {
+        let dropped = self.take();
+        for slice in dropped.pages {
             slice.page.uncharge();
         }
+        dropped.len
     }
 
     /// Take the oldest page, or what is retained of it.
@@ -416,7 +419,7 @@ impl Scrollback {
     /// Append a whole page unread, within `limits` as in [`Self::push_packed`].
     pub(crate) fn push_slice(&mut self, mut slice: Slice, limits: (usize, usize)) -> usize {
         if self.is_off(limits) {
-            return self.take().len + slice.rows();
+            return self.clear() + slice.rows();
         }
         slice.first = self.first() + self.len;
         self.len += slice.rows();
@@ -440,7 +443,7 @@ impl Scrollback {
         }
     }
 
-    /// Drop the oldest page. One that only a passing reader (a save, a search)
+    /// Drop the oldest page. One that only a passing reader (a save)
     /// shares stays unless `include_shared`: dropping it frees nothing yet. One
     /// kept by copy mode goes, or its pane's history would be spared at the
     /// expense of the others.
@@ -541,7 +544,7 @@ impl Scrollback {
         limits: (usize, usize),
     ) -> usize {
         if self.is_off(limits) {
-            return self.take().len + 1;
+            return self.clear() + 1;
         }
         let mut dropped = 0;
         loop {
@@ -568,7 +571,7 @@ impl Scrollback {
     pub(crate) fn push(&mut self, row: &Row, byte_limit: usize, row_limit: usize) -> usize {
         let limits = (byte_limit, row_limit);
         if self.is_off(limits) {
-            return self.take().len + 1;
+            return self.clear() + 1;
         }
         let mut bytes = std::mem::take(&mut self.scratch);
         let scratch = self.scratch_reservation.take();
@@ -658,7 +661,15 @@ impl Scrollback {
 
     pub(crate) fn pop(&mut self) -> Option<Row> {
         let row = self.row(self.len.checked_sub(1)?)?;
-        let tail = self.pages.back_mut()?;
+        self.drop_last();
+        Some(row)
+    }
+
+    /// Drop the newest row unread.
+    fn drop_last(&mut self) {
+        let Some(tail) = self.pages.back_mut() else {
+            return;
+        };
         tail.end -= 1;
         self.logical_bytes -= tail.page.rows[tail.end].logical_bytes();
         self.len -= 1;
@@ -667,7 +678,6 @@ impl Scrollback {
         {
             self.recycle(slice.page);
         }
-        Some(row)
     }
 
     pub(crate) fn consume_first(&mut self) -> Option<Row> {

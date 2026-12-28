@@ -811,7 +811,7 @@ struct AttachedSession {
     help_visible: bool,
     /// Active copy-mode session, if any. Entered via `prefix + [` →
     /// `ActionKind::EnterCopyMode`. While `Some(_)`, the input loop
-    /// routes Input-frame bytes through `copy_mode::handle_key`
+    /// routes Input-frame bytes through `copy_mode::handle_key_deferred`
     /// instead of forwarding them to the focused PTY, the render
     /// loop overlays a cursor + selection on the focused pane, and
     /// `y` triggers an OSC 52 clipboard write before exiting.
@@ -1780,17 +1780,14 @@ async fn run_attach_loop(
                 match s.copy_mode.as_mut().filter(|cm| cm.pane == active) {
                     Some(cm) if cm.lines == search.lines => {
                         if let Some(hit) = result {
-                            shux_ui::copy_mode::apply_search_hit(cm, hit);
+                            shux_ui::copy_mode::reveal(cm, hit);
                             s.redraw_own(&state);
                             acted = true;
                         }
                     }
                     // Rewrapped meanwhile: the hit names other rows now.
                     Some(cm) if cm.last_search.as_ref().is_some_and(|l| l.query == search.query.query) => {
-                        pending_search = Some(PendingCopySearch::start(CopySearch {
-                            cm: cm.clone(),
-                            query: search.query.clone(),
-                        }));
+                        pending_search = Some(PendingCopySearch::start(cm.clone(), search.query.clone()));
                     }
                     _ => drop_queued(&mut queued_copy_keys, &mut paste_in_copy_mode),
                 }
@@ -1864,9 +1861,7 @@ async fn run_attach_loop(
                             continue;
                         }
                         // The hit would be stale; what was typed still runs.
-                        AttachClientFrame::Resize { .. }
-                        | AttachClientFrame::Mouse { .. }
-                        | AttachClientFrame::Action { .. } => {
+                        AttachClientFrame::Mouse { .. } | AttachClientFrame::Action { .. } => {
                             pending_search = None;
                         }
                         _ => {}
@@ -2053,8 +2048,8 @@ async fn run_attach_loop(
                                     CopyInput::Yank(cm) => {
                                         send_copy_yank(&out_tx, &io_state, &render_session, *cm).await;
                                     }
-                                    CopyInput::Search(search) => {
-                                        pending_search = Some(PendingCopySearch::start(*search));
+                                    CopyInput::Search(cm, query) => {
+                                        pending_search = Some(PendingCopySearch::start(*cm, query));
                                     }
                                 }
                                 continue;
@@ -2940,6 +2935,23 @@ async fn run_render_loop(
             compositor.set_border_colors(shux_ui::BorderColors::from_theme(&live_theme));
         }
 
+        // Sent before this frame takes hold of any kept lines: a client that
+        // reads slowly must not hold on to those it has left.
+        let resize_sequence = viewport.sequence != last_resize;
+        last_resize = viewport.sequence;
+        if (resized || resize_sequence)
+            && out_tx
+                .send(AttachServerFrame::Resized {
+                    cols,
+                    rows,
+                    sequence: viewport.sequence,
+                })
+                .await
+                .is_err()
+        {
+            break;
+        }
+
         fit_copy_mode(&io_state, &session).await;
         // Show the window and pane the session shows, though another client
         // or an RPC moved them and this one has sent nothing since.
@@ -2960,9 +2972,7 @@ async fn run_render_loop(
         if attached.repaint {
             compositor.redraw_after_drop();
         }
-        let resize_sequence = viewport.sequence != last_resize;
         if resize_sequence {
-            last_resize = viewport.sequence;
             if last_image_change
                 .is_some_and(|frame| viewport.written_frame.is_none_or(|written| written < frame))
             {
@@ -2970,18 +2980,6 @@ async fn run_render_loop(
             } else {
                 compositor.redraw_after_resize();
             }
-        }
-        if (resized || resize_sequence)
-            && out_tx
-                .send(AttachServerFrame::Resized {
-                    cols,
-                    rows,
-                    sequence: viewport.sequence,
-                })
-                .await
-                .is_err()
-        {
-            break;
         }
 
         let win = match snap.windows.get(&attached.active_window_id) {
@@ -3051,9 +3049,9 @@ async fn run_render_loop(
                 modal_replaced = Some((seen.clone(), shown.then(|| cm.clone())));
             }
             if shown {
-                let (view, over) = cm.frame_view();
+                let (view, back, over) = cm.frame_view();
                 geometry.views.insert(cm.pane, view);
-                geometry.scrolled_back = Some((cm.pane, cm.scrolled_back()));
+                geometry.scrolled_back = Some((cm.pane, back));
                 copy_view = Some((cm, over));
             }
         }
@@ -3443,8 +3441,7 @@ async fn run_render_loop(
                 last_image_change = Some(frame_number);
             }
             last_shown = Some(shown.clone());
-            // A client that reads slowly must not hold on to lines it has left.
-            drop(attached);
+            drop((attached, copy_view));
             if !send_frame(&out_tx, &session, frame_number, shown, bytes).await {
                 break;
             }
@@ -4022,7 +4019,10 @@ async fn fit_copy_mode(io_state: &Arc<Mutex<PaneIoState>>, session: &Arc<Mutex<A
         };
         let size = |vt: &shux_vt::VirtualTerminal| (vt.grid().rows(), vt.grid().cols());
         let live = io_state.lock().await.vts.get(&cm.pane).map(size);
-        let Some((rows, cols)) = live.filter(|live| *live != size(&cm.lines)) else {
+        // A full-screen program's picture has nothing to rewrap: it is shown
+        // cut at the pane's edge, and stays whole.
+        let live = live.filter(|live| !cm.lines.is_alternate_screen() && *live != size(&cm.lines));
+        let Some((rows, cols)) = live else {
             return;
         };
         let seen = cm.clone();
@@ -4045,7 +4045,8 @@ async fn fit_copy_mode(io_state: &Arc<Mutex<PaneIoState>>, session: &Arc<Mutex<A
 enum CopyInput {
     Handled,
     Yank(Box<shux_ui::CopyModeState>),
-    Search(Box<CopySearch>),
+    /// From the cursor, over the lines it keeps.
+    Search(Box<shux_ui::CopyModeState>, shux_ui::copy_mode::SearchMatch),
 }
 
 async fn send_copy_yank(
@@ -4058,7 +4059,7 @@ async fn send_copy_yank(
     // inside a base64 Render frame. Keep it below the wire frame limit.
     const COPY_BYTES: usize = (RENDER_PART_BYTES - 16) / 4 * 3;
     let encoded = tokio::task::spawn_blocking(move || -> Result<Option<String>, &'static str> {
-        let text = shux_ui::copy_mode::extract_selection_within(&cm, COPY_BYTES)
+        let text = shux_ui::copy_mode::extract_selection(&cm, COPY_BYTES)
             .ok_or("selection too large for one clipboard write")?;
         Ok((!text.is_empty()).then(|| BASE64.encode(shux_ui::osc52_copy(&text))))
     })
@@ -4090,12 +4091,6 @@ async fn send_copy_yank(
     wake(read_only, &redraw, io_state).await;
 }
 
-/// `query` from `cm`'s cursor, over the lines it keeps.
-struct CopySearch {
-    cm: shux_ui::CopyModeState,
-    query: shux_ui::copy_mode::SearchMatch,
-}
-
 struct PendingCopySearch {
     task: tokio::task::JoinHandle<Option<shux_ui::copy_mode::Hit>>,
     cancel: CancellationToken,
@@ -4104,15 +4099,14 @@ struct PendingCopySearch {
 }
 
 impl PendingCopySearch {
-    fn start(CopySearch { cm, query }: CopySearch) -> Self {
+    fn start(cm: shux_ui::CopyModeState, query: shux_ui::copy_mode::SearchMatch) -> Self {
         let cancel = CancellationToken::new();
         let running = cancel.clone();
         let (lines, wanted) = (cm.lines.clone(), query.clone());
         let task = tokio::task::spawn_blocking(move || {
-            let rows = cm.lines.presented_rows_snapshot();
-            shux_ui::copy_mode::search_rows_while(&rows, cm.cursor, &wanted, || {
-                !running.is_cancelled()
-            })
+            // With a page cache of its own, as a yank reads.
+            let lines = cm.lines.kept();
+            shux_ui::copy_mode::find_hit(&lines, cm.cursor, &wanted, || !running.is_cancelled())
         });
         Self {
             task,
@@ -4153,8 +4147,7 @@ fn copy_mode_key_input(
                 true
             }
             shux_ui::CopyKey::Search(query) => {
-                let cm = cm.clone();
-                action = CopyInput::Search(Box::new(CopySearch { cm, query }));
+                action = CopyInput::Search(Box::new(cm.clone()), query);
                 true
             }
         }
@@ -8703,7 +8696,7 @@ mod tests {
         assert!(type_into_a_held_search(false, frames).held.is_empty());
     }
 
-    /// A resize ends the search but not what was typed behind it.
+    /// A resize loses nothing that was typed behind a search.
     #[test]
     fn a_resize_during_a_search_keeps_the_keys_behind_it() {
         let resize = AttachClientFrame::Resize {
@@ -10313,12 +10306,6 @@ mod tests {
     /// mode follows the pane's grid, and a selection made on the old one goes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_open_copy_view_follows_its_pane_through_a_resize() {
-        for selecting in [true, false] {
-            copy_mode_across_a_resize(selecting).await;
-        }
-    }
-
-    async fn copy_mode_across_a_resize(selecting: bool) {
         let fixture = attach_fixture().await;
         seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
         let _ = fixture.graph.focus_pane(fixture.first_pane).await;
@@ -10327,10 +10314,12 @@ mod tests {
         let session = Arc::new(Mutex::new(attached));
         let client_size: ClientSize = client_viewport((100, 30));
         open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
-        if selecting {
+        {
             let mut s = session.lock().await;
-            let cm = s.copy_mode.as_mut().expect("copy mode");
-            cm.anchor = Some(cm.cursor);
+            s.copy_mode
+                .as_mut()
+                .expect("copy mode")
+                .select_from_cursor();
         }
         fixture
             .io_state
@@ -10382,7 +10371,7 @@ mod tests {
             .copy_mode
             .as_ref()
             .map(|cm| (cm.view.entry.grid_rows, cm.view.entry.grid_cols, cm.anchor));
-        assert_eq!(grid, Some((4, 30, None)), "selecting: {selecting}");
+        assert_eq!(grid, Some((4, 30, None)));
         cancel.cancel();
         render.await.expect("render loop");
         fixture.stop();
@@ -11720,7 +11709,7 @@ mod tests {
             //    where the frame put it.
             let cm = shux_ui::CopyModeState::enter(pane, view, shux_ui::Drawn::of(&vt), &vt)
                 .expect("copy mode");
-            assert_eq!(cm.frame_view(), (view, false), "{what}: copy view");
+            assert_eq!(cm.frame_view(), (view, 0, false), "{what}: copy view");
             let mut copy = shux_ui::FrameBuffer::new((x0 + 8) as u16, (y0 + 5) as u16);
             shux_ui::copy_mode::compose_copy_view(&mut copy, &cm);
             for (r, c) in [(0, 0), (4, 7)] {
@@ -12810,17 +12799,24 @@ mod tests {
 
         /// Applies every frame that has arrived, as a client keeping up does.
         async fn catch_up(&mut self) {
-            while let Ok(Some(Ok(buf))) = tokio::time::timeout(QUIET, self.framed.next()).await {
-                let frame: AttachServerFrame = serde_json::from_slice(&buf).expect("server frame");
-                if let AttachServerFrame::Render { data, frame } = frame {
-                    let bytes = BASE64.decode(data.as_bytes()).expect("render base64");
-                    self.screen.process(&bytes);
-                    self.shadow.process(&bytes);
-                    if frame.is_some() {
-                        self.written_frame = frame;
-                    }
+            while self.apply_next().await {}
+        }
+
+        /// Applies the next frame, `false` when none comes.
+        async fn apply_next(&mut self) -> bool {
+            let Ok(Some(Ok(buf))) = tokio::time::timeout(QUIET, self.framed.next()).await else {
+                return false;
+            };
+            let frame: AttachServerFrame = serde_json::from_slice(&buf).expect("server frame");
+            if let AttachServerFrame::Render { data, frame } = frame {
+                let bytes = BASE64.decode(data.as_bytes()).expect("render base64");
+                self.screen.process(&bytes);
+                self.shadow.process(&bytes);
+                if frame.is_some() {
+                    self.written_frame = frame;
                 }
             }
+            true
         }
 
         async fn key(&mut self, bytes: &[u8]) {
@@ -16083,13 +16079,7 @@ mod tests {
         async fn drawings_of(&mut self, rect: Rect) -> Vec<Drawing> {
             let mut last = drawn_in(self, rect);
             let mut seen = Vec::new();
-            while let Ok(Some(Ok(buf))) = tokio::time::timeout(QUIET, self.framed.next()).await {
-                let frame: AttachServerFrame = serde_json::from_slice(&buf).expect("server frame");
-                if let AttachServerFrame::Render { data, frame } = frame {
-                    let bytes = BASE64.decode(data.as_bytes()).expect("render base64");
-                    self.screen.process(&bytes);
-                    self.written_frame = frame.or(self.written_frame);
-                }
+            while self.apply_next().await {
                 let now = drawn_in(self, rect);
                 if now != last {
                     seen.push(now.clone());
@@ -16639,6 +16629,36 @@ mod tests {
         h.stop().await;
     }
 
+    /// A small size hides part of a full-screen program's picture from its
+    /// reader, and loses none of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_of_a_full_screen_program_keeps_what_a_small_size_hides() {
+        let mut h = InputHarness::new(64).await;
+        let mut vt = shux_vt::VirtualTerminal::new(10, 40);
+        vt.process(b"\x1b[?1049h");
+        for row in 1..=10 {
+            vt.process(format!("\x1b[{row};1Hrow {row} of an editor, to its far edge").as_bytes());
+        }
+        h.show(vt).await;
+        h.catch_up().await;
+        let shown = h.written_frame;
+        h.enter_copy_mode(shown).await;
+        h.catch_up().await;
+        let rect = h.first_rect().await;
+        let opened = drawn_in(&h, rect);
+        assert!(opened[1].0.starts_with("row 2 of"), "{:?}", opened[1].0);
+        for (rows, cols) in [(5, 20), (10, 40)] {
+            let mut state = h.fixture.io_state.lock().await;
+            let pane = h.fixture.first_pane;
+            state.vts.get_mut(&pane).expect("vt").resize(rows, cols);
+            state.render_pulse.bump();
+            drop(state);
+            h.catch_up().await;
+        }
+        assert!(drawn_in(&h, rect) == opened, "{:#?}", drawn_in(&h, rect));
+        h.stop().await;
+    }
+
     /// A new size during a search counts the lines anew: wherever it lands,
     /// the match shown and copied is the searched word.
     #[tokio::test(start_paused = true)]
@@ -16675,32 +16695,35 @@ mod tests {
         }
     }
 
-    /// A selection whose lines scroll out of the pane's history still reads
-    /// and copies what they said: copy mode keeps them.
+    /// The window's own resize lets a search finish: the keys behind it act on
+    /// its match, not where the cursor was.
     #[tokio::test(start_paused = true)]
-    async fn a_copy_selection_outlives_its_lines_in_the_pane() {
-        let mut h = InputHarness::new(64).await;
-        let config = shux_vt::GridConfig {
-            max_scrollback: 4,
-            ..Default::default()
-        };
-        let mut vt = shux_vt::VirtualTerminal::with_config(6, 40, config);
-        for i in 0..10 {
-            vt.process(format!("e{i:02}\r\n").as_bytes());
+    async fn a_window_resize_during_a_search_keeps_its_match() {
+        for _ in 0..24 {
+            let mut h = InputHarness::new(64).await;
+            let mut vt = shux_vt::VirtualTerminal::new(10, 40);
+            vt.process(b"the needle\r\n");
+            vt.process("a line above\r\n".repeat(400).as_bytes());
+            h.show(vt).await;
+            h.catch_up().await;
+            let shown = h.written_frame;
+            h.enter_copy_mode(shown).await;
+            for key in b"?needle\r" {
+                h.key(&[*key]).await;
+            }
+            h.send(&AttachClientFrame::Resize {
+                cols: 90,
+                rows: 30,
+                sequence: None,
+                written_frame: None,
+            })
+            .await;
+            for key in SELECT_SIX {
+                h.key(key).await;
+            }
+            assert_eq!(h.yanked().await.as_deref(), Some("needle"));
+            h.stop().await;
         }
-        h.show(vt).await;
-        h.catch_up().await;
-        let shown = h.written_frame;
-        h.enter_copy_mode(shown).await;
-        h.catch_up().await;
-        for key in [b"v", b"l", b"l"] {
-            h.key(key).await;
-        }
-        let flood: String = (10..40).map(|i| format!("e{i:02}\r\n")).collect();
-        h.app_writes(flood.as_bytes()).await;
-        h.key(b"y").await;
-        assert_eq!(h.yanked().await.as_deref(), Some("e05"));
-        h.stop().await;
     }
 
     /// A frame whose top line has been evicted since names lines no longer

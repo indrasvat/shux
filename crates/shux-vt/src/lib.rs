@@ -1313,8 +1313,8 @@ impl VirtualTerminal {
         self.content_revision
     }
 
-    /// [`Self::content_revision`], less the batches that were resizes: it moves
-    /// only when the program changed what the pane shows.
+    /// [`Self::content_revision`], less the batches that were only resizes: it
+    /// moves when the program changed what the pane shows.
     pub fn output_revision(&self) -> u64 {
         self.content_revision - self.resizes
     }
@@ -1426,16 +1426,6 @@ impl VirtualTerminal {
             self.presented_history_grid().row(abs)
         } else {
             frozen.grid.row(abs - history)
-        }
-    }
-
-    /// Share page storage and freeze the visible cells for a background read.
-    pub fn presented_rows_snapshot(&self) -> PresentedRows {
-        PresentedRows {
-            grid: self.presented_history_grid().clone(),
-            frozen: self.frozen_grid.as_ref().map(|frozen| frozen.grid.clone()),
-            history: self.presented_history_len(),
-            total: self.presented_total_lines(),
         }
     }
 
@@ -1552,9 +1542,10 @@ impl VirtualTerminal {
         // is about to repaint anyway — `SIGWINCH` is on its way — and it is
         // not an amplification route, because resizes come from the daemon and
         // no pane can emit one.
+        let mut shows_output = false;
         if (rows != self.rows || cols != self.cols) && self.sync_armed.load(Ordering::Relaxed) {
             self.force_release_sync();
-            std::mem::take(&mut self.sync_hidden_class_a);
+            shows_output = std::mem::take(&mut self.sync_hidden_class_a);
         }
         // §4.2: "Pane resize" is Class-A. A resize to the SAME dimensions is not
         // a resize event (avoids spurious bumps when the daemon re-fans an
@@ -1601,7 +1592,7 @@ impl VirtualTerminal {
             frozen_cursor.clamp(rows, cols);
         }
         if dims_changed {
-            self.resizes += 1;
+            self.resizes += u64::from(!shows_output);
             self.record_class_a_batch();
         }
     }
@@ -1920,31 +1911,6 @@ impl VirtualTerminal {
             output.push('\n');
         }
         output
-    }
-}
-
-/// Presented rows held by a search or copy request while output continues.
-pub struct PresentedRows {
-    grid: Grid,
-    frozen: Option<Grid>,
-    history: usize,
-    total: usize,
-}
-
-impl PresentedRows {
-    pub fn len(&self) -> usize {
-        self.total
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total == 0
-    }
-
-    pub fn row(&self, index: usize) -> Option<std::borrow::Cow<'_, Row>> {
-        match (&self.frozen, index.checked_sub(self.history)) {
-            (Some(grid), Some(index)) => grid.row(index),
-            _ => self.grid.row(index),
-        }
     }
 }
 
