@@ -4000,6 +4000,10 @@ fn resolve_copy_mode(
     true
 }
 
+/// Kept lines are not rewrapped narrower than this, but cut at the pane's edge:
+/// a full history in 5 columns would hold 230 MB.
+const NARROWEST_KEPT: usize = 20;
+
 /// Rewrap the lines the client's copy mode keeps once its pane's grid has
 /// another size: off every lock, one at a time, to the size of the moment.
 /// Both the client's frames and its input come through here first, so neither
@@ -4022,7 +4026,8 @@ async fn fit_copy_mode(io_state: &Arc<Mutex<PaneIoState>>, session: &Arc<Mutex<A
         // A full-screen program's picture has nothing to rewrap: it is shown
         // cut at the pane's edge, and stays whole.
         let live = live.filter(|live| !cm.lines.is_alternate_screen() && *live != size(&cm.lines));
-        let Some((rows, cols)) = live else {
+        let wanted = live.map(|(rows, cols)| (rows, cols.max(NARROWEST_KEPT)));
+        let Some((rows, cols)) = wanted.filter(|wanted| *wanted != size(&cm.lines)) else {
             return;
         };
         let seen = cm.clone();
@@ -12137,6 +12142,25 @@ mod tests {
             "the click went to {route:?}, not the app"
         );
         assert!(session.lock().await.copy_mode.is_none());
+        fixture.stop();
+    }
+
+    /// A pane squeezed very narrow does not rewrap a long history into millions
+    /// of rows: its kept lines stop at a width and are cut at the edge.
+    #[tokio::test]
+    async fn a_very_narrow_pane_cuts_the_kept_lines() {
+        let fixture = attach_fixture().await;
+        let _wr = seed_scrollback_pane(&fixture.io_state, fixture.first_pane, b"").await;
+        let session = Arc::new(Mutex::new(fixture.attached.clone()));
+        let client_size: ClientSize = client_viewport((100, 30));
+        open_copy_mode(&fixture.graph, &fixture.io_state, &session, &client_size).await;
+        for (pane, kept) in [(30, 30), (19, 20), (2, 20), (45, 45)] {
+            resize_vt(&fixture, fixture.first_pane, 20, pane).await;
+            fit_copy_mode(&fixture.io_state, &session).await;
+            let s = session.lock().await;
+            let lines = &s.copy_mode.as_ref().expect("copy mode").lines;
+            assert_eq!(lines.grid().cols(), kept, "a pane of {pane}");
+        }
         fixture.stop();
     }
 
