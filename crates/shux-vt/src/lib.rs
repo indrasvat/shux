@@ -1515,6 +1515,20 @@ impl VirtualTerminal {
     /// This resizes both primary and alternate grids, adjusts the scroll
     /// region, and clamps the cursor position.
     pub fn resize(&mut self, rows: usize, cols: usize) {
+        self.resize_shown(rows, cols);
+        self.resize_hidden();
+    }
+
+    /// Bring a primary screen that [`Self::resize_shown`] left behind to the
+    /// pane's size. Nothing shown changes.
+    pub fn resize_hidden(&mut self) {
+        self.screen_swap().fit_stashed();
+    }
+
+    /// [`Self::resize`], but the primary screen behind a full-screen program
+    /// keeps its size until [`Self::resize_hidden`] or until the program
+    /// leaves: a long history is slow to rewrap, and nobody can see it.
+    pub fn resize_shown(&mut self, rows: usize, cols: usize) {
         let (rows, cols) = clamp_dims(rows, cols);
         // A resize RELEASES any open synchronized-output window.
         //
@@ -1551,27 +1565,13 @@ impl VirtualTerminal {
         let auto_wrap = self.modes.auto_wrap;
         if self.modes.alternate_screen {
             self.grid.resize_canvas(rows, cols);
-            let carried = self.cursor.saved.take();
+            // A cursor saved on the primary screen moves with that screen.
+            let mut carried = self.cursor.saved.take();
             self.cursor.clamp(rows, cols);
-            self.cursor.saved = carried;
-            // The stashed primary grid is resized whether or not a saved
-            // cursor came with it. DECSET 1047 enters the alternate screen
-            // WITHOUT saving a cursor, so gating the whole branch on
-            // `alt_cursor` left the primary grid at its pre-resize size: on
-            // leaving 1047 the pane reported one geometry and rendered
-            // another, and the next erase/insert indexed a row that was no
-            // longer there (issue #107 adversarial review). 1049 was never
-            // affected, which is why this survived.
-            if let Some(primary) = &mut self.alt_grid {
-                resize_primary(
-                    primary,
-                    rows,
-                    cols,
-                    auto_wrap,
-                    self.alt_cursor.as_mut(),
-                    self.cursor.saved.as_mut(),
-                );
+            if let Some(slot) = carried.as_mut().filter(|slot| slot.on_alternate) {
+                place_slot(slot, &mut std::iter::empty(), rows, cols);
             }
+            self.cursor.saved = carried;
         } else {
             let cursor = Some(&mut self.cursor);
             resize_primary(&mut self.grid, rows, cols, auto_wrap, cursor, None);
@@ -1599,6 +1599,68 @@ impl VirtualTerminal {
         }
     }
 
+    /// How far past the rows it needs [`Self::preview`] looks for the start of
+    /// a line. One that began earlier may wrap elsewhere once the resize lands;
+    /// looking further would cost a drag its frames.
+    pub const PREVIEW_LINE_CELLS: usize = 1 << 13;
+
+    /// What this terminal will show at `rows`x`cols`: a throwaway terminal
+    /// holding the presented screen and the history about to come into view,
+    /// put through [`Self::resize_shown`]. `None` when the presented grid
+    /// already has that size. Exact for lines up to
+    /// [`Self::PREVIEW_LINE_CELLS`].
+    pub fn preview(&self, rows: usize, cols: usize) -> Option<VirtualTerminal> {
+        /// How much it reads to fill the screen with lines that end in blanks.
+        const MOST_CELLS: usize = 1 << 16;
+        let (rows, cols) = clamp_dims(rows, cols);
+        let shown = self.grid();
+        if (shown.rows(), shown.cols()) == (rows, cols) {
+            return None;
+        }
+        let mut need = rows * cols.div_ceil(shown.cols());
+        loop {
+            let mut behind = std::collections::VecDeque::new();
+            let mut whole = true;
+            for line in (0..self.presented_history_len()).rev() {
+                let row = self.presented_row(line)?;
+                let past = behind.len().checked_sub(need);
+                if past
+                    .is_some_and(|n| !row.wrapped || n >= Self::PREVIEW_LINE_CELLS / shown.cols())
+                {
+                    whole = false;
+                    break;
+                }
+                behind.push_front(row.into_owned());
+            }
+            let vt = self.preview_over(behind, rows, cols);
+            // Blanks at a line's end give way, so rows that filled the old
+            // screen may not fill the new one.
+            if whole || vt.grid.scrollback_len() > 0 || need >= MOST_CELLS / shown.cols() {
+                return Some(vt);
+            }
+            need *= 4;
+        }
+    }
+
+    fn preview_over(
+        &self,
+        behind: std::collections::VecDeque<Row>,
+        rows: usize,
+        cols: usize,
+    ) -> VirtualTerminal {
+        let mut grid = self.grid().clone_presented_viewport();
+        grid.set_recent_history(behind, self.presented_history_grid());
+        let mut vt = VirtualTerminal::new(1, 1);
+        (vt.rows, vt.cols) = (grid.rows(), grid.cols());
+        vt.grid = grid;
+        vt.cursor = self.cursor().clone();
+        vt.default_colors = self.default_colors();
+        vt.modes = self.modes.clone();
+        vt.modes.alternate_screen = self.is_alternate_screen();
+        vt.resize_shown(rows, cols);
+        vt
+    }
+
     /// Borrow everything the alternate-screen swap needs. Shares one
     /// definition with the parser's `DECSET 1047/1049` and `RIS` paths, so a
     /// buffer retired through one route is reused by the other.
@@ -1611,6 +1673,7 @@ impl VirtualTerminal {
             spare: &mut self.alt_spare,
             swaps: &mut self.swaps,
             reuse: self.reuse_retired_grids,
+            auto_wrap: self.modes.auto_wrap,
             alt_images: &mut self.graphics.stores[1],
         }
     }
@@ -2195,6 +2258,132 @@ mod tests {
             (1, 2),
             "alternate slot"
         );
+    }
+
+    /// However the primary screen comes back, it is as if it had been resized
+    /// all along: its history, its cursor and the cursor saved on it.
+    #[test]
+    fn a_hidden_screen_catches_up_with_the_sizes_it_missed() {
+        // `None` never leaves: the pane's owner catches it up.
+        for (enter, leave) in [
+            ("1049", Some("\x1b[?1049l")),
+            ("1047", Some("\x1b[?1047l")),
+            ("47", Some("\x1b[?47l\x1b8")),
+            ("1049", Some("\x1b[?1047l\x1b8")),
+            ("1049", None),
+        ] {
+            for (rows, cols) in [(6, 7), (3, 31), (9, 20), (4, 12)] {
+                let start = || {
+                    let mut vt = VirtualTerminal::new(4, 12);
+                    for n in 0..40 {
+                        vt.process(format!("{n} {}界\r\n", "ab ".repeat(n % 9)).as_bytes());
+                    }
+                    vt.process(format!("0123456789AB\x1b7CD\x1b[?{enter}hfull").as_bytes());
+                    vt
+                };
+                let (mut waited, mut steady) = (start(), start());
+                for step in [(5, 40), (8, 30), (rows, cols)] {
+                    waited.resize_shown(step.0, step.1);
+                    assert_eq!(waited.primary_grid().cols(), 12, "rewrapped unseen");
+                    assert_eq!((waited.grid().rows(), waited.grid().cols()), step);
+                }
+                steady.resize(rows, cols);
+                if let Some(leave) = leave {
+                    waited.process(leave.as_bytes());
+                    steady.process(leave.as_bytes());
+                } else {
+                    waited.resize_hidden();
+                }
+                let screen = |vt: &VirtualTerminal| {
+                    let text = |row: &Row| -> String {
+                        row.cells.iter().map(Cell::display_text).collect()
+                    };
+                    let grid = vt.primary_grid();
+                    let rows: Vec<(bool, String)> =
+                        grid.lines().map(|row| (row.wrapped, text(&row))).collect();
+                    (rows, vt.cursor().row, vt.cursor().col)
+                };
+                assert_eq!(
+                    screen(&waited),
+                    screen(&steady),
+                    "?{enter}h, {rows}x{cols}, {leave:?}"
+                );
+            }
+        }
+    }
+
+    /// A full-screen program sets its margins again as soon as it knows its
+    /// size, so the hidden screen catching up later must leave them alone.
+    #[test]
+    fn a_hidden_screen_catches_up_without_touching_what_is_shown() {
+        let mut vt = VirtualTerminal::new(4, 12);
+        vt.process(b"shell text that wraps\r\n\x1b[?1049h");
+        vt.resize_shown(6, 20);
+        vt.process(b"\x1b[2;4r\x1b[3g\x1b[3;5Hx");
+        let shown = |vt: &VirtualTerminal| {
+            let region = vt.scroll_region();
+            (
+                region.top,
+                region.bottom,
+                vt.cursor().col,
+                vt.content_revision(),
+            )
+        };
+        let before = shown(&vt);
+        vt.resize_hidden();
+        assert_eq!(vt.primary_grid().cols(), 20);
+        assert_eq!(shown(&vt), before);
+        vt.process(b"\t");
+        assert_eq!(vt.cursor().col, 19, "a cleared tab stop came back");
+
+        vt.resize_shown(6, 10);
+        vt.process(b"\x1b[1;10HX\x1b7\x1b[H");
+        vt.resize_hidden();
+        vt.process(b"\x1b8Y");
+        assert_eq!(visible_text(&vt, 0), "         X", "a saved wrap was lost");
+        assert_eq!(visible_text(&vt, 1), "Y", "a saved wrap was lost");
+    }
+
+    #[test]
+    fn a_hidden_screen_catches_up_as_the_shell_left_it() {
+        // The cursor saved behind a wrapped line, restored by the program.
+        let start = || {
+            let mut vt = VirtualTerminal::new(6, 12);
+            vt.process(b"0123456789ABCDEFGH\x1b[?1049h");
+            vt
+        };
+        let (mut waited, mut steady) = (start(), start());
+        waited.resize_shown(6, 5);
+        steady.resize(6, 5);
+        for vt in [&mut waited, &mut steady] {
+            vt.process(b"\x1b8Q");
+        }
+        assert_eq!(waited.capture_text(None), steady.capture_text(None));
+
+        // The wrap mode a program sets is its own, before or after the resize.
+        for (before, after) in [("", "\x1b[?7l"), ("\x1b[?7l", "")] {
+            let mut vt = VirtualTerminal::new(4, 12);
+            vt.process(format!("0123456789AB\x1b[?1049h{before}").as_bytes());
+            vt.resize_shown(4, 20);
+            vt.process(format!("{after}\x1b[?1049l\x1b[?7hCD").as_bytes());
+            assert_eq!(
+                visible_text(&vt, 0),
+                "0123456789ABCD",
+                "{before:?} {after:?}"
+            );
+        }
+    }
+
+    /// A drag makes a preview for each frame, however long the line on screen.
+    #[test]
+    fn a_preview_reads_a_bounded_part_of_an_endless_line() {
+        let mut vt = VirtualTerminal::new(10, 100);
+        vt.process("x".repeat(100_000).as_bytes());
+        let preview = vt.preview(10, 90).unwrap();
+        let read = preview.grid().total_lines() * 90;
+        // The screen, what comes into view, and the way back.
+        let most = 2 * 10 * 100 + VirtualTerminal::PREVIEW_LINE_CELLS;
+        assert!(read <= most + 90, "read {read} cells, more than {most}");
     }
 
     #[test]

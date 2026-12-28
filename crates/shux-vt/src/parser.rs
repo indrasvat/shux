@@ -288,6 +288,7 @@ impl<'a> VtHandler<'a> {
             stashed_cursor: self.alt_cursor,
             spare: self.alt_spare,
             reuse: self.reuse_retired_grids,
+            auto_wrap: self.modes.auto_wrap,
             alt_images: &mut self.image_stores[1],
             swaps: self.swaps,
         }
@@ -420,6 +421,16 @@ impl<'a> VtHandler<'a> {
     }
 
     fn restore_cursor_state(&mut self) {
+        // A cursor saved on the primary screen has its place only once that
+        // screen has the size.
+        if self
+            .cursor
+            .saved
+            .as_ref()
+            .is_some_and(|slot| !slot.on_alternate)
+        {
+            self.screen_swap().fit_stashed();
+        }
         if let Some((origin, charsets)) = self.cursor.restore() {
             self.modes.origin_mode = origin;
             *self.charsets = charsets;

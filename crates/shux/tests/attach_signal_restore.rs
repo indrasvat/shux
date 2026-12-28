@@ -21,6 +21,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::termios::{LocalFlags, Termios, tcgetattr};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use shux_rpc::attach::{
     ATTACH_PROTOCOL_VERSION, AttachClientFrame, AttachHello, AttachReady, AttachServerFrame,
@@ -28,6 +29,9 @@ use shux_rpc::attach::{
 use shux_testkit::{BUDGET, poll, poll_until};
 use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
+
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
 
 struct Harness {
     bin: PathBuf,
@@ -91,6 +95,20 @@ impl Harness {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// The size the daemon has for its one attached client.
+    fn client_size(&self) -> Option<(u16, u16)> {
+        let out = self
+            .command()
+            .args(["--format", "json", "rpc", "call", "client.list"])
+            .output()
+            .expect("spawn shux rpc");
+        assert!(out.status.success(), "client.list failed: {out:?}");
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).expect("client.list");
+        let client = reply.pointer("/result/clients/0")?;
+        let side = |name: &str| client[name].as_u64()?.try_into().ok();
+        Some((side("cols")?, side("rows")?))
     }
 
     fn kill_session(&self, name: &str) {
@@ -289,6 +307,18 @@ impl AttachedClient {
             seen,
             reader,
         }
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        let size = nix::pty::Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ only reads `size`, which outlives the call.
+        let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+        assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
     }
 
     fn seen(&self) -> Vec<u8> {
@@ -812,6 +842,182 @@ async fn a_terminal_that_stopped_reading_rings_once_when_it_reads_again() {
     }
 }
 
+/// A colour for every cell, so one frame is far more than a pty holds.
+const COLOURED_SCREEN: &str = r#"awk 'BEGIN { for (r = 0; r < 80; r++) { for (c = 0; c < 190; c++) printf "\033[38;2;%d;220;%dmx", (c * 7 + r) % 256, c; print "" }
+        printf "\033[38;2;120;220;180mT\033[38;5;208mI\033[34mB\033[0m" }'; while :; do sleep 3600; done"#;
+
+/// Every size of a drag reaches the daemon while the terminal reads nothing.
+/// Once it reads again it gets the last size's picture, not a backlog.
+#[test]
+fn a_terminal_that_stopped_reading_during_a_drag_gets_only_the_last_size() {
+    const STEPS: u16 = 12;
+    const LAST: (u16, u16) = (200, 60);
+    let h = Harness::new();
+    h.create_session_running("drag-stalled", COLOURED_SCREEN);
+    let mut client = AttachedClient::spawn(&h, "drag-stalled");
+    client.wait_until_drawing();
+    client.stop_reading();
+    drain(&client.master, &client.seen);
+    let before_drag = client.seen().len();
+
+    for step in 1..=STEPS {
+        let (cols, rows) = (
+            100 + (LAST.0 - 100) * step / STEPS,
+            30 + (LAST.1 - 30) * step / STEPS,
+        );
+        client.resize(cols, rows);
+        assert!(
+            poll_until(BUDGET, || h.client_size() == Some((cols, rows))),
+            "the daemon never heard of {cols}x{rows}"
+        );
+        // The first size's frame has to be what fills the pty.
+        assert!(
+            poll_until(BUDGET, || unread_by_terminal(&client) > 0),
+            "nothing waited for the terminal; this test proves nothing"
+        );
+    }
+
+    client.reader = Some(Reader::spawn(&client.master, client.seen.clone()));
+    let last_row = format!("\x1b[{};1H", LAST.1).into_bytes();
+    let picture = |seen: &[u8]| {
+        let drag = &seen[before_drag..];
+        let row = drag.windows(last_row.len()).position(|w| w == last_row)?;
+        let end = drag[row..]
+            .windows(SYNC_END.len())
+            .position(|w| w == SYNC_END)?;
+        Some(drag[..row + end + SYNC_END.len()].to_vec())
+    };
+    let drag = poll(BUDGET, || picture(&lock(&client.seen)))
+        .expect("the last size was never drawn to its bottom row");
+
+    let begins = drag
+        .windows(SYNC_BEGIN.len())
+        .rposition(|w| w == SYNC_BEGIN)
+        .expect("a frame");
+    let mut screen = shux_vt::VirtualTerminal::new(LAST.1.into(), LAST.0.into());
+    screen.process(&drag[begins..]);
+    let text = screen.capture_text(None);
+    assert_eq!(text.lines().count(), usize::from(LAST.1), "{text}");
+    assert!(text.lines().all(|line| !line.trim().is_empty()), "{text}");
+    // The frame the stall caught, and the last one.
+    let frames = drag
+        .windows(SYNC_END.len())
+        .filter(|w| *w == SYNC_END)
+        .count();
+    assert_eq!(frames, 2, "{} bytes of old frames came first", drag.len());
+}
+
+/// A size that came and went while a frame was being written may have clipped
+/// what was drawn of it, so the client asks for a whole frame, though its size
+/// is the one it reported last.
+#[tokio::test]
+async fn a_size_that_passes_inside_a_frame_asks_for_a_whole_one() {
+    let h = Harness::new();
+    let listener = h.stand_in_attach("passing-size").await;
+    let mut client = AttachedClient::spawn(&h, "passing-size");
+    let deadline = shux_testkit::Deadline::start();
+    let (stream, _) = deadline
+        .run(listener.accept())
+        .await
+        .expect("the client never connected")
+        .expect("accept");
+    let mut framed = Framed::new(stream, shux_rpc::create_codec());
+    deadline
+        .run(framed.next())
+        .await
+        .expect("no hello")
+        .expect("closed before the hello")
+        .expect("read hello");
+    let ready = AttachReady::Ok {
+        session_id: "stand-in".into(),
+        session_name: "passing-size".into(),
+        active_window_id: "stand-in".into(),
+        active_pane_id: "stand-in".into(),
+        protocol: ATTACH_PROTOCOL_VERSION,
+        plain: false,
+        read_only: false,
+        resize_sync: true,
+        key_mode: false,
+    };
+    let encode = |frame: &AttachServerFrame| Bytes::from(serde_json::to_vec(frame).unwrap());
+    let render = |number, drawn: &[u8]| {
+        encode(&AttachServerFrame::Render {
+            data: BASE64.encode([SYNC_BEGIN, drawn, SYNC_END].concat()),
+            frame: Some(number),
+        })
+    };
+    let first = b"\x1b[38;2;120;220;180mFIRST";
+    for bytes in [
+        Bytes::from(serde_json::to_vec(&ready).unwrap()),
+        render(1, first),
+    ] {
+        framed.send(bytes).await.expect("send the first frame");
+    }
+    assert!(
+        poll_until(BUDGET, || find(&client.seen(), first)),
+        "the first frame was never drawn"
+    );
+    client.stop_reading();
+    drain(&client.master, &client.seen);
+
+    client.resize(200, 60);
+    let reported = next_resize(&mut framed, &deadline).await;
+    assert_eq!((reported.0, reported.1), (200, 60));
+    // Far more than a pty holds, so part of it unread means the client is mid-write.
+    const STALLED_BYTES: usize = 1024 * 1024;
+    let accepted = AttachServerFrame::Resized {
+        cols: 200,
+        rows: 60,
+        sequence: reported.2,
+    };
+    for bytes in [encode(&accepted), render(2, &vec![b'x'; STALLED_BYTES])] {
+        framed.send(bytes).await.expect("send the frame of 200x60");
+    }
+    assert!(
+        poll_until(BUDGET, || unread_by_terminal(&client) > 0),
+        "nothing waited for the terminal; this test proves nothing"
+    );
+
+    // Stopped, the client learns of both sizes from one signal.
+    let pid = Pid::from_raw(client.child.id() as i32);
+    kill(pid, Signal::SIGSTOP).expect("stop the client");
+    assert_eq!(
+        waitpid(pid, Some(WaitPidFlag::WUNTRACED)),
+        Ok(WaitStatus::Stopped(pid, Signal::SIGSTOP))
+    );
+    client.resize(100, 30);
+    client.resize(200, 60);
+    kill(pid, Signal::SIGCONT).expect("continue the client");
+    assert_eq!(
+        next_resize(&mut framed, &deadline).await,
+        (200, 60, reported.2.map(|sequence| sequence + 1))
+    );
+}
+
+/// The next size the client reports: columns, rows and its number.
+async fn next_resize(
+    framed: &mut Framed<UnixStream, tokio_util::codec::LengthDelimitedCodec>,
+    deadline: &shux_testkit::Deadline,
+) -> (u16, u16, Option<u64>) {
+    loop {
+        let frame = deadline
+            .run(framed.next())
+            .await
+            .expect("the client reported no size")
+            .expect("the client hung up")
+            .expect("read frame");
+        if let Ok(AttachClientFrame::Resize {
+            cols,
+            rows,
+            sequence,
+            ..
+        }) = serde_json::from_slice(&frame)
+        {
+            return (cols, rows, sequence);
+        }
+    }
+}
+
 /// Output queued behind the PTY that the terminal has not read. macOS only:
 /// Linux reports 0 for a PTY slave whatever is queued.
 #[cfg(target_os = "macos")]
@@ -979,15 +1185,7 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
 
     // Two resizes back to back once running: the last one is what sticks.
     for (cols, rows) in [(130, 45), (140, 50)] {
-        let size = nix::pty::Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: TIOCSWINSZ only reads `size`, which outlives the call.
-        let rc = unsafe { libc::ioctl(client.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
-        assert_eq!(rc, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+        client.resize(cols, rows);
     }
     let sequence = loop {
         let frame = deadline
@@ -1216,9 +1414,9 @@ async fn a_resize_during_the_handshake_reaches_the_daemon() {
     assert!(
         find(
             &client.seen(),
-            b"\x1b[?2026hPARTIAL-\x18\x1b\\REPAINTED-GEOMETRY\x1b[?2026l"
+            b"\x1b[?2026hPARTIAL-TAIL\x1b[?2026l\x1b[?2026hREPAINTED-GEOMETRY\x1b[?2026l"
         ),
-        "the obsolete frame leaked after resizing or ended synchronization before the replacement"
+        "the frame the resize landed in was not finished before the replacement"
     );
 }
 

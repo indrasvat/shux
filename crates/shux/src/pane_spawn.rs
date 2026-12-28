@@ -345,16 +345,32 @@ impl LastRewrap {
         grid.cols() != usize::from(size.cols)
             && rate * grid.scrollback_bytes() as f64 > state.resize_hold.slow.as_nanos() as f64
     }
+
+    fn measure(
+        &mut self,
+        vt: &mut shux_vt::VirtualTerminal,
+        resize: impl FnOnce(&mut shux_vt::VirtualTerminal),
+    ) {
+        let primary = vt.primary_grid();
+        let (width, bytes) = (primary.cols(), primary.scrollback_bytes());
+        let started = std::time::Instant::now();
+        resize(vt);
+        if bytes >= Self::MEASURED && vt.primary_grid().cols() != width {
+            self.0 = Some((started.elapsed(), bytes));
+        }
+    }
 }
 
 /// Give the program and the grid `size` in one hold of the state, and wake the
-/// render loops. Returns whether the pane's dimensions changed.
+/// render loops. `hidden` is whether the history behind a full-screen program
+/// goes along. Returns whether the pane's dimensions changed.
 fn resize_pane(
     handle: &mut shux_pty::handle::PtyHandle,
     state: &mut PaneIoState,
     pane_id: shux_core::model::PaneId,
     incarnation: u64,
     size: shux_pty::handle::PtySize,
+    hidden: bool,
     last_rewrap: &mut LastRewrap,
 ) -> bool {
     if let Err(e) = handle.resize(size) {
@@ -367,13 +383,17 @@ fn resize_pane(
         // Only a dims change is a Class-A "pane resize" (LENS-R-032); a
         // same-size resize keeps checkpoints.
         let before = (vt.grid().rows(), vt.grid().cols());
-        let primary = vt.primary_grid();
-        let (width, bytes) = (primary.cols(), primary.scrollback_bytes());
-        let started = std::time::Instant::now();
-        vt.resize(size.rows as usize, size.cols as usize);
-        if bytes >= LastRewrap::MEASURED && vt.primary_grid().cols() != width {
-            last_rewrap.0 = Some((started.elapsed(), bytes));
-        }
+        let (rows, cols) = (size.rows as usize, size.cols as usize);
+        last_rewrap.measure(vt, |vt| {
+            // A program that already has the size is not told of it, so the
+            // margins it set must stay.
+            if before != (rows, cols) {
+                vt.resize_shown(rows, cols);
+            }
+            if hidden {
+                vt.resize_hidden();
+            }
+        });
         dims_changed = (vt.grid().rows(), vt.grid().cols()) != before;
         let rev = PaneRevision {
             content_revision: vt.content_revision(),
@@ -429,7 +449,8 @@ async fn run_pane_pty_task(
     let mut pending = PtyInputQueue::default();
     let mut input_scan = InputScan::default();
     // A size not applied yet, and when it will be: the program and the grid
-    // both stay at the old one until then.
+    // both stay at the old one until then. Under a full-screen program only
+    // the hidden history does.
     let mut held_size: Option<(shux_pty::handle::PtySize, tokio::time::Instant)> = None;
     let mut last_rewrap = LastRewrap::default();
 
@@ -461,22 +482,69 @@ async fn run_pane_pty_task(
             {
                 staged.publish(&graph, pane_id);
             }
-            // Ahead of reads for the same reason.
+            // Ahead of reads, so a busy program cannot put its own size off.
+            res = resize_rx.recv() => {
+                let Some(mut req) = res else {
+                    tracing::debug!(%pane_id, "resizer channel closed");
+                    task_exit = PtyTaskExit::RequestedTeardown;
+                    break;
+                };
+                let mut state = io_state.lock().await;
+                let mut acks: Vec<_> = req.ack.take().into_iter().collect();
+                while let Ok(newer) = resize_rx.try_recv() {
+                    req.size = newer.size;
+                    acks.extend(newer.ack);
+                }
+                // A caller waiting for the size gets it now.
+                let slow = acks.is_empty() && last_rewrap.is_slow(&state, pane_id, req.size);
+                let until = tokio::time::Instant::now() + state.resize_hold.settle;
+                held_size = slow.then_some((req.size, until));
+                let full_screen = state
+                    .vts
+                    .get(&pane_id)
+                    .is_some_and(|vt| vt.modes().alternate_screen);
+                if slow && !full_screen {
+                    continue;
+                }
+                let changed = resize_pane(
+                    &mut handle,
+                    &mut state,
+                    pane_id,
+                    incarnation,
+                    req.size,
+                    !slow,
+                    &mut last_rewrap,
+                );
+                drop(state);
+                // Fire the acks AFTER vt + render_pulse so a synchronous
+                // caller (pane.set_size RPC) is guaranteed that the next
+                // pane.snapshot it issues sees the new dimensions.
+                for ack in acks {
+                    let _ = ack.send(());
+                }
+                if changed {
+                    tee_pane_resize_recorders(
+                        &io_state,
+                        pane_id,
+                        Some(incarnation),
+                        req.size.cols,
+                        req.size.rows,
+                    )
+                    .await;
+                }
+            }
             () = held_due, if held_size.is_some() => {
                 let Some((size, _)) = held_size.take() else {
                     continue;
                 };
                 let mut state = io_state.lock().await;
+                if !resize_rx.is_empty() {
+                    continue;
+                }
                 let now = tokio::time::Instant::now();
-                let hold = &state.resize_hold;
                 // One deep pane at a time, with room in between for the
                 // others' output and a repaint.
-                let wait = if resize_rx.is_empty() {
-                    hold.next
-                } else {
-                    Some(now + hold.settle)
-                };
-                if let Some(until) = wait.filter(|until| *until > now) {
+                if let Some(until) = state.resize_hold.next.filter(|until| *until > now) {
                     held_size = Some((size, until));
                     continue;
                 }
@@ -486,6 +554,7 @@ async fn run_pane_pty_task(
                     pane_id,
                     incarnation,
                     size,
+                    true,
                     &mut last_rewrap,
                 );
                 state.resize_hold.next = Some(tokio::time::Instant::now() + state.resize_hold.gap);
@@ -726,48 +795,6 @@ async fn run_pane_pty_task(
                     }
                 }
             }
-            // Ahead of input: a queue that keeps the write branch ready must
-            // not hold a resize back until it drains.
-            res = resize_rx.recv() => {
-                let Some(req) = res else {
-                    tracing::debug!(%pane_id, "resizer channel closed");
-                    task_exit = PtyTaskExit::RequestedTeardown;
-                    break;
-                };
-                let mut state = io_state.lock().await;
-                // A caller waiting for the size gets it now.
-                if req.ack.is_none() && last_rewrap.is_slow(&state, pane_id, req.size) {
-                    let until = tokio::time::Instant::now() + state.resize_hold.settle;
-                    held_size = Some((req.size, until));
-                    continue;
-                }
-                held_size = None;
-                let changed = resize_pane(
-                    &mut handle,
-                    &mut state,
-                    pane_id,
-                    incarnation,
-                    req.size,
-                    &mut last_rewrap,
-                );
-                drop(state);
-                // Fire the ack AFTER vt + render_pulse so a synchronous
-                // caller (pane.set_size RPC) is guaranteed that the next
-                // pane.snapshot it issues sees the new dimensions.
-                if let Some(ack) = req.ack {
-                    let _ = ack.send(());
-                }
-                if changed {
-                    tee_pane_resize_recorders(
-                        &io_state,
-                        pane_id,
-                        Some(incarnation),
-                        req.size.cols,
-                        req.size.rows,
-                    )
-                    .await;
-                }
-            }
             res = reply_rx.recv() => {
                 if let Some(reply) = res
                     && !pending.push(&reply)
@@ -848,6 +875,7 @@ async fn run_pane_pty_task(
             pane_id,
             incarnation,
             size,
+            true,
             &mut last_rewrap,
         );
     }
@@ -2614,6 +2642,129 @@ mod tests {
         h.stop().await;
     }
 
+    /// A full-screen program takes each size of a drag at once. Only the history
+    /// it hides waits, and catching that up leaves the program's margins alone.
+    /// The clock is paused, so nothing settles until the test itself waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_screen_program_takes_every_size_at_once() {
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let gate = shux_testkit::gate(dir.path(), "exit");
+        let (_s, pane, resizer) = deep_pane(&h, &gate, std::time::Duration::ZERO).await;
+        let program = |output: &'static [u8]| {
+            let io = h.io.clone();
+            async move { io.lock().await.vts.get_mut(&pane).unwrap().process(output) }
+        };
+        let widths = || async {
+            let state = h.io.lock().await;
+            let vt = &state.vts[&pane];
+            (vt.grid().cols(), vt.primary_grid().cols())
+        };
+        program(b"\x1b[?1049h").await;
+        let hidden = widths().await.1;
+        for cols in [70, 60, 50] {
+            let size = shux_pty::handle::PtySize::new(cols, 24);
+            resizer.try_send(ResizeRequest { size, ack: None }).unwrap();
+            sizes_read(&resizer).await;
+            assert_eq!(widths().await, (usize::from(cols), hidden));
+        }
+        program(b"\x1b[3;9r").await;
+        shux_testkit::wait_until_async("the hidden history to catch up", || async {
+            widths().await == (50, 50)
+        })
+        .await;
+        let state = h.io.lock().await;
+        let margins = state.vts[&pane].scroll_region();
+        assert_eq!((margins.top, margins.bottom), (2, 8), "margins were reset");
+
+        // There and back while the pane's task is held up: its program is not
+        // told, so it cannot set its margins again.
+        let ask = |cols, ack| {
+            let size = shux_pty::handle::PtySize::new(cols, 24);
+            resizer.try_send(ResizeRequest { size, ack }).unwrap();
+        };
+        ask(60, None);
+        sizes_read(&resizer).await;
+        let (ack, applied) = oneshot::channel();
+        ask(50, Some(ack));
+        drop(state);
+        applied.await.unwrap();
+        let state = h.io.lock().await;
+        let margins = state.vts[&pane].scroll_region();
+        assert_eq!((margins.top, margins.bottom), (2, 8), "margins were reset");
+        drop(state);
+        h.stop().await;
+    }
+
+    /// A size asked for goes ahead of output not read yet, however much of it
+    /// there is, and a drag's older sizes are skipped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_pane_reads_its_newest_size_before_more_output() {
+        let h = crate::rpc::test_harness::RpcHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let gate = shux_testkit::gate(dir.path(), "print");
+        let wrote = dir.path().join("wrote");
+        let (_s, _w, pane) = h.seed_session("busy").await;
+        // The column a cursor moved past the edge lands on tells the width the
+        // output was read at.
+        let script = format!(
+            "cat '{}'; printf '\\033[1;500HX'; : >'{}'; exec cat",
+            gate.display(),
+            wrote.display()
+        );
+        spawn_pane_pty_unshared(
+            pane,
+            "/tmp".into(),
+            vec!["/bin/sh".into(), "-c".into(), script],
+            shux_pty::handle::PtySize::default(),
+            Vec::new(),
+            false,
+            h.io.clone(),
+            h.cancel.clone(),
+            h.graph.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let before = {
+            // Held, so the pane's task takes the first size and stops there
+            // while the output and the other sizes queue up behind it.
+            let state = h.io.lock().await;
+            let resizer = state.resizers[&pane].clone();
+            let ask = |cols| {
+                let size = shux_pty::handle::PtySize::new(cols, 24);
+                resizer.try_send(ResizeRequest { size, ack: None }).unwrap();
+            };
+            ask(90);
+            sizes_read(&resizer).await;
+            shux_testkit::open_gate_async(&gate).await;
+            shux_testkit::wait_until_async("the output", || async { wrote.exists() }).await;
+            ask(100);
+            ask(120);
+            state.vts[&pane].content_revision()
+        };
+        shux_testkit::wait_until_async("the mark", || async {
+            h.io.lock().await.vts[&pane]
+                .capture_text(None)
+                .contains('X')
+        })
+        .await;
+        let state = h.io.lock().await;
+        let vt = &state.vts[&pane];
+        assert_eq!(
+            vt.grid().visible_row(0)[119].ch,
+            'X',
+            "read at an old width"
+        );
+        assert_eq!(
+            vt.content_revision() - before,
+            2,
+            "one resize, then the output"
+        );
+        drop(state);
+        h.stop().await;
+    }
+
     /// Whatever happens to its session while a size waits, the pane ends at the
     /// size the session gives it. The clock is paused, so nothing settles until
     /// the test itself waits.
@@ -2718,6 +2869,7 @@ mod tests {
             for (cols, rows) in [(61, 20), (23, 9), (90, 40), (37, 12)] {
                 let size = shux_pty::handle::PtySize::new(cols, rows);
                 resizer.try_send(ResizeRequest { size, ack: None }).unwrap();
+                sizes_read(&resizer).await;
             }
             shux_testkit::wait_until_async("the last size", || async {
                 h.io.lock().await.vts[&pane].grid().cols() == 37

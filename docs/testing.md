@@ -244,6 +244,11 @@ on a busy machine. Its frame rate is the average of the whole run, because a
 reader that falls behind sees late frames in a burst; the cap between two frames
 is tested on a paused clock in `attach.rs`.
 
+A second shux recording, `shux-resize.jsonl`, jumps, drags and splits a pane that
+has a long history and a running log. Every frame must fill the pane with whole
+rows, and no full repaint may leave a row that a narrowed iTerm2 window would join
+to the next. `FRAME_INTEGRITY_ARGS=--resize-only` runs just this one, with no flood.
+
 ### Loaded and repeated runs
 
 Agents start a loaded run or repeat the suite only when their orchestrator

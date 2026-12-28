@@ -1185,6 +1185,26 @@ fn window_sizes(
         .collect()
 }
 
+/// Each pane whose grid is behind the size `layout` gives it for the client
+/// that sizes it, as it will look once its task applies that size. `held`
+/// panes keep the grid they have.
+fn size_previews(
+    state: &PaneIoState,
+    layout: &shux_core::layout::WindowLayout,
+    border: BorderStyle,
+    (cols, rows): (u16, u16),
+    held: impl Fn(&PaneId) -> bool,
+) -> HashMap<PaneId, shux_vt::VirtualTerminal> {
+    window_sizes(layout, border, cols, rows)
+        .into_iter()
+        .filter(|(pane, _)| state.resizers.contains_key(pane) && !held(pane))
+        .filter_map(|(pane, size)| {
+            let vt = state.vts.get(&pane)?;
+            Some((pane, vt.preview(size.rows.into(), size.cols.into())?))
+        })
+        .collect()
+}
+
 /// The window the ratios may ask for when no terminal sizes a session. It
 /// still fits a `window snapshot`'s pixel cap.
 const UNATTENDED_MAX: (u16, u16) = (500, 140);
@@ -2974,14 +2994,28 @@ async fn run_render_loop(
             }
         }
         let tree = hostless.as_ref().map_or(&win.layout.tree, |(tree, _)| tree);
+        let border_style = BorderStyle::parse(&last_border_style);
+        let pane_ids = win.layout.tree.pane_ids();
+        let sizing = clients.session_view(attached.session_id, attached.client, &pane_ids);
+        // A frame never shows a grid older than its layout. Copy mode does: it
+        // holds lines of the grid it began on.
+        let previews = if sizing.driving {
+            let copying = attached.copy_mode.as_ref().map(|cm| cm.pane);
+            let held = |pane: &PaneId| sizing.pinned.contains(pane) || copying == Some(*pane);
+            size_previews(&state, &win.layout, border_style, (cols, rows), held)
+        } else {
+            HashMap::new()
+        };
+        let mut drawn_vts = vt_refs.clone();
+        drawn_vts.extend(previews.iter().map(|(pane, vt)| (*pane, vt)));
         let mut geometry = shux_ui::prepare_frame(&shux_ui::FrameInputs {
             layout: tree,
             zoom: win.layout.zoom.as_ref(),
             cols,
             rows,
             status_bar_height: bar_rows,
-            border_style: BorderStyle::parse(&last_border_style),
-            panes: &shux_ui::PresentedPane::of_vts(&vt_refs),
+            border_style,
+            panes: &shux_ui::PresentedPane::of_vts(&drawn_vts),
             now_ns: now(),
         });
         // Modal copy mode draws its pane through its own view, as resolved.
@@ -3013,8 +3047,6 @@ async fn run_render_loop(
             .map(|s| s.generation)
             .filter(|_| attached.copy_mode.is_none());
         let copy_menu = attached.copy_menu.filter(|_| stale_selection.is_none());
-        let pane_ids = win.layout.tree.pane_ids();
-        let sizing = clients.session_view(attached.session_id, attached.client, &pane_ids);
         let at = tokio::time::Instant::now();
         if sizing.driving
             && let Some(deadline) = viewport.resized_at.map(|at| at + SIZE_CHROME_DELAY)
@@ -3251,7 +3283,7 @@ async fn run_render_loop(
             layout: tree,
             zoom: win.layout.zoom.as_ref(),
             focused: attached.active_pane_id,
-            vts: &vt_refs,
+            vts: &drawn_vts,
             chrome: Some(&pane_chrome),
             status_bar: bar.as_ref(),
             geometry: Some(&geometry),
@@ -3350,11 +3382,17 @@ async fn run_render_loop(
 
         // A frame that moved a slice, or copy mode's view, but no cell still
         // goes out, so the client's next event is stamped with what it shows.
-        let shown = Shown {
+        let mut shown = Shown {
             views: compositor.pane_views().clone(),
             drawn,
             modal,
         };
+        // A preview's cells are not the pane's: a click there names none.
+        for pane in previews.keys() {
+            if let Some(view) = shown.views.get_mut(pane) {
+                (view.grid_rows, view.grid_cols) = (0, 0);
+            }
+        }
         let bytes = compositor.inner();
         if !bytes.is_empty() || last_shown.as_ref() != Some(&shown) {
             let now = tokio::time::Instant::now();
@@ -6816,6 +6854,8 @@ mod tests {
         fixture.stop();
     }
 
+    /// Copy mode holds its pane's grid through a resize, so its size shows
+    /// once the grid has had time to follow.
     #[tokio::test(start_paused = true)]
     async fn driver_resize_shows_size_chrome_only_if_the_pane_stays_small() {
         let fixture = attach_fixture().await;
@@ -6833,6 +6873,11 @@ mod tests {
         let _host = clients.register(host.clone(), CancellationToken::new());
         let mut attached = fixture.attached.clone();
         attached.client = Some(host.id);
+        attached.copy_mode = {
+            let state = fixture.io_state.lock().await;
+            let rect = Rect::new(1, 1, 40, 6);
+            copy_mode_over(fixture.first_pane, None, Some(rect), &state)
+        };
         let config = test_config();
         let size = client_viewport((100, 30));
         clients.set_size(host.id, 140, 40);
@@ -12601,12 +12646,12 @@ mod tests {
             let _ = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
             let (writer_tx, writer_rx) =
                 crate::pane_input::channel_with(capacity, crate::pane_input::BUDGET);
-            fixture
-                .io_state
-                .lock()
-                .await
-                .writers
-                .insert(fixture.first_pane, writer_tx);
+            {
+                let mut state = fixture.io_state.lock().await;
+                state.writers.insert(fixture.first_pane, writer_tx);
+                // The test sizes this pane's grid, not the client's layout.
+                state.clients.pin(fixture.first_pane);
+            }
             let client = Client::attach(&fixture, cols).await;
             Self {
                 fixture,
@@ -13352,7 +13397,7 @@ mod tests {
         at.unwrap_or_else(|| panic!("{needle:?} is not on the client's screen"))
     }
 
-    async fn mouse(h: &mut InputHarness, kind: MouseKind, col: u16, row: u16) {
+    async fn mouse(h: &mut Client, kind: MouseKind, col: u16, row: u16) {
         let frame = h.written_frame;
         h.send(&AttachClientFrame::Mouse {
             kind,
@@ -13365,6 +13410,211 @@ mod tests {
             frame,
         })
         .await;
+    }
+
+    /// The fixture's two panes with a long history each, `L` and `R`, whose
+    /// tasks take no size until the test does it for them.
+    struct Behind {
+        fixture: AttachFixture,
+        input: crate::pane_input::PaneInputRx,
+        resizes: [(PaneId, mpsc::Receiver<crate::pane_io::ResizeRequest>); 2],
+    }
+
+    impl Behind {
+        async fn new() -> Self {
+            tokio::time::advance(Duration::ZERO).await;
+            let fixture = attach_fixture().await;
+            let (first, second) = (fixture.first_pane, fixture.second_pane);
+            let (input, first_sizes, _) = seed_io_for_pane(&fixture.io_state, first).await;
+            let (_, second_sizes, _) = seed_io_for_pane(&fixture.io_state, second).await;
+            let mut state = fixture.io_state.lock().await;
+            for (pane, name) in [(first, 'L'), (second, 'R')] {
+                let vt = state.vts.get_mut(&pane).expect("seeded");
+                for line in 0..200 {
+                    vt.process(format!("{name}{line:03}\r\n").as_bytes());
+                }
+            }
+            drop(state);
+            Self {
+                fixture,
+                input,
+                resizes: [(first, first_sizes), (second, second_sizes)],
+            }
+        }
+
+        /// Each pane's task takes the newest size it was sent.
+        async fn resize_lands(&mut self) {
+            let mut state = self.fixture.io_state.lock().await;
+            for (pane, sizes) in &mut self.resizes {
+                let mut size = None;
+                while let Ok(request) = sizes.try_recv() {
+                    size = Some(request.size);
+                }
+                let size = size.expect("no size was sent to the pane");
+                let vt = state.vts.get_mut(pane).expect("seeded");
+                vt.resize(size.rows.into(), size.cols.into());
+            }
+            state.render_pulse.bump();
+        }
+
+        async fn redraw(&self) {
+            self.fixture.io_state.lock().await.render_pulse.bump();
+        }
+    }
+
+    fn cells(client: &Client) -> Vec<Vec<shux_vt::Cell>> {
+        let grid = client.screen.grid();
+        (0..grid.rows())
+            .map(|r| {
+                let row = grid.visible_row(r);
+                (0..row.len()).map(|c| row[c].clone()).collect()
+            })
+            .collect()
+    }
+
+    /// Every pane of a new layout is drawn filled in the first frame that
+    /// shows it, though none has rewrapped its history yet, and the rewrap
+    /// changes nothing on the screen. Output that comes in between shows.
+    #[tokio::test(start_paused = true)]
+    async fn panes_behind_their_layout_are_drawn_as_they_will_be() {
+        let mut b = Behind::new().await;
+        let mut c = Client::attach(&b.fixture, 90).await;
+        let mut late = None;
+        let drawn = c
+            .frames_until(|_, text| {
+                if text.contains("L199") && !(text.contains("L180") && text.contains("R180")) {
+                    late.get_or_insert_with(|| text.to_string());
+                }
+                text.contains("R199")
+            })
+            .await;
+        assert!(drawn, "the panes were never drawn");
+        assert_eq!(late, None, "a frame showed a pane part empty");
+        assert!(!c.screen.capture_text(None).contains('⤡'), "a size label");
+        for (pane, _) in &b.resizes {
+            let mut state = b.fixture.io_state.lock().await;
+            state.vts.get_mut(pane).expect("vt").process(b"more\r\n");
+        }
+        b.redraw().await;
+        c.catch_up().await;
+        let before = cells(&c);
+        assert_eq!(c.screen.capture_text(None).matches("more").count(), 2);
+
+        b.resize_lands().await;
+        c.catch_up().await;
+        assert_eq!(cells(&c), before, "the real resize moved the picture");
+        c.stop().await;
+        b.fixture.stop();
+    }
+
+    /// A pane whose task ends or that closes while it is drawn ahead of its
+    /// resize: what is left of it is drawn at the size it has.
+    #[tokio::test(start_paused = true)]
+    async fn a_pane_that_ends_before_its_resize_is_drawn_as_it_is() {
+        let b = Behind::new().await;
+        let mut c = Client::attach(&b.fixture, 90).await;
+        assert!(c.frames_until(|_, text| text.contains("R180")).await);
+        c.catch_up().await;
+
+        let (first, second) = (b.fixture.first_pane, b.fixture.second_pane);
+        b.fixture.io_state.lock().await.resizers.remove(&first);
+        b.redraw().await;
+        c.catch_up().await;
+        let text = c.screen.capture_text(None);
+        assert!(text.contains("L199") && !text.contains("L190"), "{text}");
+        assert!(text.contains("⤡ 40×6"), "no size label: {text}");
+        assert!(text.contains("R180"), "the other pane: {text}");
+
+        let graph = &b.fixture.graph;
+        graph.destroy_pane(second, None).await.expect("close");
+        b.redraw().await;
+        c.catch_up().await;
+        let text = c.screen.capture_text(None);
+        assert!(text.contains("L199") && !text.contains("R199"), "{text}");
+        c.stop().await;
+        b.fixture.stop();
+    }
+
+    /// A click on a pane drawn ahead of its resize focuses it and no more: the
+    /// program has no such cell yet, and a selection would copy other lines.
+    #[tokio::test(start_paused = true)]
+    async fn a_click_on_a_pane_behind_its_layout_only_focuses_it() {
+        let mut b = Behind::new().await;
+        let (first, second) = (b.fixture.first_pane, b.fixture.second_pane);
+        {
+            let mut state = b.fixture.io_state.lock().await;
+            let vt = state.vts.get_mut(&first).expect("vt");
+            vt.process(b"\x1b[?1000h\x1b[?1006h");
+        }
+        let mut c = Client::attach(&b.fixture, 90).await;
+        assert!(c.frames_until(|_, text| text.contains("R180")).await);
+        c.catch_up().await;
+        let focused = |b: &Behind| {
+            let snap = b.fixture.graph.snapshot();
+            snap.windows[&b.fixture.first_window].active_pane
+        };
+
+        // Across the right pane's text, whose program takes no mouse.
+        let dragged_over = |c: &Client| {
+            let rows = cells(c);
+            rows[3..=5].iter().map(|r| r[48..=60].to_vec()).collect()
+        };
+        let before: Vec<_> = dragged_over(&c);
+        mouse(&mut c, MouseKind::Down, 60, 5).await;
+        mouse(&mut c, MouseKind::Drag, 48, 3).await;
+        c.catch_up().await;
+        assert_eq!(focused(&b), second);
+        assert_eq!(dragged_over(&c), before, "the drag selected cells");
+        mouse(&mut c, MouseKind::Up, 48, 3).await;
+
+        // Then the left one, whose program does.
+        mouse(&mut c, MouseKind::Down, 5, 5).await;
+        mouse(&mut c, MouseKind::Up, 5, 5).await;
+        c.catch_up().await;
+        assert_eq!(focused(&b), first);
+        assert!(b.input.try_recv().is_err(), "a click reached the program");
+
+        b.resize_lands().await;
+        c.catch_up().await;
+        mouse(&mut c, MouseKind::Down, 5, 5).await;
+        c.catch_up().await;
+        let click = b.input.try_recv().expect("the program's click");
+        assert_eq!(click, b"\x1b[<0;5;5M");
+        c.stop().await;
+        b.fixture.stop();
+    }
+
+    /// Only the client that sizes the panes is shown them ahead: another
+    /// size, or a guest, gets the grid as it is, like any pane it does not
+    /// size.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_size_the_panes_sees_the_grid_as_it_is() {
+        for read_only in [false, true] {
+            let mut b = Behind::new().await;
+            let mut driver = Client::attach(&b.fixture, 90).await;
+            assert!(driver.frames_until(|_, text| text.contains("R180")).await);
+            let onboarding =
+                crate::onboarding::OnboardingHandle::from_state_for_test(Default::default());
+            let opts = ClientOpts {
+                read_only,
+                ..ClientOpts::default()
+            };
+            let mut other = Client::attach_as(&b.fixture, 110, 24, onboarding, opts).await;
+            driver.key(b"x").await;
+            driver.catch_up().await;
+            other.catch_up().await;
+            let text = other.screen.capture_text(None);
+            assert!(text.contains("L199") && !text.contains("L190"), "{text}");
+            let text = driver.screen.capture_text(None);
+            assert!(text.contains("L180"), "read_only {read_only}: {text}");
+            b.resize_lands().await;
+            other.catch_up().await;
+            let text = other.screen.capture_text(None);
+            assert!(text.contains("L180"), "read_only {read_only}: {text}");
+            driver.stop().await;
+            other.stop().await;
+            b.fixture.stop();
+        }
     }
 
     /// Issue #192: a grid taller than its rect is drawn from a row offset, and
@@ -18440,6 +18690,9 @@ mod tests {
         let fixture = attach_fixture().await;
         let (mut rx1, _, _) = seed_io_for_pane(&fixture.io_state, fixture.first_pane).await;
         let _ = seed_io_for_pane(&fixture.io_state, fixture.second_pane).await;
+        // No task applies a size to this pane's grid.
+        let clients = fixture.io_state.lock().await.clients.clone();
+        clients.pin(fixture.first_pane);
 
         let mut client_a = Client::attach(&fixture, 80).await;
         let mut client_b = Client::attach(&fixture, 80).await;
@@ -18889,6 +19142,8 @@ mod tests {
         let (reply2_tx, mut reply2_rx) = mpsc::channel::<Vec<u8>>(16);
         {
             let mut io = fixture.io_state.lock().await;
+            // No task applies a size to this pane's grid.
+            io.clients.pin(fixture.second_pane);
             io.vts
                 .get_mut(&fixture.first_pane)
                 .unwrap()

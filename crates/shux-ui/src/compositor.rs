@@ -294,7 +294,7 @@ impl<W: Write> RenderCompositor<W> {
             },
         });
         self.backend.begin_frame();
-        self.render_dirty_and_cursor(&dirty, target_cursor, None)?;
+        self.render_dirty_and_cursor(&dirty, target_cursor, false, None)?;
         self.backend.end_frame()?;
 
         let render_time = render_start.elapsed();
@@ -417,6 +417,7 @@ impl<W: Write> RenderCompositor<W> {
         &mut self,
         dirty: &[crate::buffer::DirtyCell],
         target_cursor: Option<CursorTarget>,
+        full_redraw: bool,
         erase_below: Option<u16>,
     ) -> io::Result<()> {
         let cursor_unknown = !self.cursor_state_known;
@@ -435,13 +436,17 @@ impl<W: Write> RenderCompositor<W> {
         }
 
         let whole_row_width = self.reflows_alternate_screen.then_some(self.buffer.width());
+        let erase_rows = full_redraw && self.reflows_alternate_screen;
         if let Some(row) = erase_below {
             let (body, footer) = dirty.split_at(dirty.partition_point(|cell| cell.row < row));
-            self.backend.render_cells(body, whole_row_width)?;
+            self.backend
+                .render_cells(body, whole_row_width, erase_rows)?;
             self.backend.erase_below(row)?;
-            self.backend.render_cells(footer, whole_row_width)?;
+            self.backend
+                .render_cells(footer, whole_row_width, erase_rows)?;
         } else {
-            self.backend.render_cells(dirty, whole_row_width)?;
+            self.backend
+                .render_cells(dirty, whole_row_width, erase_rows)?;
         }
 
         if let Some(target) = target_cursor {
@@ -742,7 +747,7 @@ impl<W: Write> RenderCompositor<W> {
             && self.config.status_bar_height > 0
             && frame.status_bar.is_some())
         .then(|| self.buffer.height().saturating_sub(1));
-        self.render_dirty_and_cursor(&dirty, target_cursor, erase_below)?;
+        self.render_dirty_and_cursor(&dirty, target_cursor, full_redraw, erase_below)?;
         // Pictures go out AFTER the cells: a terminal that treats an image as a
         // cell attachment erases the slice under any later text write.
         if self
@@ -1370,6 +1375,7 @@ mod tests {
             !update.contains("other-row"),
             "one changed row repainted the canvas: {update:?}"
         );
+        assert!(!update.contains("\x1b[2K"), "{update:?}");
 
         let offset = compositor.inner().len();
         vt.process(b"\x1b[1;10H3\x1b[2;11H2\x1b[3;10H");
@@ -1387,6 +1393,16 @@ mod tests {
             update.contains("other-row"),
             "unchanged row may have moved on the host: {update:?}"
         );
+        for row in 1..=5 {
+            let (_, painted) = update.split_once(&format!("\x1b[{row};1H")).unwrap();
+            let erase = painted.find("\x1b[2K").expect("a row not erased");
+            assert!(
+                painted[..erase]
+                    .split('\x1b')
+                    .all(|seq| seq.is_empty() || seq.ends_with('m')),
+                "row {row} was written before it was erased: {painted:?}"
+            );
+        }
 
         let offset = compositor.inner().len();
         render(&mut compositor, &vt);

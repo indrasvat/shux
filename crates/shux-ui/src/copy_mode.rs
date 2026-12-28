@@ -1036,7 +1036,7 @@ pub fn compose_copy_overlay(
     if pane.width < 2 || pane.height < 2 {
         return;
     }
-    let selection = tile_style(theme.status_bg, theme.status_accent, true);
+    let selection = accent_tile(theme, true);
     if let Some(anchor) = state.anchor {
         let ends = ordered(anchor, state.cursor);
         for y in 0..view.rows() {
@@ -1078,13 +1078,7 @@ pub fn compose_copy_overlay(
             &RenderCell::default(),
         );
     }
-    buf.paint_row(
-        pane.x,
-        row,
-        width,
-        hint,
-        &tile_style(theme.status_bg, theme.status_accent, false),
-    );
+    buf.paint_row(pane.x, row, width, hint, &accent_tile(theme, false));
 
     let (x, y) = state.cursor_local();
     let cursor = tile_style(theme.status_bg, theme.status_fg, false);
@@ -1097,7 +1091,7 @@ pub fn compose_selection_overlay(
     selection: &Selection,
     theme: &Theme,
 ) {
-    let style = tile_style(theme.status_bg, theme.status_accent, true);
+    let style = accent_tile(theme, true);
     for (row, lo, hi) in frame_runs(selection, view) {
         highlight(buf, view.rect, row, lo, hi, &style);
     }
@@ -1137,18 +1131,34 @@ pub fn copy_menu_action_at(
 
 pub fn compose_copy_menu(buf: &mut FrameBuffer, col: u16, row: u16, theme: &Theme) {
     let (x, y) = copy_menu_origin(col, row, buf.width(), buf.height());
-    for (offset, (label, bg)) in [(" Copy", theme.status_accent), (" Clear", theme.status_bg)]
-        .into_iter()
+    let clear = tile_style(theme.status_fg, theme.status_bg, false);
+    for (offset, (label, style)) in [(" Copy", accent_tile(theme, false)), (" Clear", clear)]
+        .iter()
         .enumerate()
     {
-        buf.paint_row(
-            x,
-            y + offset as u16,
-            COPY_MENU_WIDTH,
-            label,
-            &tile_style(theme.status_fg, bg, false),
-        );
+        buf.paint_row(x, y + offset as u16, COPY_MENU_WIDTH, label, style);
     }
+}
+
+/// Text on the accent colour: whichever of the bar's two colours stands out
+/// more, as a theme may pair a bright accent with a light bar.
+fn accent_tile(theme: &Theme, bold: bool) -> RenderCell {
+    // Contrast is a ratio of luminances (WCAG), not a difference of RGB sums.
+    let light = |c: Rgb| {
+        let part = |v: u8| (f64::from(v) / 255.0).powf(2.2);
+        0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b) + 0.05
+    };
+    let accent = light(theme.status_accent);
+    let contrast = |c: Rgb| {
+        let text = light(c);
+        (text / accent).max(accent / text)
+    };
+    let text = if contrast(theme.status_fg) > contrast(theme.status_bg) {
+        theme.status_fg
+    } else {
+        theme.status_bg
+    };
+    tile_style(text, theme.status_accent, bold)
 }
 
 pub(crate) fn tile_style(fg: Rgb, bg: Rgb, bold: bool) -> RenderCell {
@@ -1714,6 +1724,37 @@ mod tests {
         let selected = tile_style(theme.status_bg, theme.status_accent, true);
         assert_eq!(buf.cell(1, 0).unwrap().bg, selected.bg);
         assert_eq!(buf.cell(1, 0).unwrap().fg, selected.fg);
+    }
+
+    #[test]
+    fn both_rows_of_the_copy_menu_can_be_read() {
+        // The WCAG contrast ratio; body text needs 4.5.
+        let light = |color: Option<crossterm::style::Color>| {
+            let Some(crossterm::style::Color::Rgb { r, g, b }) = color else {
+                panic!("a menu cell without its own colour");
+            };
+            let part = |c: u8| (f64::from(c) / 255.0).powf(2.2);
+            0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b) + 0.05
+        };
+        let light_bar = Theme {
+            status_bg: Rgb::new(255, 255, 255),
+            status_fg: Rgb::new(0, 0, 0),
+            ..Theme::DEFAULT
+        };
+        let mid_accent = Theme {
+            status_accent: Rgb::new(0, 0xaa, 0x44),
+            ..Theme::DEFAULT
+        };
+        for theme in [Theme::DEFAULT, light_bar, mid_accent] {
+            let mut buf = FrameBuffer::new(20, 4);
+            compose_copy_menu(&mut buf, 0, 0, &theme);
+            for row in 0..COPY_MENU_HEIGHT {
+                let cell = buf.cell(1, row).unwrap();
+                let (text, tile) = (light(cell.fg), light(cell.bg));
+                let ratio = text.max(tile) / text.min(tile);
+                assert!(ratio >= 4.5, "{:?} has a contrast of {ratio:.1}", cell.ch);
+            }
+        }
     }
 
     /// Draw the overlay into a fresh VT and read back the cell at `(col, row)`.

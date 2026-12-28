@@ -149,7 +149,14 @@ fn apply(vt: &mut VirtualTerminal, op: &Op) -> Vec<(usize, usize, usize)> {
             Vec::new()
         }
         Op::Resize(rows, cols) => {
+            // A resize ends a held picture, which its preview still shows.
+            let held = vt.sync_output_active();
+            let preview = vt.preview(*rows, *cols).filter(|_| !held);
             vt.resize(*rows, *cols);
+            if let Some(preview) = preview {
+                let frame = |vt: &_| FrameEnvelope::from_terminal(vt, &MaskSet::new());
+                assert_eq!(frame(&preview), frame(vt), "the preview of a resize");
+            }
             Vec::new()
         }
         Op::DrainDirty => drain_dirty(vt),

@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc feccdc870e4fe0710d71f8fd1591cdae36d6d31cb838b68fc3b2b343607061d1 # shrinks to ops = [Feed([27, 91, 49, 48, 83]), Feed([27, 91, 63, 50, 53, 59, 50, 48, 50, 54, 104])]
+cc 46c053fb7c74012a8993cd189db5b560b11f05b62dc1ef03d9266bb8a3364014 # shrinks to ops = [Feed([27, 35, 56]), Resize(8, 8), Feed([27, 91, 49, 48, 84]), Resize(10, 2), Resize(1, 1), Resize(4, 5)]
+cc 1fe0a334c498628f234ce8a2777d2a93ac289082ee1fdfe19ab853cef51689ef # shrinks to ops = [Write("aaaa a a aa a  aa a a aaaa "), Write(" aaaaa a aaaaaaa     a  aa a  a aaaaa "), Resize(1, 1), Write("a  aaaa aa a a   aa aaaaaaa "), Resize(1, 2)]

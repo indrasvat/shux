@@ -1478,6 +1478,17 @@ impl Grid {
         self.mark_scrolled(top, bottom);
     }
 
+    /// Give a viewport clone the last `rows` of the history it was cut from,
+    /// kept to that history's limits.
+    pub(crate) fn set_recent_history(&mut self, rows: VecDeque<Row>, of: &Grid) {
+        self.history_limit = of.history_limit;
+        self.config.max_scrollback = of.config.max_scrollback;
+        self.evicted = self.evicted.saturating_sub(rows.len() as u64);
+        for row in &rows {
+            self.archive_row(row);
+        }
+    }
+
     fn archive_row(&mut self, row: &Row) {
         let dropped = self
             .history
@@ -2849,6 +2860,7 @@ mod tests {
                     stashed_cursor: &mut stashed_cursor,
                     spare: &mut spare,
                     reuse: true,
+                    auto_wrap: true,
                     alt_images: &mut alt_images,
                     swaps: &mut swaps,
                 }

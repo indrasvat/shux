@@ -109,7 +109,11 @@ When a pane gets a new width, all of its history rewraps, however deep: every
 row has the pane's width, and a held copy view, a selection and images stay on
 their text. A pane whose history takes more than a few milliseconds to rewrap
 waits until its size has been still for 50 ms, so a drag costs it one resize.
-Until then its program and its grid both keep the old size. `pane set-size`
+Until then its program and its grid both keep the old size, which is what
+`capture` and snapshots report, while the client that sizes the pane already
+draws it at the new one; a click on it then only focuses the pane. A full-screen
+program (vim, htop) takes every size at once: only the history behind it waits,
+or is rewrapped when the program ends. `pane set-size`
 does not wait: the next capture or snapshot sees the size it set. After
 a resize the history is uncompressed again, within `total_bytes`, until the
 background compressor catches up. Older history files still restore, within
